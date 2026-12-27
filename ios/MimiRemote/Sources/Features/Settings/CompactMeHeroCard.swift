@@ -322,18 +322,20 @@ struct CompactMeHeroCard: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Text(L10n.text("ui.remaining_quota"))
-                    .font(themeStore.uiFont(size: 12.5, weight: .medium))
+                    .settingsFont(size: 12.5, relativeTo: .caption, weight: .medium)
                     .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("settings.tokenUsage.title")
 
-                Spacer(minLength: 0)
-
-                quotaRefreshButton(tokens: tokens)
+                quotaRefreshButton(tokens: tokens).fixedSize()
             }
 
             Group {
                 if items.isEmpty {
                     Text(emptyQuotaText)
-                        .font(themeStore.uiFont(.footnote))
+                        .settingsFont(size: 13, relativeTo: .footnote)
                         .foregroundStyle(tokens.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,6 +351,7 @@ struct CompactMeHeroCard: View {
                             quotaTile(item, tokens: tokens)
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .accessibilityElement(children: .contain)
@@ -365,21 +368,22 @@ struct CompactMeHeroCard: View {
         Button {
             Task { await onRefreshQuota() }
         } label: {
-            Group {
-                if isRefreshingQuota {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(tokens.tertiaryText)
+            Image(systemName: "arrow.clockwise")
+                .settingsFont(size: 12, relativeTo: .caption, weight: .semibold)
+                .foregroundStyle(tokens.tertiaryText)
+                .opacity(isRefreshingQuota ? 0 : 1)
+                .overlay {
+                    if isRefreshingQuota {
+                        ProgressView().controlSize(dynamicTypeSize.isAccessibilitySize ? .small : .mini)
+                    }
                 }
-            }
-            .frame(width: 44, height: 44, alignment: .trailing)
-            .contentShape(Rectangle())
+                // 系统半高浮层会整体缩小。给触控区留出缩放余量，图标仍与右边缘对齐。
+                .frame(minWidth: 48, minHeight: 48, alignment: .trailing)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.vertical, -14)
+        // 普通字号保留半高浮层原有的紧凑行距，辅助字号给刷新控件完整的行高。
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 0 : -16)
         .disabled(isRefreshingQuota)
         .accessibilityLabel(
             isRefreshingQuota
@@ -389,19 +393,35 @@ struct CompactMeHeroCard: View {
         .accessibilityIdentifier("settings.tokenUsage.refresh")
     }
 
+    @ViewBuilder
+    private func quotaResetLabel(_ text: String) -> some View {
+        let suffix = L10n.format("ui.value_reset", "").trimmingCharacters(in: .whitespaces)
+        if dynamicTypeSize.isAccessibilitySize, !suffix.isEmpty, text.hasSuffix(suffix) {
+            // 一行放不下时把重置说明整体移到下一行，避免末字单独成行。
+            let time = text.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
+            ViewThatFits(in: .horizontal) {
+                Text(text).fixedSize()
+                Text(time + "\n" + suffix)
+            }
+        } else {
+            Text(text)
+        }
+    }
+
     private func quotaTile(_ item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
         let progress = min(max(item.window.remainingProgress ?? 0, 0), 1)
         let resetText = item.window.resetText.isEmpty ? "—" : item.window.resetText
 
         return VStack(alignment: .leading, spacing: 0) {
             Text("\(item.providerName) · \(item.window.label)")
-                .font(themeStore.uiFont(size: 11.5, weight: .medium))
+                .settingsFont(size: 11.5, relativeTo: .caption2, weight: .medium)
                 .foregroundStyle(tokens.secondaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.84)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.84)
+                .fixedSize(horizontal: false, vertical: true)
 
             Text(item.window.remainingPercentText ?? "—")
-                .font(themeStore.uiFont(size: 17, weight: .bold))
+                .settingsTitleFont(weight: .bold)
                 .monospacedDigit()
                 .foregroundStyle(item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText)
                 .lineLimit(1)
@@ -430,16 +450,16 @@ struct CompactMeHeroCard: View {
             .frame(height: CompactMeSheetSurfaceStyle.quotaTrackHeight)
             .padding(.bottom, 4)
 
-            Text(resetText)
-                .font(themeStore.uiFont(size: 10.5))
+            quotaResetLabel(resetText)
+                .settingsFont(size: 10.5, relativeTo: .caption2)
                 .monospacedDigit()
                 .foregroundStyle(tokens.tertiaryText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : .infinity, alignment: .topLeading)
         .background(
             RoundedRectangle(
                 cornerRadius: CompactMeSheetSurfaceStyle.quotaTileCornerRadius,
