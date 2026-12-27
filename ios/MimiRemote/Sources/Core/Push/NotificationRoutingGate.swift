@@ -159,15 +159,13 @@ struct ForegroundResumeTracker: Equatable {
 final class NotificationNavigationOwnership {
     private var current: UUID?
     private var committed = false
-    // 用户点击后即使又离开了会话，也不能让更早的外部配对重新取得切机权。
-    private(set) var acceptedRevision: UInt64 = 0
+    // 记录通知和手动导航。即使随后又离开会话，也不能让此前的外链重新取得切机权。
+    private(set) var navigationRevision: UInt64 = 0
+    @ObservationIgnored var onNavigation: (@MainActor () -> Void)?
     var reading: NotificationReading?
 
     func accept(_ intent: UUID = UUID()) -> UUID {
-        acceptedRevision &+= 1
-        reading = nil
-        current = intent
-        committed = false
+        replaceIntent(with: intent)
         return intent
     }
 
@@ -176,8 +174,15 @@ final class NotificationNavigationOwnership {
     func hasCommitted(_ intent: UUID) -> Bool { isCurrent(intent) && committed }
 
     func userNavigated() {
-        current = nil
+        replaceIntent(with: nil)
+    }
+
+    private func replaceIntent(with intent: UUID?) {
+        navigationRevision &+= 1
+        current = intent
+        committed = false
         reading = nil
+        onNavigation?()
     }
 
     /// 只有用户自己的导航能撤销通知：布局同步会用同样的事件重放当前 Tab 与 selection，

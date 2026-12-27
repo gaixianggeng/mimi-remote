@@ -476,6 +476,60 @@ final class ExternalPairingLinkTests: XCTestCase {
     }
 
     func testExternalPairingCannotDisplaceLaterOpenedNotification() async throws {
+        try await assertExternalPairingKeepsLaterSession(fromNotification: true)
+    }
+
+    func testExternalPairingCannotDisplaceLaterManualSessionSelection() async throws {
+        try await assertExternalPairingKeepsLaterSession(fromNotification: false)
+    }
+
+    func testLayoutAndOlderNotificationCannotCancelExternalPairing() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let other = try await saveProfile("c", in: app)
+        let original = try await saveProfile("a", in: app)
+        let stale = store.notificationNavigation.accept()
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        store.notificationNavigation.observe(.compactTabChanged(.devices), origin: .layoutSynchronization)
+        store.notificationNavigation.observe(.open(.me, source: nil), origin: .layoutSynchronization)
+        _ = store.commitSelection(projectID: nil, sessionID: nil, reason: .restoration)
+        await XCTAssertThrowsErrorAsync(try await store.switchConnectionProfile(id: other.id, notificationIntent: stale)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        gate.pass()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfile?.installationID, "fixture-installation")
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == other.id }, other)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
+        XCTAssertNil(app.lastError)
+    }
+
+    func testNotificationSwitchCannotSupersedeExplicitPairing() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let other = try await saveProfile("c", in: app)
+        let original = try await saveProfile("a", in: app)
+        let pairing = Task { try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New") }
+        try await waitUntil { gate.isWaiting }
+
+        let intent = store.notificationNavigation.accept()
+        await XCTAssertThrowsErrorAsync(try await store.switchConnectionProfile(id: other.id, notificationIntent: intent)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        gate.pass()
+        let added = try await pairing.value
+        XCTAssertTrue(added)
+        XCTAssertEqual(app.activeConnectionProfile?.displayName, "New")
+        XCTAssertEqual(app.connectionProfiles.count, 3)
+    }
+
+    private func assertExternalPairingKeepsLaterSession(fromNotification: Bool) async throws {
         let gate = RouteProbeGate()
         defer { gate.fail(CancellationError()) }
         let (_, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
@@ -494,11 +548,16 @@ final class ExternalPairingLinkTests: XCTestCase {
 
         let opening = Task { await store.openPairingLink(Self.tokenLink) }
         try await waitUntil { gate.isWaiting }
-        let route = SessionNotificationRoute.current(
-            profileID: app.notificationRoutingProfileID, projectID: project.id, sessionID: target.id
-        )
-        let outcome = await store.openSessionFromNotification(route)
-        XCTAssertEqual(outcome, .opened)
+        if fromNotification {
+            let route = SessionNotificationRoute.current(
+                profileID: app.notificationRoutingProfileID, projectID: project.id, sessionID: target.id
+            )
+            let outcome = await store.openSessionFromNotification(route)
+            XCTAssertEqual(outcome, .opened)
+        } else {
+            let opened = await store.selectSession(target, reason: .userOpen)
+            XCTAssertTrue(opened)
+        }
         XCTAssertEqual(store.selectedSessionID, target.id)
         XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
         XCTAssertEqual(store.connectedSessionID, target.id)
@@ -574,6 +633,129 @@ final class ExternalPairingLinkTests: XCTestCase {
             let restored = try await app.credentialVault.token(for: targetID)
             XCTAssertEqual(restored, reuse ? "fixture-b" : "")
             XCTAssertEqual(keychain.data(account: "agentd-profile.\(targetID)"), reuse ? Data("fixture-b".utf8) : nil)
+        }
+    }
+
+    func testExternalPairingRejectedRollbackNeverExposesCandidateForSavedProfile() async throws {
+        let keychain = TestKeychainOperations()
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false,
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "installation-b")
+            }
+        )
+        let target = try await saveProfile("b", in: app)
+        let original = try await saveProfile("a", in: app)
+        let previous = try await app.credentialVault.token(for: target.id)
+        let prepared = try await app.prepareConnectionSettings(
+            endpoint: "https://replacement.invalid", token: UUID().uuidString,
+            selection: .externalPairing(expectedInstallationID: nil)
+        )
+        XCTAssertTrue(previous != prepared.token)
+        let writes = keychain.updateCallCount
+        do {
+            _ = try await app.commitConnectionSettings(prepared) {
+                // 候选已经写入，此后假后端持续拒绝一切写入。不能靠第二次写入一定成功来恢复。
+                guard keychain.updateCallCount > writes else { return true }
+                keychain.forcedUpdateStatus = errSecInteractionNotAllowed
+                keychain.forcedAddStatus = errSecInteractionNotAllowed
+                keychain.forcedDeleteStatus = errSecInteractionNotAllowed
+                return false
+            }
+            XCTFail("被取消的配对不应提交")
+        } catch {
+            let message = error is CancellationError ? app.lastError : error.localizedDescription
+            XCTAssertTrue(message?.isEmpty == false, "回滚失败必须能向用户报告，不能静默取消")
+            XCTAssertTrue(message?.contains(prepared.token) != true && message?.contains(previous) != true)
+        }
+        XCTAssertGreaterThan(keychain.updateCallCount, writes + 1)
+        XCTAssertEqual(app.activeConnectionProfile, original)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == target.id }?.endpoint, target.endpoint)
+        let cached = try? await app.credentialVault.token(for: target.id)
+        XCTAssertTrue(cached == nil || cached?.isEmpty == true || cached == previous, "旧档案不能缓存候选凭据")
+        await app.credentialVault.clearMemory()
+        let descriptor = try? await app.hostProbeDescriptor(profileID: target.id)
+        XCTAssertTrue(descriptor == nil || descriptor?.token == previous, "清掉缓存后也不能向旧地址发送候选凭据")
+    }
+
+    func testPendingCredentialWriteBlocksConcurrentReadsButLeavesOtherProfilesUsable() async throws {
+        let keychain = TestKeychainOperations()
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let app = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+        let other = try await saveProfile("a", in: app)
+        let target = try await saveProfile("b", in: app)
+        let prior = try await app.credentialVault.token(for: target.id)
+        // 直接停在 Vault 已返回、主线程尚未发布新档案的窗口。
+        let receipt = try await app.credentialVault.save(UUID().uuidString, for: target.id)
+        let descriptor = try? await app.hostProbeDescriptor(profileID: target.id)
+        XCTAssertTrue(descriptor == nil)
+        let unaffected = try await app.hostProbeDescriptor(profileID: other.id)
+        XCTAssertEqual(unaffected.profileID, other.id)
+        try await app.credentialVault.rollback(receipt, profileID: target.id)
+        let restored = try await app.hostProbeDescriptor(profileID: target.id)
+        XCTAssertTrue(restored.token == prior)
+        let reopened = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+        XCTAssertEqual(reopened.activeConnectionProfileID, target.id)
+        XCTAssertTrue(reopened.token == prior)
+    }
+
+    func testInvalidCredentialRollbackStaysBlockedOnRelaunchUntilVerifiedCommit() async throws {
+        for hasPrevious in [true, false] {
+            let keychain = TestKeychainOperations()
+            let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+            func launch() -> AppStore {
+                AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+            }
+            let original = launch()
+            let saved = try await saveProfile("b", in: original)
+            if !hasPrevious {
+                try await original.credentialVault.delete(profileID: saved.id)
+            }
+            func verified() -> PreparedConnectionSettings {
+                PreparedConnectionSettings(
+                    endpoint: "https://updated.invalid", token: UUID().uuidString,
+                    profileTarget: .existingProfile(id: saved.id), installationID: saved.installationID
+                )
+            }
+            let rejected = verified()
+            let writes = keychain.updateCallCount
+            do {
+                _ = try await original.commitConnectionSettings(rejected) {
+                    guard keychain.updateCallCount > writes else { return true }
+                    keychain.forcedUpdateStatus = errSecInteractionNotAllowed
+                    keychain.forcedDeleteStatus = errSecInteractionNotAllowed
+                    return false
+                }
+                XCTFail("取消外链后不能提交")
+            } catch {
+                XCTAssertFalse(error is CancellationError, "凭据未能恢复，需要报告")
+            }
+            XCTAssertEqual(original.activeConnectionProfile, saved)
+            let reads = keychain.copyCallCount
+            let reopened = launch()
+            XCTAssertFalse(reopened.isConfigured)
+            XCTAssertNil(reopened.activeConnectionProfile)
+            XCTAssertEqual(reopened.connectionProfiles, [saved])
+            let link = try? await reopened.connectionTransferLink(profileID: saved.id)
+            XCTAssertTrue(link == nil, "隔离期间不允许生成转移链接")
+            XCTAssertEqual(keychain.copyCallCount, reads, "冷启动及读取都应在访问钥匙串前停止")
+
+            keychain.forcedUpdateStatus = nil
+            keychain.forcedDeleteStatus = nil
+            let retry = verified()
+            await XCTAssertThrowsErrorAsync(try await reopened.commitConnectionSettings(retry, isStillCurrent: { false })) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+            XCTAssertFalse(launch().isConfigured, "重新验证又取消时，不能解除隔离")
+            let repaired = verified()
+            _ = try await reopened.commitConnectionSettings(repaired)
+            let restored = launch()
+            XCTAssertEqual(restored.activeConnectionProfileID, saved.id)
+            XCTAssertEqual(restored.endpoint, repaired.endpoint)
+            let descriptor = try await restored.hostProbeDescriptor(profileID: saved.id)
+            XCTAssertTrue(descriptor.token == repaired.token)
         }
     }
 
@@ -1354,6 +1536,22 @@ final class ExternalPairingLinkTests: XCTestCase {
             }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
+    }
+}
+
+/// 回滚故障用例只在内存中保存档案元数据。凭据另由 TestKeychainOperations 保管。
+private final class PairingMemoryDefaults: UserDefaults {
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+
+    override func object(forKey defaultName: String) -> Any? { lock.withLock { values[defaultName] } }
+    override func data(forKey defaultName: String) -> Data? { object(forKey: defaultName) as? Data }
+    override func string(forKey defaultName: String) -> String? { object(forKey: defaultName) as? String }
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.withLock { values[defaultName] = value }
+    }
+    override func removeObject(forKey defaultName: String) {
+        lock.withLock { values[defaultName] = nil }
     }
 }
 

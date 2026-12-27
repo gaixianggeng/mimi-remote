@@ -567,6 +567,30 @@ enum HostCredentialWriteReceipt: Sendable {
     case unchanged
     case inserted
     case replaced(previousToken: String)
+    case repairing
+}
+
+enum HostCredentialRecoveryRequired: LocalizedError, Equatable {
+    case blockedRead
+    case rollbackFailed
+
+    var errorDescription: String? { L10n.text("ui.need_to_re_pair") }
+}
+
+/// 只记录档案是否存在未完成的凭据写入，不在偏好设置中保存任何凭据。
+/// 进程意外退出或回滚被拒绝时，旧档案不能搭配候选凭据使用。
+struct PendingHostCredential {
+    private let key: String
+    private let defaults: UserDefaults
+
+    init(_ profileID: String, in defaults: UserDefaults) {
+        self.key = "hostCredential.pending.v1." + profileID
+        self.defaults = defaults
+    }
+
+    var isPending: Bool { defaults.object(forKey: key) != nil }
+    func begin() { defaults.set(NSNumber(value: true), forKey: key) }
+    func finish() { defaults.removeObject(forKey: key) }
 }
 
 enum HostConnectionEndpointPolicy {
@@ -614,13 +638,18 @@ enum HostConnectionEndpointPolicy {
 /// Keychain 访问串行化到独立 actor。主线程只提交/接收短字符串，不直接参与非当前主机探活的读取。
 actor HostCredentialVault {
     private let tokenStore: TokenStore
+    private let defaults: UserDefaults
     private var memoryTokens: [String: String] = [:]
 
-    init(tokenStore: TokenStore) {
+    init(tokenStore: TokenStore, defaults: UserDefaults) {
         self.tokenStore = tokenStore
+        self.defaults = defaults
     }
 
     func token(for profileID: String) throws -> String {
+        guard !PendingHostCredential(profileID, in: defaults).isPending else {
+            throw HostCredentialRecoveryRequired.blockedRead
+        }
         if let cached = memoryTokens[profileID] {
             return cached
         }
@@ -640,6 +669,13 @@ actor HostCredentialVault {
         for profileID: String,
         forcePersistence: Bool = false
     ) throws -> HostCredentialWriteReceipt {
+        let pending = PendingHostCredential(profileID, in: defaults)
+        if pending.isPending {
+            // 已隔离的值不能作为旧凭据恢复。只有重新验证且元数据提交后才恢复读取。
+            try tokenStore.save(token, profileID: profileID)
+            memoryTokens[profileID] = token
+            return .repairing
+        }
         if !forcePersistence, memoryTokens[profileID] == token {
             // 快速切换读取过目标 Profile 的 Token；未变化时无需再次触发 Keychain I/O。
             return .unchanged
@@ -656,7 +692,13 @@ actor HostCredentialVault {
             memoryTokens[profileID] = token
             return .unchanged
         }
-        try tokenStore.save(token, profileID: profileID)
+        pending.begin()
+        do {
+            try tokenStore.save(token, profileID: profileID)
+        } catch {
+            pending.finish()
+            throw error
+        }
         memoryTokens[profileID] = token
         return previousToken.isEmpty ? .inserted : .replaced(previousToken: previousToken)
     }
@@ -674,7 +716,7 @@ actor HostCredentialVault {
         switch receipt {
         case .unchanged:
             return
-        case .inserted:
+        case .inserted, .repairing:
             memoryTokens.removeValue(forKey: profileID)
         case .replaced(let previousToken):
             memoryTokens[profileID] = previousToken
@@ -689,18 +731,24 @@ actor HostCredentialVault {
         switch receipt {
         case .unchanged:
             return
-        case .inserted:
-            try tokenStore.delete(profileID: profileID, allowMissing: true)
+        case .repairing:
             memoryTokens.removeValue(forKey: profileID)
+            return
+        case .inserted:
+            memoryTokens.removeValue(forKey: profileID)
+            try tokenStore.delete(profileID: profileID, allowMissing: true)
         case .replaced(let previousToken):
+            memoryTokens.removeValue(forKey: profileID)
             try tokenStore.save(previousToken, profileID: profileID)
             memoryTokens[profileID] = previousToken
         }
+        PendingHostCredential(profileID, in: defaults).finish()
     }
 
     func delete(profileID: String, allowMissing: Bool = true) throws {
         try tokenStore.delete(profileID: profileID, allowMissing: allowMissing)
         memoryTokens.removeValue(forKey: profileID)
+        PendingHostCredential(profileID, in: defaults).finish()
     }
 
     func deleteLegacy(allowMissing: Bool = true) throws {

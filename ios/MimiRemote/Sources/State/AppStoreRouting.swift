@@ -269,7 +269,8 @@ extension AppStore {
         var hasPendingKeychainRecovery = false
 
         if let activeProfileID = initialActiveProfileID,
-           let activeProfile = initialProfiles.first(where: { $0.id == activeProfileID }) {
+           let activeProfile = initialProfiles.first(where: { $0.id == activeProfileID }),
+           !PendingHostCredential(activeProfileID, in: defaults).isPending {
             do {
                 let profileToken = try tokenStore.load(profileID: activeProfileID)
                 if !profileToken.isEmpty {

@@ -954,6 +954,13 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        notificationNavigation.onNavigation = { [weak self] in
+            // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。
+            guard let self, let generation = self.externalPairingPreparationGeneration,
+                  generation == self.inFlightConnectionChangeGeneration,
+                  generation == self.connectionChangeGeneration else { return }
+            self.invalidatePreparedConnectionChange()
+        }
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in

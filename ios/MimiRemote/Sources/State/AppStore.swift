@@ -42,6 +42,7 @@ final class AppStore: ObservableObject {
     private let defaults: UserDefaults
     private let tokenStore: TokenStore
     let credentialVault: HostCredentialVault
+    private var isCommittingConnectionSettings = false
     private let routeProbeTimeout: TimeInterval
     private let prefersLocalConnection: Bool
     private let allowsEphemeralLocalCredentialFallback: Bool
@@ -138,7 +139,7 @@ final class AppStore: ObservableObject {
     ) {
         self.defaults = defaults
         self.tokenStore = tokenStore
-        credentialVault = HostCredentialVault(tokenStore: tokenStore)
+        credentialVault = HostCredentialVault(tokenStore: tokenStore, defaults: defaults)
         self.routeProbeTimeout = routeProbeTimeout
         self.prefersLocalConnection =
             prefersLocalConnection ?? HostConnectionEndpointPolicy.prefersLocalConnectionByDefault
@@ -686,6 +687,10 @@ final class AppStore: ObservableObject {
         _ prepared: PreparedConnectionSettings,
         isStillCurrent: () -> Bool = { true }
     ) async throws -> Bool {
+        // 自动配对可以不经过 SessionStore，与外链争用同一次凭据和档案提交。
+        guard !isCommittingConnectionSettings else { throw ConnectionProfileError.operationInProgress }
+        isCommittingConnectionSettings = true
+        defer { isCommittingConnectionSettings = false }
         let normalizedEndpoint = try Self.validatedEndpoint(prepared.endpoint)
         let normalizedActiveEndpoint = try Self.validatedEndpoint(prepared.activeEndpoint)
         let acceptsHostDeviceName = ConnectionProfile.acceptsHostDeviceName(
@@ -900,7 +905,11 @@ final class AppStore: ObservableObject {
             if usesEphemeralLocalCredential {
                 await credentialVault.rollbackMemory(credentialReceipt, profileID: targetProfile.id)
             } else {
-                try? await credentialVault.rollback(credentialReceipt, profileID: targetProfile.id)
+                do {
+                    try await credentialVault.rollback(credentialReceipt, profileID: targetProfile.id)
+                } catch {
+                    throw HostCredentialRecoveryRequired.rollbackFailed
+                }
             }
             throw error
         }
@@ -920,6 +929,7 @@ final class AppStore: ObservableObject {
             persistProfiles(encodedProfiles)
             defaults.set(targetProfile.id, forKey: Self.activeProfileIDKey)
             defaults.set(normalizedEndpoint, forKey: endpointKey)
+            PendingHostCredential(targetProfile.id, in: defaults).finish()
             defaults.removeObject(forKey: retiredFallbackEndpointKey)
             defaults.removeObject(forKey: retiredConnectionModeKey)
         }
