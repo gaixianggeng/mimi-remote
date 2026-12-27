@@ -290,7 +290,9 @@ final class SessionStore: ObservableObject {
     var lastPairingLinkRoute: ConnectionProfileRoute?
     var lastPairingOnboardingError: MappedPairingError?
     var lastReportedPairingLinkFailure: String?
-    var activePairingLinkAttempt: PairingLinkAttemptOwnership?
+    var activePairingLinkAttempt: PairingLinkAttemptOwnership? {
+        didSet { appStore.deferHostMetadataDuringPairing(activePairingLinkAttempt != nil) }
+    }
     var externalPairingPreparationGeneration: Int?
     @Published private(set) var latestFileUploadCompletion: FileUploadCompletionEvent?
     /// 首次连接这台电脑的预热窗口。冷启动的隧道建立、agentd 网关上游就绪都允许失败重试，
@@ -957,6 +959,13 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        notificationNavigation.onNavigation = { [weak self] in
+            // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。
+            guard let self, let generation = self.externalPairingPreparationGeneration,
+                  generation == self.inFlightConnectionChangeGeneration,
+                  generation == self.connectionChangeGeneration else { return }
+            self.invalidatePreparedConnectionChange()
+        }
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in

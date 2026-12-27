@@ -136,7 +136,7 @@ extension SessionStore {
         projectID: String
     ) -> String? {
         let correlation = NotificationRouteDiagnostics.shortReference(threadID)
-        let trimmedCwd = Self.nonEmptyTrimmed(cwd)
+        let trimmedCwd = Self.nonEmptyTrimmed(cwd.map(WorkspacePathIdentity.hostDirectoryPath))
         let trimmedScopeID = Self.nonEmptyTrimmed(scopeID)
         let trimmedProjectID = Self.nonEmptyTrimmed(projectID)
         func resolved(_ id: String, rule: String) -> String {
@@ -218,7 +218,7 @@ extension SessionStore {
         }
         if let cwd {
             return rooted
-                .filter { remoteHostPath(cwd, isWithin: $0.path.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { remoteHostPath(cwd, isWithin: WorkspacePathIdentity.hostDirectoryPath($0.path)) }
                 .sorted(by: Self.notificationWorkspacePrecedes(_:_:))
                 .first
         }
@@ -226,8 +226,9 @@ extension SessionStore {
             return root
         }
         let rootDirectoryWorkspaces = rooted.filter { workspace in
-            guard let rootPath = Self.nonEmptyTrimmed(workspace.rootProjectPath) else { return false }
-            return workspace.path.trimmingCharacters(in: .whitespacesAndNewlines) == rootPath
+            guard let rootPath = workspace.rootProjectPath.map(WorkspacePathIdentity.hostDirectoryPath),
+                  !rootPath.isEmpty else { return false }
+            return WorkspacePathIdentity.hostDirectoryPath(workspace.path) == rootPath
         }
         return (rootDirectoryWorkspaces.isEmpty ? rooted : rootDirectoryWorkspaces)
             .sorted(by: Self.notificationWorkspacePrecedes(_:_:))
@@ -417,11 +418,11 @@ extension SessionStore {
             )
             return nil
         }
-        let rawDir = raw.dir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDir = WorkspacePathIdentity.hostDirectoryPath(raw.dir)
         // 等待网络期间工作区身份可能被去重合并；按 id / 路径重新取当前对象。
         var workspace = routeWorkspace.flatMap { workspacesByID[$0.id] ?? workspaceForPath($0.path) }
         if let current = workspace {
-            let workspacePath = current.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let workspacePath = WorkspacePathIdentity.hostDirectoryPath(current.path)
             if !rawDir.isEmpty, !workspacePath.isEmpty, !remoteHostPath(rawDir, isWithin: workspacePath) {
                 NotificationRouteDiagnostics.record(
                     stage: NotificationRouteDiagnostics.Stage.projectResolve,

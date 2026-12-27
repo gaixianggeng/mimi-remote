@@ -4,7 +4,7 @@ struct SessionInspectorView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
-    @State private var selectedSection: SessionInspectorSection = .overview
+    @Binding var selectedSection: SessionInspectorSection
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -93,7 +93,7 @@ struct SessionInspectorView: View {
     }
 }
 
-private enum SessionInspectorSection: String, CaseIterable, Identifiable {
+enum SessionInspectorSection: String, CaseIterable, Identifiable {
     case overview
     case changes
     case activity
