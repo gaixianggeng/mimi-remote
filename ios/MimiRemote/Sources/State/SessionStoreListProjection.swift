@@ -342,13 +342,13 @@ extension SessionStore {
     }
 
     func workspaceForPath(_ rawPath: String) -> AgentWorkspace? {
-        let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = WorkspacePathIdentity.hostDirectoryPath(rawPath)
         guard !path.isEmpty else {
             return nil
         }
         return recentWorkspaces
             .filter { workspace in
-                let workspacePath = workspace.path.trimmingCharacters(in: .whitespacesAndNewlines)
+                let workspacePath = WorkspacePathIdentity.hostDirectoryPath(workspace.path)
                 return remoteHostPath(path, isWithin: workspacePath)
             }
             .max { lhs, rhs in
