@@ -97,6 +97,8 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private(set) var revision = 0
     @ObservationIgnored private var isActive = false
     @ObservationIgnored private var onReadingListBound: (() -> Void)?
+    @ObservationIgnored private var readingBeforeResize: ConversationTimelineViewport.Anchor?
+    @ObservationIgnored private var restoredReadingY: CGFloat?
     @ObservationIgnored private var hasContent = false
     @ObservationIgnored private var tail: ConversationTimelineTailDescriptor?
     @ObservationIgnored private var rowIDs: [String] = []
@@ -168,10 +170,11 @@ final class ConversationTimelineScrollController {
             && tail?.renderFingerprint != snapshot.tail?.renderFingerprint
         let visibleTailChanged = structureChanged || assistantTextChanged
         let liveTailChanged = snapshot.changes.contains(.live) && visibleTailChanged
-        let keepsReadingAnchor = (isMediaAnchor || isHistoryAnchor) && anchor != nil && mode == .readingHistory
-            && !isInteracting && !snapshot.rows.isEmpty
+        // 普通的尾部刷新并不代表用户改变了阅读位置。
+        let updatingWhileReading = mode == .readingHistory && !isInteracting && !snapshot.rows.isEmpty
             && !snapshot.changes.contains(.localSubmission) && !snapshot.changes.contains(.presentation)
-        if !keepsReadingAnchor { beginInput() }
+        let keepsReadingAnchor = updatingWhileReading && (isMediaAnchor || isHistoryAnchor) && anchor != nil
+        if !keepsReadingAnchor { beginInput(preservingResize: updatingWhileReading) }
         revision = snapshot.revision
         hasContent = !snapshot.rows.isEmpty
         tail = snapshot.tail
@@ -380,6 +383,7 @@ final class ConversationTimelineScrollController {
         ConversationScrollDiagnostics.shared.record("phase", "\(phase)")
         let userDriven = Self.isUserDriven(phase) || (phase == .animating && !ownsAnimation)
         if userDriven, !isInteracting || phase == .tracking {
+            forgetReadingBeforeResize()
             isInteracting = true
             let startPosition = viewport.metrics ?? metrics
             interactionStartOffset = startPosition?.contentOffsetY
@@ -541,9 +545,29 @@ final class ConversationTimelineScrollController {
         let hasUnseenTail: Bool
     }
 
+    // 旋转结束时，旧列表可能已按新宽度折行并补偿整行高度。
+    // 在转场开始前记下原文，等实际换树时再用最新的会话、未读和手势状态确认是否交接。
+    func rememberReadingBeforeResize() {
+        guard isActive, isReadable, mode == .readingHistory, !isInteracting, !viewport.isUserScrolling else { return }
+        readingBeforeResize = viewport.captureVisibleAnchor(
+            preferText: true, preferredLineY: restoredReadingY, retaining: false
+        )
+    }
+
+    func finishResize() {
+        readingBeforeResize = nil
+    }
+
+    func forgetReadingBeforeResize() {
+        finishResize()
+        restoredReadingY = nil
+    }
+
     func readingPositionForLayoutChange() -> ReadingPosition? {
         guard isActive, isReadable, mode == .readingHistory, !isInteracting, let scope,
-              let position = viewport.captureVisibleAnchor(preferText: true) else { return nil }
+              let position = readingBeforeResize ?? viewport.captureVisibleAnchor(
+                  preferText: true, preferredLineY: restoredReadingY, retaining: false
+              ) else { return nil }
         return ReadingPosition(scope: scope, anchor: position, hasUnseenTail: hasUnseenTail)
     }
 
@@ -562,6 +586,7 @@ final class ConversationTimelineScrollController {
         isNearBottom = false
         hasUnseenTail = position.hasUnseenTail
         anchor = position.anchor
+        restoredReadingY = position.anchor.readingLineY
         isHistoryAnchor = true
         updateAnchorFallback(in: snapshot.rows)
         pending = .anchor
@@ -586,6 +611,7 @@ final class ConversationTimelineScrollController {
     }
 
     func invalidate() {
+        forgetReadingBeforeResize()
         endInteractionForHiddenTimeline()
         cancelPending()
         releaseAnchor()
@@ -618,7 +644,8 @@ final class ConversationTimelineScrollController {
         ConversationScrollDiagnostics.shared.record("session_switch")
     }
 
-    private func beginInput() {
+    private func beginInput(preservingResize: Bool = false) {
+        if !preservingResize { forgetReadingBeforeResize() }
         cancelPending()
         releaseAnchor()
         expansion = nil

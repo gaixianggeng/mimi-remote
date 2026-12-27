@@ -214,7 +214,8 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
     private func makeMiniComposer(
         store: SessionStore,
         theme: ThemeStore,
-        defaults: UserDefaults
+        defaults: UserDefaults,
+        width: CGFloat = 858
     ) throws -> MiniComposer {
         let keyboard = PadComposerKeyboard()
         let hosted = makeHostedView(
@@ -227,7 +228,7 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
                     .defaultAppStorage(defaults)
                     .environment(\.horizontalSizeClass, .regular)
                     .dynamicTypeSize(.large)
-                    .frame(width: 858, height: 650)
+                    .frame(width: width, height: 650)
                     .padding(.top, 86)
                     .transaction { $0.disablesAnimations = true }
             }
@@ -255,7 +256,7 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         )
     }
 
-    func testMiniRunningComposerShowsThirdLineWithoutCoveringHistory() throws {
+    private func withRunningMiniComposer(width: CGFloat, check: (MiniComposer) throws -> Void) throws {
         let suite = "ConversationKeyboard.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -271,26 +272,64 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         store.sessions = [session]
         store.selectedSessionID = session.id
         store.sessionControlStateByID[session.id] = .takenOver
-        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults)
+        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults, width: width)
         defer { mini.teardown() }
-        let input = mini.input
-        let list = mini.list
-        input.insertText("Olive garden\nRiver bank")
-        mini.pump()
-        mini.pump()
-        let twoLines = input.bounds.height
-        input.insertText("\n")
-        mini.pump()
-        mini.pump()
-        let line = try XCTUnwrap(input.font).lineHeight
-        XCTAssertGreaterThanOrEqual(input.bounds.height - twoLines, line * 0.5)
-        XCTAssertGreaterThanOrEqual(input.bounds.height + 1, input.contentSize.height, "三行草稿还有空间时不裁首行")
-        input.insertText(String(repeating: "olive river garden ", count: 60))
-        mini.pump()
-        mini.pump()
-        let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
-        XCTAssertGreaterThanOrEqual(available, 80)
-        XCTAssertEqual(mini.gap(386), mini.toolbar, accuracy: 1)
+        try check(mini)
+    }
+
+    func testMiniRunningComposerShowsThirdLineWithoutCoveringHistory() throws {
+        try withRunningMiniComposer(width: 858) { mini in
+            let input = mini.input
+            let list = mini.list
+            input.insertText("Olive garden\nRiver bank")
+            mini.pump()
+            mini.pump()
+            let twoLines = input.bounds.height
+            input.insertText("\n")
+            mini.pump()
+            mini.pump()
+            let line = try XCTUnwrap(input.font).lineHeight
+            XCTAssertGreaterThanOrEqual(input.bounds.height - twoLines, line * 0.5)
+            XCTAssertGreaterThanOrEqual(input.bounds.height + 1, input.contentSize.height, "三行草稿还有空间时不裁首行")
+            input.insertText(String(repeating: "olive river garden ", count: 60))
+            mini.pump()
+            mini.pump()
+            let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
+            XCTAssertGreaterThanOrEqual(available, 80)
+            XCTAssertEqual(mini.gap(386), mini.toolbar, accuracy: 1)
+        }
+    }
+
+    func testMiniTallKeyboardShowsTwoLinesWhileKeepingHistoryAndCaretVisible() throws {
+        try withRunningMiniComposer(width: 833) { mini in
+            let input = mini.input
+            mini.keyboard.updateDockedTop(316)
+            mini.pump()
+            let line = ceil(try XCTUnwrap(input.font).lineHeight)
+            let parts = ["Olive garden\nRiver bank", "\nSilver lake", String(repeating: " garden lake", count: 60)]
+            for (index, text) in parts.enumerated() {
+                input.insertText(text)
+                mini.pump()
+                let deadline = ProcessInfo.processInfo.systemUptime + 1
+                repeat {
+                    mini.pump()
+                } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+                XCTAssertFalse(input.isScrollAnimating)
+                XCTAssertGreaterThanOrEqual(input.bounds.height + 1, 2 * line)
+                XCTAssertEqual(input.text, parts.prefix(index + 1).joined())
+                if index == 0 {
+                    // 顶部留白可以滚走，首行正文必须仍在视口内。
+                    XCTAssertLessThanOrEqual(input.contentOffset.y, input.textContainerInset.top + 1)
+                    let start = input.caretRect(for: input.beginningOfDocument)
+                    XCTAssertGreaterThanOrEqual(start.minY, input.bounds.minY - 1)
+                }
+                let end = input.caretRect(for: input.endOfDocument)
+                XCTAssertLessThanOrEqual(end.maxY, input.bounds.maxY + 1)
+                XCTAssertEqual(mini.gap(316), mini.toolbar, accuracy: 1)
+                let history = mini.list.bounds.inset(by: mini.list.adjustedContentInset)
+                XCTAssertGreaterThanOrEqual(history.height, 48)
+            }
+        }
     }
 
     func testLongDraftKeepsTimelineAndCaretAboveDockedKeyboard() throws {

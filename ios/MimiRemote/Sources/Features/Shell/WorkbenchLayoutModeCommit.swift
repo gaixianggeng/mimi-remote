@@ -48,6 +48,7 @@ final class WorkbenchLayoutModeCommitGate {
 
     /// 返回过渡结束时调用的闭包；重复调用只生效一次。
     func sizeTransitionWillBegin() -> () -> Void {
+        if activeSizeTransitions == 0 { timelineHandoff.beginSizeTransition() }
         activeSizeTransitions += 1
         var didEnd = false
         return { [weak self] in
@@ -69,10 +70,13 @@ final class WorkbenchLayoutModeCommitGate {
 
     private func flushIfIdle() {
         // 候选列表属于正在输入的 UITextView，不能靠复制拼音到另一个编辑器来恢复。
-        guard activeSizeTransitions == 0, let commit = pendingCommit,
-              !composerHandoff.hasActiveComposition else { return }
-        pendingCommit = nil
-        commit()
+        guard activeSizeTransitions == 0 else { return }
+        if let commit = pendingCommit {
+            guard !composerHandoff.hasActiveComposition else { return }
+            pendingCommit = nil
+            commit()
+        }
+        if activeSizeTransitions == 0 { timelineHandoff.endSizeTransition() }
     }
 }
 
@@ -109,6 +113,16 @@ final class TimelineLayoutHandoff {
         source: RenderedTimeline, capturedAt: Date, id: UUID
     )?
 
+    func beginSizeTransition() {
+        for item in rendered where item.isVisible {
+            item.controller?.rememberReadingBeforeResize()
+        }
+    }
+
+    func endSizeTransition() {
+        for item in rendered { item.controller?.finishResize() }
+    }
+
     func capture(lease: SessionSelectionLease, now: Date = Date()) {
         pending = nil
         // 从紧凑导航切回侧栏时，SwiftUI 还可能创建一份短命的过渡列表。
@@ -132,6 +146,7 @@ final class TimelineLayoutHandoff {
         )
         rendered.removeAll { $0.controller == nil || $0.controller?.epoch != $0.epoch }
         if let index = rendered.firstIndex(where: { $0.controller === controller }) {
+            if rendered[index].context != context { controller.forgetReadingBeforeResize() }
             rendered[index].context = context
             return
         }

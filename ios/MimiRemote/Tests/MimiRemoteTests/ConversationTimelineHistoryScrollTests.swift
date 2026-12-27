@@ -1327,6 +1327,18 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         try await exercisePadRoundTrip(reading: true, wrapping: true)
     }
 
+    func testReadingParagraphThatWrapsOnlyInPortraitAfterEarlierRotation() async throws {
+        try await exercisePadRoundTrip(
+            reading: true, running: true, delayedNavigation: true, priorRotation: true, mini: true
+        )
+    }
+
+    func testReadingSurvivesLiveReplyBetweenPadResizeAndNavigationCommit() async throws {
+        try await exercisePadRoundTrip(
+            reading: true, running: true, delayedNavigation: true, priorRotation: true, mini: true, liveDuringResize: true
+        )
+    }
+
     func testOffscreenReplyKeepsReadingAcrossCompactPadRoundTrip() async throws {
         try await exercisePadRoundTrip(reading: true, separateRows: true)
     }
@@ -1350,7 +1362,8 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
     private func exercisePadRoundTrip(
         reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false,
         fitsPortrait: Bool = false, returnInPortrait: Bool = false, delayedKeyboard: Bool = false,
-        running: Bool = false, delayedNavigation: Bool = false, priorRotation: Bool = false
+        running: Bool = false, delayedNavigation: Bool = false, priorRotation: Bool = false,
+        mini: Bool = false, liveDuringResize: Bool = false
     ) async throws {
         let suite = "WorkbenchReading.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1359,6 +1372,10 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
             prefersLocalConnection: false, nativeHarnessFactory: { _, _ in nil }
         )
+        if mini {
+            let scale = ThemeStore.defaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
+            defaults.set(scale, forKey: ThemeStore.fontScaleStorageKey)
+        }
         let project = makeProject(id: "rotation")
         let provider = running ? "claude" : "codex"
         var session = makeSession(
@@ -1371,7 +1388,13 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         let suffix = wrapping ? String(repeating: "隔着窗看街上的人行道，雨点敲着玻璃。", count: 4) : ""
         let shortCount = delayedKeyboard ? 10 : (separateRows ? 12 : 16)
         let paragraphCount = fitsPortrait ? shortCount : (wrapping ? 42 : 100)
-        let paragraphs = (1...paragraphCount).map { "第 \($0) 段，在此阅读一条跨屏回复。" + suffix }
+        let paragraphs = (1...(mini ? 90 : paragraphCount)).map { index in
+            if mini {
+                let number = String(format: "%02d", index)
+                return "第\(number)段　离线阅读样例。观察本段的位置，再留意下一段开头与输入框之间的距离。"
+            }
+            return "第 \(index) 段，在此阅读一条跨屏回复。" + suffix
+        }
         let markerIndex = fitsPortrait ? shortCount / 2 + 1 : 23
         let marker = String(paragraphs[markerIndex].prefix(14))
         let start = Date()
@@ -1421,7 +1444,8 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         let window = UIWindow(windowScene: scene)
         // 长草稿加软键盘只给横向时间线留下小块可用高度。竖屏能一次展示整段时，
         // 列表会被系统夹到顶部。两边仍为双栏，保留原生列表实例。
-        let wide = fitsPortrait ? CGSize(width: 1_376, height: delayedKeyboard ? 1_032 : 436) : CGSize(width: 1_158, height: 756)
+        let smallPad = mini ? CGSize(width: 1_133, height: 744) : CGSize(width: 1_158, height: 756)
+        let wide = fitsPortrait ? CGSize(width: 1_376, height: delayedKeyboard ? 1_032 : 436) : smallPad
         let narrow = fitsPortrait ? CGSize(width: 1_032, height: 1_376) : CGSize(width: wide.height, height: wide.width)
         window.frame = CGRect(origin: .zero, size: wide)
         let controllers = NSHashTable<ConversationTimelineScrollController>.weakObjects()
@@ -1592,11 +1616,12 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             let before = try await settled(wide, "上翻后")
             checkReading(before, "上翻后")
             guard observed?.mode == .readingHistory, distanceFromBottom(before) > 120 else { return }
-            if fitsPortrait {
+            if fitsPortrait || mini {
                 originalLineY = try XCTUnwrap(markerY(in: before)) - before.bounds.inset(by: before.adjustedContentInset).minY
             }
         }
 
+        let wideHeight = list.contentSize.height
         var turns = [(narrow, "竖屏"), (wide, "恢复横屏")]
         if fitsPortrait, !returnInPortrait {
             turns.append(contentsOf: [(narrow, "再次竖屏"), (wide, "再次横屏")])
@@ -1618,9 +1643,26 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
                 let intermediate = try await settled(size, "切换前" + stage, sidebar: false)
                 XCTAssertEqual(observed?.mode, .readingHistory)
                 XCTAssertGreaterThan(distanceFromBottom(intermediate), 120)
+                if liveDuringResize && size == narrow {
+                    let appended = "转向期间到来的新回复"
+                    let metadata = AgentEventMetadata(
+                        seq: 1, sessionID: session.id, turnID: "turn-0", itemID: "live-suffix",
+                        messageID: "stream-update", clientMessageID: nil, revision: 1, createdAt: Date()
+                    )
+                    store.conversationStore.applyAssistantDelta(
+                        AgentDelta(text: appended, role: .assistant, kind: .message),
+                        metadata: metadata, fallbackSessionID: session.id
+                    )
+                    let updated = try await settled(size, "转屏中追加消息", sidebar: false)
+                    XCTAssertTrue(updated === intermediate)
+                    XCTAssertEqual(store.conversationStore.messages(for: session.id).last?.content, appended)
+                }
                 finish()
             }
             let current = try await settled(size, stage)
+            if mini, size == narrow {
+                XCTAssertGreaterThan(current.contentSize.height, wideHeight * 1.3, "竖屏每段应由一行折为两行")
+            }
             if fitsPortrait, size == narrow {
                 let area = current.bounds.inset(by: current.adjustedContentInset)
                 XCTAssertLessThanOrEqual(current.contentSize.height, area.height)
@@ -1635,7 +1677,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
                 }
             } else if reading, !returnInPortrait {
                 checkReading(current, stage)
-                if let originalLineY {
+                if let originalLineY, !mini || size == wide {
                     let lineY = try XCTUnwrap(markerY(in: current)) - current.bounds.inset(by: current.adjustedContentInset).minY
                     XCTAssertEqual(lineY, originalLineY, accuracy: 3, stage)
                 }
