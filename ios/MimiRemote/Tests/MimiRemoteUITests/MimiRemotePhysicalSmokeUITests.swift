@@ -580,9 +580,11 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         try rotate(to: .portrait)
         XCTAssertTrue(changes.wait(for: \.isSelected, toEqual: true, timeout: 5), "右栏转浮层时应保留变更页")
 
-        let done = try XCTUnwrap(firstExistingButton(labels: ["完成", "Complete"], timeout: 5))
-        done.tap()
+        // 中等宽度的系统浮层通过工具栏入口所在的浮层外区域关闭。
+        XCTAssertTrue(inspector.waitForExistence(timeout: 5))
+        inspector.tap()
         XCTAssertTrue(changes.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(inspector.wait(for: \.isHittable, toEqual: true, timeout: 5))
         inspector.tap()
         XCTAssertTrue(overview.waitForExistence(timeout: 8), "关闭后重新打开仍从概览开始")
     }
