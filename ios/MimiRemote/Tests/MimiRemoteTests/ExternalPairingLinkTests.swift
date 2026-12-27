@@ -1592,6 +1592,46 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
     }
 
+    func testIdentityErrorsDistinguishEqualDisplayNamesAcrossMethods() async throws {
+        let (store, app, _) = makeIdentityStores()
+        let saved = try await saveProfile("b", in: app, endpoint: "https://studio.example")
+        let current = try await saveProfile("a", in: app, endpoint: "http://localhost:8787")
+        let original = app.connectionProfiles
+
+        XCTAssertThrowsError(try app.validateInstallationIdentity(actual: "other", for: current)) { error in
+            let title = "Studio · \(HostSwitchConnectionMethod.local.displayTitle)"
+            XCTAssertEqual(error as? ConnectionProfileError, .installationIdentityMismatch(profileName: title))
+        }
+        await XCTAssertThrowsErrorAsync(
+            try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New")
+        ) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .duplicateInstallation(profileName: "Studio · HTTPS"))
+        }
+        XCTAssertEqual(saved.displayName, current.displayName)
+        XCTAssertEqual(app.activeConnectionProfileID, current.id)
+        XCTAssertEqual(app.connectionProfiles, original)
+    }
+
+    func testDuplicateAndWrongComputerErrorsUseTheSavedProfileOrdinal() async throws {
+        let (store, app, _) = makeIdentityStores()
+        _ = try await saveProfile("a", in: app)
+        let saved = try await saveProfile("b", in: app)
+        let active = try await saveProfile("c", in: app)
+        let profiles = app.connectionProfiles
+
+        await XCTAssertThrowsErrorAsync(try await store.applyPairingURL(Self.tokenLink)) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .installationIdentityMismatch(profileName: "Studio (3)"))
+        }
+        await XCTAssertThrowsErrorAsync(
+            try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New")
+        ) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .duplicateInstallation(profileName: "Studio (2)"))
+        }
+        XCTAssertEqual(saved.displayName, "Studio")
+        XCTAssertEqual(app.activeConnectionProfileID, active.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+    }
+
     func testExplicitRepairAndAddStillRejectWrongOrDuplicateInstallation() async throws {
         let (store, app, _) = makeIdentityStores()
         let saved = try await saveProfile("b", in: app, displayName: "Personal name")
@@ -2167,10 +2207,11 @@ final class ExternalPairingLinkTests: XCTestCase {
     }
 
     private func saveProfile(
-        _ id: String, in app: AppStore, displayName: String = "Studio", bound: Bool = true
+        _ id: String, in app: AppStore, displayName: String = "Studio", bound: Bool = true,
+        endpoint: String? = nil
     ) async throws -> ConnectionProfile {
         try await app.commitConnectionSettings(PreparedConnectionSettings(
-            endpoint: try AppStore.pairingCredentials(from: Self.tokenLink).endpoint,
+            endpoint: try endpoint ?? AppStore.pairingCredentials(from: Self.tokenLink).endpoint,
             token: "fixture-\(id)",
             profileTarget: .newProfile(id: "profile-\(id)", displayName: displayName),
             installationID: bound ? "installation-\(id)" : nil
@@ -2410,58 +2451,6 @@ private final class InactiveHostProbeURLProtocol: URLProtocol {
             ))
             let response = try XCTUnwrap(HTTPURLResponse(
                 url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]
-            ))
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch {
-            client?.urlProtocol(self, didFailWithError: error)
-        }
-    }
-
-    override func stopLoading() {}
-}
-
-/// 每个请求均在本地终止，未知路径直接失败。夹具固定扮演 B，无跨用例共享状态。
-private final class PairingIdentityURLProtocol: URLProtocol {
-    enum Fault: String, CaseIterable {
-        case emptyClaim, missingIdentity, blankIdentity, unboundPlaceholder, unauthorized
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        do {
-            let url = try XCTUnwrap(request.url)
-            let fault = request.value(forHTTPHeaderField: "X-Fixture-Fault").flatMap(Fault.init(rawValue:))
-            let body: Data
-            var status = 200
-            switch url.path {
-            case "/api/pair/claim":
-                body = try JSONSerialization.data(withJSONObject: [
-                    "endpoint": "", "token": fault == .emptyClaim ? " " : "claimed-fixture",
-                    "tailcat_address": "tailcat:stable-b"
-                ])
-            case "/api/version":
-                let identity: String?
-                switch fault {
-                case .missingIdentity: identity = nil
-                case .blankIdentity: identity = "  "
-                case .unboundPlaceholder: identity = "unbound:profile-a"
-                default: identity = " INSTALLATION-B "
-                }
-                if fault == .unauthorized { status = 401 }
-                body = try JSONEncoder().encode(VersionResponse(
-                    name: "agentd", version: "test", installationID: identity, deviceName: "Studio"
-                ))
-            case "/api/app-server/config":
-                body = try JSONEncoder().encode(makeDirectAppServerConfig(project: makeProject(id: "fixture-b")))
-            default:
-                throw URLError(.fileDoesNotExist)
-            }
-            let response = try XCTUnwrap(HTTPURLResponse(
-                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]
             ))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
