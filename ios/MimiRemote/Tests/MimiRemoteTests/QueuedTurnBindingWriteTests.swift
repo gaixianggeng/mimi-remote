@@ -1616,3 +1616,330 @@ extension ConversationDataFlowTests {
         }
     }
 }
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testSharedQueueHistoryProofPreservesSubmissionOrder() async throws {
+        for mode in ["accepted", "uncertain", "lostWrite", "unknown", "different", "inFlight", "two"] {
+            let (store, disk) = makeQueueWriteFixture()
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "running",
+                source: "codex", activeTurnID: "current"
+            )
+            store.sessions = [session]
+            let socket = MockWebSocketClient()
+            socket.turnDeliveryMode = .sharedServerQueue
+            store.queuedSessionSockets[session.id] = socket
+            store.queuedSessionReadyIDs.insert(session.id)
+            let first = waitingEntry("first")
+            let last = waitingEntry("last")
+            store.queuedRunningTurnsBySessionID[session.id] = [first, last]
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: session.id)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id], mode)
+            if mode == "uncertain" || mode == "two" {
+                XCTAssertTrue(store.handleQueuedSendFailure(
+                    clientMessageID: first.id, sessionID: session.id, message: "offline"
+                ))
+                if mode == "two" {
+                    var second = waitingEntry("second")
+                    second.dispatchState = .needsConfirmation
+                    store.queuedRunningTurnsBySessionID[session.id]?.insert(second, at: 1)
+                }
+            } else if mode != "inFlight" {
+                store.handleTurnSendOutcome(
+                    clientMessageID: first.id, sessionID: session.id,
+                    outcome: .serverQueued(submissionID: "receipt", startedTurnID: nil)
+                )
+                XCTAssertEqual(store.queuedTurns(sessionID: session.id).first?.serverSubmissionID, "receipt", mode)
+            }
+            func message(_ id: String) -> CodexHistoryMessage {
+                .init(role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 7),
+                      clientMessageID: id, turnID: "current")
+            }
+            let page = HistoryMessagesPage(messages: mode == "two" ? [message(first.id), message("second")]
+                : [message(mode == "unknown" ? "unknown" : first.id)])
+            disk.rejectWrites = mode == "lostWrite"
+            store.applyHistoryFirstPage(page, sessionID: mode == "different" ? "other" : session.id)
+            if mode == "unknown" || mode == "different" || mode == "lostWrite" {
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id], mode)
+                XCTAssertEqual(store.queuedTurns(sessionID: session.id).map(\.id), [first.id, last.id], mode)
+                if mode != "lostWrite" { continue }
+                disk.rejectWrites = false
+                store.applyHistoryFirstPage(page, sessionID: session.id)
+            }
+            if mode == "inFlight" {
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id], mode)
+                _ = store.handleServerQueueTurnStarted(
+                    clientMessageID: first.id, sessionID: session.id, turnID: "current"
+                )
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id], mode)
+                store.handleTurnSendOutcome(
+                    clientMessageID: first.id, sessionID: session.id,
+                    outcome: .serverQueued(submissionID: "receipt", startedTurnID: nil)
+                )
+            }
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id, last.id], mode)
+            _ = store.handleServerQueueTurnStarted(clientMessageID: first.id, sessionID: session.id, turnID: "current")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [first.id, last.id], mode)
+            XCTAssertEqual(store.queuedTurns(sessionID: session.id).map(\.id), [last.id], mode)
+            XCTAssertEqual(disk.savedQueues.last?.first?.dispatchState, .dispatching, mode)
+            XCTAssertEqual(store.queuedServerSubmissionAwaitingOutcomeBySessionID[session.id], last.id, mode)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testOverlappingRecoveryOnlyUsesCurrentDispatchDecision() async {
+        for mode in ["new", "stale", "cancel", "staleProof", "cancelProof", "staleOnly", "cancelOnly", "staleAgain"] {
+            let confirmed = mode.hasSuffix("Proof")
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let first = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            if mode.hasPrefix("stale") { store.networkPathGeneration += 1 }
+            if mode.hasPrefix("cancel") { first.cancel() }
+            if mode.hasSuffix("Only") {
+                XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id), mode)
+            } else {
+                let second = Task { await store.reconcilePersistedQueuedTurns() }
+                await history.waitForHistoryRequestCount(2)
+                XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id), mode)
+                history.failHistoryRequest(at: 1, with: URLError(.timedOut))
+                await second.value
+                if mode == "staleAgain" { store.networkPathGeneration += 1 }
+            }
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            let proof = CodexHistoryMessage(
+                role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                clientMessageID: item.id, turnID: "old"
+            )
+            history.resolveHistoryRequest(at: 0, with: .init(messages: confirmed ? [proof] : []))
+            await first.value
+            let dispatched = ["new", "stale", "cancel"].contains(mode)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), dispatched ? [item.id] : [], mode)
+            if confirmed { XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, mode) }
+        }
+    }
+
+    func testHistoryProofOfFirstTurnReleasesOnlyMatchingPermissionAfterSave() async {
+        for mode in ["first", "earlier", "missingTurn", "retry", "dispatch", "unrelated"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            item.requiresFreshTurn = true
+            var last = waitingEntry("last")
+            last.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = [item, last]
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: mode == "unrelated" ? "unknown" : item.id,
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            store.pendingPermissionTurnBoundariesBySessionID["active"] = [boundary]
+            let page = HistoryMessagesPage(messages: [
+                .init(role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 8),
+                      clientMessageID: item.id, turnID: mode == "missingTurn" ? nil : "previous")
+            ])
+            if mode == "earlier" {
+                store.historyHasMoreBeforeBySessionID["active"] = true
+                store.historyPreviousCursorBySessionID["active"] = "older"
+                let load = Task { await store.loadEarlierHistory(sessionID: "active") }
+                await history.waitForHistoryRequestCount(1)
+                history.resolveHistoryRequest(at: 0, with: page)
+                await load.value
+            } else {
+                disk.rejectWrites = ["retry", "dispatch"].contains(mode)
+                store.applyHistoryFirstPage(page, sessionID: "active")
+                if disk.rejectWrites {
+                    XCTAssertEqual(store.queuedTurns(sessionID: "active"), [item, last], mode)
+                    XCTAssertEqual(store.pendingPermissionTurnBoundary(for: "active"), boundary, mode)
+                    XCTAssertTrue(socket.sentTurns.isEmpty, mode)
+                    disk.rejectWrites = false
+                    if mode == "retry" {
+                        XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id), mode)
+                    } else {
+                        store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+                    }
+                }
+            }
+            let blocked = ["unrelated", "missingTurn"].contains(mode)
+            XCTAssertEqual(store.pendingPermissionTurnBoundary(for: "active"), blocked ? boundary : nil, mode)
+            XCTAssertEqual(store.queuedTurns(sessionID: "active").map(\.id), [last.id], mode)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), blocked ? [] : [last.id], mode)
+        }
+    }
+
+    func testFailedLateSubmissionSaveDoesNotSendTheSameItemAgain() async {
+        for mode in ["saved", "failed", "started", "empty"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            socket.turnDeliveryMode = .sharedServerQueue
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            let last = waitingEntry("last")
+            store.queuedRunningTurnsBySessionID["active"] = [item, last]
+            let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id), mode)
+            disk.rejectWrites = mode == "failed" || mode == "started"
+            if mode != "empty" {
+                store.handleTurnSendOutcome(
+                    clientMessageID: item.id, sessionID: "active",
+                    outcome: .serverQueued(submissionID: "receipt", startedTurnID: mode == "started" ? "known" : nil)
+                )
+            }
+            XCTAssertTrue(socket.sentTurns.isEmpty, mode)
+            if disk.rejectWrites {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .waiting, mode)
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+                XCTAssertTrue(socket.sentTurns.isEmpty, mode)
+                disk.rejectWrites = false
+            }
+            history.failHistoryRequest(at: 0, with: URLError(.timedOut))
+            await recovery.value
+            if mode == "empty" {
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], mode)
+                continue
+            }
+            if mode != "started" {
+                XCTAssertTrue(socket.sentTurns.isEmpty, mode)
+                XCTAssertEqual(disk.savedQueues.last?.first?.serverSubmissionID, "receipt", mode)
+                XCTAssertTrue(store.handleServerQueueTurnStarted(
+                    clientMessageID: item.id, sessionID: "active", turnID: "known"
+                ), mode)
+            }
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [last.id], mode)
+            XCTAssertEqual(store.queuedTurns(sessionID: "active").map(\.id), [last.id], mode)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testDirectReceiptArrivingBeforeTimeoutPreventsIdenticalRetry() async {
+        for mode in [
+            "page", "started", "assistant", "other", "unrelated", "saving", "noTurn", "disconnect",
+            "pageWithFollower", "startedWithFollower", "outcomeSaveFailure"
+        ] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.expectedTurnID = nil
+            let follower = mode.hasSuffix("WithFollower")
+            var second = waitingEntry("second")
+            second.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = follower ? [item, second] : [item]
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], mode)
+            disk.rejectWrites = mode == "saving"
+            if mode.hasPrefix("started") {
+                let event = AgentEventMetadata(
+                    seq: 1, sessionID: "active", turnID: "current", itemID: nil,
+                    messageID: nil, clientMessageID: item.id, revision: nil, createdAt: nil
+                )
+                let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+                await store.applyRuntimeEvent(.turnStarted(event), lease: lease, sendsNotification: false)
+            } else {
+                let page = HistoryMessagesPage(messages: [
+                    .init(role: mode == "assistant" ? "assistant" : "user",
+                          content: "next", createdAt: Date(timeIntervalSince1970: 8),
+                          clientMessageID: mode == "other" ? "other" : item.id,
+                          turnID: mode == "noTurn" ? "  " : "current")
+                ])
+                store.applyHistoryFirstPage(page, sessionID: mode == "unrelated" ? "unrelated" : "active")
+            }
+            disk.rejectWrites = mode == "outcomeSaveFailure"
+            if mode == "disconnect" {
+                store.markDispatchingQueuedTurnsNeedsConfirmation(sessionID: "active", message: "disconnected")
+            } else {
+                store.handleTurnSendOutcome(
+                    clientMessageID: item.id, sessionID: "active", outcome: .uncertain(message: "timeout")
+                )
+            }
+            if disk.rejectWrites {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.id, item.id)
+                XCTAssertEqual(socket.sentTurns.count, 1)
+                disk.rejectWrites = false
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            }
+            if follower {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").map(\.id), [second.id], mode)
+                XCTAssertEqual(disk.savedQueues.last?.map(\.id), [second.id], mode)
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], mode)
+                let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+                await store.applyRuntimeEvent(
+                    .turnCompleted(queueEventMetadata(2)), lease: lease, sendsNotification: false
+                )
+                store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id, second.id], mode)
+            } else if ["assistant", "other", "unrelated", "noTurn"].contains(mode) {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .needsConfirmation, mode)
+            } else {
+                _ = store.retryQueuedTurn(clientMessageID: item.id)
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, mode)
+                XCTAssertTrue(disk.savedQueues.last?.isEmpty == true, mode)
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], mode)
+            }
+        }
+    }
+}

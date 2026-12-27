@@ -564,7 +564,7 @@ extension SessionStore {
             guard !Task.isCancelled, isCurrentContext() else { return }
             earlierHistoryFailures.remove(sessionID)
             ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
-            reconcileQueuedReceipts(sessionID: session.id, historyMessages: page.messages)
+            reconcilePendingPermissionTurnBoundaries(sessionID: session.id, historyMessages: page.messages)
             conversationStore.setHistory(
                 page.messages,
                 sessionID: session.id,

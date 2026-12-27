@@ -596,8 +596,8 @@ final class SessionStore: ObservableObject {
         30_000_000_000,
     ]
     var currentQueuedTurnProfileID: String?
-    var pendingQueueHistoryChecks: [UUID: Set<ClientMessageID>] = [:]
-    var unpersistedQueueReceipts: [SessionID: Set<ClientMessageID>] = [:]
+    var pendingQueueHistoryChecks = QueuedHistoryChecks()
+    var unpersistedQueueReceipts: [SessionID: QueuedDeliveryEvidence] = [:]
     // A failed read leaves no trustworthy snapshot to edit. Keep it separate
     // from transient save errors, which roll back and are safe to retry.
     private var queuedTurnRestoreFailure: QueuedTurnRestoreFailure?
@@ -1138,53 +1138,49 @@ final class SessionStore: ObservableObject {
 
     @discardableResult
     func satisfyPendingPermissionTurnBoundary(
-        sessionID: SessionID,
-        clientMessageID: ClientMessageID?
+        sessionID: SessionID, clientMessageID: ClientMessageID?
     ) -> Bool {
-        // nil 或错误 ID 都不是这条权限提交的权威 started，不能解除边界。
         guard let clientMessageID,
-              let pending = pendingPermissionTurnBoundariesBySessionID[sessionID]?.first,
+              let pending = matchingPermissionBoundary(sessionID: sessionID, startedIDs: [clientMessageID]),
+              mutateAndPersistQueuedTurns({ consumePermissionBoundary(pending) }) else { return false }
+        didSatisfyPermissionBoundary(pending)
+        return true
+    }
+
+    func matchingPermissionBoundary(
+        sessionID: SessionID, startedIDs: Set<ClientMessageID>
+    ) -> PendingPermissionTurnBoundary? {
+        guard let pending = pendingPermissionTurnBoundariesBySessionID[sessionID]?.first,
               pending.sessionID == sessionID,
-              pending.clientMessageID == clientMessageID,
+              startedIDs.contains(pending.clientMessageID),
               queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
-                  $0.id == clientMessageID && $0.retryState == .edited
+                  $0.id == pending.clientMessageID && $0.retryState == .edited
               }) != true
-        else {
-            return false
-        }
-        guard mutateAndPersistQueuedTurns({
-            var boundaries = pendingPermissionTurnBoundariesBySessionID[sessionID] ?? []
-            guard boundaries.first?.clientMessageID == clientMessageID else { return }
-            boundaries.removeFirst()
-            if var queue = queuedRunningTurnsBySessionID[sessionID],
-               let index = queue.firstIndex(where: { $0.clientMessageID == pending.clientMessageID }) {
+        else { return nil }
+        return pending
+    }
+
+    // Called inside the same transaction as queue removal. Identical
+    // adjacent permissions are all covered by this authoritative start.
+    func consumePermissionBoundary(_ pending: PendingPermissionTurnBoundary) {
+        let sessionID = pending.sessionID
+        var boundaries = pendingPermissionTurnBoundariesBySessionID[sessionID] ?? []
+        guard boundaries.first == pending else { return }
+        let covered = boundaries.prefix { $0.permissionSelection == pending.permissionSelection }
+        let ids = Set(covered.map(\.clientMessageID))
+        boundaries.removeFirst(covered.count)
+        if var queue = queuedRunningTurnsBySessionID[sessionID] {
+            for index in queue.indices where ids.contains(queue[index].id) {
                 queue[index].requiresFreshTurn = nil
-                queuedRunningTurnsBySessionID[sessionID] = queue
             }
-
-            // 同一权限快照的后续消息已被这次 started 覆盖，不再强制额外创建 Turn。
-            while boundaries.first?.permissionSelection == pending.permissionSelection {
-                let covered = boundaries.removeFirst()
-                if var queue = queuedRunningTurnsBySessionID[sessionID],
-                   let index = queue.firstIndex(where: { $0.clientMessageID == covered.clientMessageID }) {
-                    queue[index].requiresFreshTurn = nil
-                    queuedRunningTurnsBySessionID[sessionID] = queue
-                }
-            }
-            if boundaries.isEmpty {
-                pendingPermissionTurnBoundariesBySessionID.removeValue(forKey: sessionID)
-            } else {
-                pendingPermissionTurnBoundariesBySessionID[sessionID] = boundaries
-            }
-        }) else {
-            return false
+            queuedRunningTurnsBySessionID[sessionID] = queue
         }
+        pendingPermissionTurnBoundariesBySessionID[sessionID] = boundaries.isEmpty ? nil : boundaries
+    }
 
-        // 还有更新的权限边界时，旧 started 只推进 FIFO，不能清理当前 Composer 标记。
-        guard pendingPermissionTurnBoundariesBySessionID[sessionID]?.isEmpty != false else {
-            return true
-        }
-
+    func didSatisfyPermissionBoundary(_ pending: PendingPermissionTurnBoundary) {
+        let sessionID = pending.sessionID
+        guard pendingPermissionTurnBoundariesBySessionID[sessionID]?.isEmpty != false else { return }
         let scope = ComposerDraftScopeKey.session(sessionID)
         if let cached = composerPermissionSelectionCache.snapshot(for: scope),
            cached == pending.permissionSelection {
@@ -1193,20 +1189,6 @@ final class SessionStore: ObservableObject {
             composerPermissionSelectionCache.save(satisfied, for: scope)
         }
         latestSatisfiedPermissionTurnBoundary = pending
-        return true
-    }
-
-    func reconcilePendingPermissionTurnBoundaries(
-        sessionID: SessionID,
-        historyMessages: [CodexHistoryMessage]
-    ) {
-        // A permission proof may immediately drain the queue. Process matching
-        // user receipts from this page before allowing that side effect.
-        guard reconcileQueuedReceipts(sessionID: sessionID, historyMessages: historyMessages) else { return }
-        reconcilePendingPermissionTurnBoundaries(
-            sessionID: sessionID,
-            startedClientMessageIDs: Self.permissionStartClientMessageIDs(in: historyMessages)
-        )
     }
 
     static func permissionStartClientMessageIDs(in historyMessages: [CodexHistoryMessage]) -> Set<ClientMessageID> {
@@ -1219,29 +1201,6 @@ final class SessionStore: ObservableObject {
             }
             return clientMessageID
         })
-    }
-
-    func reconcilePendingPermissionTurnBoundaries(
-        sessionID: SessionID,
-        startedClientMessageIDs: Set<ClientMessageID>
-    ) {
-        // App 可能在服务端 started 后、实时事件落地前退出。权威历史只能按 FIFO 头部
-        // 解除边界，避免较新的历史消息越过尚未证明开始的权限提交。
-        var didAdvanceBoundary = false
-        while let pending = pendingPermissionTurnBoundary(for: sessionID),
-              startedClientMessageIDs.contains(pending.clientMessageID) {
-            guard satisfyPendingPermissionTurnBoundary(
-                sessionID: sessionID,
-                clientMessageID: pending.clientMessageID
-            ) else {
-                break
-            }
-            didAdvanceBoundary = true
-        }
-        if didAdvanceBoundary,
-           sessionsByID[sessionID]?.activeTurnID == nil {
-            dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
-        }
     }
 
     /// 仅删除已明确不会再 started 的边界；结果不确定的派发必须保留。
@@ -1509,7 +1468,7 @@ final class SessionStore: ObservableObject {
     func reloadQueuedTurns() {
         let profileID = appStore.notificationRoutingProfileID
         if currentQueuedTurnProfileID != profileID {
-            pendingQueueHistoryChecks.removeAll()
+            pendingQueueHistoryChecks = QueuedHistoryChecks()
             unpersistedQueueReceipts.removeAll()
         }
         currentQueuedTurnProfileID = profileID
@@ -1653,7 +1612,8 @@ final class SessionStore: ObservableObject {
             for id in Array(unpersistedQueueReceipts.keys) {
                 let retained = Set((queuedRunningTurnsBySessionID[id] ?? []).lazy
                     .filter { $0.retryState != .edited }.map(\.id))
-                unpersistedQueueReceipts[id]?.formIntersection(retained)
+                let permissions = Set((pendingPermissionTurnBoundariesBySessionID[id] ?? []).map(\.clientMessageID))
+                unpersistedQueueReceipts[id]?.retain(retained, permissions: permissions)
                 if unpersistedQueueReceipts[id]?.isEmpty == true { unpersistedQueueReceipts[id] = nil }
             }
             if interruptedAtQueueLimit.isEmpty { queuedTurnStorageErrorMessage = nil }

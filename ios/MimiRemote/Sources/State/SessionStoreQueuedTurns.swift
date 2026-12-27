@@ -333,6 +333,7 @@ extension SessionStore {
         }
         if unpersistedQueueReceipts[location.sessionID]?.contains(clientMessageID) == true {
             guard applyQueueHistoryEvidence(sessionID: location.sessionID, deliveredIDs: []) else { return false }
+            dispatchNextQueuedRunningTurnIfIdle(sessionID: location.sessionID)
             stopQueuedSessionMonitoringIfIdle(sessionID: location.sessionID)
             return true
         }
@@ -985,6 +986,8 @@ extension SessionStore {
         sessionID: SessionID,
         message: String
     ) {
+        if let id = unpersistedQueueReceipts[sessionID]?.directStart,
+           finishObservedQueueStart(sessionID: sessionID, id: id) { return }
         guard queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
             $0.dispatchState == .dispatching && $0.serverSubmissionID == nil
         }) == true else {
@@ -1130,7 +1133,7 @@ extension SessionStore {
             }
             setQueuedTurns(queue, sessionID: sessionID)
         }) else {
-            unpersistedQueueReceipts[sessionID, default: []].insert(clientMessageID)
+            unpersistedQueueReceipts[sessionID, default: .init()].delivered.insert(clientMessageID)
             if case .awaitingStart = disposition, !wasGuidance {
                 queuedTurnAwaitingStartSessionIDs.insert(sessionID)
             }
@@ -1246,6 +1249,7 @@ extension SessionStore {
             queue[location.index].lastError = nil
             queuedRunningTurnsBySessionID[sessionID] = queue
         }) else {
+            unpersistedQueueReceipts[sessionID, default: .init()].submissions[clientMessageID] = submissionID
             return false
         }
         conversationStore.updateSendStatus(
@@ -1275,7 +1279,10 @@ extension SessionStore {
         if item.dispatchState == .waiting {
             // A late user echo for an earlier attempt does not release a
             // different in-flight send's start or submission barrier.
-            guard applyQueueHistoryEvidence(sessionID: sessionID, deliveredIDs: [clientMessageID]) else { return false }
+            guard applyQueueHistoryEvidence(
+                sessionID: sessionID, deliveredIDs: [clientMessageID],
+                permissionStartIDs: turnID == nil ? [] : [clientMessageID]
+            ) else { return false }
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
             stopQueuedSessionMonitoringIfIdle(sessionID: sessionID)
             return true
@@ -1306,7 +1313,10 @@ extension SessionStore {
             queue.remove(at: location.index)
             setQueuedTurns(queue, sessionID: sessionID)
         }) else {
-            unpersistedQueueReceipts[sessionID, default: []].insert(clientMessageID)
+            unpersistedQueueReceipts[sessionID, default: .init()].delivered.insert(clientMessageID)
+            if turnID != nil {
+                unpersistedQueueReceipts[sessionID, default: .init()].started.insert(clientMessageID)
+            }
             return false
         }
         let markedSent = conversationStore.updateSendStatus(
@@ -1481,211 +1491,6 @@ extension SessionStore {
         return true
     }
 
-    func applyQueuedTurnStart(sessionID: SessionID, clientMessageID: ClientMessageID?) {
-        guard let clientMessageID else { return }
-        if queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
-            $0.id == clientMessageID && $0.dispatchState != .dispatching && $0.acceptsDeliveryProof
-        }) == true {
-            guard applyQueueHistoryEvidence(sessionID: sessionID, deliveredIDs: [clientMessageID]) else { return }
-        }
-        satisfyPendingPermissionTurnBoundary(sessionID: sessionID, clientMessageID: clientMessageID)
-    }
-
-    @discardableResult
-    func reconcileQueuedReceipts(sessionID: SessionID, historyMessages: [CodexHistoryMessage]) -> Bool {
-        guard queuedRunningTurnsBySessionID[sessionID]?.contains(where: \.acceptsDeliveryProof) == true
-        else { return true }
-        return applyQueueHistoryEvidence(
-            sessionID: sessionID, deliveredIDs: Self.deliveredQueueIDs(in: historyMessages)
-        )
-    }
-
-    func isCheckingQueuedDelivery(_ entry: QueuedTurnEntry) -> Bool {
-        entry.acceptsDeliveryProof && pendingQueueHistoryChecks.values.contains { $0.contains(entry.id) }
-    }
-
-    static func deliveredQueueIDs(in messages: [CodexHistoryMessage]) -> Set<ClientMessageID> {
-        Set(messages.compactMap { $0.role == "user" ? $0.clientMessageID : nil })
-    }
-
-    // Both ordinary history refreshes and recovery can obtain receipts. Use
-    // the current queue, since an item may have been edited during a request.
-    func applyQueueHistoryEvidence(
-        sessionID: SessionID,
-        deliveredIDs: Set<ClientMessageID>,
-        startedTurnIDs: Set<TurnID> = []
-    ) -> Bool {
-        guard var queue = queuedRunningTurnsBySessionID[sessionID] else {
-            unpersistedQueueReceipts[sessionID] = nil
-            return true
-        }
-        let pending = unpersistedQueueReceipts[sessionID] ?? []
-        let proven = deliveredIDs.union(pending)
-        var removed = Set<ClientMessageID>()
-        queue.removeAll { item in
-            guard proven.contains(item.id),
-                  item.acceptsDeliveryProof || (pending.contains(item.id) && item.dispatchState == .dispatching)
-            else { return false }
-            removed.insert(item.id)
-            return true
-        }
-        var changed = !removed.isEmpty
-        for index in queue.indices
-        where queue[index].dispatchState == .waiting
-            && queue[index].waitsForAcceptedTurnStart == true
-            && queue[index].expectedTurnID.map(startedTurnIDs.contains) == true {
-            queue[index].waitsForAcceptedTurnStart = nil
-            queue[index].blockedCompletionID = nil
-            changed = true
-        }
-        if changed && !mutateAndPersistQueuedTurns({ setQueuedTurns(queue, sessionID: sessionID) }) {
-            // Keep the ordinary rollback, but never resend a proven item while
-            // waiting for storage to recover. Store only affected local IDs.
-            if !removed.isEmpty { unpersistedQueueReceipts[sessionID] = removed }
-            return false
-        }
-        unpersistedQueueReceipts[sessionID] = nil
-        return true
-    }
-
-    func reconcilePersistedQueuedTurns() async {
-        guard !Task.isCancelled else { return }
-        retryQueuedTurnRestoreIfNeeded()
-        guard !queuedRunningTurnsBySessionID.isEmpty,
-              connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isNetworkUnavailable
-        else {
-            return
-        }
-        let hostScope = appStore.activeHostScope
-        let queueProfileID = currentQueuedTurnProfileID
-        let pathGeneration = networkPathGeneration
-        func isCurrentRecovery() -> Bool {
-            !Task.isCancelled && appStore.activeHostScope == hostScope
-                && currentQueuedTurnProfileID == queueProfileID
-        }
-        let client: any SessionStoreAPIClient
-        do {
-            client = try clientFactory()
-        } catch {
-            return
-        }
-
-        // 每个有待发项的 thread 只做一次有界快照/历史核对。这里宁可要求用户确认重试，
-        // 也不在 client_message_id 是否已落库不明确时盲目重放。
-        for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
-            guard isCurrentRecovery(), pathGeneration == networkPathGeneration else { return }
-            guard queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false else { continue }
-            if sessionsByID[sessionID] == nil {
-                do {
-                    let response = try await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
-                    guard isCurrentRecovery(), pathGeneration == networkPathGeneration else { return }
-                    guard queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false else { continue }
-                    // A newer session event or list refresh can arrive while the request is pending.
-                    if sessionsByID[sessionID] == nil {
-                        upsert(session(response.session, in: nil))
-                    }
-                } catch {
-                    continue
-                }
-            }
-
-            let currentQueue = queuedRunningTurnsBySessionID[sessionID] ?? []
-            let queuedClientMessageIDs = Set(currentQueue.map(\.clientMessageID))
-            let reconcilableIDs = Set(currentQueue.lazy.filter(\.acceptsDeliveryProof).map(\.id))
-            let hasPersistedAcceptedStartBarrier = currentQueue.contains {
-                $0.dispatchState == .waiting && $0.waitsForAcceptedTurnStart == true
-            }
-            let orphanPermissionIDs = Set(
-                (pendingPermissionTurnBoundariesBySessionID[sessionID] ?? []).lazy
-                    .map(\.clientMessageID)
-                    .filter { !queuedClientMessageIDs.contains($0) }
-            )
-            let acceptedTurnIDs = Set(currentQueue.compactMap { item in
-                item.dispatchState == .waiting && item.waitsForAcceptedTurnStart == true ? item.expectedTurnID : nil
-            })
-            if !reconcilableIDs.isEmpty || !orphanPermissionIDs.isEmpty || hasPersistedAcceptedStartBarrier {
-                // Concurrent first-page refreshes, turn completions and user
-                // retries must wait for all outstanding checks of this ID.
-                let check = UUID()
-                pendingQueueHistoryChecks[check] = reconcilableIDs
-                defer { pendingQueueHistoryChecks.removeValue(forKey: check) }
-                var deliveredIDs = Set<ClientMessageID>()
-                var startedTurnIDs = Set<TurnID>()
-                var permissionStartIDs = Set<ClientMessageID>()
-                var before: String?
-                var seenCursors = Set<String>()
-                while true {
-                    let result = try? await client.messagesPage(
-                        sessionID: sessionID,
-                        before: before,
-                        limit: 60,
-                        loadMode: .full
-                    )
-                    guard isCurrentRecovery() else { return }
-                    guard let page = result else { break }
-                    deliveredIDs.formUnion(
-                        Self.deliveredQueueIDs(in: page.messages).intersection(reconcilableIDs)
-                    )
-                    // A receipt for this exact message still counts on the same host.
-                    // A previous network path cannot release a barrier or start a new send.
-                    guard pathGeneration == networkPathGeneration else { break }
-                    startedTurnIDs.formUnion(page.messages.compactMap { message -> TurnID? in
-                        guard let turnID = message.turnID?
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-                              !turnID.isEmpty else { return nil }
-                        return turnID
-                    })
-                    permissionStartIDs.formUnion(Self.permissionStartClientMessageIDs(in: page.messages))
-
-                    // 早期收据、权限 started 和已接受回合都可能早于最近一页。
-                    // 最新页上先见到的证明也要保留，等 FIFO 头部成立再逐条应用。
-                    let needsOlderPermissionProof = pendingPermissionTurnBoundariesBySessionID[sessionID]?
-                        .contains {
-                            orphanPermissionIDs.contains($0.clientMessageID)
-                                && !permissionStartIDs.contains($0.clientMessageID)
-                        } == true
-                    guard !reconcilableIDs.isSubset(of: deliveredIDs)
-                            || !acceptedTurnIDs.isSubset(of: startedTurnIDs)
-                            || needsOlderPermissionProof,
-                          page.hasMoreBefore,
-                          let cursor = page.previousCursor?
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-                          !cursor.isEmpty,
-                          seenCursors.insert(cursor).inserted else { break }
-                    before = cursor
-                }
-                guard applyQueueHistoryEvidence(
-                    sessionID: sessionID,
-                    deliveredIDs: deliveredIDs,
-                    startedTurnIDs: pathGeneration == networkPathGeneration ? startedTurnIDs : []
-                ) else { continue }
-                guard pathGeneration == networkPathGeneration else { return }
-                // Releasing the first permission can synchronously dispatch the next
-                // item. First retire proven deliveries from every page, durably.
-                reconcilePendingPermissionTurnBoundaries(
-                    sessionID: sessionID,
-                    startedClientMessageIDs: permissionStartIDs
-                )
-            }
-
-            // The active turn may have changed during any of the history requests,
-            // including the last one timing out. Bind only to the current session.
-            guard let authoritativeSession = sessionsByID[sessionID],
-                  queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else {
-                ensureQueuedSessionMonitoring(sessionID: sessionID)
-                continue
-            }
-            updateQueuedTurnBindings(
-                sessionID: sessionID,
-                event: authoritativeSession.activeTurnID.map(QueuedTurnBindingEvent.started) ?? .idleSnapshot
-            )
-            ensureQueuedSessionMonitoring(sessionID: sessionID)
-            dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
-        }
-    }
-
     func handleTurnSendOutcome(
         clientMessageID: ClientMessageID?,
         sessionID: SessionID,
@@ -1718,6 +1523,16 @@ extension SessionStore {
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
             stopQueuedSessionMonitoringIfIdle(sessionID: sessionID)
             return
+        }
+        switch outcome {
+        case .uncertain, .rejected, .activeTurnConflict:
+            if let clientMessageID, finishObservedQueueStart(sessionID: sessionID, id: clientMessageID) {
+                dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
+                stopQueuedSessionMonitoringIfIdle(sessionID: sessionID)
+                return
+            }
+        default:
+            break
         }
         let acceptedTurnID: TurnID?
         switch outcome {
