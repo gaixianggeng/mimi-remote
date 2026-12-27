@@ -80,8 +80,7 @@ struct LockScreenApprovalSettingsView: View {
                     ForEach(appStore.connectionProfiles, id: \.id) { profile in
                         if let warning = store.sourceWarnings[profile.id] {
                             VStack(alignment: .leading, spacing: 6) {
-                                let name = names[profile.id] ?? profile.displayName
-                                Text(names.methodTitle(for: profile.id).map { "\(name) · \($0)" } ?? name)
+                                Text(names.standaloneName(for: profile.id) ?? profile.displayName)
                                     .font(themeStore.uiFont(.body))
                                 Text(L10n.text(warning))
                                     .font(themeStore.uiFont(.footnote))
