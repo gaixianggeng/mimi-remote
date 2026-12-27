@@ -506,6 +506,7 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
 /// 只按存盘顺序和切换菜单使用的连接方式编号。编号不写进档案，也不能作为改名初值。
 struct ConnectionProfileDisplayNames {
     private var names: [String: String] = [:]
+    private var ambiguousNames = Set<String>()
     private var methods: [String: HostSwitchConnectionMethod] = [:]
 
     init(_ profiles: [ConnectionProfile]) {
@@ -529,6 +530,22 @@ struct ConnectionProfileDisplayNames {
                 methods[profile.id] = method
             }
         }
+
+        // 不同线路分别编号后，自动编号仍可能和另一条线路的原名重合。
+        var seen = Set<String>()
+        for name in names.values where !seen.insert(name).inserted {
+            ambiguousNames.insert(name)
+        }
+        for profile in profiles where ambiguousNames.contains(profile.displayName) && methods[profile.id] == nil {
+            methods[profile.id] = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+        }
+    }
+
+    /// 没有独立线路标签的提示和确认框，只有在最终显示名相同时才需要补上线路。
+    func standaloneName(for id: String?) -> String? {
+        guard let id, let name = names[id] else { return nil }
+        guard ambiguousNames.contains(name), let method = methodTitle(for: id) else { return name }
+        return "\(name) · \(method)"
     }
 
     subscript(id: String?) -> String? { id.flatMap { names[$0] } }
@@ -542,6 +559,7 @@ struct ConnectionProfileSettingsItem: Identifiable, Equatable {
     let profile: ConnectionProfile
     let isCurrent: Bool
     let displayName: String
+    let standaloneName: String
     let methodTitle: String?
 
     var id: String { profile.id }
@@ -568,6 +586,7 @@ struct ConnectionProfileSettingsModel: Equatable {
                     profile: profile,
                     isCurrent: profile.id == activeProfileID,
                     displayName: names[profile.id] ?? profile.displayName,
+                    standaloneName: names.standaloneName(for: profile.id) ?? profile.displayName,
                     methodTitle: names.methodTitle(for: profile.id)
                 )
             }

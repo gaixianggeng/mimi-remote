@@ -296,9 +296,8 @@ struct SettingsView: View {
                         onOpenDevices: openDevices,
                         onRefreshQuota: refreshAccountUsage,
                         showsHostSwitcher: appStore.activeConnectionProfile != nil && appStore.connectionProfiles.count > 1,
-                        switchingToName: ConnectionProfileDisplayNames(appStore.connectionProfiles)[
-                            sessionStore.connectionSwitchTargetProfileID
-                        ]
+                        switchingToName: ConnectionProfileDisplayNames(appStore.connectionProfiles)
+                            .standaloneName(for: sessionStore.connectionSwitchTargetProfileID)
                     )
                     .listRowInsets(
                         appStore.hasNoConfiguredHost

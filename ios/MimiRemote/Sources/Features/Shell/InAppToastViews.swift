@@ -842,7 +842,7 @@ struct OperationFeedbackToastHost: ViewModifier {
     ) -> InAppToast? {
         if showsHostSwitchNotice, let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
             let names = ConnectionProfileDisplayNames(profiles ?? sessionStore.appStore.connectionProfiles)
-            let title = L10n.format("ui.host_switch_completed", names[notice.targetProfileID] ?? notice.targetName)
+            let title = L10n.format("ui.host_switch_completed", names.standaloneName(for: notice.targetProfileID) ?? notice.targetName)
             let summary = HostSwitchConnectionSummary(
                 thisTimeMethod: notice.thisTimeMethod,
                 thisTimeFailedToConnect: false,

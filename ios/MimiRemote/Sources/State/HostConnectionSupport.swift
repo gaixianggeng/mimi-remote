@@ -486,7 +486,7 @@ extension AppStore {
 
     // 身份校验仍只比较安装 ID。报错时才按涉事档案解析用户现在看到的名称。
     private func identityErrorName(for profile: ConnectionProfile) -> String {
-        ConnectionProfileDisplayNames(connectionProfiles)[profile.id] ?? profile.displayName
+        ConnectionProfileDisplayNames(connectionProfiles).standaloneName(for: profile.id) ?? profile.displayName
     }
 
     func validateInstallationIdentity(actual: String?, for profile: ConnectionProfile) throws {

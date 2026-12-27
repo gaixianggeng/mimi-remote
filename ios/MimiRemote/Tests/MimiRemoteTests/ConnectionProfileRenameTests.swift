@@ -57,6 +57,16 @@ final class ConnectionProfileRenameTests: XCTestCase {
         XCTAssertEqual(updated["b"], "Studio (2)")
         XCTAssertEqual(updated["c"], "Studio (3)")
         XCTAssertEqual(updated["e"], "Studio (3)")
+        XCTAssertNotNil(updated.methodTitle(for: "e"))
+        XCTAssertNotEqual(updated.methodTitle(for: "e"), updated.methodTitle(for: "c"))
+        let model = ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "e")
+        let automatic = model.others.first { $0.id == "c" }
+        XCTAssertEqual(model.current?.displayName, automatic?.displayName)
+        XCTAssertNotEqual(model.current?.standaloneName, automatic?.standaloneName)
+        XCTAssertEqual(updated.standaloneName(for: "b"), "Studio (2)")
+        XCTAssertEqual(updated.standaloneName(for: "d"), "Office")
+        XCTAssertNil(updated.standaloneName(for: nil))
+        XCTAssertNil(updated.standaloneName(for: "removed"))
     }
 
     func testSwitchFailureResolvesBothNamesForAlertInlineRowAndVoiceOver() {

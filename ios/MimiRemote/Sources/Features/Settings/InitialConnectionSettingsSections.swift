@@ -582,7 +582,7 @@ struct InitialConnectionSettingsSections: View {
                 onRequestProfileRename(item.profile)
             },
             onDelete: {
-                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.displayName)
+                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.standaloneName)
             }
         ) {
             profileMenuItems(item)
@@ -626,12 +626,12 @@ struct InitialConnectionSettingsSections: View {
             .accessibilityIdentifier("settings.connection.repairQRCode")
             Divider()
             Button(L10n.text("ui.forget_this_mac"), role: .destructive) {
-                pendingRemovalConfirmation = .forgettingCurrent(item.profile, displayName: item.displayName)
+                pendingRemovalConfirmation = .forgettingCurrent(item.profile, displayName: item.standaloneName)
             }
             .accessibilityIdentifier("settings.connection.forget")
         } else {
             Button(L10n.text("ui.delete"), role: .destructive) {
-                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.displayName)
+                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.standaloneName)
             }
             .accessibilityIdentifier("settings.profile.delete.\(item.id)")
         }

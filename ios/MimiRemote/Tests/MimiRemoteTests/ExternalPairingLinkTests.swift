@@ -1592,6 +1592,26 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
     }
 
+    func testIdentityErrorsDistinguishEqualDisplayNamesAcrossMethods() async throws {
+        let (store, app, _) = makeIdentityStores()
+        let saved = try await saveProfile("b", in: app, endpoint: "https://studio.example")
+        let current = try await saveProfile("a", in: app, endpoint: "http://localhost:8787")
+        let original = app.connectionProfiles
+
+        XCTAssertThrowsError(try app.validateInstallationIdentity(actual: "other", for: current)) { error in
+            let title = "Studio · \(HostSwitchConnectionMethod.local.displayTitle)"
+            XCTAssertEqual(error as? ConnectionProfileError, .installationIdentityMismatch(profileName: title))
+        }
+        await XCTAssertThrowsErrorAsync(
+            try await store.addConnectionProfile(pairingURL: Self.tokenLink, displayName: "New")
+        ) { error in
+            XCTAssertEqual(error as? ConnectionProfileError, .duplicateInstallation(profileName: "Studio · HTTPS"))
+        }
+        XCTAssertEqual(saved.displayName, current.displayName)
+        XCTAssertEqual(app.activeConnectionProfileID, current.id)
+        XCTAssertEqual(app.connectionProfiles, original)
+    }
+
     func testDuplicateAndWrongComputerErrorsUseTheSavedProfileOrdinal() async throws {
         let (store, app, _) = makeIdentityStores()
         _ = try await saveProfile("a", in: app)
@@ -2187,10 +2207,11 @@ final class ExternalPairingLinkTests: XCTestCase {
     }
 
     private func saveProfile(
-        _ id: String, in app: AppStore, displayName: String = "Studio", bound: Bool = true
+        _ id: String, in app: AppStore, displayName: String = "Studio", bound: Bool = true,
+        endpoint: String? = nil
     ) async throws -> ConnectionProfile {
         try await app.commitConnectionSettings(PreparedConnectionSettings(
-            endpoint: try AppStore.pairingCredentials(from: Self.tokenLink).endpoint,
+            endpoint: try endpoint ?? AppStore.pairingCredentials(from: Self.tokenLink).endpoint,
             token: "fixture-\(id)",
             profileTarget: .newProfile(id: "profile-\(id)", displayName: displayName),
             installationID: bound ? "installation-\(id)" : nil

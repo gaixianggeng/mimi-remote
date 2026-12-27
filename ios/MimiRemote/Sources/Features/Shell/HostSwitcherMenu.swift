@@ -24,7 +24,8 @@ struct HostSwitcherMenu: View {
 
     @ViewBuilder
     private var switcherLabel: some View {
-        let profileName = ConnectionProfileDisplayNames(appStore.connectionProfiles)[appStore.activeConnectionProfileID]
+        let profileName = ConnectionProfileDisplayNames(appStore.connectionProfiles)
+            .standaloneName(for: appStore.activeConnectionProfileID)
             ?? L10n.text("ui.current_mac")
         // 状态行跟随预热窗口，而不是单看 connectionStatus：冷启动的首个 preflight 在隧道
         // 建好之前几乎必然失败，让状态行先亮红点等于把过程说成结论。菜单项的禁用仍只跟
