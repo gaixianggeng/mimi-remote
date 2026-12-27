@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 type workspaceResolveRequest struct {
@@ -39,12 +38,12 @@ func (r *Router) workspaceResolveHandler(w http.ResponseWriter, req *http.Reques
 		return
 	}
 
-	path := strings.TrimSpace(payload.Path)
+	path := browserRequestPath(payload.Path)
 	if path == "" {
 		writeError(w, http.StatusBadRequest, "path 不能为空")
 		return
 	}
-	scope, ok := r.gatewayScopeForPath(path)
+	scope, ok := r.browserPathScope(path)
 	if !ok {
 		// 不区分“不存在”和“不在 allowlist 内”，避免把 resolve 变成远程文件系统探测接口。
 		writeError(w, http.StatusForbidden, "路径不在允许范围内或不可访问")
@@ -77,10 +76,10 @@ func (r *Router) workspaceResolveHandler(w http.ResponseWriter, req *http.Reques
 		Workspace: workspaceDescriptor{
 			ID:              workspaceID,
 			Name:            filepath.Base(realPath),
-			Path:            realPath,
+			Path:            clientDirectoryPath(realPath),
 			RootProjectID:   rootProjectID,
 			RootProjectName: rootProjectName,
-			RootProjectPath: rootProjectPath,
+			RootProjectPath: clientDirectoryPath(rootProjectPath),
 			Trusted:         true,
 			CanStartSession: true,
 		},

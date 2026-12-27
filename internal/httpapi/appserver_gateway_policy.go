@@ -952,6 +952,11 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayPluginInstalledParams(validated.cwd)
 	case "thread/list":
 		sanitized = sanitizedGatewayThreadListParams(runtimeID, params)
+		// 只有已逐条验权的 Codex 回执补查会保留 includedThreadIds。
+		// 省略提供方会漏掉非默认来源的会话，显式空数组仍受这些 ID 限制。
+		if _, batch := sanitized["includedThreadIds"]; batch {
+			sanitized["modelProviders"] = []string{}
+		}
 	case "thread/search":
 		sanitized = sanitizedGatewayThreadSearchParams(params)
 	case "thread/readState/update":

@@ -841,6 +841,7 @@ extension CodexAppServerSessionRuntime {
         )
         if supportsSessionState, let connection {
             session.codexStateConnection = connection.stateID
+            session.codexStateConnectionCreatedAt = connection.stateCreatedAt
             if let observation = thread["_mimiReadObservation"],
                let stamp = observation["stamp"]?.intValue, stamp > 0 {
                 session.codexReceipt = CodexReadReceipt(
