@@ -2002,8 +2002,15 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         recent.save([workspace], profileID: profileID)
         let cached = makeCachedRecord(id: "preview", projectID: workspace.id, recencyAt: now)
         XCTAssertTrue(cache.save(profileID: profileID, records: [cached], capturedAt: now))
+        let live = makeSession(id: "confirmed", projectID: workspace.id, title: "Confirmed", status: "history", source: "codex")
+        let started = expectation(description: "已确认可写的会话发起远端归档")
         let gate = InitialLibrarySleepGate()
-        let client = MockSessionStoreClient(projects: [], sessions: [], sessionArchiveHandler: { _, _ in
+        let client = MockSessionStoreClient(projects: [], sessions: [], sessionArchiveHandler: { id, archived in
+            guard id == live.id, archived else {
+                XCTFail("只读预览不能向网关提交归档")
+                throw URLError(.badURL)
+            }
+            started.fulfill()
             await gate.wait(0)
             throw URLError(.timedOut)
         })
@@ -2015,13 +2022,18 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         )
         let preview = try XCTUnwrap(store.sessionsByID[cached.id])
         store.toggleSessionPinned(preview)
-        let archive = Task { await store.setSessionArchivedRemote(preview, archived: true) }
-        await gate.waitUntilStarted()
+        let blocked = await store.setSessionArchivedRemote(preview, archived: true)
+        XCTAssertFalse(blocked)
+        store.mergeSessionPage([live])
+        store.toggleSessionPinned(live)
+        let archive = Task { await store.setSessionArchivedRemote(live, archived: true) }
+        await fulfillment(of: [started], timeout: 4)
         store.mergeSessionPage([
             makeSession(id: "other", projectID: workspace.id, title: "Live", status: "history", source: "codex")
         ])
         await store.sessionIndexDiskCachePersistTask?.value
         XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.first { $0.id == cached.id }?.isPinned, true)
+        XCTAssertEqual(cache.load(profileID: profileID, now: now)?.sessions.first { $0.id == live.id }?.isPinned, true)
         await gate.release()
         let result = await archive.value
         XCTAssertFalse(result)
@@ -2029,6 +2041,8 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         XCTAssertTrue(store.isCachedPreviewSession(cached.id))
         XCTAssertTrue(store.isSessionPinned(cached.id))
         XCTAssertFalse(store.isSessionArchived(cached.id))
+        XCTAssertTrue(store.isSessionPinned(live.id))
+        XCTAssertFalse(store.isSessionArchived(live.id))
     }
 
     func testPartialRemovalPreservesNewestQueuedSnapshotAndRemoveAllInvalidatesWrites() async throws {
