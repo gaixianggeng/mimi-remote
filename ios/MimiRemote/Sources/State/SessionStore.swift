@@ -1123,6 +1123,7 @@ final class SessionStore: ObservableObject {
     var hasPendingPermissionTurnBoundaryForSelectedSession: Bool {
         guard let selectedSessionID else { return false }
         return pendingPermissionTurnBoundariesBySessionID[selectedSessionID]?.isEmpty == false
+            || queuedTurnRestoreFailure?.pendingPermissionSessionIDs?.contains(selectedSessionID) == true
     }
 
     var selectedSessionRequiresFreshPermissionTurn: Bool {
@@ -1554,11 +1555,21 @@ final class SessionStore: ObservableObject {
 
     // A restore failure leaves the in-memory queue empty. Recheck before an
     // idle resume can overtake an older message or its permission boundary.
-    func prepareQueuedSubmission(for session: AgentSession?, delivery: RunningTurnDelivery) -> Bool {
-        guard delivery == .queued, let session, !session.isLocalDraft,
-              queuedTurnRestoreFailure != nil else { return true }
-        guard currentQueuedTurnProfileID == appStore.notificationRoutingProfileID else { return false }
-        reloadQueuedTurns()
+    func prepareQueuedSubmission(
+        for session: AgentSession?, delivery: RunningTurnDelivery,
+        permissionSelection: ComposerPermissionSelectionSnapshot? = nil
+    ) -> Bool {
+        guard let session, !session.isLocalDraft,
+              delivery == .queued || session.isRunning else { return true }
+        if delivery == .guided, permissionSelection?.requiresNewTurn == true { return false }
+        if queuedTurnRestoreFailure != nil {
+            guard currentQueuedTurnProfileID == appStore.notificationRoutingProfileID else { return false }
+            reloadQueuedTurns()
+        }
+        if delivery == .guided {
+            return pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty != false
+                && queuedTurnRestoreFailure?.blocksGuidance(session.id) != true
+        }
         guard let failure = queuedTurnRestoreFailure else { return true }
         // A running turn always needs a writable queue, including a queued goal.
         return !session.isRunning && !failure.blocksResume(session.id)
@@ -1668,8 +1679,42 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    // A lost connection and a failed send have the same persistence rule.
+    // The original dispatch is safe to keep only when no receipt was saved.
+    func markInterruptedQueuedDispatches(
+        sessionID: SessionID, clientMessageID: ClientMessageID? = nil, message: String
+    ) {
+        guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
+        var interrupted: [ClientMessageID: InterruptedAtLimit] = [:]
+        var changed = false
+        for index in queue.indices where queue[index].dispatchState == .dispatching {
+            let item = queue[index]
+            if let clientMessageID {
+                guard item.id == clientMessageID else { continue }
+            } else if item.serverSubmissionID != nil {
+                continue
+            }
+            if item.serverSubmissionID == nil {
+                interrupted[item.id] = InterruptedAtLimit(originalError: item.lastError, notice: message)
+            }
+            queue[index].dispatchState = .needsConfirmation
+            queue[index].lastError = message
+            changed = true
+        }
+        guard changed else { return }
+        _ = mutateAndPersistQueuedTurns(interruptions: interrupted) {
+            queuedRunningTurnsBySessionID[sessionID] = queue
+        }
+    }
+
     @discardableResult
     func mutateAndPersistQueuedTurns(_ mutation: () -> Void) -> Bool {
+        mutateAndPersistQueuedTurns(interruptions: [:], mutation)
+    }
+
+    private func mutateAndPersistQueuedTurns(
+        interruptions: [ClientMessageID: InterruptedAtLimit], _ mutation: () -> Void
+    ) -> Bool {
         if let queuedTurnRestoreFailure {
             reportQueuedTurnStorageError(queuedTurnRestoreFailure.error, fallback: L10n.text("ui.queue_restore_failed"))
             return false
@@ -1682,6 +1727,12 @@ final class SessionStore: ObservableObject {
         do {
             try persistQueuedTurns()
             if interruptedAtQueueLimit.isEmpty { queuedTurnStorageErrorMessage = nil }
+            return true
+        } catch QueuedTurnStoreError.storageTooLarge(let limit) where !interruptions.isEmpty {
+            // Only the notice and confirmation flag changed. The unmodified
+            // file reconstructs that same barrier on the next launch.
+            interruptedAtQueueLimit.merge(interruptions) { _, latest in latest }
+            queuedTurnStorageErrorMessage = QueuedTurnStoreError.storageTooLarge(maximumBytes: limit).localizedDescription
             return true
         } catch {
             queuedRunningTurnsBySessionID = previous

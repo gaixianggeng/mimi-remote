@@ -1132,12 +1132,16 @@ extension SessionStore {
             return false
         }
 
-        guard prepareQueuedSubmission(for: targetSession, delivery: runningDelivery) else { return false }
+        // An idle action may supply a pre-resolved payload, but must still respect the queue.
+        let delivery = targetSession?.isRunning == true ? runningDelivery : .queued
+        guard prepareQueuedSubmission(
+            for: targetSession, delivery: delivery, permissionSelection: permissionSelection
+        ) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued && hasQueuedTurnBarrier(session.id)) {
+           session.isRunning || hasQueuedTurnBarrier(session.id) {
             // 排队目标必须把“设置目标 + 启动 turn”作为同一个本地队列项保存；
             // 若在这里提前写远端目标，App 被挂起时会留下“目标已改、任务没发”的半完成状态。
-            if runningDelivery == .queued {
+            if delivery == .queued {
                 let sent = await sendTurn(
                     payload,
                     runningDelivery: .queued,
@@ -1285,14 +1289,18 @@ extension SessionStore {
         }
         let prompt = payload.previewText
 
-        guard prepareQueuedSubmission(for: targetSession, delivery: runningDelivery) else { return false }
+        // An idle action may supply a pre-resolved payload, but must still respect the queue.
+        let delivery = targetSession?.isRunning == true ? runningDelivery : .queued
+        guard prepareQueuedSubmission(
+            for: targetSession, delivery: delivery, permissionSelection: permissionSelection
+        ) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued && hasQueuedTurnBarrier(session.id)) {
+           session.isRunning || hasQueuedTurnBarrier(session.id) {
             guard canControlSession(session) else {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            if runningDelivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
+            if delivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
                 if let retryClientMessageID,
                    queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == retryClientMessageID }) {
                     return false

@@ -862,16 +862,7 @@ extension SessionStore {
         // awaiting-start 门闩；已经 accepted 且已离队的项则由重连继续等待 started。
         queuedTurnAwaitingStartSessionIDs.remove(sessionID)
         queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: sessionID)
-        _ = mutateAndPersistQueuedTurns {
-            guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
-            for index in queue.indices
-            where queue[index].dispatchState == .dispatching
-                && queue[index].serverSubmissionID == nil {
-                queue[index].dispatchState = .needsConfirmation
-                queue[index].lastError = message
-            }
-            queuedRunningTurnsBySessionID[sessionID] = queue
-        }
+        markInterruptedQueuedDispatches(sessionID: sessionID, message: message)
     }
 
     func reconciledAcceptedDisposition(
@@ -1238,13 +1229,10 @@ extension SessionStore {
             queuedServerSubmissionAwaitingOutcomeBySessionID.removeValue(forKey: sessionID)
         }
         queuedGuidanceDispatchClientMessageIDs.remove(clientMessageID)
-        _ = mutateAndPersistQueuedTurns {
-            guard var queue = queuedRunningTurnsBySessionID[sessionID],
-                  queue.indices.contains(location.index) else { return }
-            queue[location.index].dispatchState = .needsConfirmation
-            queue[location.index].lastError = L10n.format("ui.uncertain_sending_result_value", message)
-            queuedRunningTurnsBySessionID[sessionID] = queue
-        }
+        markInterruptedQueuedDispatches(
+            sessionID: sessionID, clientMessageID: clientMessageID,
+            message: L10n.format("ui.uncertain_sending_result_value", message)
+        )
         conversationStore.updateSendStatus(
             clientMessageID: clientMessageID,
             sessionID: sessionID,

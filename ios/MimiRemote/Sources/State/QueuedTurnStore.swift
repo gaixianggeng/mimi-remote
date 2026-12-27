@@ -105,17 +105,27 @@ struct QueuedTurnProfileSnapshot: Codable, Equatable {
 struct QueuedTurnRestoreFailure {
     let error: Error
     private let affectedSessionIDs: Set<SessionID>?
+    let pendingPermissionSessionIDs: Set<SessionID>?
 
     init(error: Error, repair: QueuedTurnProfileSnapshot?) {
         self.error = error
         // A failed recovery write follows a validated read. Retain only the
         // affected IDs so unrelated idle conversations can still resume.
+        pendingPermissionSessionIDs = repair.map { snapshot in
+            Set(snapshot.pendingPermissionTurnBoundariesBySessionID.compactMap { $1.isEmpty ? nil : $0 })
+        }
         affectedSessionIDs = repair.map { snapshot in
             var ids = Set(snapshot.queuesBySessionID.compactMap { $1.isEmpty ? nil : $0 })
             ids.formUnion(snapshot.pendingPermissionTurnBoundariesBySessionID.compactMap { $1.isEmpty ? nil : $0 })
             ids.formUnion(snapshot.permissionTurnRetryRequirementsByClientMessageID.values.map(\.sessionID))
             return ids
         }
+    }
+
+    func blocksGuidance(_ id: SessionID) -> Bool {
+        // A read failure may conceal a permission change. When only a repair
+        // write failed we know which turns have a pending permission boundary.
+        pendingPermissionSessionIDs?.contains(id) ?? blocksResume(id)
     }
 
     func blocksResume(_ id: SessionID) -> Bool {
