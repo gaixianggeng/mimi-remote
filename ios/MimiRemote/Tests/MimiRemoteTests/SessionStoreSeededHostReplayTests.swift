@@ -11,12 +11,23 @@ extension GuidanceSendLifecycleTests {
     }
 }
 
+@MainActor
+extension ConversationDataFlowTests {
+    func testExtendedHostSwitchAndForegroundReplay() async throws {
+        for seed in try extendedSessionReplaySeeds() {
+            try await HostReplay(seed: seed).run()
+        }
+    }
+}
+
 private enum HostStep: String {
     case pageA, guideA, requestEarlierA, switchB, notificationB, wrongHostNotification
     case guideB, ackB, background, foreground, retiredEventB, switchA, notificationA, lateAckA, latePageA
 
+    case offlineB, onlineB
+
     static func schedule(seed: UInt64) -> [HostStep] {
-        seededSessionSteps(seed: seed, pending: [
+        let steps: [HostStep] = seededSessionSteps(seed: seed, pending: [
             (.pageA, []), (.guideA, []), (.requestEarlierA, [.pageA]),
             (.switchB, [.requestEarlierA, .guideA]),
             (.notificationB, [.switchB]), (.wrongHostNotification, [.switchB]),
@@ -25,6 +36,13 @@ private enum HostStep: String {
             (.retiredEventB, [.background]), (.switchA, [.foreground]), (.notificationA, [.switchA]),
             (.lateAckA, [.guideB]), (.latePageA, [.switchB])
         ])
+        // 保留原有种子下切机、迟到回执和分页的相对顺序，只在回前台时交错断网和恢复。
+        return steps.flatMap { step -> [HostStep] in
+            guard step == .foreground else { return [step] }
+            return seededSessionSteps(seed: seed, pending: [
+                (.offlineB, []), (.onlineB, [.offlineB]), (.foreground, [])
+            ])
+        }
     }
 }
 
@@ -82,6 +100,11 @@ private final class HostReplay {
     private var trace: [HostStep] = []
     private var older: Task<Void, Never>?
     private let delayed = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: []))
+    private let path = TestNetworkPathStatusSource(initialStatus: .satisfied)
+    private var archiveConnectionsAtLoss = 0
+    private var archiveConnectionsB: Int {
+        b.sockets.flatMap(\.connectedSessionIDs).filter { $0 == b.archive.id }.count
+    }
     private var retiredSocket: MockWebSocketClient?
     private var retiredLease: HostSessionLease?
 
@@ -92,6 +115,7 @@ private final class HostReplay {
     init(seed: UInt64) {
         self.seed = seed
         store = makeSessionReplayStore(
+            networkPath: path,
             clientFactory: { [a, b] app in (app.activeHostScope.profileID == b.id ? b : a).client },
             webSocketFactory: { [a, b] app in (app.activeHostScope.profileID == b.id ? b : a).socket() }
         )
@@ -174,8 +198,22 @@ private final class HostReplay {
         case .foreground:
             b.client = b.makeClient(expanded: true)
             await store.resumeFromForeground()
-            try await connectArchive()
-            XCTAssertFalse(store.webSocket === retiredSocket, context)
+            if !store.isNetworkUnavailable { try await verifyRecovery() }
+        case .offlineB:
+            archiveConnectionsAtLoss = archiveConnectionsB
+            path.emit(.unsatisfied)
+            try await waitForSessionReplay("网络已断开", context) { store.isNetworkUnavailable }
+            XCTAssertNil(store.webSocket, context)
+            XCTAssertEqual(store.networkSuspendedSessionID, b.archive.id, context)
+        case .onlineB:
+            path.emit(.satisfied)
+            path.emit(.satisfied)
+            try await waitForSessionReplay("收到重复的在线通知", context) { store.lastAppliedNetworkPathSequence == 3 }
+            if !store.isAppInBackground {
+                let recovery = try XCTUnwrap(store.networkRecoveryTask, context)
+                await recovery.value
+                try await verifyRecovery()
+            }
         case .retiredEventB:
             let socket = try XCTUnwrap(retiredSocket, context)
             let lease = try XCTUnwrap(retiredLease, context)
@@ -226,11 +264,27 @@ private final class HostReplay {
         try await waitForSessionReplay("历史会话恢复订阅", context) { store.webSocketStatus == .connected }
     }
 
+    private func verifyRecovery() async throws {
+        try await connectArchive()
+        let socket = try XCTUnwrap(store.webSocket as? MockWebSocketClient, context)
+        XCTAssertFalse(socket === retiredSocket, context)
+        XCTAssertEqual(socket.connectedSessionIDs, [b.archive.id], context)
+        XCTAssertEqual(socket.replayBufferedEventsByConnect, [false], context)
+        XCTAssertNil(store.networkSuspendedSessionID, context)
+    }
+
     private func assertInvariants() {
         let host = trace.contains(.switchB) && !trace.contains(.switchA) ? b : a
         let opened = trace.contains(host === a ? .notificationA : .notificationB)
         let background = trace.contains(.background) && !trace.contains(.foreground)
-        let subscribed = opened && !background
+        let offline = trace.contains(.offlineB) && !trace.contains(.onlineB)
+        let subscribed = opened && !background && !offline
+        let recovered = trace.contains(.foreground) && trace.contains(.onlineB)
+        let refreshedBeforeLoss = trace.prefix { $0 != .offlineB }.contains(.foreground)
+        XCTAssertEqual(store.networkReachabilityStatus, offline ? .unsatisfied : .satisfied, context)
+        if trace.contains(.offlineB) {
+            XCTAssertEqual(archiveConnectionsB, archiveConnectionsAtLoss + (recovered ? 1 : 0), context)
+        }
         XCTAssertEqual(store.appStore.activeHostScope.profileID, host.id, context)
         XCTAssertEqual(store.conversationStore.activeProfileID, host.id, context)
         XCTAssertEqual(store.isAppInBackground, background, context)
@@ -253,7 +307,7 @@ private final class HostReplay {
         XCTAssertEqual(pending.map(\.hostScope), sendingA || sendingB ? [store.appStore.activeHostScope] : [], context)
         assertHost(a, rowCount: trace.contains(.pageA) ? 2 : 0,
                    status: trace.contains(.guideA) ? (sendingA ? .sending : .uncertain) : nil)
-        assertHost(b, rowCount: trace.contains(.foreground) ? 4 : (trace.contains(.notificationB) ? 2 : 0),
+        assertHost(b, rowCount: (refreshedBeforeLoss || recovered) ? 4 : (trace.contains(.notificationB) ? 2 : 0),
                    status: trace.contains(.guideB) ? (sendingB ? .sending : .sent) : nil)
     }
 

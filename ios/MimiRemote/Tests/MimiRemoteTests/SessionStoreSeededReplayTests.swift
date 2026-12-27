@@ -4,16 +4,35 @@ import XCTest
 @MainActor
 extension GuidanceSendLifecycleTests {
     func testSeededGuidanceAndHistoryInterleavings() async throws {
-        // 复现失败时只保留日志中的 seed。包含前台/后台投递、先回显/先 ACK 和迟到的历史首屏。
+        // PR 始终使用固定种子。包含前台/后台投递、先回显/先 ACK 和迟到的历史首屏。
         for seed: UInt64 in [1, 476, 639, 743, 783] {
             try await Replay(seed: seed).run()
         }
     }
 }
 
+// ConversationDataFlowTests 仅指定方法进入 PR，其余方法随每晚的全量集合执行。
+// 单独运行扩量用例时，传 TEST_RUNNER_MIMI_REPLAY_SEED=<日志中的 seed> 可只重放一次。
+@MainActor
+extension ConversationDataFlowTests {
+    func testExtendedGuidanceAndHistoryInterleavings() async throws {
+        for seed in try extendedSessionReplaySeeds() {
+            try await Replay(seed: seed).run()
+        }
+    }
+}
+
+func extendedSessionReplaySeeds() throws -> [UInt64] {
+    guard let raw = ProcessInfo.processInfo.environment["MIMI_REPLAY_SEED"] else {
+        return Array(1_000..<1_032)
+    }
+    return [try XCTUnwrap(UInt64(raw), "MIMI_REPLAY_SEED 需要十进制 UInt64")]
+}
+
 private enum Step: String {
     case guide, back, openHistory, leaveHistory, historyPage, previousUsage
     case fallback, ack, notification, turnStarted, echo, replayEcho, interrupt, staleCompletion
+    case interrupted, sendAgain, backAgain
 
     static func schedule(seed: UInt64) -> [Step] {
         // 只规定因果关系。用户导航、旧回合的用量补发、历史读取和发送回执可以互相超越。
@@ -22,7 +41,10 @@ private enum Step: String {
             (.leaveHistory, [.openHistory]), (.historyPage, [.openHistory]), (.previousUsage, [.openHistory]),
             (.fallback, [.guide]), (.ack, [.fallback]), (.notification, [.leaveHistory, .fallback]),
             (.turnStarted, [.notification]), (.echo, [.turnStarted]), (.replayEcho, [.echo]),
-            (.interrupt, [.turnStarted]), (.staleCompletion, [.turnStarted])
+            (.interrupt, [.turnStarted]), (.staleCompletion, [.turnStarted]),
+            // 保留前一段重放的顺序。中断真正落地后，普通续聊的提交和返回列表可互相超越。
+            (.interrupted, [.interrupt, .staleCompletion, .replayEcho, .ack, .historyPage, .previousUsage]),
+            (.sendAgain, [.interrupted]), (.backAgain, [.interrupted])
         ])
     }
 }
@@ -58,6 +80,9 @@ private final class Replay {
     private var sender: MockWebSocketClient?
     private var clientID: ClientMessageID?
     private var trace: [Step] = []
+    private var nextSubmission: TurnSubmissionContext?
+    private let nextPrompt = "请换个角度回答"
+    private let nextTurn = "turn-after-interrupt"
     private let prompt = "继续回答"
     private let newTurn = "turn-new"
     private let oldTurn = "turn-old"
@@ -76,7 +101,7 @@ private final class Replay {
         self.seed = seed
         let project = makeProject(id: "replay")
         chat = makeSession(id: "chat", projectID: project.id, title: "对话",
-                           status: "running", source: "codex", activeTurnID: oldTurn)
+                           status: "running", source: "codex", resumeID: "chat", activeTurnID: oldTurn)
         history = makeSession(id: "archive", projectID: project.id, title: "历史",
                               status: "history", source: "codex", resumeID: "archive")
         let client = MockSessionStoreClient(projects: [project], sessions: [chat, history])
@@ -144,7 +169,7 @@ private final class Replay {
             XCTAssertEqual(socket.connectedSessionIDs, [chat.id], context)
             XCTAssertEqual(socket.sentGuidance.first?.expectedTurnID, oldTurn, context)
             XCTAssertEqual(socket.sentGuidance.first?.payload.textPrompt, prompt, context)
-        case .back, .leaveHistory:
+        case .back, .leaveHistory, .backAgain:
             store.returnToSessionList()
         case .openHistory:
             opening = Task { await store.selectSession(history) }
@@ -186,6 +211,20 @@ private final class Replay {
             store.interruptSelectedTurn()
         case .staleCompletion:
             await deliver(.turnCompleted(metadata(turn: oldTurn, sequence: 3)))
+        case .interrupted:
+            await deliver(.turnCompleted(AgentEventMetadata(
+                seq: 4, sessionID: chat.id, turnID: newTurn, itemID: nil, messageID: nil,
+                clientMessageID: nil, revision: nil, createdAt: nil, turnLifecycle: .interrupted
+            )))
+            XCTAssertNotEqual(store.statusMessage, L10n.text("ui.stopping_current_reply"), context)
+            nextSubmission = store.captureTurnSubmissionContext()
+        case .sendAgain:
+            let target = try XCTUnwrap(nextSubmission, context)
+            var resumed = chat
+            resumed.activeTurnID = nextTurn
+            client.createSessionResults = [.success(CreateSessionResponse(session: resumed, wsURL: ""))]
+            let accepted = await store.sendTurn(CodexAppServerTurnPayload(prompt: nextPrompt), submissionContext: target)
+            XCTAssertTrue(accepted, context)
         }
     }
 
@@ -236,7 +275,9 @@ private final class Replay {
 
     private func assertInvariants() {
         let selected: SessionID?
-        if trace.contains(.notification) || !trace.contains(.back) {
+        if trace.contains(.backAgain) {
+            selected = nil
+        } else if trace.contains(.notification) || !trace.contains(.back) {
             selected = chat.id
         } else if trace.contains(.openHistory) && !trace.contains(.leaveHistory) {
             selected = history.id
@@ -247,18 +288,31 @@ private final class Replay {
         XCTAssertEqual(store.sessionsByID[history.id]?.status, "history", context)
         XCTAssertEqual(store.sessionsByID[history.id]?.isRunning, false, context)
         XCTAssertNil(store.sessionsByID[history.id]?.activeTurnID, context)
-        XCTAssertEqual(store.sessionsByID[chat.id]?.isRunning, true, context)
-        XCTAssertEqual(store.sessionsByID[chat.id]?.activeTurnID, trace.contains(.turnStarted) ? newTurn : oldTurn, context)
+        let sentAgain = trace.contains(.sendAgain)
+        let interrupted = trace.contains(.interrupted)
+        let expectedTurn: TurnID? = interrupted ? (sentAgain ? nextTurn : nil) : (trace.contains(.turnStarted) ? newTurn : oldTurn)
+        XCTAssertEqual(store.sessionsByID[chat.id]?.isRunning, expectedTurn != nil, context)
+        XCTAssertEqual(store.sessionsByID[chat.id]?.activeTurnID, expectedTurn, context)
         XCTAssertEqual(store.conversationStore.messages(for: history.id).map(\.content),
                        trace.contains(.historyPage) ? rows.map(\.content) : [], context)
         let sockets = sockets()
         XCTAssertEqual(sockets.flatMap(\.sentCtrlCTurnIDs), trace.contains(.interrupt) ? [newTurn] : [], context)
 
         let sent = trace.contains(.guide)
-        XCTAssertTrue(client.createPayloads.isEmpty, context)
+        XCTAssertEqual(client.createPayloads.map(\.prompt), sentAgain ? [nextPrompt] : [], context)
+        if sentAgain {
+            let request = client.createPayloads.first
+            XCTAssertEqual(request?.resumeID, chat.id, context)
+            XCTAssertNotNil(request?.clientMessageID, context)
+            XCTAssertNotEqual(request?.clientMessageID, clientID, context)
+            XCTAssertEqual(chatMessages.last?.clientMessageID, request?.clientMessageID, context)
+            XCTAssertEqual(chatMessages.last?.sendStatus, .sent, context)
+            XCTAssertTrue(store.queuedTurns(sessionID: chat.id).isEmpty, context)
+        }
         XCTAssertTrue(sockets.allSatisfy { $0.sentTurns.isEmpty && $0.sentInputs.isEmpty }, context)
         XCTAssertEqual(sockets.flatMap(\.sentGuidance).count, sent ? 1 : 0, context)
-        XCTAssertEqual(chatMessages.map(\.content), sent ? [prompt] : [], context)
+        let expectedPrompts = sentAgain ? [prompt, nextPrompt] : (sent ? [prompt] : [])
+        XCTAssertEqual(chatMessages.map(\.content), expectedPrompts, context)
         guard sent else { return }
         XCTAssertTrue(chatMessages.first?.clientMessageID == clientID, context)
         XCTAssertEqual(store.pendingGuidanceBySessionID[chat.id]?.count ?? 0, trace.contains(.ack) ? 0 : 1, context)
@@ -284,6 +338,7 @@ func waitForSessionReplay(_ description: String, _ context: String, _ condition:
 // 重放不需要持久化。两组测试都让真实 Store 的读写只落在本轮种子的内存中。
 @MainActor
 func makeSessionReplayStore(
+    networkPath: TestNetworkPathStatusSource? = nil,
     clientFactory: @escaping (AppStore) -> any SessionStoreAPIClient,
     webSocketFactory: @escaping (AppStore) -> MockWebSocketClient
 ) -> SessionStore {
@@ -303,7 +358,8 @@ func makeSessionReplayStore(
         ),
         historySavingsNoticeStore: HistorySavingsNoticeStore(defaults: defaults),
         queuedTurnStore: ReplayQueue(),
-        clientFactory: { clientFactory(app) }, webSocketFactory: { webSocketFactory(app) }
+        clientFactory: { clientFactory(app) }, webSocketFactory: { webSocketFactory(app) },
+        networkPathStatusSource: networkPath
     )
 }
 
