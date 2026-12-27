@@ -530,6 +530,186 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         XCTAssertEqual(sessionsFetchCount, fetchCountBeforeRevokedSwitch)
     }
 
+    func testPathChangeRechecksRebuiltTailcatOnReusedPort() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49241)
+    }
+
+    func testPathChangeRechecksRebuiltTailcatOnDifferentPort() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49242)
+    }
+
+    func testPathChangeDoesNotRefreshAfterRebuiltGatewayRejectsUpgrade() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49241, rejection: .upgrade)
+    }
+
+    func testPathChangeDoesNotRefreshAfterRebuiltRouteFailsIdentityCheck() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49242, rejection: .installation)
+    }
+
+    func testSecondNetworkChangeDoesNotResumeRejectedTunnel() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49241, rejection: .upgrade, repeatAfterRejection: true)
+    }
+
+    func testPathChangeKeepsHealthyVerifiedTailcatWithoutNewHandshake() async throws {
+        try await checkTailcatRecovery(rebuiltPort: nil)
+    }
+
+    private enum RebuiltRouteRejection: Equatable {
+        case none
+        case upgrade
+        case installation
+    }
+
+    private func checkTailcatRecovery(
+        rebuiltPort: Int?,
+        rejection: RebuiltRouteRejection = .none,
+        repeatAfterRejection: Bool = false
+    ) async throws {
+        let suite = "TransportStability.RebuiltRoute.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let installation = "test-installation"
+        let profile = ConnectionProfile(
+            id: "test-profile",
+            displayName: "Mock",
+            endpoint: "http://127.0.0.1:8787",
+            lastSuccessfulAt: nil,
+            installationID: installation,
+            connectionRoute: .customTailcat
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save(UUID().uuidString, profileID: profile.id)
+        try tokenStore.saveTailcatAddress("tailcat:mock", profileID: profile.id)
+
+        let gateways = TailcatRouteRecorder()
+        let versions = TailcatRouteRecorder()
+        let app = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { endpoint, _, _ in
+                await gateways.record(endpoint)
+                if rejection == .upgrade, await gateways.endpoints.count > 1 {
+                    throw CodexAppServerConnectionError.transport(
+                        AgentAPIError.server(status: 426, message: "Upgrade Required")
+                    )
+                }
+            },
+            routeVersionProbe: { endpoint, _, _ in
+                await versions.record(endpoint)
+                let attempt = await versions.endpoints.count
+                let wrongHost = attempt > 1 && rejection == .installation
+                return VersionResponse(
+                    name: "agentd", version: "1.0.0",
+                    installationID: wrongHost ? "unexpected-installation" : installation
+                )
+            }
+        )
+        let original = "http://127.0.0.1:49241"
+        let endpoints = [original] + (rebuiltPort.map { ["http://127.0.0.1:\($0)"] } ?? [])
+        let runtime = TailcatExperimentRuntimeStub(startResults: endpoints.map { .success($0) })
+        let previousRejection = CallCounter()
+        let controller = TailcatExperimentController(
+            appStore: app,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: runtime,
+            localEndpointProbe: { _ in
+                if rebuiltPort == nil { return true }
+                return await previousRejection.value() > 0
+            },
+            bridge: .init(
+                isAvailable: true,
+                generatePrivateKey: { UUID().uuidString },
+                publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let ready = await controller.recoverRouteFromForeground(
+            appStore: app, refreshPathDiagnosticAfterPreparation: false
+        )
+        XCTAssertTrue(ready)
+        let connected = await app.preflightConnection(force: true)
+        XCTAssertTrue(connected)
+        XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+        let oldGeneration = app.connectionGeneration
+
+        let project = makeProject(id: "mock-project")
+        let workspaces = RecentWorkspaceStore(defaults: defaults)
+        workspaces.save([AgentWorkspace(project: project)], profileID: profile.id)
+        let pages = CallCounter()
+        let client = MockSessionStoreClient(projects: [project], sessions: [], messagesResult: [])
+        client.workspacePageHandler = { _, _ in
+            let verified = await MainActor.run { app.hasVerifiedActiveTailcatRoute }
+            XCTAssertTrue(verified, "新线路通过握手和身份校验后才能补刷列表")
+            await pages.increment()
+            return SessionsPage(sessions: [])
+        }
+        let store = SessionStore(
+            appStore: app,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: workspaces,
+            tailcatExperimentController: controller,
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            networkPathChangeDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.selectedProjectID = project.id
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 1, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+        ))
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 2, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesCellular: true)
+        ))
+        let recovery = try XCTUnwrap(store.networkRecoveryTask)
+        await recovery.value
+
+        let starts = await runtime.startCallCount()
+        let probed = await gateways.endpoints
+        let versionChecks = await versions.endpoints
+        let fetched = await pages.value()
+        XCTAssertEqual(starts, endpoints.count)
+        XCTAssertEqual(app.tailcatExperimentEndpoint, endpoints.last)
+        XCTAssertEqual(app.connectionGeneration != oldGeneration, rebuiltPort != nil)
+        XCTAssertEqual(probed, endpoints)
+        if rejection != .upgrade {
+            XCTAssertEqual(versionChecks, endpoints)
+        }
+        if rejection == .none {
+            XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+            XCTAssertEqual(fetched, 1)
+        } else {
+            XCTAssertEqual(fetched, 0)
+            app.markLiveConnectionEstablished()
+            guard case .failed = app.connectionStatus else {
+                return XCTFail("明确拒绝不能被旧连接迟到的成功覆盖")
+            }
+            XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        }
+        if repeatAfterRejection {
+            await previousRejection.increment()
+            store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+                sequence: 3, status: .satisfied,
+                pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+            ))
+            let next = try XCTUnwrap(store.networkRecoveryTask)
+            await next.value
+            let secondCount = await pages.value()
+            let totalStarts = await runtime.startCallCount()
+            XCTAssertEqual(totalStarts, endpoints.count)
+            XCTAssertEqual(secondCount, 0)
+            XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        }
+    }
+
     func testNetworkPathChangeRecoversFailedStatusAndLibraryWhenNoProjectSelected() async throws {
         let suiteName = "TransportStability.NWPathNoProject.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

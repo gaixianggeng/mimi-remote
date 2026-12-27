@@ -1606,26 +1606,27 @@ extension SessionStore {
         }
         guard isCurrent() else { return }
 
-        var rebuiltTailcatRoute = false
+        let initialRouteGeneration = appStore.connectionGeneration
         if appStore.isTailcatExperimentModeEnabled,
            inFlightConnectionChangeGeneration == nil,
            let controller = tailcatExperimentController {
-            let previousEndpoint = appStore.tailcatExperimentEndpoint
-            let ready: Bool
-            if previousEndpoint == nil {
-                ready = await controller.recoverMissingRouteAfterNetworkChange(appStore: appStore)
-            } else {
-                ready = await controller.recoverRouteFromForeground(
-                    appStore: appStore,
-                    refreshPathDiagnosticAfterPreparation: false
-                )
-            }
-            guard ready, isCurrent() else { return }
-            rebuiltTailcatRoute = previousEndpoint == nil || appStore.tailcatExperimentEndpoint != previousEndpoint
+            guard await controller.recoverRouteAfterNetworkPathChange(appStore: appStore),
+                  isCurrent() else { return }
+        }
+        // 代理重建可能复用旧端口。上轮被拒后，即使本地端口仍在监听，也不能直接恢复业务请求。
+        let route = ConnectionProbeScope(appStore)
+        let usesTunnel = appStore.isTailcatExperimentModeEnabled
+        let rebuiltTailcatRoute = usesTunnel && route.routeGeneration != initialRouteGeneration
+        func mayResumeTraffic() -> Bool {
+            isCurrent() && route.canVerify(appStore) && (!usesTunnel || appStore.hasVerifiedActiveTailcatRoute)
+        }
+        if usesTunnel, !appStore.hasVerifiedActiveTailcatRoute {
+            guard inFlightConnectionChangeGeneration == nil, appStore.tailcatExperimentEndpoint != nil,
+                  await appStore.preflightConnection(force: true), mayResumeTraffic() else { return }
         }
 
         await appStore.probeActiveRuntimeConnections(timeout: 3)
-        guard isCurrent() else { return }
+        guard mayResumeTraffic() else { return }
 
         resumeNativeHarnessHostEvents()
         let isConnectionFailed: Bool
@@ -1634,11 +1635,9 @@ extension SessionStore {
         } else {
             isConnectionFailed = false
         }
-        let shouldVerifyTailcatRoute = rebuiltTailcatRoute
-        let shouldVerifyRoute = rebuiltTailcatRoute || isConnectionFailed
-        async let verified: Void = verifyRecoveredTailcatRoute(ifNeeded: shouldVerifyRoute)
+        async let verified: Void = verifyRecoveredTailcatRoute(ifNeeded: isConnectionFailed)
         if networkSuspendedSessionID != nil || appLifecycleSuspendedSessionID != nil {
-            await resumeNetworkTraffic(reloadWorkspaceCatalog: shouldVerifyTailcatRoute) { isCurrent() }
+            await resumeNetworkTraffic(reloadWorkspaceCatalog: rebuiltTailcatRoute) { mayResumeTraffic() }
         } else {
             if let session = selectedSession,
                !session.isLocalDraft,
@@ -1655,7 +1654,7 @@ extension SessionStore {
                 )
             }
             await reconcilePersistedQueuedTurns()
-            guard isCurrent() else { return }
+            guard mayResumeTraffic() else { return }
             ensureAllQueuedSessionMonitoring()
             if loadedWorkspaceCatalogScope != appStore.activeHostScope {
                 await refreshUntilLoaded(maxWait: 10, autoAttach: true)
@@ -1672,7 +1671,7 @@ extension SessionStore {
             }
         }
         await verified
-        if isCurrent() {
+        if mayResumeTraffic() {
             reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
     }

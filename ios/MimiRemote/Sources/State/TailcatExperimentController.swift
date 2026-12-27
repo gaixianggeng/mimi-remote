@@ -680,6 +680,16 @@ final class TailcatExperimentController: ObservableObject {
         return ready
     }
 
+    func recoverRouteAfterNetworkPathChange(appStore: AppStore) async -> Bool {
+        guard appStore.tailcatExperimentEndpoint != nil else {
+            return await recoverMissingRouteAfterNetworkChange(appStore: appStore)
+        }
+        return await recoverRouteFromForeground(
+            appStore: appStore,
+            refreshPathDiagnosticAfterPreparation: false
+        )
+    }
+
     func recoverMissingRouteAfterNetworkChange(appStore: AppStore) async -> Bool {
         if isUsingTemporaryFreeRoute(appStore: appStore) {
             return await useFreeRouteOnce(appStore: appStore)
