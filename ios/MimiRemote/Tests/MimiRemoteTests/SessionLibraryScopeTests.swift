@@ -511,6 +511,31 @@ final class SessionLibraryScopeTests: XCTestCase {
         return (project, first, older, client, store, key, pages)
     }
 
+    func testPiTerminalActivityCanOutrankEarlierPhoneMessagesOnLiveAndReload() throws {
+        let (project, _, _, _, store, _, _) = try wideDirectoryFixture()
+        let second = Date(timeIntervalSince1970: 1_790_000_000)
+        var first = disambiguationSession(id: "pi-a", project: project, title: "First", runtime: "pi")
+        first.updatedAt = second
+        first.recencyAt = second
+        var other = disambiguationSession(id: "pi-z", project: project, title: "Other", runtime: "pi")
+        other.updatedAt = second.addingTimeInterval(0.54)
+        other.recencyAt = other.updatedAt
+        store.upsert(first)
+        store.upsert(other)
+        XCTAssertEqual(SessionIndexStore.sortedSessions([first, other]).first?.id, other.id)
+
+        var terminal = first
+        terminal.recencyAt = nil
+        terminal.updatedAt = second.addingTimeInterval(0.78)
+        let reloaded = store.sessionPreparedForStorage(terminal)
+        XCTAssertEqual(SessionIndexStore.sortedSessions([reloaded, other]).first?.id, first.id)
+        store.applyLiveSessionIndexUpdate(terminal)
+        let live = try XCTUnwrap(store.sessionsByID[first.id])
+        XCTAssertEqual(SessionIndexStore.sortedSessions([live, other]).first?.id, first.id)
+        XCTAssertEqual(SessionIndexStore.orderingDate(for: live), terminal.updatedAt)
+        XCTAssertEqual(SessionIndexStore.orderingDate(for: store.sessionPreparedForStorage(first)), terminal.updatedAt)
+    }
+
     func testPiDiscoveryAddsTerminalRowsToBothScopesWithoutReplacingLoadedPages() async throws {
         let (project, _, older, client, store, key, pages) = try wideDirectoryFixture()
         await pages.select(key, in: store)

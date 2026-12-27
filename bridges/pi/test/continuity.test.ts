@@ -101,7 +101,30 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     desktop = spawn(pi, ["--session-id", "release.1"], { cwd: other, env });
     desktop.stdin!.end("dotted id\n");
     expect((await once(desktop, "close"))[0]).toBe(0);
-    expect((await request("thread/list", { cwd: other })).data).toHaveLength(2);
+    const pair = (await request("thread/list", { cwd: other })).data;
+    expect(pair).toHaveLength(2);
+    // Deliberately oppose the ID tie-breaker: two replies can finish within a
+    // single second. Pagination must preserve the same order as a full list.
+    const sorted = pair.map((t: { id: string }) => t.id).sort((a: string, b: string) => a.localeCompare(b));
+    const second = Math.floor(Date.now() / 1000) + 1;
+    for (const row of pair) {
+      const filename = row.id === otherId ? "native.jsonl" : "release.1.jsonl";
+      const path = `${other}/${filename}`;
+      const log = readFileSync(path, "utf8").trimEnd().split("\n");
+      const assistant = JSON.parse(log.pop()!);
+      expect(assistant.message.role).toBe("assistant");
+      assistant.timestamp = new Date(second * 1000 + (row.id === sorted[0] ? 780 : 540)).toISOString();
+      writeFileSync(path, [...log, JSON.stringify(assistant), ""].join("\n"));
+    }
+    const updated = { cwd: other, sortKey: "updated_at", sortDirection: "desc" };
+    const recent = (await request("thread/list", updated)).data;
+    expect(recent.map((row: { id: string }) => row.id)).toEqual(sorted);
+    expect(recent[0].updatedAt).toBeGreaterThan(recent[1].updatedAt);
+    const one = await request("thread/list", { ...updated, limit: 1 });
+    const two = await request("thread/list", { ...updated, limit: 1, cursor: one.nextCursor });
+    expect([one.data[0].id, two.data[0].id]).toEqual(sorted);
+    const oldest = await request("thread/list", { ...updated, sortDirection: "asc" });
+    expect(oldest.data.map((row: { id: string }) => row.id)).toEqual([...sorted].reverse());
     inbox.length = 0;
 
     const draft = (await request("thread/start", { cwd })).thread;
@@ -137,6 +160,10 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     desktop = spawn(pi, ["--session", file], { cwd, env });
     await once(desktop.stdout!, "data");
     await request("thread/resume", { threadId, cwd });
+    // Reopening a terminal without input must not reorder the session list.
+    const idle = await receive("thread/status/changed");
+    expect(idle.params).toMatchObject({ threadId, status: { type: "idle" } });
+    expect(idle.params.updatedAt).toBeUndefined();
     // A competing TUI cannot take over an occupied session.
     expect(spawnSync(pi, ["--session", file], { cwd, env, timeout: 2000 }).status).toBe(4);
     desktop.stdin!.write("from desktop\n");
@@ -350,7 +377,11 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect(terminalStatus).toMatchObject({ id: work.turn.id, status: "failed" });
     const interrupted = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
     expect(interrupted.data.at(-1)).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
-    expect((await pending()).turn).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
+    const retriedFailure = (await pending()).turn;
+    expect(retriedFailure).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
+    for (const failed of [terminalStatus, interrupted.data.at(-1), retriedFailure]) {
+      expect(failed).toMatchObject({ completedAt: null, durationMs: null });
+    }
     expect((await request("thread/turns/list", { threadId: original })).data).toHaveLength(4);
 
     // A tool handoff is not a terminal assistant response. Later work must

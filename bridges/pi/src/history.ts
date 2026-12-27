@@ -111,10 +111,11 @@ export function newTurn(timestamp: number): Turn {
 
 export const unconfirmedReply = "Pi 未确认本轮最终回复，请先在电脑上核对历史和工具执行结果";
 
-export function finish(turn: Turn, status: Turn["status"], end: number, failure?: string) {
+export function finish(turn: Turn, status: Turn["status"], end: number | undefined, failure?: string) {
   turn.status = status;
-  turn.completedAt = Math.floor(end / 1000);
-  turn.durationMs = Math.max(0, end - Number(turn.id));
+  // Losing a writer proves neither that the model finished nor when it did.
+  turn.completedAt = end === undefined ? null : Math.floor(end / 1000);
+  turn.durationMs = end === undefined ? null : Math.max(0, end - Number(turn.id));
   if (status === "failed") {
     turn.error = { message: failure ?? "Pi 执行失败，请在电脑上检查模型和登录状态", codexErrorInfo: null,
       additionalDetails: null, misalignment: null };
@@ -193,7 +194,9 @@ export async function history(record: Registration, leaf?: string | null) {
   let lastStep = 0;
   function closeTurn() {
     const turn = turns.at(-1);
-    if (turn) finish(turn, terminal ?? "failed", lastStep, terminal ? undefined : unconfirmedReply);
+    if (!turn) return;
+    if (terminal) finish(turn, terminal, lastStep);
+    else finish(turn, "failed", undefined, unconfirmedReply);
   }
   for (const entry of branch.reverse()) {
     const msg = entry.message;

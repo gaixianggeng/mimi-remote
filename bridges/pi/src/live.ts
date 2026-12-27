@@ -122,10 +122,12 @@ export class LiveSession {
     for (const subscriber of this.subscribers) subscriber.publish(frame);
   }
 
-  status() {
+  // Merely attaching, changing the visible branch, or releasing a writer
+  // does not constitute new activity in the conversation.
+  status(activity?: number) {
     const status = this.turn ? { type: "active", activeFlags: [] } : { type: "idle" };
     this.registry.publishAll(notificationFrame("thread/status/changed", {
-      threadId: this.id, status, updatedAt: Math.floor(Date.now() / 1000),
+      threadId: this.id, status, updatedAt: activity === undefined ? undefined : activity / 1000,
     }), this.subscribers);
   }
 
@@ -159,7 +161,7 @@ export class LiveSession {
       if (!this.turn) {
         this.turn = newTurn(msg.timestamp);
         this.emit("turn/started", { turn: { ...this.turn, items: [] }, clientUserMessageId });
-        this.status();
+        this.status(msg.timestamp);
       }
       if (receipt) {
         this.pending.delete(receipt);
@@ -216,13 +218,14 @@ export class LiveSession {
 
   private settle(status: Turn["status"], failure?: string) {
     if (!this.turn) return;
-    finish(this.turn, status, Date.now(), failure);
+    const completed = failure === undefined ? Date.now() : undefined;
+    finish(this.turn, status, completed, failure);
     this.emit("turn/completed", { turn: { ...this.turn, items: [] } });
     this.turn = undefined;
     this.assistantId = undefined;
     this.pending.clear();
     this.failed = false;
-    this.status();
+    this.status(completed);
     // An input hook can settle its own turn before acknowledging our prompt.
     if (!this.submission) this.releaseRPC();
   }

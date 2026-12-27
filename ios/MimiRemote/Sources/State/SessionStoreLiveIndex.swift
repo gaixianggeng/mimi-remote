@@ -102,6 +102,7 @@ extension SessionStore {
             item.pendingUserInput = waitsForInput ? (incoming.pendingUserInput ?? item.pendingUserInput) : nil
             if let updatedAt = incoming.updatedAt, updatedAt > (item.updatedAt ?? .distantPast) {
                 item.updatedAt = updatedAt
+                item.advancePiListActivity()
             }
             clearedApproval = previous.pendingApproval != nil && item.pendingApproval == nil
             clearedUserInput = previous.pendingUserInput != nil && item.pendingUserInput == nil

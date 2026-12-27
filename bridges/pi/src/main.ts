@@ -98,7 +98,9 @@ async function readThread(id: string, includeTurns = false, cwd?: string, subscr
     id, sessionId: id, cwd: record.cwd, name, preview, path: null,
     forkedFromId: null, parentThreadId: null, ephemeral: false, section: null, sectionEnteredAt: null,
     projectId: null, modelProvider: "pi", model: piModel?.id ?? null, piModel, reasoningEffort: null, historyMode: "paginated",
-    createdAt: Math.floor(record.created / 1000), updatedAt: Math.floor(Math.max(updated, Number(live.turn?.id ?? 0)) / 1000),
+    // The wire unit is seconds. Keep the milliseconds so pagination and
+    // refreshed iOS lists can distinguish replies within the same second.
+    createdAt: record.created / 1000, updatedAt: Math.max(updated, Number(live.turn?.id ?? 0)) / 1000,
     recencyAt: null, status: live.turn ? { type: "active", activeFlags: [] } : { type: "idle" },
     cliVersion: "mimi-pi-adapter", originator: null, source: "cli", threadSource: null,
     agentNickname: null, agentRole: null, gitInfo: null, canAcceptDirectInput: true,
