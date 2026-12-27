@@ -38,6 +38,7 @@ extension SessionStore {
     func currentSessionMatchingPreview(_ preview: AgentSession) -> AgentSession? {
         guard connectionTermination == nil, !appStore.requiresRePairing,
               let current = sessionsByID[preview.id],
+              !current.isUnavailableSessionPreview,
               current.projectID == retainedWorkspaceID(for: preview.projectID),
               SessionIndexStore.isSession(current, inRuntime: preview.runtimeProvider ?? preview.source),
               !unavailableWorkspaceIDs.contains(current.projectID),
@@ -113,6 +114,13 @@ extension SessionStore {
             if let warm = sessionsByID[record.id] {
                 guard warm.projectID == workspace.id,
                       SessionIndexStore.isSession(warm, inRuntime: record.runtimeProvider) else { continue }
+                // 暖快照将无目录依据的行标为仅全局可见。此处还必须与同档案的有效磁盘记录相交，
+                // 才能在切回后首次目录查询超时时保留此前已确认的符号链接别名。
+                if restoringWarmSnapshot, !controlledGlobalSessionIDs.contains(record.id),
+                   warm.dir != workspace.path {
+                    let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: record.runtimeProvider)
+                    sessionIndexWarmAliases[record.id] = (key, warm.dir)
+                }
                 sessionIndexConfirmedAtByID[record.id] = confirmedAt
                 continue
             }
@@ -234,6 +242,9 @@ extension SessionStore {
     }
 
     func pruneCachedPreviewSessionIDs(validSessionIDs: Set<SessionID>) {
+        if !sessionIndexWarmAliases.isEmpty {
+            sessionIndexWarmAliases = sessionIndexWarmAliases.filter { validSessionIDs.contains($0.key) }
+        }
         if !sessionIndexConfirmedAtByID.isEmpty, !sessionIndexConfirmedAtByID.keys.allSatisfy(validSessionIDs.contains) {
             sessionIndexConfirmedAtByID = sessionIndexConfirmedAtByID.filter { validSessionIDs.contains($0.key) }
         }
@@ -253,6 +264,7 @@ extension SessionStore {
         sessionIndexPreviewOrigin = UUID()
         hasObservedLiveSessionIndexForActiveScope = false
         sessionIndexConfirmedAtByID.removeAll()
+        sessionIndexWarmAliases.removeAll()
         cancelPendingSessionIndexDiskCachePersist()
         setCachedSessionIndexState(previewIDs: [], capturedAt: nil, profileID: nil)
     }
@@ -377,25 +389,23 @@ extension SessionStore {
             profileID: profileID,
             now: sessionListNow()
         )
-        guard !cachedPreviewSessionIDs.isEmpty else {
-            return
-        }
-        let staleCachedIDs = Set(
-            sessions.compactMap { session -> SessionID? in
-                guard session.projectID == projectID,
-                      cachedPreviewSessionIDs.contains(session.id) else {
-                    return nil
-                }
-                return session.id
+        // 解除不可用标记也可能只是下一次探测超时。旧联机行与预览均须重新确认才能写盘。
+        var hasPreview = false
+        for row in sessions where row.projectID == projectID {
+            sessionIndexConfirmedAtByID.removeValue(forKey: row.id)
+            sessionIndexWarmAliases.removeValue(forKey: row.id)
+            if cachedPreviewSessionIDs.contains(row.id), !row.isUnavailableSessionPreview {
+                hasPreview = true
             }
-        )
-        guard !staleCachedIDs.isEmpty else {
-            return
         }
-        // 当前仍打开的详情可以保留，但不能把失效目录内的预览升为联机行。
-        let retained = sessions.filter { !staleCachedIDs.contains($0.id) || $0.id == selectedSessionID }
-        if retained != sessions {
-            sessions = retained
+        guard hasPreview else { return }
+        // 仅保留已打开的只读详情。不改变选择代次，避免打断正在打开的新会话或通知。
+        sessions = sessions.compactMap { row -> AgentSession? in
+            guard row.projectID == projectID, cachedPreviewSessionIDs.contains(row.id) else { return row }
+            guard row.id == selectedSessionID else { return nil }
+            var retained = row
+            retained.isUnavailableSessionPreview = true
+            return retained
         }
     }
 
@@ -428,6 +438,24 @@ extension SessionStore {
         return true
     }
 
+    // 通知直读可早于全局发现，并借用根项目 ID。离线行没有原始 cwd，不能因此把外部
+    // Worktree 或子目录改写成根目录。经过该目录查询确认的符号链接别名仍可保留。
+    func needsSessionIndexDirectoryConfirmation(
+        _ session: AgentSession, in workspace: AgentWorkspace, host: HostScope
+    ) -> Bool {
+        if controlledGlobalSessionIDs.contains(session.id) { return true }
+        if session.dir == workspace.path { return false }
+        let path = standardizedSessionListPath(workspace.path)
+        if standardizedSessionListPath(session.dir) == path { return false }
+        // 当前主机一旦取得该目录的新结果（即便为空），旧依据就不能再放行。
+        guard let alias = sessionIndexWarmAliases[session.id], alias.dir == session.dir,
+              alias.scope.hostScope == host, alias.scope.workspaceID == workspace.id,
+              alias.scope.workspacePath == path,
+              alias.scope.runtimeProvider == Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source),
+              workspaceDirectorySessionIDsByKey[alias.scope] == nil else { return true }
+        return false
+    }
+
     private func makeDiskCachePersistPayload(for hostScope: HostScope) -> (
         profileID: String,
         records: [CachedSessionIndexRecord],
@@ -450,9 +478,9 @@ extension SessionStore {
                   now.timeIntervalSince(confirmedAt) <= sessionIndexDiskCache.configuration.ttl,
                   !preferences.archivedSessionIDs.contains(session.id),
                   !unavailableWorkspaceIDs.contains(session.projectID),
-                  workspacesByID[session.projectID] != nil,
+                  let workspace = workspacesByID[session.projectID],
                   CachedSessionIndexRecord.canCache(session) else { return nil }
-            if controlledGlobalSessionIDs.contains(session.id) {
+            if needsSessionIndexDirectoryConfirmation(session, in: workspace, host: hostScope) {
                 let runtime = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
                 guard directoryIDs[session.projectID]?[runtime]?.contains(session.id) == true else { return nil }
             }

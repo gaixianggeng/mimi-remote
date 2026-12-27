@@ -985,8 +985,10 @@ extension SessionStore {
         let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
         let globalOnly = firstPageSessions.compactMap { session -> SessionID? in
-            guard controlledGlobalSessionIDs.contains(session.id) else { return nil }
-            guard let workspace = workspacesByID[session.projectID] else { return session.id }
+            guard let workspace = workspacesByID[session.projectID] else {
+                return controlledGlobalSessionIDs.contains(session.id) ? session.id : nil
+            }
+            guard needsSessionIndexDirectoryConfirmation(session, in: workspace, host: host) else { return nil }
             let key = WorkspaceDirectorySessionScopeKey(
                 hostScope: host, workspaceID: workspace.id,
                 workspacePath: standardizedSessionListPath(workspace.path),

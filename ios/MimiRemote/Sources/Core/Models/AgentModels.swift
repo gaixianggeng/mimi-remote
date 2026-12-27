@@ -120,6 +120,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
     // 点击和真正选择之间可能已提交实时页。仅在内存中标记磁盘行的来源，不进入 CodingKeys。
     var sessionIndexPreviewOrigin: UUID?
+    // 目录已失效。只保留在当前详情中，切走即移除，真正的联机行仍可接替。
+    var isUnavailableSessionPreview = false
     var codexStateConnection: UUID?
     var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?

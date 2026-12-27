@@ -2593,8 +2593,15 @@ extension SessionStore {
             }
             return
         }
+        // 复查可能迟于切机、同 ID 目录迁移或下一次首屏。旧 4xx 不能清掉新目录的缓存。
+        let host = appStore.activeHostScope
+        let generation = appStore.connectionGeneration
+        let request = sessionPageRequestTokenByProjectID[workspace.id]
         let availability = await evaluateWorkspaceAvailability(workspace)
-        guard canApplyAfterAvailabilityCheck() else { return }
+        guard !Task.isCancelled, appStore.connectionGeneration == generation,
+              isCurrentWorkspaceIdentity(workspace, hostScope: host),
+              sessionPageRequestTokenByProjectID[workspace.id] == request,
+              canApplyAfterAvailabilityCheck() else { return }
         switch availability {
         case .unavailable(let message):
             markWorkspaceUnavailable(workspace.id)

@@ -128,6 +128,9 @@ final class SessionStore: ObservableObject {
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
                 if let oldValue { clearResumingTurnWait(for: oldValue) }
+                if let oldValue, sessionsByID[oldValue]?.isUnavailableSessionPreview == true {
+                    sessions.removeAll { $0.id == oldValue }
+                }
                 invalidateNativePromptSuggestion()
             }
         }
@@ -312,6 +315,8 @@ final class SessionStore: ObservableObject {
     var cachedSessionIndexProfileID: String?
     var sessionIndexPreviewOrigin = UUID()
     var sessionIndexConfirmedAtByID: [SessionID: Date] = [:]
+    // 仅供暖快照重用磁盘行已确认的目录别名，不能作为目录查询结果或新的路由授权。
+    var sessionIndexWarmAliases: [SessionID: (scope: WorkspaceDirectorySessionScopeKey, dir: String)] = [:]
     var sessionIndexNextCursorByScope: [WorkspaceDirectorySessionScopeKey: String] = [:]
     var hasObservedLiveSessionIndexForActiveScope = false
     var activeSessionIndexInvalidationGeneration: UInt64 = 0
@@ -541,6 +546,9 @@ final class SessionStore: ObservableObject {
     /// 记录按工作区真实目录查询到的会话 ID。默认列表只用这份证据接纳全局发现结果。
     @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:] {
         didSet {
+            if !sessionIndexWarmAliases.isEmpty {
+                sessionIndexWarmAliases = sessionIndexWarmAliases.filter { workspaceDirectorySessionIDsByKey[$0.value.scope] == nil }
+            }
             if workspaceDirectorySessionIDsByKey.isEmpty && !sessionLibraryDirectoryResets.isEmpty {
                 sessionLibraryDirectoryResets = [:]
             }

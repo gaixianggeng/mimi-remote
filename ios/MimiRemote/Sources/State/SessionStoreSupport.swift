@@ -1658,7 +1658,7 @@ struct SessionRestoreSnapshot: Codable, Equatable {
     init(profileID: String, endpoint: String, session: AgentSession) {
         self.profileID = profileID
         self.endpoint = session.sessionIndexPreviewOrigin == nil ? endpoint : ""
-        self.session = session
+        self.session = Self.restoreReference(session)
         requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
     }
 
@@ -1666,8 +1666,19 @@ struct SessionRestoreSnapshot: Codable, Equatable {
     init(endpoint: String, session: AgentSession) {
         profileID = nil
         self.endpoint = endpoint
-        self.session = session
+        self.session = Self.restoreReference(session)
         requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
+    }
+
+    /// 预览只能按身份从当前索引找回。场景存储也不复制工作区名称、目录和显示文案。
+    private static func restoreReference(_ session: AgentSession) -> AgentSession {
+        guard session.sessionIndexPreviewOrigin != nil else { return session }
+        let runtime = session.runtimeProvider ?? session.source
+        return AgentSession(
+            id: session.id, projectID: session.projectID, project: "", dir: "", title: "",
+            status: "idle", source: runtime, runtimeProvider: runtime, resumeID: nil,
+            createdAt: nil, updatedAt: nil, canAcceptDirectInput: false
+        )
     }
 
     func matches(profileID currentProfileID: String?, endpoint currentEndpoint: String) -> Bool {

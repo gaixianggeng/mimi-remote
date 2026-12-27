@@ -115,6 +115,10 @@ final class SessionHistoryReadStateTests: XCTestCase {
             from: saved, currentProfileID: profile, currentEndpoint: appStore.endpoint
         ))
         XCTAssertTrue(decoded.endpoint.isEmpty)
+        XCTAssertTrue(decoded.session.dir.isEmpty)
+        XCTAssertTrue(decoded.session.project.isEmpty)
+        XCTAssertTrue(decoded.session.title.isEmpty)
+        XCTAssertFalse(decoded.session.allowsDirectInput)
         XCTAssertNil(decoded.session.sessionIndexPreviewOrigin)
         XCTAssertNil(route.restoreSnapshot(
             from: saved, currentProfileID: "another", currentEndpoint: appStore.endpoint

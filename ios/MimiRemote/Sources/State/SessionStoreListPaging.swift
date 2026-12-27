@@ -123,9 +123,10 @@ extension SessionStore {
                 setErrorMessage(nil)
             }
         } catch {
-            if let requestToken, !isCurrentSessionPageRequest(projectID: projectID, token: requestToken) {
-                return
-            }
+            guard appStore.connectionGeneration == generation,
+                  isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+                  let requestToken, isCurrentSessionPageRequest(projectID: projectID, token: requestToken)
+            else { return }
             if !isCancellationError(error) {
                 if Self.carStatusHostDidRespond(to: error) {
                     recordCarStatusHostObservation(at: sessionListNow())

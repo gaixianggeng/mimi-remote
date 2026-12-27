@@ -348,6 +348,7 @@ extension SessionStore {
             context: item.context
         )
         projected.sessionIndexPreviewOrigin = item.sessionIndexPreviewOrigin
+        projected.isUnavailableSessionPreview = item.isUnavailableSessionPreview
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
@@ -930,6 +931,7 @@ extension SessionStore {
         // canonical sessions 仍保留 child，供父子导航、历史和实时观察使用；
         // 只有顶层 presentation 排除 child，避免同一父会话的派生 Thread 被平铺成重复会话。
         !session.isSubagentThread
+            && !session.isUnavailableSessionPreview
             && (!archivedSessionIDs.contains(session.id) || session.id == selectedSessionID || session.isRunning)
     }
 
