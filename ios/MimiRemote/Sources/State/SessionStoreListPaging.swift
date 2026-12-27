@@ -1475,8 +1475,7 @@ extension SessionStore {
     }
 
     func standardizedSessionListPath(_ rawPath: String) -> String {
-        // 这是远端宿主路径。只清理传输层空白，避免把 `C:\...` 改写成 iOS 本机路径。
-        rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        WorkspacePathIdentity.hostDirectoryPath(rawPath)
     }
 
     func updateSessionPageState(

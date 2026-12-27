@@ -132,6 +132,13 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         return await open(path: browsePath)
     }
 
+    /// 路径栏按目录分量重建按钮，比较授权边界时不带末尾分隔符。
+    /// 只移除分隔符，保留目录名中的空白和文件系统根。
+    private static func pathBarBoundary(_ path: String) -> String {
+        guard path.hasPrefix("/"), path != "/", path.hasSuffix("/") else { return path }
+        return String(path.dropLast())
+    }
+
     func browse(to target: String) async {
         guard let sessionStore else { return }
         browseRequestID += 1
@@ -139,7 +146,8 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         isBrowsing = true
         browseFailure = nil
         do {
-            let response = try await sessionStore.listDirectories(path: target)
+            let requestPath = WorkspacePathIdentity.hostDirectoryPath(target)
+            let response = try await sessionStore.listDirectories(path: requestPath)
             guard requestID == browseRequestID else {
                 return
             }
@@ -147,11 +155,11 @@ final class OpenWorkspaceSheetModel: ObservableObject {
                 isBrowsing = false
                 return
             }
-            browsePath = response.path
+            browsePath = WorkspacePathIdentity.hostDirectoryPath(response.path)
             if target.isEmpty, browseRootPath == nil {
-                browseRootPath = response.path
+                browseRootPath = Self.pathBarBoundary(response.path)
             }
-            browseParentPath = response.parentPath
+            browseParentPath = response.parentPath.map(Self.pathBarBoundary)
             browseEntries = response.entries
             browseTruncated = response.truncated ?? false
             previewError = nil
