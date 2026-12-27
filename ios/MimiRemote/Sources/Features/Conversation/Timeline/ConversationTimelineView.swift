@@ -21,6 +21,8 @@ struct ConversationTimelineView: View {
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
+    @Environment(\.timelineLayoutHandoff) private var timelineLayoutHandoff
+    @Environment(\.workbenchHasCompactTabBar) private var usesCompactNavigation
     @Environment(\.locale) private var locale
     @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
     @Environment(\.openSubagentSession) private var openSubagentSession
@@ -37,6 +39,7 @@ struct ConversationTimelineView: View {
     @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
+    let padComposerKeyboard: PadComposerKeyboard?
     let explicitSessionID: SessionID?
     let allowsTopUnderlap: Bool
     let deepensTopScrollEdge: Bool
@@ -72,6 +75,7 @@ struct ConversationTimelineView: View {
 
     init(
         layout: ConversationLayout,
+        padComposerKeyboard: PadComposerKeyboard? = nil,
         sessionID: SessionID? = nil,
         allowsTopUnderlap: Bool = false,
         deepensTopScrollEdge: Bool = false,
@@ -82,6 +86,7 @@ struct ConversationTimelineView: View {
         onReconnectDraftHost: (() async -> Void)? = nil
     ) {
         self.layout = layout
+        self.padComposerKeyboard = padComposerKeyboard
         explicitSessionID = sessionID
         self.allowsTopUnderlap = allowsTopUnderlap
         self.deepensTopScrollEdge = deepensTopScrollEdge
@@ -120,7 +125,6 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
-        let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
             hasTimelineContent: !timelineItems.isEmpty,
@@ -217,12 +221,10 @@ struct ConversationTimelineView: View {
             automaticPreviewMessageID: automaticPreviewMessageID
         )
         let collectionRows = buildCollectionRows(
-            timelineItems: timelineItems,
-            timestampSeparators: timestampSeparators,
+            snapshot: timelineSnapshot,
             rowContext: rowContext,
             tailStatus: tailStatus,
-            tokens: tokens,
-            snapshotRevision: timelineSnapshot.revision
+            tokens: tokens
         )
         let keyboardDismissMode: UIScrollView.KeyboardDismissMode =
             (phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil)
@@ -244,6 +246,7 @@ struct ConversationTimelineView: View {
                         bottom: proxy.safeAreaInsets.bottom,
                         right: 0
                     ),
+                    visibleBottomInWindow: padComposerKeyboard?.dockedTop == nil ? nil : proxy.frame(in: .global).maxY,
                     environment: environmentBridge,
                     environmentToken: environmentToken,
                     canvasColor: UIColor(tokens.conversationCanvasBackground),
@@ -323,12 +326,19 @@ struct ConversationTimelineView: View {
                 sessionStore.notificationNavigation.reading = nil
             }
         }
-        .task(id: readTarget) {
-            guard let readTarget else { return }
-            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            await sessionStore.acknowledgeVisibleResult(readTarget) {
-                !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
-                    && scrollController.visibleTailRows.contains(readTarget.messageID)
+        .background {
+            // 行更新时目标会短暂为空。只让实际可见的回复持有计时任务，避免空目标替换掉新行的确认。
+            if let readTarget {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .task(id: readTarget) {
+                        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                        await sessionStore.acknowledgeVisibleResult(readTarget) {
+                            !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
+                                && scrollController.visibleTailRows.contains(readTarget.messageID)
+                        }
+                    }
             }
         }
         .onAppear {
@@ -821,13 +831,14 @@ struct ConversationTimelineView: View {
         guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
               !scrollController.isInteracting, scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
               let id = displayedSessionID, id == sessionStore.selectedSessionID,
+              !sessionStore.isCachedPreviewSession(id),
               let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
         let lease = sessionStore.currentSelectionLease()
         let connection = session.codexStateConnection
         var local: VisibleSessionResult.Local?
-        if connection == nil {
-            guard sessionStore.deferredNotificationRead?.lease == lease,
+        if session.codexReceipt == nil {
+            guard connection != nil || sessionStore.deferredNotificationRead?.lease == lease,
                   let completion = sessionStore.historyReadStateBySessionID[id]?.latestCompletion else { return nil }
             local = .init(completion: completion, revision: revision, replyID: latest)
         }
@@ -1053,6 +1064,12 @@ struct ConversationTimelineView: View {
             }
             return
         }
+        if explicitSessionID == nil, isPhoneDetailActive, !snapshot.rows.isEmpty {
+            timelineLayoutHandoff?.attach(
+                scrollController, snapshot: snapshot, lease: sessionStore.currentSelectionLease(),
+                versions: source.versions, compact: usesCompactNavigation
+            )
+        }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
             expandedProcessMessageIDs.removeAll()
@@ -1187,13 +1204,12 @@ struct ConversationTimelineView: View {
     }
 
     private func buildCollectionRows(
-        timelineItems: [ConversationTimelineItem],
-        timestampSeparators: [String: String],
+        snapshot: ConversationTimelineSnapshot,
         rowContext: ConversationTimelineFrozenRowContext,
         tailStatus: ConversationLiveStatusRow.Content?,
-        tokens: ThemeTokens,
-        snapshotRevision: Int
+        tokens: ThemeTokens
     ) -> [ConversationTimelineCollectionRow] {
+        let timelineItems = snapshot.rows
         let failures = displayedSessionID.flatMap { sessionStore.historyItemFailures[$0] } ?? [:]
         if timelineItems.isEmpty && failures.isEmpty && !rowContext.canLoadEarlierHistory {
             let isLocalDraftEmpty = explicitSessionID == nil
@@ -1278,7 +1294,9 @@ struct ConversationTimelineView: View {
                ConversationTimelineItem.pairedChanges(after: index - 1, in: timelineItems) != nil {
                 continue
             }
-            let timestamp = timestampSeparators[item.id]
+            // 这里仍按原快照下标遍历，重试行与合并行只影响输出数组的下标。
+            let rowID = snapshot.rowIDs[index]
+            let timestamp = snapshot.timestampSeparators[rowID]
             let insets = layout.timelineRowInsets(
                 at: index, in: timelineItems, hasTimestamp: timestamp != nil
             )
@@ -1295,7 +1313,7 @@ struct ConversationTimelineView: View {
                 timestampPlacement: timestampPlacement,
                 insets: insets,
                 rowContext: rowContext,
-                snapshotRevision: snapshotRevision
+                snapshotRevision: snapshot.revision
             )
             let estimated = Self.estimatedRowHeight(
                 for: item,
@@ -1304,7 +1322,7 @@ struct ConversationTimelineView: View {
                 minimumHeight: minRowHeight
             )
             let descriptor = ConversationTimelineLayoutItem(
-                id: item.id,
+                id: rowID,
                 contentHash: contentHash,
                 estimatedHeight: estimated,
                 minimumHeight: minRowHeight,
@@ -1534,7 +1552,7 @@ struct ConversationTimelineView: View {
     }
 
     /// 静态单行估高：只依赖当前行自身元信息，绝不受其他超长行影响。
-    private static func estimatedRowHeight(
+    static func estimatedRowHeight(
         for item: ConversationTimelineItem,
         hasTimestamp: Bool,
         insets: EdgeInsets,
@@ -1551,10 +1569,9 @@ struct ConversationTimelineView: View {
         case .progress:
             base = 76
         case .message(let message), .processMessage(let message):
-            let charCount = message.content.count
-            let approxLines = max(1, min(36, (charCount + 23) / 24))
-            var estimate = CGFloat(approxLines) * 22 + 32
-            if message.content.contains("![") || message.content.contains("agentd-history-media://") {
+            let text = message.timelineTextMetrics
+            var estimate = CGFloat(text.approxLines) * 22 + 32
+            if text.hasImageMarker {
                 estimate += 220
             }
             if let payload = message.turnPayload {

@@ -314,18 +314,6 @@ enum HistoryLoadQuality: Equatable {
     case summary
 }
 
-struct HistoryLoadSignature: Equatable {
-    let updatedAt: Date?
-    let revision: ModelRevision?
-    let lastSeq: EventSequence?
-
-    init(session: AgentSession) {
-        self.updatedAt = session.updatedAt
-        self.revision = session.revision
-        self.lastSeq = session.lastSeq
-    }
-}
-
 // 会话首屏历史按 session 维度复用，而不是按选中动作复用。
 // 用户来回切会话、前台恢复、手动刷新可能同时触发 before=nil 请求；
 // 这里保留一轮加载的 task 和 session 快照，用来避免同一个大 session 反复请求。
@@ -1879,7 +1867,8 @@ extension SessionStore {
         }
     }
 
-    func sessionPreparedForStorage(_ incoming: AgentSession) -> AgentSession {
+    func sessionPreparedForStorage(_ incoming: AgentSession, commitCodexState: Bool = true,
+                                   previousCodexRow: AgentSession? = nil) -> AgentSession {
         // SSH 与 Windows 主机的列表不带占用字段（nil 表示不知道），未解除的 writer 拒绝不能被它冲掉。
         // 网关明确回 false 时以网关为准。
         var incoming = sessionPreservingHarnessModel(incoming)
@@ -1890,7 +1879,9 @@ extension SessionStore {
                 incoming.writerHeldElsewhere = true
             }
         }
-        reconcileCodexState(&incoming)
+        if commitCodexState {
+            reconcileCodexState(&incoming, after: previousCodexRow ?? sessionsByID[incoming.id])
+        }
         if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
             incoming.externalSyncState = nil
         } else if incoming.externalSyncState == nil,
@@ -1947,19 +1938,6 @@ extension SessionStore {
         // 派生来源不会改变；只带部分字段的快照不能把已知的父会话抹掉。
         result.spawnedFromThreadID = result.spawnedFromThreadID ?? existing.spawnedFromThreadID
         result.sessionOrigin = result.sessionOrigin ?? existing.sessionOrigin
-        return result
-    }
-
-    func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        guard !cachedPreviewSessionIDs.contains(incoming.id),
-              let existing = sessionsByID[incoming.id],
-              let existingRecency = existing.recencyAt,
-              existingRecency > (incoming.recencyAt ?? .distantPast) else {
-            return incoming
-        }
-        var result = incoming
-        // 最近用户活动在单次 App 生命周期内只前进不后退，避免服务端秒级时间或设备时钟差造成回跳。
-        result.recencyAt = existingRecency
         return result
     }
 

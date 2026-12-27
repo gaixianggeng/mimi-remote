@@ -88,7 +88,7 @@ private struct A2UIReadyFormCardBody: View {
                 defaultCatalogID: V10BasicCatalog.catalogURI
             )
             .environment(\.a2uiCardRuntime, runtime)
-            .environment(\.a2uiAccent, runtime.document.visuals.coverTint.map { A2UISceneAccent($0, scheme: colorScheme) })
+            .environment(\.a2uiRingsByFieldID, runtime.visibleRingsByFieldID)
             .id("\(runtime.contentVersion)-\(runtime.surfaceViewModel.surfaceID)")
             .disabled(runtime.hasUnresolvedConflicts)
             .opacity(runtime.hasUnresolvedConflicts ? 0.6 : 1)

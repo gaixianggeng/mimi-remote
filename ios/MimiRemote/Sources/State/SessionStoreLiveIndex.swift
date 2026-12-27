@@ -20,7 +20,7 @@ extension SessionStore {
             )
         }
         appStore.codexReceiptObserver = { [weak self] id, receipt in
-            self?.acceptReceipt(receipt, for: id)
+            self?.acceptReceipt(receipt, for: id, source: .notification)
         }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
@@ -54,9 +54,11 @@ extension SessionStore {
                 if !incoming.title.isEmpty { item.title = incoming.title }
                 if listProjectionBySessionID[incoming.id] == nil {
                     item.preview = incoming.preview
+                    item.updatedAt = incoming.updatedAt
                 }
                 if recentActivityProjectionBySessionID[incoming.id] == nil {
-                    item.recencyAt = incoming.recencyAt ?? item.recencyAt
+                    // 离线日期不能充当真实完成版本，缺失时按联机行的其他版本字段判断。
+                    item.recencyAt = incoming.recencyAt
                 }
             }
             item.status = incoming.status
@@ -77,7 +79,13 @@ extension SessionStore {
             } else if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
                 item.externalSyncState = nil
             }
-            if item.writerHeldElsewhere != true {
+            if incoming.codexStateConnection != nil {
+                // 实时行可能早于目录提交。先按列表相同的连接、版本和推送顺序归并，再发布一次。
+                item.copyCodexConnection(from: incoming)
+                item.codexReceipt = incoming.codexReceipt
+                item.codexPageNotices = incoming.codexPageNotices
+                reconcileCodexState(&item, after: previous)
+            } else if item.writerHeldElsewhere != true {
                 item.desktopTurn = nil
             } else if item.codexStateConnection != nil && item.desktopTurn == nil {
                 item.desktopTurn = .unknown
@@ -101,7 +109,7 @@ extension SessionStore {
             || incoming.externalSyncState?.lastSyncReason == .released
             || (incoming.externalSyncState?.transcriptRevision != nil
                 && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
-        if existing.codexStateConnection != nil {
+        if existing.codexStateConnection != nil || incoming.codexStateConnection != nil {
             prepareCodexSyncScope()
             if sessionsByID[incoming.id]?.writerHeldElsewhere == true {
                 if hasExternalSyncSignal || existing.writerHeldElsewhere != true {
@@ -178,7 +186,8 @@ extension AppStore {
         let runtime = bundle.codex
         let receive: @Sendable (SessionID, CodexReadReceipt) -> Void = { [weak self, weak runtime] id, receipt in
             Task { @MainActor in
-                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime else { return }
+                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime,
+                      runtime.isCurrentReceiptConnection(receipt.connectionID) else { return }
                 self.codexReceiptObserver?(id, receipt)
             }
         }
@@ -186,6 +195,8 @@ extension AppStore {
         bundle.setSessionIndexObserver { [weak self, weak bundle] session in
             Task { @MainActor in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                if let connection = session.codexStateConnection,
+                   !bundle.codex.isCurrentReceiptConnection(connection) { return }
                 self.sessionIndexObserver?(session)
             }
         }

@@ -23,6 +23,9 @@ extension SessionStore {
         appStoreConnectionTerminationCancellable = appStore.$connectionTermination
             .sink { [weak self] termination in
                 guard let self, termination == .credentialsInvalid else { return }
+                // 撤权不会自动改变连接代次。滚动结束时，旧页和随页回执都不能恢复已清除的预览。
+                self.deferredSessionLibraryCommits.removeAll()
+                self.codexSessionSync.deferredNotices.removeAll()
                 self.removeSessionIndexDiskCache(profileID: self.appStore.activeHostScope.profileID)
             }
     }
@@ -133,6 +136,8 @@ extension SessionStore {
     /// 先用带缓存标记的旧行准备新页，再一次性提交。不要先删缺失行并单独触发
     /// sessions.didSet，否则命中行仍是降级的 idle，却会被已读逻辑当作刚刚完成。
     func commitLiveSessionIndex(_ next: [AgentSession], liveIDs: Set<SessionID>) {
+        // 撤权前已发出的页也可能随后才返回。
+        guard connectionTermination == nil, !appStore.requiresRePairing else { return }
         let confirmsPreview = !cachedPreviewSessionIDs.isDisjoint(with: liveIDs)
         clearCachedPreviewMarkers(for: liveIDs)
         if next != sessions {
