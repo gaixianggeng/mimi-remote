@@ -218,16 +218,28 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         let opened = NSPredicate { _, _ in titledBar.exists || titledItem.exists || content.exists }
         let preview = XCTNSPredicateExpectation(predicate: opened, object: app)
         if XCTWaiter.wait(for: [preview], timeout: 10) != .completed {
-            // 系统预览有时由独立进程绘制，宿主无障碍树只剩根节点。确认屏上确有文件正文。
-            let request = VNRecognizeTextRequest()
-            request.recognitionLanguages = ["en-US"]
-            let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
-            try VNImageRequestHandler(cgImage: screen).perform([request])
-            let text = (request.results ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: " ")
-            XCTAssertTrue(text.contains("The two images show a trend and a layout"),
-                          "系统预览应显示 reading-notes.md 的正文")
+            // QuickLook 独立绘制时，宿主树可能只剩根节点，第一帧也可能还没有正文。
+            // 每次都从当前屏幕重新识别，仍要求同一帧包含完整的样例句子。
+            let bodyVisible = NSPredicate { _, _ in
+                autoreleasepool {
+                    guard let screen = XCUIScreen.main.screenshot().image.cgImage else { return false }
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLanguages = ["en-US"]
+                    do {
+                        try VNImageRequestHandler(cgImage: screen).perform([request])
+                    } catch {
+                        XCTFail("无法识别系统预览正文")
+                        return false
+                    }
+                    let text = (request.results ?? [])
+                        .compactMap { $0.topCandidates(1).first?.string }
+                        .joined(separator: " ")
+                    return text.contains("The two images show a trend and a layout")
+                }
+            }
+            let body = XCTNSPredicateExpectation(predicate: bodyVisible, object: app)
+            XCTAssertEqual(XCTWaiter.wait(for: [body], timeout: 5), .completed,
+                           "系统预览应显示 reading-notes.md 的正文")
         }
         XCTAssertFalse(viewer.exists)
     }
