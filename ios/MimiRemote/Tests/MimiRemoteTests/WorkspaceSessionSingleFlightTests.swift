@@ -402,6 +402,232 @@ extension ConversationDataFlowTests {
     }
 }
 
+@MainActor
+extension ConversationDataFlowTests {
+    func testCancelledSharedListWaitersCannotCommitOrClearFeedback() async throws {
+        let wasEnabled = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        defer { WorkspaceSwipeSignpost.setCountersEnabled(wasEnabled) }
+
+        let limit = SessionStore.initialSessionPageLimit
+        for ownerLimit in [limit, limit + 10] {
+            let (_, store, workspace, client) = try await makeSharedListFixture()
+            let release = SharedListTestGate()
+            client.workspacePageHandler = { _, _ in
+                await release.wait()
+                return SessionsPage(sessions: [
+                    makeSession(id: "shared", projectID: workspace.id, title: "共享", status: "completed", source: "codex")
+                ])
+            }
+            // 首个调用只取结果，不执行页面提交。等待者仍有权共享它，但不能在取消后代它落库。
+            let owner = Task {
+                try await store.sessionListFirstPage(
+                    workspace: workspace, limit: ownerLimit, reuseRecent: false,
+                    consistency: .authoritative, source: .workspaceForeground, runtimeProvider: "codex"
+                )
+            }
+            try await waitForListConsumer { client.requestedWorkspaceIDs.count == 1 }
+            let before = WorkspaceSwipeSignpost.snapshot()
+            let selected = Task {
+                await store.refreshSessions(
+                    forProjectID: workspace.id, showLoading: false, consistency: .authoritative
+                )
+            }
+            let manual = Task {
+                try await store.refreshWorkspaceSessions(projectID: workspace.id, runtimeProvider: "codex")
+            }
+            let runtime = Task {
+                try await store.workspaceRuntimeSessionsPage(
+                    projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: limit
+                )
+            }
+            try await waitForListConsumer {
+                let after = WorkspaceSwipeSignpost.snapshot()
+                return ownerLimit == limit
+                    ? after.reuseSharedInFlightCount >= before.reuseSharedInFlightCount + 3
+                    : after.reuseLargerInFlightCount >= before.reuseLargerInFlightCount + 3
+            }
+            selected.cancel()
+            manual.cancel()
+            runtime.cancel()
+            store.setStatusMessage("new-status", presentation: .silent)
+            store.setErrorMessage("new-error")
+            await release.releaseAll()
+            await selected.value
+            do {
+                try await manual.value
+                XCTFail("取消的手动刷新不能提交结果")
+            } catch is CancellationError {}
+            do {
+                _ = try await runtime.value
+                XCTFail("取消的运行时页面不能提交结果")
+            } catch is CancellationError {}
+            let result = try await owner.value
+            XCTAssertEqual(result.page.sessions.map(\.id), ["shared"])
+            XCTAssertEqual(client.requestedWorkspaceIDs.count, 1)
+            XCTAssertTrue(store.sessions.isEmpty)
+            XCTAssertNil(store.workspaceSessionFirstPageConsistency(projectID: workspace.id))
+            XCTAssertNil(store.carStatusLastSuccessfulHostObservationAt)
+            XCTAssertNil(store.sessionPageLoadingTokenByProjectID[workspace.id])
+            XCTAssertEqual(store.statusMessage, "new-status")
+            XCTAssertEqual(store.errorMessage, "new-error")
+        }
+    }
+
+    func testSharedListRejectionOnlyReachesCurrentConsumers() async throws {
+        let wasEnabled = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        defer { WorkspaceSwipeSignpost.setCountersEnabled(wasEnabled) }
+
+        for keepSelected in [false, true] {
+            let (app, store, workspace, client) = try await makeSharedListFixture()
+            let fingerprint = try XCTUnwrap(app.authenticatedCredentialFingerprint)
+            let release = SharedListTestGate()
+            client.workspacePageHandler = { _, _ in
+                await release.wait()
+                throw AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: fingerprint)
+            }
+            let manual = Task {
+                try await store.refreshWorkspaceSessions(projectID: workspace.id, runtimeProvider: "codex")
+            }
+            try await waitForListConsumer { client.requestedWorkspaceIDs.count == 1 }
+            let before = WorkspaceSwipeSignpost.snapshot()
+            let selected = Task {
+                await store.refreshSessions(forProjectID: workspace.id, showLoading: false)
+            }
+            let runtime = Task {
+                try await store.workspaceRuntimeSessionsPage(
+                    projectID: workspace.id, runtimeProvider: "codex", cursor: nil,
+                    limit: SessionStore.initialSessionPageLimit
+                )
+            }
+            try await waitForListConsumer {
+                let after = WorkspaceSwipeSignpost.snapshot()
+                return after.reuseSharedInFlightCount > before.reuseSharedInFlightCount
+                    && after.reuseLargerInFlightCount > before.reuseLargerInFlightCount
+            }
+            manual.cancel()
+            runtime.cancel()
+            if !keepSelected { selected.cancel() }
+            await release.releaseAll()
+            await selected.value
+            do {
+                try await manual.value
+                XCTFail("已取消的发起者应退出")
+            } catch is CancellationError {}
+            do {
+                _ = try await runtime.value
+                XCTFail("已取消的运行时等待者应退出")
+            } catch is CancellationError {}
+            XCTAssertEqual(client.requestedWorkspaceIDs.count, 1)
+            XCTAssertEqual(app.requiresRePairing, keepSelected)
+            XCTAssertEqual(store.connectionTermination, keepSelected ? .credentialsInvalid : nil)
+            if !keepSelected {
+                XCTAssertNil(store.errorMessage)
+                XCTAssertNil(store.carStatusLastSuccessfulHostObservationAt)
+            }
+        }
+    }
+
+    func testForegroundListDoesNotJoinOldRequestOrAcceptItsRejection() async throws {
+        for rejectOld in [false, true] {
+            let (app, store, workspace, client) = try await makeSharedListFixture()
+            let fingerprint = try XCTUnwrap(app.authenticatedCredentialFingerprint)
+            let generation = app.connectionGeneration
+            let release = SharedListTestGate()
+            client.workspacePageHandler = { _, _ in
+                let first = await release.holdFirstCall()
+                if first, rejectOld {
+                    throw AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: fingerprint)
+                }
+                let id = first ? "old" : "fresh"
+                return SessionsPage(sessions: [
+                    makeSession(id: id, projectID: workspace.id, title: id, status: "completed", source: "codex")
+                ])
+            }
+            let old = Task {
+                try await store.refreshWorkspaceSessions(projectID: workspace.id, runtimeProvider: "codex")
+            }
+            try await waitForListConsumer { await release.hasStarted }
+            store.suspendForBackground()
+            app.suspendCredentialsForBackground()
+            try await app.restoreCredentialsForForeground()
+            await store.resumeFromForeground(resumesRemoteWork: false)
+            XCTAssertEqual(app.connectionGeneration, generation)
+            XCTAssertTrue(app.authenticatedCredentialFingerprint == fingerprint)
+            let current = Task {
+                try await store.refreshWorkspaceSessions(projectID: workspace.id, runtimeProvider: "codex")
+            }
+            try await waitForListConsumer { store.sessionsByID["fresh"] != nil }
+            XCTAssertNil(store.sessionPageLoadingTokenByProjectID[workspace.id])
+            await release.releaseAll()
+            try await current.value
+            do {
+                try await old.value
+                XCTFail("退后台前的结果不能再交付")
+            } catch is CancellationError {}
+            XCTAssertEqual(client.requestedWorkspaceIDs.count, 2)
+            XCTAssertEqual(store.sessions(forProjectID: workspace.id).map(\.id), ["fresh"])
+            XCTAssertFalse(app.requiresRePairing)
+            XCTAssertNil(store.connectionTermination)
+        }
+    }
+
+    private func makeSharedListFixture() async throws -> (AppStore, SessionStore, AgentWorkspace, MockSessionStoreClient) {
+        let app = makeIsolatedAppStore()
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString
+        ))
+        let project = makeProject(id: "shared-list")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            sessionListNow: { Date(timeIntervalSince1970: 100) }
+        )
+        return (app, store, store.ensureWorkspace(for: project), client)
+    }
+
+    private func waitForListConsumer(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if await condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("等待列表请求进入预期阶段超时", file: file, line: line)
+    }
+}
+
+private actor SharedListTestGate {
+    private(set) var hasStarted = false
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func holdFirstCall() async -> Bool {
+        guard !hasStarted else { return false }
+        hasStarted = true
+        await wait()
+        return true
+    }
+
+    func wait() async {
+        if released { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func releaseAll() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
 private actor WorkspaceRuntimeSequencedState {
     let projects: [AgentProject]
     let pages: [SessionsPage]

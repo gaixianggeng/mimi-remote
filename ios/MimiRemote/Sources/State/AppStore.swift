@@ -57,7 +57,7 @@ final class AppStore: ObservableObject {
     let usesDefaultRouteProbe: Bool
     let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
-    private var runningPreflight: ConnectionProbeScope?
+    private(set) var runningPreflight: ActiveConnectionPreflight?
     var nonCalibratablePreflightFailureScope: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
     var onTailcatPreflightFailure: ((Error) -> Void)?
@@ -1309,9 +1309,15 @@ final class AppStore: ObservableObject {
             return true
         }
         // RootView 和设置页可能同时触发；只保留一次探测，避免重复建立 WebSocket。
-        guard runningPreflight != scope else { return false }
-        runningPreflight = scope
-        defer { if runningPreflight == scope { runningPreflight = nil } }
+        guard runningPreflight?.scope != scope else { return false }
+        runningPreflight?.finish(.failed)
+        let operation = ActiveConnectionPreflight(scope: scope)
+        runningPreflight = operation
+        var outcome: ActiveConnectionPreflight.Outcome = .failed
+        defer {
+            if runningPreflight === operation { runningPreflight = nil }
+            operation.finish(scope.canVerify(self) ? outcome : .failed)
+        }
 
         guard isConfigured else {
             guard localAvailable else {
@@ -1393,6 +1399,7 @@ final class AppStore: ObservableObject {
                     retryTransient: usesTailcatExperiment && !force,
                     scope: scope, snapshot: probeSnapshot, probe: effectiveRouteProbe, versionProbe: routeVersionProbe
                 )
+                try Task.checkCancellation()
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
@@ -1405,6 +1412,7 @@ final class AppStore: ObservableObject {
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
                 lastError = nil
+                if usesTailcatExperiment { outcome = .verified }
                 return true
             } catch {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
@@ -1421,7 +1429,12 @@ final class AppStore: ObservableObject {
                     ) {
                         return finishConnectionPreflight(with: confirmedFailure, usesTailcatExperiment: usesTailcatExperiment)
                     }
+                    // 只有发起者被取消且握手确实以取消收口，下一次切网才能接管。
+                    // 同时到达的超时、权限或协议拒绝仍是失败，不能靠取消标志启动第二次探测。
+                    let interrupted = usesTailcatExperiment && Task.isCancelled && cancelledByProbe
+                        && connectionStatusRevision == probeSnapshot.revision &+ 1
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                    if interrupted { outcome = .interrupted(statusRevision: connectionStatusRevision) }
                     return false
                 }
                 // loopback 可能运行着另一个用户配置；本机 Token 不匹配时继续尝试档案地址，
@@ -1488,47 +1501,6 @@ final class AppStore: ObservableObject {
         // 避免仍在等待的根启动任务拿到 true，而设置页状态仍停留在未检测。
         localAgentDetected = detected
         return detected
-    }
-
-    static func connectionTestStageStabilities(reports: [ConnectionTestReport]) -> [ConnectionTestStageStability] {
-        ConnectionTestStageTiming.Kind.allCases.compactMap { kind in
-            let stages = reports.compactMap { report in
-                report.stages.first { $0.kind == kind }
-            }
-            guard !stages.isEmpty else {
-                return nil
-            }
-            let durations = stages.map(\.durationMillis)
-            let total = durations.reduce(0, +)
-            let failures = stages.filter { stage in
-                stage.status.isFailed
-            }.count
-            return ConnectionTestStageStability(
-                kind: kind,
-                sampleCount: stages.count,
-                failureCount: failures,
-                minMillis: durations.min() ?? 0,
-                maxMillis: durations.max() ?? 0,
-                averageMillis: Int((Double(total) / Double(stages.count)).rounded())
-            )
-        }
-    }
-
-    static func connectionTestDurationText(milliseconds: Int) -> String {
-        let milliseconds = max(0, milliseconds)
-        if milliseconds < 1_000 {
-            return "\(milliseconds) ms"
-        }
-        if milliseconds < 10_000 {
-            let seconds = Double(milliseconds) / 1_000
-            let formatter = NumberFormatter()
-            formatter.locale = .autoupdatingCurrent
-            formatter.minimumFractionDigits = 1
-            formatter.maximumFractionDigits = 1
-            let value = formatter.string(from: NSNumber(value: seconds)) ?? String(seconds)
-            return L10n.format("ui.seconds_decimal", value)
-        }
-        return L10n.plural("ui.seconds_count", count: Int((Double(milliseconds) / 1_000).rounded()))
     }
 
     private static func elapsedMilliseconds(since startDate: Date) -> Int {

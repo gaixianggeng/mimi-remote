@@ -550,6 +550,10 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         try await checkTailcatRecovery(rebuiltPort: 49241, rejection: .upgrade, repeatAfterRejection: true)
     }
 
+    func testNetworkReturnDoesNotResumeRejectedTailcatInstallation() async throws {
+        try await checkTailcatRecovery(rebuiltPort: 49242, rejection: .installation, reconnectAfterRejection: true)
+    }
+
     func testPathChangeKeepsHealthyVerifiedTailcatWithoutNewHandshake() async throws {
         try await checkTailcatRecovery(rebuiltPort: nil)
     }
@@ -563,7 +567,8 @@ final class TransportStabilityRecoveryTests: XCTestCase {
     private func checkTailcatRecovery(
         rebuiltPort: Int?,
         rejection: RebuiltRouteRejection = .none,
-        repeatAfterRejection: Bool = false
+        repeatAfterRejection: Bool = false,
+        reconnectAfterRejection: Bool = false
     ) async throws {
         let suite = "TransportStability.RebuiltRoute.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -693,6 +698,22 @@ final class TransportStabilityRecoveryTests: XCTestCase {
                 return XCTFail("明确拒绝不能被旧连接迟到的成功覆盖")
             }
             XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        }
+        if reconnectAfterRejection {
+            await previousRejection.increment()
+            store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(sequence: 3, status: .unsatisfied))
+            store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+                sequence: 4, status: .satisfied,
+                pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+            ))
+            let recovery = try XCTUnwrap(store.networkRecoveryTask)
+            await recovery.value
+            let totalPages = await pages.value()
+            XCTAssertEqual(totalPages, 0, "断网再联网不能绕过安装身份拒绝")
+            XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+            guard case .failed = app.connectionStatus else {
+                return XCTFail("重新验明当前安装身份前，必须保留拒绝状态")
+            }
         }
         if repeatAfterRejection {
             await previousRejection.increment()
@@ -827,6 +848,80 @@ final class TransportStabilityRecoveryTests: XCTestCase {
     }
 
     // MARK: - 3. Preflight Timeout Alignment, Healthy Channel Reuse & Business Status Calibration
+
+    func testGlobalRefreshOnRebuiltRouteDoesNotJoinRetiredJob() async throws {
+        let app = makeLibraryRouteStore()
+        let old = AsyncGate()
+        let release = AsyncGate()
+        let fresh = AsyncGate()
+        let calls = CallCounter()
+        let client = MockSessionStoreClient(projects: [], sessions: [], controlledGlobalSessionsHandler: { _, _ in
+            await calls.increment()
+            if await calls.value() == 1 {
+                await old.releaseAll()
+                await release.wait()
+            } else {
+                await fresh.releaseAll()
+            }
+            return SessionsPage(sessions: [])
+        })
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let original = Task { await store.refreshSessionLibraryIndex(authoritative: true) }
+        try await waitUntil { await old.isReleased() }
+        let endpoint = app.tailcatExperimentEndpoint
+        app.setTailcatExperimentEndpoint(nil)
+        app.setTailcatExperimentEndpoint(endpoint)
+        app.connectionStatus = .failed("timeout")
+        let current = Task { await store.refreshSessionLibraryIndex() }
+        // 旧请求不响应取消，新线路仍应立即发出自己的首屏。
+        try await waitUntil { await fresh.isReleased() }
+        await release.releaseAll()
+        await original.value
+        await current.value
+        let total = await calls.value()
+        XCTAssertEqual(total, 2)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNotNil(store.lastSessionLibraryIndexRefreshAt)
+        XCTAssertNil(store.sessionLibraryIndexRefreshJob)
+    }
+
+    func testPartiallySuccessfulGlobalRefreshCannotMarkRebuiltRouteFresh() async throws {
+        let app = makeLibraryRouteStore()
+        let started = AsyncGate()
+        let release = AsyncGate()
+        let client = MockSessionStoreClient(projects: [], sessions: [], controlledGlobalSessionsHandler: { cursor, _ in
+            guard cursor != nil else { return SessionsPage(sessions: [], nextCursor: "next", hasMore: true) }
+            await started.releaseAll()
+            await release.wait()
+            return SessionsPage(sessions: [])
+        })
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let original = Task { await store.refreshSessionLibraryIndex() }
+        try await waitUntil { await started.isReleased() }
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49262")
+        app.connectionStatus = .failed("timeout")
+        await release.releaseAll()
+        await original.value
+        XCTAssertNil(store.lastSessionLibraryIndexRefreshAt, "旧线路首页成功不能推迟新线路的轮询")
+        XCTAssertEqual(app.connectionStatus, .failed("timeout"))
+    }
+
+    private func makeLibraryRouteStore() -> AppStore {
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "global",
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in VersionResponse(name: "agentd", version: "test", installationID: "global") }
+        )
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49261")
+        return app
+    }
 
     func testTailcatPreflightExtendsDefaultTimeoutAndPreservesSmallCustomTimeout() async throws {
         let defaultTimeouts = TimeoutRecorder()
@@ -1125,6 +1220,60 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         }
     }
 
+    func testDelayedListFromRemovedTunnelCannotClearRebuiltRouteFailureOnReusedPort() async throws {
+        let calls = CallCounter()
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "same-host",
+            routeProbe: { _, _, _ in
+                await calls.increment()
+                if await calls.value() > 1 { throw URLError(.timedOut) }
+            },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "same-host")
+            }
+        )
+        let endpoint = "http://127.0.0.1:49241"
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint(endpoint)
+        let ready = await app.preflightConnection(force: true)
+        XCTAssertTrue(ready)
+        XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+        let oldRoute = app.connectionGeneration
+        let host = app.activeHostScope
+        let project = makeProject(id: "same-host")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let started = AsyncGate()
+        let release = AsyncGate()
+        client.workspacePageHandler = { _, _ in
+            await started.releaseAll()
+            await release.wait()
+            return SessionsPage(sessions: [])
+        }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let workspace = store.ensureWorkspace(for: project)
+        let fetch = Task { await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative) }
+        try await waitUntil { await started.isReleased() }
+
+        app.setTailcatExperimentEndpoint(nil)
+        app.setTailcatExperimentEndpoint(endpoint)
+        let rechecked = await app.preflightConnection(force: true)
+        XCTAssertFalse(rechecked)
+        XCTAssertEqual(app.activeHostScope, host)
+        XCTAssertNotEqual(app.connectionGeneration, oldRoute)
+        let failure = app.connectionStatus
+        let reason = app.lastError
+        await release.releaseAll()
+        _ = await fetch.value
+        guard case .failed = failure else { return XCTFail("重建的隧道预检已超时") }
+        XCTAssertEqual(app.connectionStatus, failure, "旧隧道的在途列表不能证明新隧道已连通")
+        XCTAssertEqual(app.lastError, reason)
+        XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+    }
+
     func testSessionLibraryPageCapturesHostScopeBeforeAwaitPreventingCrossHostCalibration() async throws {
         let suiteName = "TransportStability.CrossHostCalibration.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -1252,6 +1401,193 @@ final class TransportStabilityRecoveryTests: XCTestCase {
                 XCTAssertNil(app.lastError)
             }
         }
+    }
+
+    func testSelectedProjectRefreshDoesNotWaitForFirstPageOnRetiredRoute() async throws {
+        let requests: [(SessionListConsistency, SessionListConsistency)] = [
+            (.fastIndexed, .fastIndexed), (.authoritative, .fastIndexed), (.fastIndexed, .authoritative)
+        ]
+        for (previous, current) in requests {
+            let (app, store, workspace, client) = makeListRouteFixture()
+            let started = AsyncGate()
+            let release = AsyncGate()
+            let done = AsyncGate()
+            let calls = CallCounter()
+            client.workspacePageHandler = { _, _ in
+                await calls.increment()
+                let first = await calls.value() == 1
+                if first {
+                    await started.releaseAll()
+                    await release.wait()
+                }
+                let id = first ? "retired" : "current"
+                return SessionsPage(sessions: [
+                    makeSession(id: id, projectID: workspace.id, title: id, status: "completed", source: "codex")
+                ])
+            }
+            let old = Task {
+                await store.refreshSessions(
+                    forProjectID: workspace.id, showLoading: false, reuseRecent: false, consistency: previous
+                )
+            }
+            try await waitUntil { await started.isReleased() }
+            rebuildListRoute(app)
+            let fresh = Task {
+                await store.refreshSessions(
+                    forProjectID: workspace.id, showLoading: false, reuseRecent: false, consistency: current
+                )
+                await done.releaseAll()
+            }
+            // 同键、弱等强、强等弱三条复用路径，均不能阻塞新线路。
+            try await waitUntil { await done.isReleased() }
+            XCTAssertNil(store.sessionPageLoadingTokenByProjectID[workspace.id])
+            XCTAssertEqual(store.sessions(forProjectID: workspace.id).map(\.id), ["current"])
+            await release.releaseAll()
+            await old.value
+            await fresh.value
+            XCTAssertEqual(client.requestedWorkspaceIDs.count, 2)
+            XCTAssertEqual(store.sessions(forProjectID: workspace.id).map(\.id), ["current"])
+        }
+    }
+
+    func testFastIndexCacheIsReusedOnlyOnSameRoute() async {
+        let (app, store, workspace, client) = makeListRouteFixture()
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        _ = await store.sessionLibraryPage(workspace: workspace, consistency: .authoritative)
+        _ = await store.sessionLibraryPage(workspace: workspace)
+        XCTAssertEqual(client.requestedWorkspaceIDs.count, 1)
+        rebuildListRoute(app)
+        _ = await store.sessionLibraryPage(workspace: workspace)
+        _ = await store.sessionLibraryPage(workspace: workspace)
+        XCTAssertEqual(client.requestedWorkspaceIDs.count, 2)
+        XCTAssertEqual(store.sessionListFirstPageCacheByKey.count, 1)
+    }
+
+    func testRetiredDirectoryResponseCannotContinueOrConfirmRebuiltRoute() async throws {
+        let (app, store, workspace, client) = makeListRouteFixture()
+        let started = AsyncGate()
+        let release = AsyncGate()
+        client.workspacePageHandler = { _, _ in
+            await started.releaseAll()
+            await release.wait()
+            return SessionsPage(sessions: [], nextCursor: "next", hasMore: true)
+        }
+        let old = Task {
+            await store.sessionLibraryPage(
+                workspace: workspace, runtimeProvider: "claude", consistency: .authoritative
+            )
+        }
+        try await waitUntil { await started.isReleased() }
+        rebuildListRoute(app)
+        app.connectionStatus = .failed("timeout")
+        await release.releaseAll()
+        let result = await old.value
+        XCTAssertNil(result.page)
+        XCTAssertEqual(client.requestedWorkspaceIDs.count, 1)
+        XCTAssertEqual(app.connectionStatus, .failed("timeout"))
+        XCTAssertNil(store.carStatusLastSuccessfulHostObservationAt)
+    }
+
+    func testRuntimePageOnRebuiltRouteDoesNotQueueBehindRetiredRequest() async throws {
+        let (app, store, workspace, client) = makeListRouteFixture()
+        let started = AsyncGate()
+        let release = AsyncGate()
+        let calls = CallCounter()
+        client.workspacePageHandler = { _, _ in
+            await calls.increment()
+            if await calls.value() == 1 {
+                await started.releaseAll()
+                await release.wait()
+            }
+            return SessionsPage(sessions: [])
+        }
+        let old = Task {
+            try? await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "claude", cursor: nil, limit: 20
+            )
+        }
+        try await waitUntil { await started.isReleased() }
+        rebuildListRoute(app)
+        let current = Task {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "claude", cursor: nil, limit: 20
+            )
+        }
+        try await waitUntil { await calls.value() == 2 }
+        await release.releaseAll()
+        let discarded = await old.value
+        XCTAssertNil(discarded)
+        _ = try await current.value
+        XCTAssertEqual(client.requestedWorkspaceIDs.count, 2)
+    }
+
+    func testRetiredListRateLimitCannotStartCooldownOnRebuiltRoute() async throws {
+        let (app, store, workspace, client) = makeListRouteFixture()
+        let started = AsyncGate()
+        let release = AsyncGate()
+        client.workspacePageHandler = { _, _ in
+            await started.releaseAll()
+            await release.wait()
+            throw sessionListPolicyError(retryAfterMs: 30_000)
+        }
+        let old = Task {
+            await store.refreshSessions(forProjectID: workspace.id, showLoading: false, reportErrorOnFailure: false)
+        }
+        try await waitUntil { await started.isReleased() }
+        rebuildListRoute(app)
+        await release.releaseAll()
+        await old.value
+        XCTAssertNil(store.sessionListCooldownDelayNanoseconds(for: workspace))
+    }
+
+    func testRetiredWorkspaceRefreshCannotRejectCurrentCredential() async throws {
+        let (app, store, workspace, client) = makeListRouteFixture()
+        let fingerprint = try XCTUnwrap(app.authenticatedCredentialFingerprint)
+        let started = AsyncGate()
+        let release = AsyncGate()
+        client.workspacePageHandler = { _, _ in
+            await started.releaseAll()
+            await release.wait()
+            throw AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: fingerprint)
+        }
+        let old = Task {
+            try await store.refreshWorkspaceSessions(projectID: workspace.id, runtimeProvider: "codex")
+        }
+        try await waitUntil { await started.isReleased() }
+        rebuildListRoute(app)
+        await release.releaseAll()
+        do {
+            try await old.value
+            XCTFail("过期刷新应退出")
+        } catch is CancellationError {
+            XCTAssertFalse(app.requiresRePairing)
+            XCTAssertEqual(app.authenticatedCredentialFingerprint, fingerprint)
+        }
+    }
+
+    private func makeListRouteFixture() -> (AppStore, SessionStore, AgentWorkspace, MockSessionStoreClient) {
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "list",
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in VersionResponse(name: "agentd", version: "test", installationID: "list") }
+        )
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49271")
+        let project = makeProject(id: "list")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            sessionListNow: { Date(timeIntervalSince1970: 100) }
+        )
+        return (app, store, store.ensureWorkspace(for: project), client)
+    }
+
+    private func rebuildListRoute(_ app: AppStore) {
+        let endpoint = app.tailcatExperimentEndpoint
+        app.setTailcatExperimentEndpoint(nil)
+        app.setTailcatExperimentEndpoint(endpoint)
     }
 
     func testUpgradeRejectionAfterInitializeWriteSurvivesLateSessionList() async throws {
@@ -1453,6 +1789,253 @@ final class TransportStabilityRecoveryTests: XCTestCase {
         _ = try await store.commitConnectionSettings(prepared)
         XCTAssertTrue(store.activeRuntimeBundle === liveBundle)
         return liveBundle
+    }
+
+    func testPathHandoffWhileVerifyingTailcatResumesAfterExistingProbe() async throws {
+        try await checkBusyTailcatRecovery(changedPath: true)
+    }
+
+    func testNetworkReturnDoesNotReadBeforeExistingProbeCompletes() async throws {
+        try await checkBusyTailcatRecovery(changedPath: false)
+    }
+
+    func testSecondPathTakesOverCancelledTailcatPreflightAfterDebounce() async throws {
+        try await checkTailcatPreflightHandoff()
+    }
+
+    func testCancelledTailcatRecoveryCannotTakeOverPreflight() async throws {
+        try await checkTailcatPreflightHandoff(cancelSuccessor: true)
+    }
+
+    func testNewerConnectionFailureBlocksCancelledTailcatPreflightHandoff() async throws {
+        try await checkTailcatPreflightHandoff(newerFailure: true)
+    }
+
+    func testTailcatPreflightFailureDuringCancellationNeverTriggersReplacement() async throws {
+        let failures: [Error] = [
+            URLError(.timedOut),
+            AgentAPIError.server(status: 403, message: "forbidden"),
+            AgentAPIError.credentialsInvalid(status: 401),
+            CodexAppServerConnectionError.transport(AgentAPIError.server(status: 426, message: "upgrade")),
+            ConnectionProfileError.installationIdentityMismatch(profileName: "test")
+        ]
+        for failure in failures {
+            try await checkTailcatPreflightHandoff(failure: failure)
+        }
+    }
+
+    func testCancelledTailcatWaiterLeavesOwnedProbeRunning() async throws {
+        try await checkActiveTailcatWaiter(cancelWaiter: true)
+    }
+
+    func testSelectionChangeWhileWaitingBlocksTailcatPreflightHandoff() async throws {
+        try await checkActiveTailcatWaiter(cancelWaiter: false)
+    }
+
+    private func checkActiveTailcatWaiter(cancelWaiter: Bool) async throws {
+        let started = AsyncGate()
+        let release = AsyncGate()
+        let probes = CallCounter()
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "waiter",
+            routeProbe: { _, _, _ in
+                await probes.increment()
+                await started.releaseAll()
+                await release.wait()
+                try Task.checkCancellation()
+            },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "waiter")
+            }
+        )
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49253")
+        let project = makeProject(id: "waiter")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        _ = store.ensureWorkspace(for: project)
+        store.selectedProjectID = project.id
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(sequence: 1, status: .satisfied))
+        let owner = Task { await app.preflightConnection(force: true) }
+        try await waitUntil { await started.isReleased() }
+        var entered = false
+        var finished = false
+        let waiter = Task { @MainActor in
+            entered = true
+            await store.recoverAfterNetworkBecameAvailable(
+                pathGeneration: store.networkPathGeneration, hostScope: app.activeHostScope
+            )
+            finished = true
+        }
+        try await waitUntil { entered }
+        if cancelWaiter {
+            waiter.cancel()
+            try await waitUntil { finished }
+            XCTAssertFalse(owner.isCancelled)
+            XCTAssertNotNil(app.runningPreflight)
+        } else {
+            _ = store.reserveSelectionIntent()
+            owner.cancel()
+        }
+        await release.releaseAll()
+        await waiter.value
+        let connected = await owner.value
+        let count = await probes.value()
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(connected, cancelWaiter)
+        XCTAssertNil(app.lastError)
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
+    }
+
+    private func checkTailcatPreflightHandoff(
+        failure: Error? = nil, cancelSuccessor: Bool = false, newerFailure: Bool = false
+    ) async throws {
+        let started = AsyncGate()
+        let releaseProbe = AsyncGate()
+        let debouncing = AsyncGate()
+        let releaseDebounce = AsyncGate()
+        let probes = CallCounter()
+        let pages = CallCounter()
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "handoff",
+            routeProbe: { _, _, _ in
+                await probes.increment()
+                guard await probes.value() == 1 else { return }
+                await started.releaseAll()
+                await releaseProbe.wait()
+                if let failure { throw failure }
+                try Task.checkCancellation()
+            },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "handoff")
+            }
+        )
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49252")
+        let project = makeProject(id: "handoff")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        client.workspacePageHandler = { _, _ in
+            let verified = await MainActor.run { app.hasVerifiedActiveTailcatRoute }
+            XCTAssertTrue(verified)
+            await pages.increment()
+            return SessionsPage(sessions: [])
+        }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            networkPathChangeDebounceNanoseconds: 1,
+            networkPathChangeSleep: { _ in
+                await debouncing.releaseAll()
+                await releaseDebounce.wait()
+            }
+        )
+        _ = store.ensureWorkspace(for: project)
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.selectedProjectID = project.id
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(sequence: 1, status: .unsatisfied))
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 2, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesWiFi: true)
+        ))
+        let first = try XCTUnwrap(store.networkRecoveryTask)
+        try await waitUntil { await started.isReleased() }
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(
+            sequence: 3, status: .satisfied,
+            pathSignature: NetworkPathSignature(status: .satisfied, usesCellular: true)
+        ))
+        let second = try XCTUnwrap(store.networkRecoveryTask)
+        try await waitUntil { await debouncing.isReleased() }
+        XCTAssertTrue(first.isCancelled)
+        XCTAssertNotNil(app.runningPreflight)
+        // 后一次恢复已观察到握手。让旧任务在防抖窗口内完整退出，覆盖只剩 observed 的路径。
+        await releaseProbe.releaseAll()
+        await first.value
+        XCTAssertNil(app.runningPreflight)
+        if failure == nil {
+            XCTAssertNil(app.lastError)
+            XCTAssertEqual(app.connectionStatus, .idle)
+        }
+        if cancelSuccessor { second.cancel() }
+        if newerFailure {
+            app.connectionStatus = .failed("newer")
+            app.lastError = "newer"
+        }
+        await releaseDebounce.releaseAll()
+        await second.value
+        let count = await probes.value()
+        let fetched = await pages.value()
+        let shouldResume = failure == nil && !cancelSuccessor && !newerFailure
+        XCTAssertEqual(count, shouldResume ? 2 : 1)
+        XCTAssertEqual(fetched, shouldResume ? 1 : 0)
+        XCTAssertEqual(app.hasVerifiedActiveTailcatRoute, shouldResume)
+        if newerFailure {
+            XCTAssertEqual(app.connectionStatus, .failed("newer"))
+            XCTAssertEqual(app.lastError, "newer")
+        } else if failure == nil {
+            XCTAssertNil(app.lastError)
+        }
+    }
+
+    private func checkBusyTailcatRecovery(changedPath: Bool) async throws {
+        let started = AsyncGate()
+        let release = AsyncGate()
+        let probes = CallCounter()
+        let app = makeIsolatedPreflightStore(
+            routeProbeTimeout: 2, installationID: "busy",
+            routeProbe: { _, _, _ in
+                await probes.increment()
+                await started.releaseAll()
+                await release.wait()
+            },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "busy")
+            }
+        )
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49251")
+        let project = makeProject(id: "busy")
+        let pages = CallCounter()
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        client.workspacePageHandler = { _, _ in
+            let verified = await MainActor.run { app.hasVerifiedActiveTailcatRoute }
+            XCTAssertTrue(verified, "握手返回前不恢复列表")
+            await pages.increment()
+            return SessionsPage(sessions: [])
+        }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            networkPathChangeDebounceNanoseconds: 0
+        )
+        _ = store.ensureWorkspace(for: project)
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.selectedProjectID = project.id
+        store.applyNetworkReachabilityStatus(NetworkPathStatusUpdate(sequence: 1, status: .satisfied))
+        let preflight = Task { await app.preflightConnection(force: true) }
+        try await waitUntil { await started.isReleased() }
+        XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        // 外层请求已在主执行器开始。只有恢复任务让出主执行器后才允许握手结束。
+        let finish = Task { @MainActor in await release.releaseAll() }
+        let generation = store.networkPathGeneration
+        let scope = app.activeHostScope
+        if changedPath {
+            await store.recoverAfterNetworkPathChange(pathGeneration: generation, hostScope: scope)
+        } else {
+            await store.recoverAfterNetworkBecameAvailable(pathGeneration: generation, hostScope: scope)
+        }
+        await finish.value
+        let connected = await preflight.value
+        XCTAssertTrue(connected)
+        let count = await probes.value()
+        let fetched = await pages.value()
+        XCTAssertEqual(count, 1, "不重复并发握手")
+        XCTAssertEqual(fetched, 1, "等待当前握手完成后应继续项目刷新")
     }
 
     private func makeIsolatedPreflightStore(

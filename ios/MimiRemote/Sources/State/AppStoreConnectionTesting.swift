@@ -16,6 +16,47 @@ extension AppStore {
     static let defaultRouteProbeTimeout: TimeInterval = 5
     static let tailcatDefaultRouteProbeTimeout: TimeInterval = 12
 
+    static func connectionTestStageStabilities(reports: [ConnectionTestReport]) -> [ConnectionTestStageStability] {
+        ConnectionTestStageTiming.Kind.allCases.compactMap { kind in
+            let stages = reports.compactMap { report in
+                report.stages.first { $0.kind == kind }
+            }
+            guard !stages.isEmpty else {
+                return nil
+            }
+            let durations = stages.map(\.durationMillis)
+            let total = durations.reduce(0, +)
+            let failures = stages.filter { stage in
+                stage.status.isFailed
+            }.count
+            return ConnectionTestStageStability(
+                kind: kind,
+                sampleCount: stages.count,
+                failureCount: failures,
+                minMillis: durations.min() ?? 0,
+                maxMillis: durations.max() ?? 0,
+                averageMillis: Int((Double(total) / Double(stages.count)).rounded())
+            )
+        }
+    }
+
+    static func connectionTestDurationText(milliseconds: Int) -> String {
+        let milliseconds = max(0, milliseconds)
+        if milliseconds < 1_000 {
+            return "\(milliseconds) ms"
+        }
+        if milliseconds < 10_000 {
+            let seconds = Double(milliseconds) / 1_000
+            let formatter = NumberFormatter()
+            formatter.locale = .autoupdatingCurrent
+            formatter.minimumFractionDigits = 1
+            formatter.maximumFractionDigits = 1
+            let value = formatter.string(from: NSNumber(value: seconds)) ?? String(seconds)
+            return L10n.format("ui.seconds_decimal", value)
+        }
+        return L10n.plural("ui.seconds_count", count: Int((Double(milliseconds) / 1_000).rounded()))
+    }
+
     /// Tailcat 模式下扩展默认探测预算，覆盖隧道内部 3s 对冲探测与原地恢复窗口；
     /// 同时完整保留单元测试注入的更小自定义超时。
     func preflightProbeTimeout(usesTailcatExperiment: Bool) -> TimeInterval {
@@ -64,13 +105,52 @@ extension AppStore {
         )
     }
 
+    /// 防抖前观察到的预检即使刚退出，也要消费它的真实结论。普通重复探测仍立即退出。
+    func verifyTailcatForNetworkRecovery(
+        _ scope: ConnectionProbeScope, observed: ActiveConnectionPreflight?, isCurrent: () -> Bool
+    ) async -> Bool {
+        guard !Task.isCancelled, isCurrent(), scope.canVerify(self), isConfigured,
+              isTailcatExperimentModeEnabled, tailcatExperimentEndpoint != nil else { return false }
+        if let probe = runningPreflight ?? observed, probe.scope == scope {
+            switch await probe.waitForTailcatVerification() {
+            case .verified:
+                return !Task.isCancelled && isCurrent() && runningPreflight?.scope != scope
+                    && scope.canVerify(self) && hasVerifiedActiveTailcatRoute
+            case .failed:
+                return false
+            case .interrupted(let revision):
+                // 先前的恢复任务被新路径抢占。只给仍持有选择和线路的最新任务一次接管机会。
+                guard !Task.isCancelled, isCurrent(), scope.canVerify(self),
+                      runningPreflight == nil, connectionStatusRevision == revision else { return false }
+            }
+        }
+        if !hasVerifiedActiveTailcatRoute {
+            guard await preflightConnection(force: true) else { return false }
+        }
+        return !Task.isCancelled && isCurrent() && runningPreflight?.scope != scope
+            && scope.canVerify(self) && hasVerifiedActiveTailcatRoute
+    }
+
     func probeActiveRuntimeConnections(timeout: TimeInterval = 3) async {
         guard let bundle = activeRuntimeBundle else { return }
         await bundle.probeActiveConnections(timeout: timeout)
     }
 
     var hasVerifiedActiveTailcatRoute: Bool {
-        guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
+        connectionStatus.isConnected && hasVerifiedTailcatIdentity
+    }
+
+    // 同一条已验明的线路即使刚刚超时，仍允许列表校正状态。换代或明确拒绝须先重新握手。
+    var allowsAutomaticSessionListRequests: Bool {
+        guard !isCredentialMemorySuspended, connectionTermination == nil, !hasUnresolvedProbeRejection else {
+            return false
+        }
+        return !isTailcatExperimentModeEnabled
+            || (hasVerifiedTailcatIdentity && runningPreflight?.scope != ConnectionProbeScope(self))
+    }
+
+    private var hasVerifiedTailcatIdentity: Bool {
+        guard isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
               let endpoint = tailcatExperimentEndpoint, activeRouteEndpoint == endpoint,
               let verifiedTailcatRoute else { return false }
         return verifiedTailcatRoute.generation == connectionGeneration
@@ -445,6 +525,47 @@ enum StartupConnectionRecovery {
             try await Task.sleep(for: .milliseconds(300))
             return try await operation()
         }
+    }
+}
+
+/// 每个恢复任务拥有独立等待通道。取消等待只结束自己的迭代，不会取消正在执行的预检。
+@MainActor
+final class ActiveConnectionPreflight {
+    enum Outcome: Sendable {
+        case verified
+        case interrupted(statusRevision: UInt64)
+        case failed
+    }
+
+    let scope: ConnectionProbeScope
+    private var result: Outcome?
+    private var waiters: [UUID: AsyncStream<Outcome>.Continuation] = [:]
+
+    init(scope: ConnectionProbeScope) {
+        self.scope = scope
+    }
+
+    func waitForTailcatVerification() async -> Outcome {
+        guard !Task.isCancelled else { return .failed }
+        if let result { return result }
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Outcome>.makeStream()
+        waiters[id] = continuation
+        defer { waiters[id] = nil }
+        for await outcome in stream {
+            return Task.isCancelled ? .failed : outcome
+        }
+        return .failed
+    }
+
+    func finish(_ outcome: Outcome) {
+        guard result == nil else { return }
+        result = outcome
+        for continuation in waiters.values {
+            continuation.yield(outcome)
+            continuation.finish()
+        }
+        waiters.removeAll()
     }
 }
 

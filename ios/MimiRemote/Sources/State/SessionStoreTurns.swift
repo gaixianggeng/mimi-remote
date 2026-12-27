@@ -1780,6 +1780,7 @@ extension SessionStore {
         stopAllExternalLiveSync()
         clearAllA2UIArtifacts()
         isAppInBackground = true
+        sessionListForegroundGeneration &+= 1
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil

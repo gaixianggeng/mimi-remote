@@ -1,7 +1,27 @@
 import Foundation
 
+/// 退后台会丢弃 Runtime，即使恢复后仍是同一个地址和凭据，旧请求也不能跨代复用。
+struct SessionListGeneration: Hashable {
+    let route: Int
+    let credentials: UInt64
+    let foreground: UInt64
+}
+
 // 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
 extension SessionStore {
+    var sessionListGeneration: SessionListGeneration {
+        SessionListGeneration(
+            route: appStore.connectionGeneration,
+            credentials: appStore.credentialLifecycleGeneration,
+            foreground: sessionListForegroundGeneration
+        )
+    }
+
+    func isCurrentSessionListRequest(_ generation: SessionListGeneration) -> Bool {
+        !Task.isCancelled && !isAppInBackground && !appStore.isCredentialMemorySuspended
+            && generation == sessionListGeneration
+    }
+
     func refreshSessionListQuietlyIfStillSelected(projectID: String) async {
         guard selectedProjectID == projectID else {
             return
@@ -29,6 +49,8 @@ extension SessionStore {
         remainingListRecoveryRetries: Int = 0,
         isBackgroundPoll: Bool = false
     ) async {
+        let generation = sessionListGeneration
+        guard isCurrentSessionListRequest(generation) else { return }
         let canReportForeground: () -> Bool = {
             // 自动补刷可以更新列表，不能抹掉会话拒绝。凭据终止仍由失败处理优先判断。
             if !showLoading, self.isShowingSessionConnectionRejection { return false }
@@ -44,6 +66,13 @@ extension SessionStore {
             return
         }
         projectID = workspace.id
+        // 网关预算仍按主机和实际目录生效。旧定时任务已无权补刷，也不能挡住新线路的刷新。
+        if let recovery = sessionListRecovery, !recovery.scope.canVerify(appStore) {
+            sessionListRecovery = nil
+            recovery.task.cancel()
+        }
+        let automatic = isBackgroundPoll || recoveryRuntime != nil
+        guard !automatic || canAutomaticallyRefreshSessionList else { return }
         if let recovery = sessionListRecovery, recovery.projectID == projectID, recoveryRuntime == nil {
             if showLoading, consistency == .authoritative {
                 // 手动精确刷新也会等待冷却，接管到期请求，避免在解析主运行时期间抢发第二次。
@@ -65,7 +94,6 @@ extension SessionStore {
         }
         var requestToken: Int?
         let hostRequestStartedAt = sessionListNow()
-        let generation = appStore.connectionGeneration
         let hostScope = appStore.activeHostScope
         var runtime = recoveryRuntime
         do {
@@ -76,16 +104,19 @@ extension SessionStore {
             defer { finishSessionFirstPageRequest(projectID: projectID, token: requestToken ?? 0) }
             let client = try clientFactory()
             if runtime == nil { runtime = try await primarySessionRuntimeProvider(client: client) }
+            guard isCurrentSessionListRequest(generation) else { return }
             let result = try await sessionListFirstPage(
                 workspace: workspace,
                 limit: Self.initialSessionPageLimit,
                 reuseRecent: reuseRecent ?? !showLoading,
                 consistency: consistency,
                 source: .selectedProject,
-                client: client, hostScope: hostScope, runtimeProvider: runtime
+                client: client, hostScope: hostScope, runtimeProvider: runtime,
+                isRequestCurrent: automatic ? { self.canAutomaticallyRefreshSessionList } : nil
             )
             let page = result.page
-            guard isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
+            guard isCurrentSessionListRequest(generation),
+                  isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return
             }
             guard !activatesProject || selectedProjectID == projectID else {
@@ -128,6 +159,7 @@ extension SessionStore {
                 setErrorMessage(nil)
             }
         } catch {
+            guard isCurrentSessionListRequest(generation) else { return }
             if let requestToken, !isCurrentSessionPageRequest(projectID: projectID, token: requestToken) {
                 return
             }
@@ -155,7 +187,8 @@ extension SessionStore {
                     error: error,
                     runtime: runtime,
                     consistency: consistency,
-                    reportForeground: canReportForeground()
+                    reportForeground: canReportForeground(),
+                    canApplyAfterAvailabilityCheck: { self.isCurrentSessionListRequest(generation) }
                 )
             }
         }
@@ -175,6 +208,7 @@ extension SessionStore {
         requestLineage: UUID?
     ) {
         let hostRequestStartedAt = sessionListNow()
+        let generation = sessionListGeneration
         let effectiveHostScope = hostScope ?? appStore.activeHostScope
         do {
             let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
@@ -215,13 +249,16 @@ extension SessionStore {
                     requestLineage: nil
                 )
             }
+            guard isCurrentSessionListRequest(generation) else {
+                return (workspace, nil, nil, nil)
+            }
             recordCarStatusHostObservation(at: sessionListNow())
             if !result.isFromCache && !result.isStale {
                 reconcileConnectionStatusAfterBusinessSuccess(hostScope: effectiveHostScope)
             }
             return (workspace, result.page, result.requestedCursor, result.requestLineage)
         } catch {
-            if !isCancellationError(error) {
+            if isCurrentSessionListRequest(generation), !isCancellationError(error) {
                 if Self.carStatusHostDidRespond(to: error) {
                     recordCarStatusHostObservation(at: sessionListNow())
                 } else {
@@ -725,11 +762,19 @@ extension SessionStore {
     ) async throws -> SessionListFirstPageResult {
         let effectiveFillsPresentationWindow = fillsPresentationWindow ?? (consistency == .authoritative)
         let requestStartedAt = sessionListNow()
+        let generation = sessionListGeneration
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-              isRequestCurrent?() != false else {
-            throw CancellationError()
+        func canConsume() -> Bool {
+            isCurrentSessionListRequest(generation)
+                && isCurrentWorkspaceIdentity(workspace, hostScope: hostScope)
+                && isRequestCurrent?() != false
         }
+        // 共享任务独立于每个调用者。先检查本次等待的提交权，再解包成功或错误（包括迟到的 401）。
+        func consume(_ result: Result<SessionsPage, Error>) throws -> SessionsPage {
+            guard canConsume() else { throw CancellationError() }
+            return try result.get()
+        }
+        guard canConsume() else { throw CancellationError() }
         let client = try fixedClient ?? clientFactory()
         let runtimeProvider: String
         if let requestedRuntimeProvider {
@@ -737,10 +782,8 @@ extension SessionStore {
         } else {
             runtimeProvider = try await primarySessionRuntimeProvider(client: client)
         }
-        guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-              !Task.isCancelled else {
-            throw CancellationError()
-        }
+        guard canConsume() else { throw CancellationError() }
+        prepareSessionListForCurrentRoute()
         var requestLineage = currentSessionListRequestLineage(
             workspace: workspace,
             hostScope: hostScope,
@@ -768,7 +811,7 @@ extension SessionStore {
         } ?? 0
         let key = SessionListFirstPageRequestKey(
             profileID: hostScope.profileID,
-            connectionGeneration: Int(truncatingIfNeeded: hostScope.generation),
+            connectionGeneration: generation.route,
             workspaceID: workspace.id,
             workspacePath: workspace.path,
             runtimeProvider: runtimeProvider,
@@ -777,11 +820,7 @@ extension SessionStore {
             cursor: requestedCursor
         )
         while true {
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled,
-                  isRequestCurrent?() != false else {
-                throw CancellationError()
-            }
+            guard canConsume() else { throw CancellationError() }
             // 手动刷新可以绕过短缓存，但同一时刻仍必须等待已存在的共享请求。
             if let inFlight = sessionListFirstPageInFlightByKey[key] {
                 if !inFlight.traversalControl.shouldContinue
@@ -798,7 +837,7 @@ extension SessionStore {
                     delivery: .sharedInFlight
                 )
                 inFlight.traversalControl.addConsumer(isRequestCurrent)
-                let page = try await inFlight.task.value
+                let page = try consume(await inFlight.task.result)
                 SessionListDiagnostics.completed(
                     source: source,
                     consistency: consistency,
@@ -912,7 +951,7 @@ extension SessionStore {
                     delivery: .largerInFlight
                 )
                 largerInFlight.traversalControl.addConsumer(isRequestCurrent)
-                let page = try await largerInFlight.task.value
+                let page = try consume(await largerInFlight.task.result)
                 SessionListDiagnostics.completed(
                     source: source,
                     consistency: consistency,
@@ -1039,7 +1078,7 @@ extension SessionStore {
                     expectedHostScope: hostScope,
                     initialSessions: presentationSeedSessions,
                     fillsPresentationWindow: effectiveFillsPresentationWindow,
-                    isRequestCurrent: { traversalControl.shouldContinue }
+                    isRequestCurrent: { self.isCurrentSessionListRequest(generation) && traversalControl.shouldContinue }
                 )
             }
             guard priorObservedAdvancedPages > 0 else {
@@ -1063,13 +1102,9 @@ extension SessionStore {
             fillsPresentationWindow: effectiveFillsPresentationWindow
         )
         do {
-            let page = try await task.value
+            let page = try consume(await task.result)
             retireSessionListFirstPageInFlight(key: key, id: requestID)
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled,
-                  traversalControl.shouldContinue else {
-                throw CancellationError()
-            }
+            guard traversalControl.shouldContinue else { throw CancellationError() }
             if key.cursor == nil,
                consistency != .authoritative
                 || isWorkspaceSessionPresentationWindowComplete(
@@ -1122,6 +1157,7 @@ extension SessionStore {
         fillsPresentationWindow: Bool = true,
         isRequestCurrent: (() -> Bool)? = nil
     ) async throws -> SessionsPage {
+        let generation = sessionListGeneration
         let requestedAt = sessionListNow()
         let targetCount = max(1, limit)
         var requestedCursor = initialCursor
@@ -1163,7 +1199,8 @@ extension SessionStore {
                 )
                 throw CancellationError()
             }
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope) else {
+            guard isCurrentSessionListRequest(generation),
+                  isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope) else {
                 throw CancellationError()
             }
             guard isRequestCurrent?() != false else {
@@ -1217,7 +1254,8 @@ extension SessionStore {
                 )
                 throw CancellationError()
             }
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope),
+            guard isCurrentSessionListRequest(generation),
+                  isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope),
                   isRequestCurrent?() != false else {
                 throw CancellationError()
             }
@@ -1400,6 +1438,81 @@ extension SessionStore {
         )
     }
 
+    // thread/list 局部预算按实际 cwd 区分。无 cwd 的跨目录发现有自己的预算。
+    func sessionListBudgetKey(for workspace: AgentWorkspace?, runtime: String = "codex") -> SessionListBudgetKey {
+        SessionListBudgetKey(
+            scope: appStore.activeHostScope,
+            runtime: Self.normalizedRuntimeProvider(runtime),
+            cwd: workspace.map { standardizedSessionListPath($0.path) }
+        )
+    }
+
+    private var globalHistoryBudgetKey: SessionListBudgetKey {
+        SessionListBudgetKey(scope: appStore.activeHostScope, runtime: "", cwd: nil)
+    }
+
+    func sessionListCooldownDelayNanoseconds(for workspace: AgentWorkspace?, runtime: String = "codex") -> UInt64? {
+        let key = sessionListBudgetKey(for: workspace, runtime: runtime)
+        let now = sessionListNow()
+        var maximum: TimeInterval = 0
+        // 除网关渠道外，其他原生目录请求不消费历史下行预算。
+        let keys = RuntimeFeatureSupport.appServerRuntimeProviders.contains(key.runtime) ? [key, globalHistoryBudgetKey] : [key]
+        for budget in keys {
+            guard let until = sessionListCooldownUntilByBudgetKey[budget] else { continue }
+            if until <= now {
+                sessionListCooldownUntilByBudgetKey.removeValue(forKey: budget)
+            } else {
+                maximum = max(maximum, until.timeIntervalSince(now))
+            }
+        }
+        return maximum > 0 ? UInt64(ceil(maximum * 1_000_000_000)) : nil
+    }
+
+    @discardableResult
+    func recordGlobalHistoryCooldown(_ error: Error, delay: UInt64) -> Bool {
+        let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
+        guard case CodexAppServerConnectionError.appServer(let rpc) = underlying,
+              rpc.code == -32080, let data = rpc.data?.objectValue,
+              data["reason"]?.stringValue == "history_budget_limited",
+              data["scope"]?.stringValue == "global" else { return false }
+        recordSessionListCooldown(globalHistoryBudgetKey, delay: delay)
+        return true
+    }
+
+    private func recordSessionListCooldown(_ key: SessionListBudgetKey, delay: UInt64) {
+        let until = sessionListNow().addingTimeInterval(Double(delay) / 1_000_000_000)
+        sessionListCooldownUntilByBudgetKey[key] = max(sessionListCooldownUntilByBudgetKey[key] ?? .distantPast, until)
+    }
+
+    func requestSessionListPage(
+        scope: HostScope,
+        workspace: AgentWorkspace?,
+        runtime: String,
+        request: () async throws -> SessionsPage
+    ) async throws -> SessionsPage {
+        // 目录扫描和续页也会经过此处。窗口内不发额外探测，也不能把跳过的通道结算为空页。
+        guard scope == appStore.activeHostScope, !Task.isCancelled,
+              sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtime) == nil else {
+            throw CancellationError()
+        }
+        let generation = sessionListGeneration
+        do {
+            return try await request()
+        } catch {
+            guard isCurrentSessionListRequest(generation), scope == appStore.activeHostScope else {
+                throw CancellationError()
+            }
+            if let failure = sessionListPolicyFailure(from: error),
+               !recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds) {
+                recordSessionListCooldown(
+                    sessionListBudgetKey(for: workspace, runtime: runtime),
+                    delay: failure.retryAfterNanoseconds
+                )
+            }
+            throw error
+        }
+    }
+
     /// owner 与 waiter 都只能退休自己观察到的那一代请求，避免旧 continuation 删除同 key 的新 in-flight。
     func retireSessionListFirstPageInFlight(
         key: SessionListFirstPageRequestKey,
@@ -1429,7 +1542,9 @@ extension SessionStore {
         hostScope: HostScope? = nil
     ) -> SessionListFirstPageCacheEntry? {
         let resolvedHostScope = hostScope ?? appStore.activeHostScope
-        let resolvedGeneration = Int(truncatingIfNeeded: resolvedHostScope.generation)
+        guard resolvedHostScope == appStore.activeHostScope,
+              preparedSessionListGeneration == sessionListGeneration else { return nil }
+        let resolvedGeneration = appStore.connectionGeneration
         return sessionListFirstPageCacheByKey
             .filter { entry in
                 entry.key.profileID == resolvedHostScope.profileID
@@ -1474,6 +1589,23 @@ extension SessionStore {
         rebuildProjectSessionListSnapshot(forProjectID: projectID)
     }
 
+    /// 同一主机重建隧道时 HostScope 不变。保留已展示的会话和请求序号，释放旧线路的短缓存与加载占位。
+    func prepareSessionListForCurrentRoute() {
+        let generation = sessionListGeneration
+        let previous = preparedSessionListGeneration
+        guard previous != generation else { return }
+        preparedSessionListGeneration = generation
+        guard previous != nil else { return }
+        // 同代取消一个等待者仍可复用物理请求。只在换代时移出旧任务，迟到清理仍按 UUID 匹配。
+        sessionListFirstPageInFlightByKey.removeAll(keepingCapacity: true)
+        sessionListFirstPageCacheByKey.removeAll(keepingCapacity: true)
+        sessionFirstPageLoadingConsistencyByProjectID.removeAll()
+        sessionFirstPageWaiterCountByProjectID.removeAll()
+        for (projectID, token) in sessionPageLoadingTokenByProjectID {
+            finishSessionPageRequest(projectID: projectID, token: token)
+        }
+    }
+
     // 会话列表请求是按 project 并发的：用户快速切项目、刷新、展开加载更多时，
     // 旧响应可能晚于新响应返回。每次请求递增 token，落库前只接受当前 token。
     func beginSessionPageRequest(projectID: String) -> Int {
@@ -1493,6 +1625,7 @@ extension SessionStore {
         projectID: String,
         consistency: SessionListConsistency
     ) -> Int {
+        prepareSessionListForCurrentRoute()
         if let token = sessionPageLoadingTokenByProjectID[projectID],
            let activeConsistency = sessionFirstPageLoadingConsistencyByProjectID[projectID] {
             // 提交权只允许从 fastIndexed 单调提升为 authoritative。提升时沿用 token，

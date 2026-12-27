@@ -226,6 +226,7 @@ struct SessionListFirstPageCacheEntry {
 struct SessionLibraryIndexRefreshJob {
     let id: UUID
     let hostScope: HostScope
+    let routeGeneration: Int
     let authoritative: Bool
     let task: Task<Void, Never>
 }

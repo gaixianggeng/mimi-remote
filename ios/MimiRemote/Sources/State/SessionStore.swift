@@ -625,6 +625,8 @@ final class SessionStore: ObservableObject {
     var sessionPageLoadingTokenByProjectID: [String: Int] = [:]
     var sessionFirstPageLoadingConsistencyByProjectID: [String: SessionListConsistency] = [:]
     var sessionFirstPageWaiterCountByProjectID: [String: Int] = [:]
+    var sessionListForegroundGeneration: UInt64 = 0
+    var preparedSessionListGeneration: SessionListGeneration?
     var sessionListFirstPageInFlightByKey: [SessionListFirstPageRequestKey: SessionListFirstPageInFlight] = [:]
     let workspaceRuntimePageRequests = WorkspaceRuntimePageRequests()
     var sessionListFirstPageCacheByKey: [SessionListFirstPageRequestKey: SessionListFirstPageCacheEntry] = [:]
@@ -635,7 +637,8 @@ final class SessionStore: ObservableObject {
     var observedWorkspaceSessionFirstPageAdvancedPagesByKey: [WorkspaceSessionFirstPageKey: Int] = [:]
     var sessionListCooldownUntilByBudgetKey: [SessionListBudgetKey: Date] = [:]
     var sessionListRecovery: (
-        id: UUID, projectID: String, runtime: String, message: String, task: Task<Void, Never>
+        id: UUID, projectID: String, runtime: String, message: String,
+        scope: ConnectionProbeScope, task: Task<Void, Never>
     )?
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
