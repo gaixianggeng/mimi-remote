@@ -2229,3 +2229,206 @@ extension ConversationDataFlowTests {
         }
     }
 }
+
+extension ConversationDataFlowTests {
+    func testLateIdentityDropsOnlyProjectedRowsAcrossApprovalAndDirectUpdates() throws {
+        for (source, target) in [("root", "codex_root"), ("codex_root", "root")] {
+            for step in ["ignored", "received", "directFirst", "directLast"] {
+                let store = makeBatchContextStore()
+                let contexts = store.contextStore
+                let direct = SessionContextSubagent(id: "local", parentThreadID: target, nickname: "Own", status: "running")
+                let local = SessionContextSnapshot(sessionID: target, subagents: [direct])
+                if step == "directFirst" { contexts.upsert(local, fallbackSessionID: nil) }
+                replayMemberPage(store, parent: "root", key: source)
+                if step == "directLast" { contexts.upsert(local, fallbackSessionID: nil) }
+                if step == "ignored" || step == "received" {
+                    let child = step == "ignored" ? "missing" : "member-root"
+                    contexts.setSubagentPendingApproval(
+                        parentSessionID: target, childSessionID: child, approval: nil, resolvedApprovalID: "old"
+                    )
+                }
+                let before = try XCTUnwrap(contexts.context(for: target))
+                XCTAssertTrue(before.subagents.contains { $0.id == "member-root" })
+                contexts.upsert(.init(
+                    sessionID: target, threadID: "different", environment: .init(runtimeProvider: "claude"),
+                    subagents: [.init(id: "actual", parentThreadID: target, nickname: "Next", status: "running")]
+                ), fallbackSessionID: nil)
+                let actual = try XCTUnwrap(contexts.context(for: target))
+                let ids = step.hasPrefix("direct") ? ["local", "actual"] : ["actual"]
+                XCTAssertEqual(actual.subagents.map(\.id), ids, "\(source) \(step)")
+                XCTAssertEqual(actual.threadID, "different")
+                XCTAssertEqual(contexts.memberNames(parent: target)["local"], step.hasPrefix("direct") ? "Own" : nil)
+                XCTAssertNil(contexts.memberNames(parent: target)["member-root"])
+                XCTAssertEqual(contexts.context(for: source)?.subagents.map(\.id), ["member-root"])
+            }
+        }
+    }
+
+    func testLiveMemberAfterEvictionRestoresEarlierSiblingBeforeHistoryReturns() throws {
+        for source in ["root", "codex_root"] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            store.replaceSessionsIfChanged(with: [historyRow(source)], projectID: "sample")
+            store.selectedSessionID = source
+            var first = SessionContextSubagent(id: "first", parentThreadID: "root", nickname: "Same", status: "completed")
+            first.isHistory = true
+            let page = SessionContextSnapshot(sessionID: source, threadID: "root", subagents: [first])
+            store.ingestMemberHistory(page, sessionID: source, earlier: false)
+            store.conversationStore.appendSystem("Sample", sessionID: source, createdAt: Date(timeIntervalSince1970: 1))
+            for index in 0..<ConversationStore.retainedSessionLimit { replayMemberPage(store, parent: "other-\(index)") }
+            XCTAssertTrue(store.conversationStore.messages(for: source).isEmpty)
+            let alias = source == "root" ? "codex_root" : "root"
+            XCTAssertTrue(contexts.context(for: alias)?.subagents.isEmpty != false)
+            let live = SessionContextSubagent(id: "second", parentThreadID: "root", nickname: "Same", status: "running")
+            contexts.upsert(.init(sessionID: source, subagents: [live]), fallbackSessionID: nil)
+            for replay in [false, true] {
+                if replay { store.ingestMemberHistory(page, sessionID: source, earlier: false) }
+                for key in [source, alias] {
+                    let rows = try XCTUnwrap(contexts.context(for: key)).subagents
+                    XCTAssertEqual(rows.map(\.id), ["first", "second"])
+                    XCTAssertEqual(rows.compactMap(\.status), ["completed", "running"])
+                    XCTAssertEqual(contexts.memberNames(parent: key)["first"], "Same #1")
+                    XCTAssertEqual(contexts.memberNames(parent: key)["second"], "Same #2")
+                }
+            }
+        }
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testChildListIdentifiesTheParentWithoutOwningTheCompatibleAlias() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let member = SessionContextSubagent(
+            id: "child", parentThreadID: "parent", nickname: "Worker", status: "running"
+        )
+        let child = AgentSession(
+            id: "child", projectID: "sample", project: "Sample", dir: "/sample", title: "Child",
+            status: "running", source: "codex", resumeID: nil, createdAt: Date(timeIntervalSince1970: 3),
+            updatedAt: nil, parentThreadID: "parent", context: SessionContextSnapshot(subagents: [member])
+        )
+        contexts.upsertSessions([child])
+        let alias = "codex_parent"
+        XCTAssertEqual(contexts.memberNames(parent: alias)["child"], "Worker")
+        contexts.upsert(.init(
+            sessionID: alias, threadID: "different", environment: .init(runtimeProvider: "claude")
+        ), fallbackSessionID: nil)
+        contexts.upsertSessions([child])
+        XCTAssertEqual(contexts.context(for: "parent")?.subagents.map(\.id), ["child"])
+        XCTAssertEqual(contexts.context(for: "child")?.parentThreadID, "parent")
+        XCTAssertTrue(try XCTUnwrap(contexts.context(for: alias)).subagents.isEmpty)
+        XCTAssertTrue(contexts.memberNames(parent: alias).isEmpty)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testOlderListSourceProtectsProjectedParentsWithoutExplicitRuntime() throws {
+        for (source, provider) in [("claude", "claude"), ("antigravity", "agy"), ("dsh", "deepseek")] {
+            for first in [true, false] {
+                let store = makeBatchContextStore()
+                let contexts = store.contextStore
+                let own = AgentSession(
+                    id: "codex_root", projectID: "sample", project: "Sample", dir: "/sample", title: "Own",
+                    status: "history", source: source, resumeID: nil, createdAt: nil, updatedAt: nil,
+                    context: .init(sessionID: "codex_root", status: .init(type: "idle"))
+                )
+                if first { contexts.upsertSessions([own]) }
+                replayMemberPage(store, parent: "root")
+                if !first { contexts.upsertSessions([own]) }
+                let snapshot = try XCTUnwrap(contexts.context(for: own.id))
+                XCTAssertTrue(snapshot.subagents.isEmpty)
+                XCTAssertEqual(snapshot.environment?.runtimeProvider, provider)
+                XCTAssertEqual(contexts.context(for: "root")?.subagents.map(\.id), ["member-root"])
+            }
+        }
+    }
+
+    func testMemberClearAndSparseStatusKeepIndependentThreadIdentity() throws {
+        for useApproval in [false, true] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            let target = "codex_root"
+            contexts.upsert(.init(
+                sessionID: target, threadID: "independent", environment: .init(runtimeProvider: "codex")
+            ), fallbackSessionID: nil)
+            if useApproval {
+                contexts.setSubagentPendingApproval(parentSessionID: target, childSessionID: "missing", approval: nil)
+            } else {
+                contexts.upsert(.init(sessionID: target, threadID: target, status: .init(type: "idle")), fallbackSessionID: nil)
+            }
+            replayMemberPage(store, parent: "root")
+            let own = try XCTUnwrap(contexts.context(for: target))
+            XCTAssertEqual(own.threadID, "independent")
+            XCTAssertTrue(own.subagents.isEmpty)
+        }
+    }
+
+    func testCorrectingAnAliasKeepsProgressCardsOnTheCurrentDirectory() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let scope = ScopedSessionID(profileID: "sample", sessionID: "codex_root")
+        contexts.activate(profileID: scope.profileID)
+        replayMemberPage(store, parent: "root")
+        let plan = TurnPlanSnapshot(steps: [.init(title: "Review", status: "inProgress")])
+        var header = SessionContextSnapshot(sessionID: scope.sessionID)
+        header.progressChanges = [.init(turnID: "first", plan: plan)]
+        contexts.upsert(header, fallbackSessionID: nil)
+        let slot = try XCTUnwrap(contexts.turnProgress.slot(for: scope, turn: "first"))
+        contexts.upsert(.init(
+            sessionID: scope.sessionID, threadID: "other", environment: .init(runtimeProvider: "claude")
+        ), fallbackSessionID: nil)
+        for item in ["first", "second"] {
+            let member = SessionContextSubagent(
+                id: item, parentThreadID: scope.sessionID, nickname: "Same", status: "running"
+            )
+            var update = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [member])
+            update.progressChanges = [.init(turnID: item, members: [member])]
+            contexts.upsert(update, fallbackSessionID: nil)
+        }
+        XCTAssertTrue(contexts.turnProgress.slot(for: scope, turn: "first") === slot)
+        XCTAssertEqual(slot.directory.labels, ["first": "Same #1", "second": "Same #2"])
+        XCTAssertEqual(slot.directory.labels, contexts.memberNames(parent: scope.sessionID))
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testRetiringAnInteractionDoesNotAdoptTheProjectedMember() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let target = "root"
+        var child = SessionContextSubagent(id: "child", parentThreadID: target, nickname: "Worker", status: "running")
+        child.liveInputCount = 1
+        contexts.upsert(.init(sessionID: "codex_root", threadID: target, subagents: [child]), fallbackSessionID: nil)
+        XCTAssertEqual(contexts.context(for: target)?.subagents.first?.liveInputCount, 1)
+        contexts.clearLiveApprovals(parent: target)
+        XCTAssertEqual(contexts.context(for: target)?.subagents.first?.liveInputCount, 0)
+        contexts.upsert(.init(
+            sessionID: target, threadID: "independent", status: .init(type: "idle")
+        ), fallbackSessionID: nil)
+        let own = try XCTUnwrap(contexts.context(for: target))
+        XCTAssertEqual(own.threadID, "independent")
+        XCTAssertTrue(own.subagents.isEmpty)
+        XCTAssertTrue(contexts.memberNames(parent: target).isEmpty)
+        XCTAssertEqual(contexts.context(for: "codex_root")?.subagents.map(\.id), ["child"])
+    }
+
+    func testListPlaceholderDefersToAnIndependentResumeThread() throws {
+        for first in [true, false] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            let id = "codex_root"
+            let own = AgentSession(
+                id: id, projectID: "sample", project: "Sample", dir: "/sample", title: "Sample",
+                status: "history", source: "codex", runtimeProvider: "codex", resumeID: "own-thread",
+                createdAt: nil, updatedAt: nil, context: .init(sessionID: id, threadID: id, status: .init(type: "idle"))
+            )
+            if first { contexts.upsertSessions([own]) }
+            replayMemberPage(store, parent: "root")
+            if !first { contexts.upsertSessions([own]) }
+            let actual = try XCTUnwrap(contexts.context(for: id))
+            XCTAssertEqual(actual.threadID, "own-thread")
+            XCTAssertTrue(actual.subagents.isEmpty)
+            XCTAssertEqual(contexts.context(for: "root")?.subagents.map(\.id), ["member-root"])
+        }
+    }
+}

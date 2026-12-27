@@ -31,7 +31,8 @@ final class SessionContextStore: ObservableObject {
     // Only copies backed by a history page may follow the transcript LRU.
     private struct MemberOrigin {
         let source: ScopedSessionID
-        let fromHistory: Bool
+        var fromHistory: Bool
+        var copies: Set<SessionID> = []
     }
     private var memberOrigins: [ScopedSessionID: MemberOrigin] = [:]
     var retainsHistoryScope: ((ScopedSessionID, _ includingTranscript: Bool) -> Bool)?
@@ -65,6 +66,7 @@ final class SessionContextStore: ObservableObject {
               retainsHistoryScope?(key, true) != true else { return }
         guard historyOrdinals[key] == nil, var context = contextsBySessionID[key],
               !turnProgress.hasState(for: key), harnessLedgers[key] == nil, harnessDirectory[key] == nil,
+              origin.source == key || origin.copies.count == context.subagents.count,
               Self.canRebuildMembers(context) else { return }
         let onlyMembers = Self.isHistoryShell(context, key: key)
         memberOrigins[key] = nil
@@ -191,9 +193,7 @@ final class SessionContextStore: ObservableObject {
            !Self.sameListFields(contextsBySessionID[key], context) {
             listOrder[key.profileID]?[key.sessionID] = nil
         }
-        if memberOrigins[key] != nil, contextsBySessionID[key]?.subagents != context?.subagents {
-            memberOrigins[key] = nil
-        }
+        if context?.subagents.isEmpty != false { memberOrigins[key] = nil }
         contextsBySessionID[key] = context
     }
 
@@ -288,25 +288,36 @@ final class SessionContextStore: ObservableObject {
         }
     }
 
-    // A status or task alone does not establish who owns a copied directory.
-    // Discard only the projected fields when direct evidence identifies a
-    // different session. Keep unrelated local state on the destination.
+    // Correct both directions of the compatible spelling when the real
+    // runtime or thread becomes known. Local tasks and direct members survive.
     private func checkProjectedMembers(for key: ScopedSessionID, incoming: SessionContextSnapshot) {
-        guard let origin = memberOrigins[key], origin.source != key,
-              var prior = contextsBySessionID[key] else { return }
-        let parent = key.sessionID.hasPrefix("codex_") ? origin.source.sessionID : key.sessionID
+        guard !memberOrigins.isEmpty else { return }
+        let other = Self.alternateKey(for: key)
+        guard memberOrigins[key]?.source == other || memberOrigins[other]?.source == key else { return }
+        let parent = key.sessionID.hasPrefix("codex_") ? other.sessionID : key.sessionID
         let provider = incoming.harnessFacts.isEmpty ? incoming.environment?.runtimeProvider : "deepseek"
-        if !Self.acceptsCodexParent(parent, provider: provider, thread: incoming.threadID) {
-            memberOrigins[key] = nil
-            memberIndices[key] = nil
+        guard !Self.acceptsCodexParent(parent, provider: provider, thread: incoming.threadID) else { return }
+        removeProjectedMembers(at: key, from: other, resetThread: true)
+        removeProjectedMembers(at: other, from: key, resetThread: false)
+    }
+
+    private func removeProjectedMembers(at key: ScopedSessionID, from source: ScopedSessionID, resetThread: Bool) {
+        guard let origin = memberOrigins[key], origin.source == source,
+              var prior = contextsBySessionID[key] else { return }
+        memberOrigins[key] = nil
+        prior.subagents.removeAll { origin.copies.contains($0.id) }
+        if resetThread { prior.threadID = nil }
+        memberIndices[key] = prior.subagents.isEmpty ? nil : Dictionary(
+            uniqueKeysWithValues: prior.subagents.enumerated().map { ($1.id, $0) }
+        )
+        // Existing progress cards reference this directory directly.
+        if !prior.subagents.isEmpty || turnProgress.hasState(for: key) {
+            turnProgress.directory(for: key).update(prior.subagents)
+        } else {
             turnProgress.removeDirectory(for: key)
-            prior.subagents = []
-            prior.threadID = nil
-            setContext(Self.isHistoryShell(prior, key: key) ? nil : prior, for: key)
-        } else if !incoming.subagents.isEmpty {
-            // A direct page can be byte-for-byte identical to the copy.
-            memberOrigins[key] = nil
         }
+        let onlyCopy = prior.subagents.isEmpty && Self.isHistoryShell(prior, key: key)
+        setContext(onlyCopy ? nil : prior, for: key)
     }
 
     func upsert(_ context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
@@ -480,6 +491,7 @@ final class SessionContextStore: ObservableObject {
         context.harnessTeam = ledger.team
         if membersChanged {
             if publishMembers { onHarnessMembers?([key.sessionID: ledger.rows]) }
+            memberOrigins[key] = nil
             context.subagents = ledger.rows
             turnProgress.directory(for: key).update(ledger.rows)
             memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })
@@ -506,11 +518,27 @@ final class SessionContextStore: ObservableObject {
         mergeSession(session, localLabel: L10n.text("ui.local"))
     }
 
+    private static func runtimeForList(_ session: AgentSession) -> String? {
+        let known = RuntimeFeatureSupport.knownRuntimeProviderSet
+        if let runtime = session.runtimeProvider, known.contains(runtime) { return runtime }
+        if let explicit = session.runtimeProvider?.trimmedNonEmpty {
+            return CodexAppServerSessionRuntime.normalizedRuntimeProvider(explicit)
+        }
+        guard let source = session.source.trimmedNonEmpty else { return nil }
+        let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(source)
+        return known.contains(runtime) ? runtime : nil
+    }
+
     private func mergeSession(_ session: AgentSession, localLabel: @autoclosure () -> String) {
+        let runtime = Self.runtimeForList(session)
         if var context = session.context {
             if context.sessionID == nil || context.sessionID == session.id {
-                context.threadID = Self.nonEmpty(context.threadID, session.resumeID)
-                if let runtime = session.runtimeProvider, !runtime.isEmpty,
+                if context.threadID == session.id {
+                    context.threadID = Self.nonEmpty(session.resumeID, context.threadID)
+                } else {
+                    context.threadID = Self.nonEmpty(context.threadID, session.resumeID)
+                }
+                if let runtime,
                    context.environment?.runtimeProvider?.isEmpty != false {
                     var environment = context.environment ?? SessionContextEnvironment()
                     environment.runtimeProvider = runtime
@@ -544,7 +572,7 @@ final class SessionContextStore: ObservableObject {
                 label: localLabel(),
                 cwd: session.dir,
                 provider: session.runtimeProvider ?? session.source,
-                runtimeProvider: session.runtimeProvider
+                runtimeProvider: runtime
             ),
             goal: session.goal,
             tasks: [],
@@ -685,26 +713,35 @@ final class SessionContextStore: ObservableObject {
                 if candidates.count == 2, !Self.acceptsCodexParent(
                     parent, provider: providers[key], thread: contextsBySessionID[key]?.threadID
                 ) { continue }
-                let origin: MemberOrigin?
-                if candidates.count == 2, let source, empty || memberOrigins[key]?.source == source {
-                    let backed = historyOrdinals[source] != nil || memberOrigins[key]?.fromHistory == true
-                    origin = MemberOrigin(source: source, fromHistory: backed)
-                } else {
-                    origin = nil
-                }
+                // A child reports a direct relation to its named parent. Only
+                // the other spelling of that parent receives a projection.
+                let owner = source ?? scopedSessionID(for: parent)
+                let projection: MemberOrigin?
                 var rows = updates
-                if origin?.fromHistory == true, empty, merged.subagents.count > updates.count,
-                   updates.allSatisfy(\.isHistory) {
-                    rows = merged.subagents.filter {
-                        $0.parentThreadID == parent && $0.isHistory && !$0.harnessMember
-                            && $0.claude == nil && $0.swarm == nil && $0.liveApprovals?.first?.sourceMemberID == nil
+                if candidates.count == 2, owner != key {
+                    let directory = source == nil ? contextsBySessionID[owner] : merged
+                    guard Self.acceptsCodexParent(
+                        parent, provider: providers[owner], thread: directory?.threadID
+                    ) else { continue }
+                    let backed = historyOrdinals[owner] != nil || memberOrigins[owner]?.fromHistory == true
+                    projection = MemberOrigin(source: owner, fromHistory: backed)
+                    // A live update can arrive before the first history replay.
+                    // Rebuild missing siblings from the retained parent in order.
+                    if empty, let retained = directory?.subagents, retained.count > updates.count {
+                        rows = retained.filter {
+                            $0.parentThreadID == parent && !$0.harnessMember && $0.claude == nil && $0.swarm == nil
+                                && $0.liveApprovals?.first?.sourceMemberID == nil
+                                && memberOrigins[owner]?.copies.contains($0.id) != true
+                        }
                     }
+                } else {
+                    projection = nil
                 }
                 let update = SessionContextSnapshot(
                     sessionID: candidate, threadID: contextsBySessionID[key]?.threadID ?? parent,
                     subagents: rows, updatedAt: merged.updatedAt
                 )
-                let next = mergeContext(update, key: key)
+                let next = mergeContext(update, key: key, projection: projection)
                 if candidate == parent {
                     let childRows = updates.filter { $0.id == merged.sessionID && parent == merged.parentThreadID }
                     turnProgress.receive([], for: key, interactions: childRows) { id in
@@ -715,7 +752,6 @@ final class SessionContextStore: ObservableObject {
                 if contextsBySessionID[key] != next {
                     setContext(next, for: key)
                 }
-                memberOrigins[key] = next.subagents.isEmpty ? nil : origin
             }
         }
     }
@@ -775,13 +811,7 @@ final class SessionContextStore: ObservableObject {
                 changed = true
             }
         }
-        if changed {
-            // Resetting page ordinals or retiring a connection changes only
-            // local bookkeeping. Keep the source of an existing projection.
-            let origin = memberOrigins[key]
-            setContext(context, for: key)
-            memberOrigins[key] = origin
-        }
+        if changed { setContext(context, for: key) }
     }
 
     func clearLiveApprovals(parent: SessionID) {
@@ -791,6 +821,9 @@ final class SessionContextStore: ObservableObject {
             guard member.parentThreadID == parent,
                   member.liveApprovals?.isEmpty == false || (member.liveInputCount ?? 0) > 0 else { return nil }
             var delta = SessionContextSubagent(id: member.id, parentThreadID: parent)
+            // A local reset must not claim a projected member or insert
+            // an empty member into an already evicted directory.
+            delta.clearsPendingApproval = true
             delta.liveApprovals = []
             delta.liveInputCount = 0
             return delta
@@ -799,13 +832,18 @@ final class SessionContextStore: ObservableObject {
         upsert(SessionContextSnapshot(sessionID: parent, subagents: clears), fallbackSessionID: parent)
     }
 
-    private func mergeContext(_ update: SessionContextSnapshot, key: ScopedSessionID) -> SessionContextSnapshot {
+    private func mergeContext(
+        _ update: SessionContextSnapshot, key: ScopedSessionID, projection: MemberOrigin? = nil
+    ) -> SessionContextSnapshot {
         let base = contextsBySessionID[key]
         let members: [SessionContextSubagent]
         if update.subagents.isEmpty {
             members = base?.subagents ?? []
         } else {
-            members = Self.mergeSubagents(base?.subagents ?? [], update.subagents, positions: &memberIndices[key, default: [:]])
+            members = Self.mergeSubagents(
+                base?.subagents ?? [], update.subagents, positions: &memberIndices[key, default: [:]],
+                origin: &memberOrigins[key], projection: projection
+            )
             // Reuse the index for activity-only events, including large directories.
             if members.count != (base?.subagents.count ?? 0) || update.subagents.contains(where: { row in
                 guard let index = memberIndices[key]?[row.id] else { return false }
@@ -840,7 +878,11 @@ final class SessionContextStore: ObservableObject {
             return next
         }
         base.sessionID = update.sessionID ?? base.sessionID
-        base.threadID = update.threadID ?? base.threadID
+        // Sparse status and approval updates use the session spelling as a
+        // placeholder. Do not replace an independently learned thread with it.
+        if base.threadID == nil || update.threadID != update.sessionID {
+            base.threadID = nonEmpty(update.threadID, base.threadID)
+        }
         // ownership 是线程身份，不是瞬时状态。稀疏 status/task 更新不得把已知 child 降级成 root。
         base.createdAt = base.createdAt ?? update.createdAt
         base.parentThreadID = nonEmpty(base.parentThreadID, update.parentThreadID)
@@ -925,7 +967,9 @@ final class SessionContextStore: ObservableObject {
     private static func mergeSubagents(
         _ base: [SessionContextSubagent],
         _ update: [SessionContextSubagent],
-        positions: inout [String: Int]
+        positions: inout [String: Int],
+        origin: inout MemberOrigin?,
+        projection: MemberOrigin?
     ) -> [SessionContextSubagent] {
         var result = base
         for var change in update {
@@ -940,6 +984,18 @@ final class SessionContextStore: ObservableObject {
                 change.pendingApproval = nil
             } else {
                 change.pendingApproval = change.pendingApproval ?? previous?.pendingApproval
+            }
+            // The source applies to accepted rows, not an entire directory.
+            // An ignored or resolved request never takes ownership of a copy.
+            if let projection {
+                if previous == nil {
+                    if origin?.source != projection.source { origin = projection }
+                    origin?.copies.insert(change.id)
+                }
+                if projection.fromHistory, origin?.source == projection.source { origin?.fromHistory = true }
+            } else if !change.clearsPendingApproval, origin?.copies.remove(change.id) != nil,
+                      origin?.copies.isEmpty == true {
+                origin = nil
             }
             change.liveApprovals = change.liveApprovals ?? previous?.liveApprovals
             change.liveInputCount = change.liveInputCount ?? previous?.liveInputCount
