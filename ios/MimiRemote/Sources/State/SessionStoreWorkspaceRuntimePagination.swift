@@ -905,14 +905,6 @@ extension SessionStore {
         }
     }
 
-    func alignGlobalSessionToKnownDirectoryScope(_ item: AgentSession) -> AgentSession {
-        guard controlledGlobalSessionIDs.contains(item.id),
-              let workspace = workspaceForDirectoryScopedSession(item) else {
-            return item
-        }
-        return session(item, in: workspace)
-    }
-
     func removeWorkspaceDirectorySessionScopes(workspaceID: String) {
         contextStore.clearHarnessAccess(workspace: workspaceID)
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
@@ -1400,12 +1392,15 @@ extension SessionStore {
         }
         var next = sessions
         var indexByID = sessionIndexByID
+        var lookup = DirectorySessionLookup()
         let preparedDiscovered = discovered.flatMap { page in
             page.sessions.map { row in
-                let latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
-                return mergeSessionIntoBatch(
-                    alignGlobalSessionToKnownDirectoryScope(latest), sessions: &next, indexByID: &indexByID
-                )
+                var latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
+                if controlledGlobalSessionIDs.contains(latest.id),
+                   let workspace = lookup.workspace(for: latest, in: self) {
+                    latest = session(latest, in: workspace)
+                }
+                return mergeSessionIntoBatch(latest, sessions: &next, indexByID: &indexByID)
             }
         }
         if !preparedDiscovered.isEmpty {
