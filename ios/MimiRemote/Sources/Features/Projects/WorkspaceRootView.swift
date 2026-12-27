@@ -457,15 +457,25 @@ struct WorkspaceRootView: View {
             }
             .task(id: sessionRefreshScope) {
                 guard !sessionRefreshScope.hasNoConfiguredHost,
-                      sessionRefreshScope.needsInitialLoad,
                       let presentationKey = sessionRefreshScope.presentationKey,
                       let project = sessionStore.sidebarProjects.first(where: {
                           $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
                       })
                 else { return }
+                // 已有首屏时，回到曾失败的 AGY 筛选时，如果连接已恢复，就补读该目录。
+                // 混合页可能还没提交，因此以连接诊断为准。不要把失败态放进任务标识，避免循环重试。
+                if !sessionRefreshScope.needsInitialLoad {
+                    guard presentationKey.runtimeProvider == "agy",
+                          case .failed = sessionLoadStates[presentationKey],
+                          appStore.currentAgyListError == nil
+                    else { return }
+                }
                 let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
                 dragSignpostTracker.consumePendingTap(ifMatching: project.id)
-                await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
+                await refreshWorkspaceSessions(
+                    project: project, presentationKey: presentationKey,
+                    restartFromFirst: !sessionRefreshScope.needsInitialLoad, reason: reason
+                )
             }
             .task(id: mergedRefreshScope) {
                 guard !mergedRefreshScope.hasNoConfiguredHost,

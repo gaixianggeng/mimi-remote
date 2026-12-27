@@ -430,6 +430,85 @@ extension ExternalComputerLiveSyncTests {
     }
 
     @MainActor
+    func testAgyRejectedReleaseReadStopsBeforeResubscribe() async throws {
+        try await verifyAgyCredentialRejection(duringPolling: false)
+    }
+
+    @MainActor
+    func testAgyRejectedPollStopsWithoutWaitingForRelease() async throws {
+        try await verifyAgyCredentialRejection(duringPolling: true)
+    }
+
+    @MainActor
+    private func verifyAgyCredentialRejection(duringPolling: Bool) async throws {
+        var row = agyWritableRow()
+        let socket = MockWebSocketClient()
+        let (store, box, _) = makeTestStore(sessions: [row], socket: socket)
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        let current = try XCTUnwrap(store.appStore.authenticatedCredentialFingerprint)
+        var reads = 0
+        box.handler = { _ in
+            reads += 1
+            throw AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: current)
+        }
+        var held = agyHeldRow(row)
+        if duringPolling {
+            held.externalSyncState = ExternalSessionSyncState(
+                activity: .busy, transcriptRevision: "in-progress", lastSyncReason: .transcriptGrowth
+            )
+        }
+        store.applyLiveSessionIndexUpdate(held)
+        if !duringPolling {
+            row.externalSyncState = ExternalSessionSyncState(
+                activity: .idle, transcriptRevision: "final", lastSyncReason: .released
+            )
+            store.applyLiveSessionIndexUpdate(row)
+        }
+        try await waitUntil { reads > 0 }
+        await store.externalLiveSyncState.trackersBySessionID[row.id]?.inFlightTask?.value
+        await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
+        XCTAssertEqual(store.connectionTermination, .credentialsInvalid)
+        XCTAssertTrue(store.appStore.requiresRePairing)
+        XCTAssertNil(store.externalLiveSyncState.agyRelease)
+        XCTAssertNil(store.externalLiveSyncState.trackersBySessionID[row.id])
+        XCTAssertEqual(store.selectedSessionID, row.id)
+        XCTAssertTrue(socket.connectedSessionIDs.isEmpty, "确认凭据失效后不能再尝试订阅")
+        XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
+    func testAgyLateCredentialRejectionCannotRetireNewSelectionOrCredentials() async throws {
+        for changedSelection in [false, true] {
+            var row = agyWritableRow()
+            let (store, box, _) = makeTestStore(sessions: [row])
+            defer {
+                box.handler = nil
+                store.stopAllExternalLiveSync()
+            }
+            store.upsert(row)
+            store.setSelectedSessionID(row.id)
+            let current = try XCTUnwrap(store.appStore.authenticatedCredentialFingerprint)
+            var rejected = false
+            box.handler = { _ in
+                if changedSelection { store.setSelectedSessionID(nil) }
+                rejected = true
+                throw AgentAPIError.credentialsInvalid(
+                    status: 401, credentialFingerprint: changedSelection ? current : UUID().uuidString
+                )
+            }
+            row.externalSyncState = ExternalSessionSyncState(activity: .idle, lastSyncReason: .released)
+            store.applyLiveSessionIndexUpdate(row)
+            await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
+            XCTAssertTrue(rejected)
+            XCTAssertNil(store.connectionTermination)
+            XCTAssertFalse(store.appStore.requiresRePairing)
+        }
+    }
+
+    @MainActor
     private func agyWritableRow() -> AgentSession {
         var row = makeSession(
             id: "agy-ownership", projectID: "proj-1", title: "AGY",

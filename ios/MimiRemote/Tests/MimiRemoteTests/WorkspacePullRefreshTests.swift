@@ -1215,3 +1215,109 @@ private func waitForRefreshUI(
         try await Task.sleep(nanoseconds: 20_000_000)
     }
 }
+
+extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
+    func testReturningToCachedAgyAfterMixedRecoveryReplacesTheOldError() async throws {
+        let app = makeIsolatedAppStore()
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://desktop.invalid", token: UUID().uuidString
+        ))
+        let project = AgentProject(id: "mixed", name: "Mixed", path: "/workspace/mixed")
+        func row(_ name: String, runtime: String = "agy") -> AgentSession {
+            AgentSession(
+                id: name, projectID: project.id, project: project.name, dir: project.path, title: name,
+                status: "history", source: runtime, runtimeProvider: runtime, resumeID: nil,
+                createdAt: Date(), updatedAt: Date()
+            )
+        }
+        let first = row("cached")
+        let recovered = row("fresh")
+        let verified = row("verified")
+        let other = row("other", runtime: "claude")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["claude": true, "agy": true]
+        )
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? first : other]) }
+        let recent = makeRecentWorkspaceStore(workspaces: [], endpoint: app.endpoint)
+        recent.save([AgentWorkspace(project: project, lastOpenedAt: Date())], profileID: app.notificationRoutingProfileID)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }
+        )
+        store.reloadRecentWorkspaces()
+        try await store.refreshWorkspaceCatalog()
+        XCTAssertEqual(store.sidebarProjects.map(\.id), [project.id])
+        store.availableRuntimeProviders = ["agy", "claude"]
+        let suite = "AgyMixedRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(
+            WorkspaceSessionRuntimeChoice.encodeEnabledRuntimes([.agy, .claude]),
+            forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey
+        )
+        let theme = ThemeStore(defaults: defaults)
+        func workspace(_ scope: WorkspaceSessionBrowseScope) -> some View {
+            WorkspaceRootView(
+                browseScope: .constant(scope), preferredRuntime: .agy, onStartSession: { _, _ in },
+                embedsNavigationStack: false, initialWorkspaceID: project.id
+            )
+            .environmentObject(app)
+            .environmentObject(store)
+            .environmentObject(theme)
+            .defaultAppStorage(defaults)
+        }
+        let host = UIHostingController(rootView: workspace(.single(.agy)))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1_133)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        host.view.frame = window.bounds
+        func shows(_ identifier: String) -> Bool {
+            host.view.layoutIfNeeded()
+            return findAccessibilityElement(identifier: identifier, in: window) != nil
+        }
+        let banner = "workspace.runtimeDiagnosticBanner"
+        func detail(_ stage: String) -> String {
+            let reads = client.requestedWorkspaceRuntimes
+            let title = ["cached", "fresh", "other", "verified"].map { store.sessionsByID[$0] != nil }
+            let rows = ["cached", "fresh", "other", "verified"].map { shows("workspace.session.\($0)") }
+            return "\(stage) · 配置 \(app.isConfigured) · 目录 \(store.sidebarProjects.count) "
+                + "请求 AGY \(reads.filter { $0 == "agy" }.count) 其他 \(reads.filter { $0 != "agy" }.count) "
+                + "索引 \(title) 可见 \(rows) 提示 \(shows(banner)) 控件 \(findRefreshControl(in: host.view) != nil)"
+        }
+        try await waitForRefreshUI(detail("AGY 首屏未完成")) {
+            store.sessionsByID[first.id] != nil && findRefreshControl(in: host.view) != nil && shows("workspace.session.cached")
+        }
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" {
+                throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                    code: -32081, message: "adapter error", data: .object(["code": .string("AGY_ADAPTER_START_FAILED")])
+                ))
+            }
+            return SessionsPage(sessions: [other])
+        }
+        try triggerPullRefresh(try XCTUnwrap(findRefreshControl(in: host.view)))
+        try await waitForRefreshUI(detail("手动刷新失败后应保留首屏和诊断")) { shows(banner) && shows("workspace.session.cached") }
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? recovered : other]) }
+        host.rootView = workspace(.all)
+        try await waitForRefreshUI(detail("全部列表应恢复两组会话")) {
+            shows("workspace.session.fresh") && shows("workspace.session.other")
+        }
+        let before = client.requestedWorkspaceRuntimes.count
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? verified : other]) }
+        host.rootView = workspace(.single(.agy))
+        try await waitForRefreshUI(detail("回到单助手仍残留旧错误或未显示最新内容")) {
+            shows("workspace.session.verified") && !shows(banner) && !shows("workspace.session.other")
+        }
+        let rereads = client.requestedWorkspaceRuntimes.dropFirst(before)
+        XCTAssertEqual(Array(rereads), ["agy"])
+    }
+}

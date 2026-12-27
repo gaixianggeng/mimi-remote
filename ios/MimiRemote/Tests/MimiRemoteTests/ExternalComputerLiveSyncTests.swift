@@ -2136,6 +2136,68 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAgyItemReadRejectionDoesNotMergeTheSummaryOrRetry() async throws {
+        try await verifyAgyInterruptedItemRead(cancel: false)
+    }
+
+    @MainActor
+    func testAgyLateItemOutcomeAfterLeavingDoesNotMergeTheSummary() async throws {
+        try await verifyAgyInterruptedItemRead(cancel: true)
+    }
+
+    @MainActor
+    private func verifyAgyInterruptedItemRead(cancel: Bool) async throws {
+        let (store, client, project) = makeRichMockTestStore()
+        defer {
+            client.historyTurnItemsHandler = nil
+            store.stopAllExternalLiveSync()
+        }
+        var row = makeSession(
+            id: "agy-item-lease", projectID: project.id, title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        let current = try XCTUnwrap(store.appStore.authenticatedCredentialFingerprint)
+        let id = "unverified"
+        let continuation = HistoryTurnItemsContinuation(
+            turnID: id, turn: ["id": .string(id), "status": .string("inProgress")],
+            turnIndex: 0, itemOffset: 0, cursor: nil, pageLimit: 50, threadIsActive: true,
+            isLatestTurn: true, hasVisibleUserMessageBefore: false
+        )
+        let message = CodexHistoryMessage(
+            id: "appserver:unverified:row", role: "user", content: "未完成分页",
+            createdAt: Date(), turnID: id, itemID: "row", turnLifecycle: .inProgress
+        )
+        client.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [message], itemContinuations: [continuation],
+                turnStates: [HistoryTurnState(id: id, lifecycle: .inProgress)]
+            )
+        }
+        client.historyTurnItemsHandler = { _, _ in
+            if cancel {
+                await MainActor.run { store.setSelectedSessionID(nil) }
+                throw CodexAppServerConnectionError.outcomeUnknown(
+                    method: "thread/items/list", id: .int(1), cause: "cancelled"
+                )
+            }
+            throw AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: current)
+        }
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "unverified", lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(row)
+        let task = try XCTUnwrap(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+        await task.value
+        XCTAssertEqual(client.requestedItemCursors.count, 1)
+        XCTAssertEqual(store.connectionTermination, cancel ? nil : .credentialsInvalid)
+        XCTAssertNil(store.externalLiveSyncState.agyRelease)
+        XCTAssertTrue(store.conversationStore.messages(for: row.id).isEmpty, "失去读取权后不能写回摘要")
+    }
+
     // MARK: - Helpers
 
     @MainActor

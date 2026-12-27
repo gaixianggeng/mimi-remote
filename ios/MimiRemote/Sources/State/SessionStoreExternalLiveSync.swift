@@ -941,11 +941,10 @@ extension SessionStore {
 
     private func validateExternalLiveSyncStillActive(
         sessionID: SessionID,
-        hostScope: HostScope,
+        scope: ConnectionProbeScope,
         expectedGeneration: UInt64?
     ) throws {
-        guard !Task.isCancelled,
-              appStore.activeHostScope == hostScope,
+        guard !Task.isCancelled, scope.canVerify(appStore), connectionTermination == nil,
               selectedSessionID == sessionID,
               !isAppInBackground,
               !isNetworkUnavailable
@@ -1053,6 +1052,29 @@ extension SessionStore {
         hostScope: HostScope,
         expectedGeneration: UInt64?
     ) async throws -> ExternalTurnFetchOutcome {
+        let scope = ConnectionProbeScope(appStore)
+        guard scope.host == hostScope else { throw CancellationError() }
+        do {
+            return try await readAndApplyExternalTurn(
+                sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+            )
+        } catch let error where isCredentialInvalidatingError(error) {
+            // 历史首屏、回补和条目分页都可能先于订阅报告凭据失效。
+            // 只允许仍归当前选择、线路和凭据的请求终止连接。
+            try validateExternalLiveSyncStillActive(
+                sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+            )
+            terminateConnectionIfCredentialsInvalid(error)
+            throw CancellationError()
+        }
+    }
+
+    private func readAndApplyExternalTurn(
+        sessionID: SessionID,
+        scope: ConnectionProbeScope,
+        expectedGeneration: UInt64?
+    ) async throws -> ExternalTurnFetchOutcome {
+        let hostScope = scope.host
         let client = try clientFactory()
         let currentMessages = conversationStore.messages(for: sessionID)
         let anchorTurnID = externalSyncAnchorTurnID(
@@ -1083,7 +1105,7 @@ extension SessionStore {
         }
         try validateExternalLiveSyncStillActive(
             sessionID: sessionID,
-            hostScope: hostScope,
+            scope: scope,
             expectedGeneration: expectedGeneration
         )
 
@@ -1117,7 +1139,7 @@ extension SessionStore {
             )
             try validateExternalLiveSyncStillActive(
                 sessionID: sessionID,
-                hostScope: hostScope,
+                scope: scope,
                 expectedGeneration: expectedGeneration
             )
             backfillPages.append(olderPage)
@@ -1209,7 +1231,7 @@ extension SessionStore {
                     )
                     try validateExternalLiveSyncStillActive(
                         sessionID: sessionID,
-                        hostScope: hostScope,
+                        scope: scope,
                         expectedGeneration: expectedGeneration
                     )
                     pagesFetched += 1
@@ -1224,6 +1246,7 @@ extension SessionStore {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    if isCredentialInvalidatingError(error) { throw error }
                     hasRetryableItemError = true
                     if let policy = historyPolicyFailure(from: error) {
                         let delay = policy.retryAfterNanoseconds
@@ -1258,6 +1281,10 @@ extension SessionStore {
             }
         }
 
+        // 发送后取消也可能由传输层报告为结果未知。合并已取到的摘要前重新确认归属。
+        try validateExternalLiveSyncStillActive(
+            sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+        )
         let mergedHistory = Self.assemblingExternalLiveTurnHistory(
             orderedPages: orderedPages,
             hydratedMessagesByTurnID: hydratedMessagesByTurnID
