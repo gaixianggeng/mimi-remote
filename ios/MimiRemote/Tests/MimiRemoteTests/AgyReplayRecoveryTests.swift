@@ -291,6 +291,36 @@ private func agyAdapterLimitError() -> CodexAppServerConnectionError {
 
 extension AgyReplayRecoveryTests {
     @MainActor
+    func testAgyFallbackCannotVerifyUnboundLegacyHost() async throws {
+        let suite = "AgyUnbound.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "legacy", displayName: "Legacy", endpoint: "https://legacy.example.invalid:8787",
+            lastSuccessfulAt: nil, installationID: nil
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let vault = TokenStore(keychain: TestKeychainOperations())
+        try vault.save(UUID().uuidString, profileID: profile.id)
+        for gatewayIsReady in [false, true] {
+            let app = AppStore(
+                defaults: defaults, tokenStore: vault, prefersLocalConnection: false,
+                routeProbe: { _, _, _ in
+                    if !gatewayIsReady { throw agyAdapterStartError() }
+                },
+                routeVersionProbe: { _, _, _ in
+                    VersionResponse(name: "test", version: "1", installationID: nil, protocolRevision: 2)
+                }
+            )
+            let connected = await app.preflightConnection(force: true)
+            XCTAssertEqual(connected, gatewayIsReady, "旧档案可正常握手，但仅凭协议兼容不能把适配器故障当作主机就绪")
+            XCTAssertEqual(app.connectionStatus.isConnected, gatewayIsReady)
+            XCTAssertNil(app.currentAgyListError)
+        }
+    }
+
+    @MainActor
     func testStartupFailureRequiresACompatibleVerifiedComputer() async throws {
         try await checkPreflight(agyAdapterStartError(), expectedKey: "ui.workspace_agy_adapter_start_failed")
         try await checkPreflight(agyAdapterLimitError(), expectedKey: "ui.workspace_agy_connection_limit")

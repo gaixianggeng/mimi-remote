@@ -98,6 +98,8 @@ final class AgyReleaseAlignment {
 
 struct ExternalSessionLiveSyncRuntimeState {
     var agyRelease: AgyReleaseAlignment?
+    // 读限额归属于电脑和会话，轮询和释放对账轮流持有读取权，两者共用截止时间。
+    var agyReadLimit: (lease: HostSessionLease, until: Date)?
     var configuration = ExternalSessionLiveSyncConfiguration()
     var nowProvider: () -> Date = { Date() }
     var generationCounter: UInt64 = 0
@@ -168,7 +170,27 @@ extension SessionStore {
         }
     }
 
+    private var canRetainExternalSyncState: Bool {
+        connectionTermination == nil && !appStore.requiresRePairing &&
+            (appStore.isConfigured || (appStore.isCredentialMemorySuspended && appStore.canEnterWorkbench))
+    }
+
+    private func agyReadDeadline(for lease: HostSessionLease) -> Date? {
+        guard let limit = externalLiveSyncState.agyReadLimit, limit.lease == lease else { return nil }
+        return limit.until
+    }
+
+    private func rememberAgyReadLimit(_ deadline: Date, for lease: HostSessionLease) {
+        guard selectedSessionID == lease.sessionID, appStore.activeHostScope == lease.hostScope,
+              sessionsByID[lease.sessionID]?.runtimeProvider == "agy", canRetainExternalSyncState else { return }
+        externalLiveSyncState.agyReadLimit = (lease, max(agyReadDeadline(for: lease) ?? .distantPast, deadline))
+    }
+
     func stopExternalLiveSync(exceptSessionID retainedSessionID: SessionID?) {
+        if let limit = externalLiveSyncState.agyReadLimit,
+           limit.lease.sessionID != retainedSessionID || limit.lease.hostScope != appStore.activeHostScope {
+            externalLiveSyncState.agyReadLimit = nil
+        }
         if let alignment = externalLiveSyncState.agyRelease, alignment.lease.sessionID != retainedSessionID {
             stopExternalLiveSync(sessionID: alignment.lease.sessionID)
         }
@@ -189,15 +211,16 @@ extension SessionStore {
     /// 释放版本、限流截止时间和未完成的读取。旧任务不能继续修改新的对账状态。
     func suspendExternalLiveSync() {
         let prior = externalLiveSyncState.agyRelease
+        let limit = externalLiveSyncState.agyReadLimit
         let pending = prior.map { state in
             state.needsResume || externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] != nil
         } ?? false
         stopAllExternalLiveSync()
-        guard let prior, let sessionID = selectedSessionID,
-              prior.lease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID),
-              let session = sessionsByID[sessionID], session.runtimeProvider == "agy",
-              !session.isExternallyHeldOnComputer, appStore.isConfigured,
-              connectionTermination == nil, !appStore.requiresRePairing else { return }
+        guard canRetainExternalSyncState, let sessionID = selectedSessionID,
+              let session = sessionsByID[sessionID], session.runtimeProvider == "agy" else { return }
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID)
+        if limit?.lease == lease { externalLiveSyncState.agyReadLimit = limit }
+        guard let prior, prior.lease == lease, !session.isExternallyHeldOnComputer else { return }
         let paused = AgyReleaseAlignment(lease: prior.lease)
         paused.completed = prior.completed
         paused.nextRead = prior.nextRead
@@ -208,6 +231,7 @@ extension SessionStore {
     }
 
     func stopAllExternalLiveSync() {
+        externalLiveSyncState.agyReadLimit = nil
         externalLiveSyncState.agyRelease = nil
         for tracker in externalLiveSyncState.trackersBySessionID.values {
             tracker.inFlightTask?.cancel()
@@ -231,7 +255,7 @@ extension SessionStore {
         let hostScope = appStore.activeHostScope
         guard isEligibleForExternalLiveSync(session: session, hostScope: hostScope) else {
             stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
-            if !isAppInBackground, !isNetworkUnavailable, session.runtimeProvider == "agy",
+            if appStore.isConfigured, !isAppInBackground, !isNetworkUnavailable, session.runtimeProvider == "agy",
                !session.isExternallyHeldOnComputer,
                let pending = externalLiveSyncState.agyRelease, pending.needsResume {
                 handleExternalSessionReleased(
@@ -357,15 +381,13 @@ extension SessionStore {
             $0.hostScope == hostScope ? $0 : nil
         }
         let hadUnavailablePagination = tracker?.paginatedHistoryUnavailable == true
-        let existingBackoffUntil = tracker?.backoffUntil
         let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+        let existingBackoffUntil = [tracker?.backoffUntil, agyReadDeadline(for: lease)].compactMap { $0 }.max()
         stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
 
         guard selectedSessionID == sessionID,
               appStore.activeHostScope == hostScope,
-              appStore.isConfigured,
-              connectionTermination == nil,
-              !appStore.requiresRePairing
+              canRetainExternalSyncState
         else {
             return
         }
@@ -383,7 +405,7 @@ extension SessionStore {
             if let existingBackoffUntil {
                 state.nextRead = max(state.nextRead, existingBackoffUntil)
             }
-            state.needsResume = isAppInBackground || isNetworkUnavailable
+            state.needsResume = isAppInBackground || isNetworkUnavailable || !appStore.isConfigured
             state.latest = signal
             externalLiveSyncState.agyRelease = state
             if state.needsResume || externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
@@ -394,7 +416,7 @@ extension SessionStore {
             }
             alignment = state
         } else {
-            guard !isAppInBackground, !isNetworkUnavailable else { return }
+            guard appStore.isConfigured, !isAppInBackground, !isNetworkUnavailable else { return }
             alignment = nil
         }
 
@@ -415,7 +437,7 @@ extension SessionStore {
                 }
             }
             guard self.selectedSessionID == sessionID,
-                  self.appStore.activeHostScope == hostScope,
+                  self.appStore.isConfigured, self.appStore.activeHostScope == hostScope,
                   !self.isAppInBackground,
                   !self.isNetworkUnavailable,
                   self.connectionTermination == nil,
@@ -442,7 +464,7 @@ extension SessionStore {
 
             guard !Task.isCancelled,
                   self.selectedSessionID == sessionID,
-                  self.appStore.activeHostScope == hostScope,
+                  self.appStore.isConfigured, self.appStore.activeHostScope == hostScope,
                   !self.isAppInBackground,
                   !self.isNetworkUnavailable,
                   let latest = self.sessionsByID[sessionID],
@@ -469,7 +491,8 @@ extension SessionStore {
             if delay > 0 {
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
-            guard externalLiveSyncState.agyRelease === state, appStore.activeHostScope == lease.hostScope,
+            guard externalLiveSyncState.agyRelease === state, appStore.isConfigured,
+                  appStore.activeHostScope == lease.hostScope,
                   selectedSessionID == lease.sessionID, !isAppInBackground, !isNetworkUnavailable,
                   connectionTermination == nil, !appStore.requiresRePairing,
                   sessionsByID[lease.sessionID]?.isExternallyHeldOnComputer == false else { return }
@@ -488,6 +511,9 @@ extension SessionStore {
                 interval = max(minimum, backoff ?? minimum)
             }
             state.nextRead = externalLiveSyncState.nowProvider().addingTimeInterval(Double(interval) / 1_000_000_000)
+            if case .retry(.some) = outcome {
+                rememberAgyReadLimit(state.nextRead, for: lease)
+            }
             if requested == state.latest {
                 guard case .retry(let backoff) = outcome, backoff != nil, !retried else { return }
                 retried = true
@@ -729,6 +755,9 @@ extension SessionStore {
                     let backoffDate = externalLiveSyncState.nowProvider()
                         .addingTimeInterval(Double(itemsBackoff) / 1_000_000_000)
                     tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+                    rememberAgyReadLimit(
+                        backoffDate, for: HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+                    )
                 }
             }
             externalLiveSyncState.trackersBySessionID[sessionID] = tracker
@@ -785,6 +814,11 @@ extension SessionStore {
         let backoffDate = externalLiveSyncState.nowProvider()
             .addingTimeInterval(Double(delayNs) / 1_000_000_000)
         tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+        if rateLimitDelayNanoseconds != nil {
+            rememberAgyReadLimit(
+                backoffDate, for: HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+            )
+        }
         if let targetRevision {
             // 失败或未拉齐后保留待同步标记，退避窗口结束后自动补齐；若在途期间已到达更新 revision 则不倒退。
             tracker.hasPendingEventSync = true
@@ -1383,7 +1417,8 @@ extension SessionStore {
         let windowStart = now.addingTimeInterval(-config.budgetWindowSeconds)
         tracker.autoSyncTimestamps.removeAll { $0 <= windowStart }
 
-        var earliestAllowed = now
+        let lease = HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+        var earliestAllowed = max(now, agyReadDeadline(for: lease) ?? .distantPast)
         if let backoffUntil = tracker.backoffUntil, backoffUntil > earliestAllowed {
             earliestAllowed = backoffUntil
         }

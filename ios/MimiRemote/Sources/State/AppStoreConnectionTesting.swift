@@ -175,8 +175,9 @@ extension AppStore {
             } catch {
                 // 仅网关明确返回的 AGY 适配器错误可与主机故障分开。不能跳过身份和协议校验，
                 // 也不能把未验证的本机候选当作已配对的电脑。
-                guard CodexAppServerConnectionError.isAgyAdapterFailure(error), route != .local,
-                      versionProbe != nil else { throw error }
+                guard CodexAppServerConnectionError.isAgyAdapterFailure(error), identityProbe != nil else {
+                    throw error
+                }
                 agyFailureMessage = UserFacingError(error).message
             }
             let version = try await candidateVersion
@@ -186,13 +187,6 @@ extension AppStore {
                 if agyFailureMessage != nil { try version.requireCompatible() }
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
                 return (version.capabilityNegotiation, agyFailureMessage)
-            }
-            if let agyFailureMessage, let versionProbe {
-                let verified = try await versionProbe(endpoint, token, identityTimeout)
-                try verified.requireCompatible()
-                try Task.checkCancellation()
-                guard scope.canVerify(self) else { throw CancellationError() }
-                return (verified.capabilityNegotiation, agyFailureMessage)
             }
             // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
             if identityProbe == nil,

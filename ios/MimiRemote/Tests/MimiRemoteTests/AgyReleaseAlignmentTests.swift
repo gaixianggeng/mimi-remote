@@ -203,23 +203,24 @@ extension ExternalComputerLiveSyncTests {
 
     @MainActor
     func testAgyHeldHistoryLimitSurvivesReleaseAndNetworkLoss() async throws {
+        try await verifyHeldRateLimit(disconnectBeforeRelease: false)
+    }
+
+    @MainActor
+    func testAgyHeldLimitSurvivesNetworkLossBeforeRelease() async throws {
+        try await verifyHeldRateLimit(disconnectBeforeRelease: true)
+    }
+
+    @MainActor
+    private func verifyHeldRateLimit(disconnectBeforeRelease: Bool) async throws {
         var row = agyWritableRow()
-        let (store, box, _) = makeTestStore(sessions: [row])
+        let socket = MockWebSocketClient()
+        let (store, box, _) = makeTestStore(sessions: [row], socket: socket)
         defer { store.stopAllExternalLiveSync() }
         store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
         store.upsert(row)
         store.setSelectedSessionID(row.id)
-        var reads: [Date] = []
-        box.handler = { _ in
-            reads.append(Date())
-            if reads.count == 1 {
-                throw CodexAppServerConnectionError.appServer(CodexAppServerError(
-                    code: -32080, message: "history budget limited",
-                    data: .object(["reason": .string("history_budget_limited"), "retryAfterMs": .int(500)])
-                ))
-            }
-            return HistoryMessagesPage(messages: [])
-        }
+        let readDates = limitFirstHistoryRead(box)
         var held = agyHeldRow(row)
         held.externalSyncState = ExternalSessionSyncState(
             activity: .busy, transcriptRevision: "working", lastSyncReason: .transcriptGrowth
@@ -227,20 +228,41 @@ extension ExternalComputerLiveSyncTests {
         store.applyLiveSessionIndexUpdate(held)
         try await waitUntil { store.externalLiveSyncState.trackersBySessionID[row.id]?.backoffUntil != nil }
         let deadline = try XCTUnwrap(store.externalLiveSyncState.trackersBySessionID[row.id]?.backoffUntil)
+        if disconnectBeforeRelease {
+            store.applyNetworkReachabilityStatus(.init(sequence: 11, status: .unsatisfied))
+            store.applyLiveSessionIndexUpdate(held)
+            store.reconcileExternalLiveSyncForSelectedSession()
+        }
         row.externalSyncState = ExternalSessionSyncState(
             activity: .idle, transcriptRevision: "released", lastSyncReason: .released
         )
         store.applyLiveSessionIndexUpdate(row)
-        await Task.yield()
-        XCTAssertNotNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
-        store.applyNetworkReachabilityStatus(.init(sequence: 11, status: .unsatisfied))
+        if disconnectBeforeRelease {
+            XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+        } else {
+            await Task.yield()
+            XCTAssertNotNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+            store.applyNetworkReachabilityStatus(.init(sequence: 11, status: .unsatisfied))
+        }
         store.applyNetworkReachabilityStatus(.init(sequence: 12, status: .satisfied))
         await store.networkRecoveryTask?.value
-        try await waitUntil { reads.count >= 2 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
-        let resumed = try XCTUnwrap(reads.dropFirst().first)
+        try await waitUntil { readDates().count >= 2 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        let resumed = try XCTUnwrap(readDates().dropFirst().first)
         XCTAssertGreaterThanOrEqual(resumed.timeIntervalSince(deadline), -0.01, "联网后仍需遵守电脑持有期间的限流")
-        XCTAssertEqual(reads.count, 2)
+        XCTAssertEqual(readDates().count, 2)
         XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "released")
+        XCTAssertEqual(socket.connectedSessionIDs, [row.id])
+        socket.onStatus?(.connected)
+        try await waitUntil { store.webSocketStatus == .connected }
+        store.applyLiveSessionIndexUpdate(row)
+        XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+        XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "released")
+
+        socket.onStatus?(.terminated(.credentialsInvalid))
+        try await waitUntil { store.connectionTermination == .credentialsInvalid }
+        XCTAssertNil(store.externalLiveSyncState.agyRelease, "凭据失效后必须清空旧电脑的对账状态")
+        XCTAssertNil(store.externalLiveSyncState.agyReadLimit)
+        XCTAssertEqual(readDates().count, 2)
     }
 
     @MainActor
@@ -303,6 +325,108 @@ extension ExternalComputerLiveSyncTests {
         await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "final")
+    }
+
+    @MainActor
+    func testAgyReleaseWaitsForCredentialsAcrossBackgroundNetworkChanges() async throws {
+        for late in [false, true] {
+            try await verifyReleaseWhileCredentialsSuspended(late: late)
+        }
+    }
+
+    @MainActor
+    private func verifyReleaseWhileCredentialsSuspended(late: Bool) async throws {
+        let app = makeIsolatedAppStore()
+        let accepted = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://agy.example.invalid:8787", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "desktop", displayName: "Desktop"), installationID: "test-desktop"
+        ))
+        XCTAssertTrue(accepted)
+        var row = agyWritableRow()
+        let (store, box, _) = makeTestStore(sessions: [row], configuredApp: app)
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        var reads = 0
+        var completed = 0
+        box.handler = { _ in
+            reads += 1
+            if !late && reads == 1 { try await Task.sleep(for: .seconds(4)) }
+            completed += 1
+            return HistoryMessagesPage(messages: [])
+        }
+        store.applyLiveSessionIndexUpdate(agyHeldRow(row))
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "settled", lastSyncReason: .released
+        )
+        if !late {
+            store.applyLiveSessionIndexUpdate(row)
+            try await waitUntil { reads == 1 }
+        }
+        store.suspendForBackground()
+        app.suspendCredentialsForBackground()
+        XCTAssertTrue(app.isCredentialMemorySuspended)
+        XCTAssertFalse(app.isConfigured)
+        store.applyNetworkReachabilityStatus(.init(sequence: 11, status: .unsatisfied))
+        if late { store.applyLiveSessionIndexUpdate(row) }
+        store.applyNetworkReachabilityStatus(.init(sequence: 12, status: .satisfied))
+        await store.networkRecoveryTask?.value
+        store.reconcileExternalLiveSyncForSelectedSession()
+        XCTAssertEqual(reads, late ? 0 : 1)
+        XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+        XCTAssertEqual(store.externalLiveSyncState.agyRelease?.needsResume, true)
+        try await app.restoreCredentialsForForeground()
+        XCTAssertTrue(app.isConfigured)
+        await store.resumeFromForeground(resumesRemoteWork: false)
+        store.reconcileExternalLiveSyncForSelectedSession()
+        await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
+        XCTAssertEqual(reads, late ? 1 : 2)
+        XCTAssertEqual(completed, 1)
+        XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "settled")
+    }
+
+    @MainActor
+    func testAgyReacquisitionRespectsReleaseReadLimit() async throws {
+        var row = agyWritableRow()
+        let (store, box, _) = makeTestStore(sessions: [row])
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        let readDates = limitFirstHistoryRead(box)
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "released", lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { (store.externalLiveSyncState.agyRelease?.nextRead ?? .distantPast) > Date() }
+        let deadline = try XCTUnwrap(store.externalLiveSyncState.agyRelease?.nextRead)
+        var held = agyHeldRow(row)
+        held.externalSyncState = ExternalSessionSyncState(
+            activity: .busy, transcriptRevision: "working", lastSyncReason: .transcriptGrowth
+        )
+        store.applyLiveSessionIndexUpdate(held)
+        XCTAssertNil(store.externalLiveSyncState.agyRelease)
+        try await waitUntil { readDates().count >= 2 }
+        let resumed = try XCTUnwrap(readDates().dropFirst().first)
+        XCTAssertGreaterThanOrEqual(resumed.timeIntervalSince(deadline), -0.01, "重新占用不能重置网关限流")
+        XCTAssertEqual(readDates().count, 2)
+    }
+
+    @MainActor
+    private func limitFirstHistoryRead(_ box: LatestTurnHandlerBox) -> @MainActor () -> [Date] {
+        var reads: [Date] = []
+        box.handler = { _ in
+            reads.append(Date())
+            if reads.count == 1 {
+                throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                    code: -32080, message: "history budget limited",
+                    data: .object(["reason": .string("history_budget_limited"), "retryAfterMs": .int(500)])
+                ))
+            }
+            return HistoryMessagesPage(messages: [])
+        }
+        return { reads }
     }
 
     @MainActor

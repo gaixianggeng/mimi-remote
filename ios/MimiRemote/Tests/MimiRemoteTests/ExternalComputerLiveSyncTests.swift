@@ -2138,8 +2138,14 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
 
     // MARK: - Helpers
 
-    final class LatestTurnHandlerBox: @unchecked Sendable {
-        var handler: ((String) async throws -> HistoryMessagesPage?)?
+    @MainActor
+    final class LatestTurnHandlerBox {
+        var handler: (@MainActor (String) async throws -> HistoryMessagesPage?)?
+
+        func read(_ sessionID: String) async throws -> HistoryMessagesPage? {
+            guard let handler else { return HistoryMessagesPage(messages: []) }
+            return try await handler(sessionID)
+        }
     }
 
     private final class ExternalLiveSyncRichMockClient: SessionStoreAPIClient, @unchecked Sendable {
@@ -2237,20 +2243,21 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
     }
 
     @MainActor
-    func makeTestStore(sessions: [AgentSession] = []) -> (SessionStore, LatestTurnHandlerBox, AgentProject) {
+    func makeTestStore(
+        sessions: [AgentSession] = [],
+        socket: MockWebSocketClient? = nil,
+        configuredApp: AppStore? = nil
+    ) -> (SessionStore, LatestTurnHandlerBox, AgentProject) {
         let project = makeProject(id: "proj-1")
-        let appStore = makeIsolatedAppStore()
-        appStore.token = "test-token"
+        let appStore = configuredApp ?? makeIsolatedAppStore()
+        if configuredApp == nil {
+            appStore.token = "test-token"
+        }
         let handlerBox = LatestTurnHandlerBox()
         let client = MockSessionStoreClient(
             projects: [project],
             sessions: sessions,
-            latestTurnHistoryHandler: { sessionID in
-                if let handler = handlerBox.handler {
-                    return try await handler(sessionID)
-                }
-                return HistoryMessagesPage(messages: [])
-            }
+            latestTurnHistoryHandler: { try await handlerBox.read($0) }
         )
         let store = SessionStore(
             appStore: appStore,
@@ -2260,7 +2267,9 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
                 workspaces: [AgentWorkspace(project: project)],
                 endpoint: appStore.endpoint
             ),
-            clientFactory: { client }
+            clientFactory: { client },
+            // 释放电脑端占用会重新订阅，不让测试中的恢复流程落到默认网关。
+            webSocketFactory: { socket ?? MockWebSocketClient() }
         )
         return (store, handlerBox, project)
     }
