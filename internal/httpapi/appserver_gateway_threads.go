@@ -305,10 +305,15 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 	if messageType != websocket.TextMessage {
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
+	return p.observeDecodedUpstreamFrame(messageType, decodeGatewayUpstreamFrame(payload))
+}
+
+func (p *appServerGatewayPolicy) observeDecodedUpstreamFrame(messageType int, inbound decodedGatewayFrame) upstreamFrameDecision {
+	payload := inbound.payload
+	if messageType != websocket.TextMessage || inbound.rpc == nil {
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
+	frame := *inbound.rpc
 	if strings.TrimSpace(frame.Method) != "" && frame.ID != nil {
 		if !appServerServerRequestAllowed(p.runtimeID, frame.Method) {
 			// 共享 App Server 可能产生 Desktop 私有反向请求。Mimi 不是该
@@ -378,6 +383,8 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		p.clearPendingServerRequestsForNotification(&frame)
 		if filtered, changed := p.sanitizeReplayedServerRequests(payload, &frame); changed {
 			payload = filtered
+			// 不复用原信封的 RawMessage 底层切片。
+			frame = appServerGatewayFrame{Method: frame.Method}
 			_ = json.Unmarshal(payload, &frame)
 		}
 		if err := p.rememberReplayedServerRequests(&frame); errors.Is(err, errGatewayAmbiguousRPC) {
@@ -397,7 +404,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 	var forwardedHistory *appServerGatewayPendingHistoryRequest
 	var notificationRequest appServerGatewayPendingClientRequest
 	if strings.TrimSpace(frame.Method) == "" && frame.ID != nil {
-		claim := p.claimUpstreamResponse(payload, &frame)
+		claim := p.claimUpstreamResponse(inbound)
 		notificationRequest = claim.clientRequest
 		if claim.dropReason != "" {
 			if claim.dropReason == "late" && (notificationRequest.method == "turn/start" || notificationRequest.method == "thread/queue/add") {
@@ -450,21 +457,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 							targetSinkGen: pending.artifactSinkGen,
 						}
 					}
-					if redacted, changed := p.router.redactInlineHistoryImagesInGatewayResponse(payload); changed {
-						payload = redacted
-					}
-					overHardCap := appServerGatewayHistoryResponseCapBytes > 0 && len(payload) > appServerGatewayHistoryResponseCapBytes
-					if !pending.redactOnly && (overHardCap || len(payload) > appServerHistoryInlinePageBytes) {
-						// 按回合分页仍会携带很大的工具输出；在耗尽网络与手机解析预算前，
-						// 复用按需读取。问答正文保持完整，不等到 5 MiB 硬上限才减负。
-						minimumItemBytes := appServerHistoryInlineOutputBytes
-						if overHardCap {
-							minimumItemBytes = appServerHistoryOutputMinItemBytes
-						}
-						if dehydrated, changed := p.router.dehydrateHistoryOutputs(payload, minimumItemBytes); changed {
-							payload = dehydrated
-						}
-					}
+					payload = p.router.rewriteHistoryResponse(payload, pending.redactOnly)
 				}
 				blocked := !pending.redactOnly && len(frame.Error) == 0 && len(frame.Result) > 0 && appServerGatewayHistoryResponseCapBytes > 0 && len(payload) > appServerGatewayHistoryResponseCapBytes
 				if blocked && pending.limit == 1 {
@@ -1746,6 +1739,12 @@ func (p *appServerGatewayPolicy) relatedThreadsFromResult(
 ) []appServerGatewayAllowedThread {
 	parent, ok := p.allowedThread(pending.threadID)
 	if !ok {
+		return nil
+	}
+	// Claude 子任务必须单独授权。其他运行时只在可能包含关系项时解析整页，
+	// JSON 转义可能隐藏类型名，遇到 Unicode 转义仍交给完整解析器。
+	if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID ||
+		(!bytes.Contains(raw, []byte("collabAgentToolCall")) && !bytes.Contains(raw, []byte("subAgentActivity")) && !bytes.Contains(raw, []byte(`\u`))) {
 		return nil
 	}
 	var ids []string

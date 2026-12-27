@@ -368,22 +368,13 @@ struct SettingsView: View {
                         .listRowInsets(EdgeInsets())
                         .accessibilityIdentifier("settings.tokenUsage")
                     } header: {
-                        SettingsGroupHeader(title: L10n.text(section.titleKey), showsDivider: showsDeviceEntry) {
-                            HStack(alignment: .center, spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
-                                if let computerName = quotaComputerDisplayName {
-                                    Text(computerName)
-                                        .settingsCaptionStyle()
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                        .accessibilityIdentifier("settings.tokenUsage.computerName")
-                                }
-                                AccountUsageRefreshButton(
-                                    isRefreshing: isRefreshingQuota,
-                                    onRefresh: refreshAccountUsage
-                                )
-                                .layoutPriority(1)
-                            }
-                        }
+                        AccountUsageHeader(
+                            title: L10n.text(section.titleKey),
+                            computerName: quotaComputerDisplayName,
+                            showsDivider: showsDeviceEntry,
+                            isRefreshing: isRefreshingQuota,
+                            onRefresh: refreshAccountUsage
+                        )
                     }
                     .settingsGroupRowStyle()
 
@@ -483,6 +474,10 @@ struct SettingsView: View {
     }
 
     private func refreshSettingsOnAppear() async {
+#if DEBUG
+        // 截图档案只有本地样例。不要向演示地址发起账号请求，或让离线错误遮住额度栏。
+        guard !appStore.debugLaunchConfiguration.seedsStoreScreenshotUI else { return }
+#endif
         // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
         guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
             return
@@ -663,7 +658,7 @@ struct SettingsView: View {
         return nil
     }
 
-    /// 「剩余额度」分组标题右侧仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
+    /// 「剩余额度」分组仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
     static func quotaHeaderComputerName(
         isConfigured: Bool,
         currentProfileDisplayName: String?
@@ -1142,30 +1137,74 @@ struct AccountTokenUsageCard: View {
     }
 }
 
-private struct AccountUsageRefreshButton: View {
+struct AccountUsageHeader: View {
+    let title: String
+    let computerName: String?
+    let showsDivider: Bool
     let isRefreshing: Bool
     let onRefresh: () async -> Void
 
     var body: some View {
+        // 先给刷新控件留足实际宽度。文字放不下时改为上下两行，长名称本身也可换行。
+        HStack(spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    heading
+                    Spacer(minLength: SettingsLayoutMetrics.groupTitleAccessorySpacing)
+                    computerLabel
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    heading
+                    computerLabel
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, SettingsLayoutMetrics.groupTitleBottomSpacing)
+
+            refreshButton.fixedSize()
+        }
+        .padding(
+            .top,
+            showsDivider ? SettingsLayoutMetrics.groupTitleSeparation - SettingsLayoutMetrics.groupTitleBottomSpacing : 0
+        )
+        .settingsStandardListRow()
+    }
+
+    private var heading: some View {
+        Text(title)
+            .settingsSectionHeaderStyle()
+            .lineLimit(nil)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("settings.tokenUsage.title")
+    }
+
+    @ViewBuilder private var computerLabel: some View {
+        if let computerName {
+            Text(computerName)
+                .settingsCaptionStyle()
+                .lineLimit(nil)
+                .accessibilityIdentifier("settings.tokenUsage.computerName")
+        }
+    }
+
+    private var refreshButton: some View {
         Button {
             Task { await onRefresh() }
         } label: {
-            // 与设备页线路行的刷新标记同一个样子：不单独画一枚带底色和描边的圆钮。
-            // 标记贴右，与下方各行的箭头落在同一列；44pt 命中区向左延伸（#563）。
-            SettingsTrailingAccessory(
-                systemImage: "arrow.clockwise",
-                isBusy: isRefreshing,
-                isDecorative: false
-            )
-            .frame(width: 44, height: 44, alignment: .trailing)
-            .contentShape(Rectangle())
+            // 标记仍与下方箭头靠右对齐（#563），辅助字号下允许图标超过最小热区。
+            // 进度圈叠在原图标的位置，刷新时保留辅助字号下更高的按钮热区。
+            SettingsTrailingAccessory(systemImage: "arrow.clockwise", isDecorative: false)
+                .opacity(isRefreshing ? 0 : 1)
+                .overlay {
+                    if isRefreshing {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // 布局只占标记本身的宽度，多出的命中区向左压在标题行的空白上。
-        // 高度同理不撑高标题行，「Token 使用量」才与设备页「当前电脑」落在同一高度，
-        // 切 Tab 时第一组标题不上下跳。
-        .padding(.leading, SettingsLayoutMetrics.trailingAccessoryWidth - 44)
-        .padding(.vertical, -14)
         .disabled(isRefreshing)
         .accessibilityLabel(
             isRefreshing

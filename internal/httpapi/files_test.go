@@ -17,6 +17,28 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
 )
 
+// 独立按旧客户端的字符串格式解码响应，覆盖文件、历史图片和输出分块。
+type fileReadResponse struct {
+	Path              string `json:"path"`
+	Name              string `json:"name"`
+	ContentType       string `json:"content_type"`
+	Size              int64  `json:"size"`
+	ContentBase64     string `json:"content_base64"`
+	OriginalByteCount int64  `json:"original_byte_count,omitempty"`
+	ContentVersion    string `json:"contentVersion,omitempty"`
+}
+
+func TestFileReadContentWireFormat(t *testing.T) {
+	for _, data := range [][]byte{nil, {}, {0xfb}, {0xfb, 0xff}, {0xff, 0xfe, 0x00}, []byte("中文🙂")} {
+		rec := httptest.NewRecorder()
+		writeFileReadResult(rec, httptest.NewRequest(http.MethodPost, "/api/files/read", nil), "data.bin", "application/octet-stream", data)
+		body := decodeJSON(t, rec)
+		if rec.Code != http.StatusOK || body["content_base64"] != base64.StdEncoding.EncodeToString(data) || body["size"] != float64(len(data)) {
+			t.Fatalf("payload of %d bytes changed: %s", len(data), rec.Body.String())
+		}
+	}
+}
+
 func readPreviewFile(t *testing.T, handler http.Handler, path string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
 

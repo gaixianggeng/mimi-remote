@@ -956,8 +956,11 @@ struct ComposerState {
             }
         }
     }
+    // 大图的 id 需要逐字节读取数据。仅在附件写入时生成，编辑草稿时按原始下标复用。
+    private(set) var attachmentIDs: [String] = []
     var attachments: [CodexAppServerUserInput] = [] {
         didSet {
+            attachmentIDs = attachments.map(\.id)
             if attachments != oldValue {
                 contentRevision &+= 1
             }

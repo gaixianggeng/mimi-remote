@@ -1,0 +1,30 @@
+# 产品体验记录
+
+开发前按模块查阅。独立验收者先从用户入口自行操作，记录第一印象后再用下表补查。只在适用范围内使用，当前明确需求和更新的已确认设计优先。
+
+## 已有设计约定
+
+| 场景 | 怎样尝试 | 用户应看到的结果 | 依据 |
+| --- | --- | --- | --- |
+| iOS 会话列表的信息层级 | 调大字号，浏览含长标题、运行中和选中项的列表 | 标题可换行，行高随内容增长，次要信息让位。选中有独立标记，运行状态色不占满整行 | [会话视觉规范](mim-34-conversation-visual-spec.md) |
+| iPad 阅读和输入 | 停在历史消息中段，保留草稿和附件，连续改变分屏宽度再恢复 | 仍读到同一段内容，草稿、附件和模型保留。待发送操作在宽窄交界处不闪跳 | [跨布局验收](mim-34-conversation-visual-spec.md#33-运行态人工验收) |
+| iOS 交互反馈 | 开启减弱动态效果，按下按钮，打开并关闭面板 | 按下立即有透明度反馈，无缩放。面板淡入淡出，无大幅位移。观察整个过程 | [交互反馈](mim-69-interaction-feedback.md) |
+| 设备页查看与切换 | 查看另一台电脑的详情，再在受控环境尝试一次失败的切换 | 查看不改变实际连接。切换时有反馈，失败后仍连接原设备，能看到原因并重试 | [设备页设计](mim-59-device-tab.md) |
+| Windows 会话库刷新 | 刷新时切换项目，再在同一项目模拟单渠道失败 | 迟到的旧响应不会覆盖新项目。同一项目中已有记录保留，并提示可能过期 | [会话库生命周期](gh-1021-windows-session-library.md#分页与生命周期) |
+| Codex 跨端已读 | 电脑端已完成但仍开着会话，手机选中后正文尚未加载 | 电脑占用与任务运行分开显示。仅选中不能清除未读，旧版本的阅读回执不能清掉新回复 | [会话状态与回执](gh-365-1652-codex-session-state.md) |
+
+## 历史回归
+
+| 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
+| --- | --- | --- | --- |
+| iOS 失败消息重试 | 在首次重试尚未返回时再次点按，等新回复回显 | 同一条消息只重新提交一次，原气泡更新为已确认，列表不重复插入。再次失败后仍能重试 | [重试回归用例](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationSendNavigationTests.swift) |
+| iPad 编辑长草稿时开关侧栏 | 在末尾和中间编辑，跨过 860 点宽度来回缩放，收放输入卡，再试选择和拼音组词。分别在键盘展开和收起时回看长稿中段，开关侧栏、在 875 和 935 点间反复缩放，再缩到 472 点后恢复全屏 | 原本可见的插入点重排后仍可见，无需再输入。快速续写不漏字且落在原位置，待选拼音仍可选词，主动回看时同一段文字仍在视野内，收起的键盘不会弹回 | [复现与验收](https://github.com/gaixianggeng/mimi-remote/issues/1733) · [编辑器回归](../../ios/MimiRemote/Tests/MimiRemoteTests/MessageTextSelectionTests.swift) · [布局切换](../../ios/MimiRemote/Tests/MimiRemoteTests/WorkbenchLayoutModeCommitTests.swift) |
+| iOS「我的」页剩余额度 | 最大辅助字号下展开和收起 iPad 侧栏，换用长电脑名，观察刷新前后 | 标题和电脑名可换行，文字与刷新热区分开，刷新中仍有读屏名称。普通字号空间充足时保持同一行 | [#1734](https://github.com/gaixianggeng/mimi-remote/issues/1734) · [额度布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |
+| iOS 紧凑「我的」浮层 | 在窄窗口和手机上切换中英文、常规与最大辅助字号，查看单个和多个额度并刷新 | 标题、比例、重置时间和空状态跟随系统字号，长文能换行。刷新按钮保留至少 44 pt 的热区，刷新时位置稳定。普通字号半高浮层仍能展示会话偏好 | [#1738](https://github.com/gaixianggeng/mimi-remote/issues/1738) · [紧凑额度回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |
+| iPad 横竖屏轮换 | 在长会话编辑短稿和长稿，保持键盘展开或先收起，在跟随末尾和回看旧消息时分别往返旋转。iPad mini 再选一条旧回复，转屏后点回到底部。大屏 iPad 还要在短对话中保留长草稿和键盘，停在第二条消息，转到能显示全文的竖屏再转回，连续两轮。再分别在拼音选词中、键盘打开后进入详情浮层时转屏，转横后关闭详情 | 输入栏与回底按钮紧邻键盘或底部安全区，回看时原文仍可见，即使竖屏能显示全文，转回后也保留原阅读位置。点击回底后末条消息完整显示在输入栏上方。旋转保留草稿，无需打字即可按新宽度调整高度。双栏下不中断组词，打开的详情面板可继续查看和关闭 | [#1424](https://github.com/gaixianggeng/mimi-remote/issues/1424) · [布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/WorkbenchLayoutModeCommitTests.swift) · [时间线底距](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationTimelineCollectionLayoutTests.swift) · [阅读位置](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationTimelineHistoryScrollTests.swift) |
+
+## 如何更新
+
+- 由主 Agent 将有复用价值的反馈写成「适用场景、触发操作、可观察判据、依据」。合并同类记录。规则变化时修订旧条目，写清范围和新的依据。
+- 设计约定链接到当前规格。历史回归附复现依据、测试或已核实的 Issue。用户明确认可或否定的设计另记为「已确认偏好」，保留适用平台和理由，不把一次性的取舍或验收者个人看法推广到全局。
+- 有可公开的脱敏对照图时可链接并说明差异。没有公开材料时用可复现的观察描述，不写入原始对话、真实用户数据、设备信息或本地路径。任务状态和待办仍由 GitHub Issues 管理。

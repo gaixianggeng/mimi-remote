@@ -133,6 +133,7 @@ export interface AgySessionBackend {
     running: boolean,
     holderActive: boolean,
     members?: readonly AgySwarmMember[],
+    requireComplete?: boolean,
   ): Promise<Turn[]>;
   readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
@@ -441,8 +442,8 @@ export function createAcpSessionBackend(
       return readAgySwarmRoster({ rootSessionId: sessionId, origin, env: env() });
     },
 
-    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members) {
-      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members);
+    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete) {
+      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete);
     },
 
     readTranscriptFirstUserPreview(transcriptPath: string) {
@@ -836,20 +837,32 @@ export class AgyCatalog {
 
 const HISTORY_CACHE_LIMIT = 8;
 
+export interface ResumeHistory {
+  revision: string;
+  turns: Turn[];
+  origins: CursorOrigins;
+  nativeTurnCount: number;
+  maxTurnOrdinal: number;
+}
+
+function turnOrdinals(sessionId: string, nativeTurnCount: number, turns: Turn[]) {
+  let maxTurnOrdinal = nativeTurnCount;
+  for (const turn of turns) {
+    maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
+  }
+  return { nativeTurnCount, maxTurnOrdinal };
+}
+
 export class AgyHistoryStore {
   readonly cursorOrigin = cursorOrigin;
   private readonly cache = new Map<
     string,
-    {
-      revision: string;
+    ResumeHistory & {
       membership: string;
       rosterRevision: string;
       swarmHistory?: Turn[];
       running: boolean;
       holderActive: boolean;
-      nativeTurnCount: number;
-      maxTurnOrdinal: number;
-      turns: Turn[];
     }
   >();
 
@@ -872,6 +885,32 @@ export class AgyHistoryStore {
     this.cache.delete(sessionId);
   }
 
+  /** 续聊已持有共享 ACP，只读同来源的本地历史，不能重入目录查询或另开一次回放。 */
+  async historyForResume(
+    sessionId: string, cwd: string, origin: AgySessionOrigin, roster: SwarmSnapshot,
+    previous?: ResumeHistory,
+  ): Promise<ResumeHistory | undefined> {
+    const disk = await this.backend.diskRevision?.(sessionId, origin);
+    if (!disk) return undefined;
+    const revision = JSON.stringify([origin, cwd, disk.signature]);
+    if (previous?.revision === revision) return previous;
+    if (disk.transcriptPath && this.backend.loadTranscriptTurns) {
+      const native = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false, roster.members, true);
+      if (!native.length) return undefined;
+      // 复核时若转写在读取期间又有变化，不能用半途的快照预留回合。
+      if (previous && (await this.backend.diskRevision?.(sessionId, origin))?.signature !== disk.signature) return undefined;
+      const projected = this.projectHistory(sessionId, native);
+      return { revision, ...projected, ...turnOrdinals(sessionId, native.length, projected.turns) };
+    }
+    // 只有数据库时，历史来自此前的 session/load。不能把过期、运行中或其他目录的快照当成完整历史。
+    const cached = this.cache.get(sessionId);
+    const rosterRevision = roster.availability === "available" ? JSON.stringify(roster.members) : "unavailable";
+    if (!cached || cached.running || cached.holderActive || cached.revision !== revision || cached.rosterRevision !== rosterRevision) {
+      return undefined;
+    }
+    return { ...cached, origins: new Map(cached.origins) };
+  }
+
   /**
    * 查询已落盘历史的回合数，用于在发起新回合时生成与历史快照一致的确定性 `turnId`。
    * 仅优先读取内存缓存或 transcript 文件，避免在活跃会话上额外触发 `session/load`。
@@ -887,12 +926,7 @@ export class AgyHistoryStore {
     const disk = await this.backend.diskRevision?.(sessionId, origin);
     if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
       const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false);
-      const merged = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-      let maxOrd = nativeTurns.length;
-      for (const turn of merged) {
-        maxOrd = Math.max(maxOrd, parseTurnOrdinal(sessionId, turn.id));
-      }
-      return { nativeTurnCount: nativeTurns.length, maxTurnOrdinal: maxOrd };
+      return turnOrdinals(sessionId, nativeTurns.length, this.applyKnownTurnOutcomes(sessionId, nativeTurns));
     }
     return {
       nativeTurnCount: cached?.nativeTurnCount ?? 0,
@@ -929,18 +963,13 @@ export class AgyHistoryStore {
       const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
       nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
     }
-    const nativeTurnCount = nativeTurns.length;
     const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
     registerOrigins(turns, origins);
 
-    let maxTurnOrdinal = nativeTurnCount;
-    for (const turn of turns) {
-      maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
-    }
-
     this.cache.delete(sessionId);
     this.cache.set(sessionId, {
-      revision, membership, rosterRevision, running, holderActive, nativeTurnCount, maxTurnOrdinal, turns,
+      revision, membership, rosterRevision, running, holderActive, turns, origins,
+      ...turnOrdinals(sessionId, nativeTurns.length, turns),
       swarmHistory: members.length || previous ? nativeTurns : undefined,
     });
     while (this.cache.size > HISTORY_CACHE_LIMIT) {
@@ -1032,14 +1061,14 @@ export class AgyHistoryStore {
     return turns.map((turn) => {
       const mappings = this.toolMappingsForTurn!(sessionId, turn.id);
       if (mappings.length === 0) return turn;
-      const knownIds = new Set(mappings.map((m) => m.itemId));
-      const usedMappingIdx = new Set<number>();
+      // 精确 ID 优先。相同 ID 可能出现多次，按原映射顺序逐个抵扣。
+      const exactMatches = new Map<string, number>();
+      for (const mapping of mappings) exactMatches.set(mapping.itemId, 0);
       const reassignedIds = new Map<number, string>();
 
       interface PendingTranscriptItem {
         itemIndex: number;
         item: Turn["items"][number];
-        groupKey: string;
         outputFingerprint?: string;
       }
 
@@ -1049,9 +1078,9 @@ export class AgyHistoryStore {
         if (item.type !== "commandExecution" && item.type !== "fileChange" && item.type !== "dynamicToolCall") {
           return;
         }
-        if (knownIds.has(item.id)) {
-          const exactIdx = mappings.findIndex((m, idx) => !usedMappingIdx.has(idx) && m.itemId === item.id);
-          if (exactIdx >= 0) usedMappingIdx.add(exactIdx);
+        const matches = exactMatches.get(item.id);
+        if (matches !== undefined) {
+          exactMatches.set(item.id, matches + 1);
           return;
         }
         const fp = toolItemFingerprint(item);
@@ -1061,45 +1090,55 @@ export class AgyHistoryStore {
         list.push({
           itemIndex,
           item,
-          groupKey,
           outputFingerprint: toolItemOutputFingerprint(item),
         });
         pendingByGroup.set(groupKey, list);
       });
 
-      for (const [groupKey, groupItems] of pendingByGroup) {
-        const candidateIndices: number[] = [];
-        mappings.forEach((m, idx) => {
-          if (!usedMappingIdx.has(idx) && `${m.itemType}\x00${m.fingerprint}` === groupKey) {
-            candidateIndices.push(idx);
-          }
-        });
-        if (candidateIndices.length === 0) continue;
+      if (pendingByGroup.size === 0) return turn;
+      const candidates = new Map<string, number[]>();
+      mappings.forEach((mapping, idx) => {
+        const count = exactMatches.get(mapping.itemId)!;
+        if (count > 0) {
+          exactMatches.set(mapping.itemId, count - 1);
+          return;
+        }
+        const key = `${mapping.itemType}\x00${mapping.fingerprint}`;
+        if (!pendingByGroup.has(key)) return;
+        const indices = candidates.get(key) ?? [];
+        indices.push(idx);
+        candidates.set(key, indices);
+      });
 
-        const unmatchedItems = [...groupItems];
+      for (const [groupKey, groupItems] of pendingByGroup) {
+        const candidateIndices = candidates.get(groupKey);
+        if (!candidateIndices) continue;
+        if (groupItems.length === 1 && candidateIndices.length === 1) {
+          reassignedIds.set(groupItems[0]!.itemIndex, mappings[candidateIndices[0]!]!.itemId);
+          continue;
+        }
+        const usedMappingIdx = new Set<number>();
 
         // 1) 同签名多调用优先按规范化输出指纹 1-to-1 精确关联（防止逆序完成时冷读互换 ID，B15/C05）。
         const itemOutCounts = new Map<string, number>();
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           if (entry.outputFingerprint) {
             itemOutCounts.set(entry.outputFingerprint, (itemOutCounts.get(entry.outputFingerprint) ?? 0) + 1);
           }
         }
-        const mapOutCounts = new Map<string, number>();
+        const uniqueOutputIndex = new Map<string, number | null>();
         for (const idx of candidateIndices) {
           const outFp = mappings[idx]?.outputFingerprint;
           if (outFp) {
-            mapOutCounts.set(outFp, (mapOutCounts.get(outFp) ?? 0) + 1);
+            uniqueOutputIndex.set(outFp, uniqueOutputIndex.has(outFp) ? null : idx);
           }
         }
         const remainingItems: PendingTranscriptItem[] = [];
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           const outFp = entry.outputFingerprint;
-          if (outFp && itemOutCounts.get(outFp) === 1 && mapOutCounts.get(outFp) === 1) {
-            const matchIdx = candidateIndices.find(
-              (idx) => !usedMappingIdx.has(idx) && mappings[idx]?.outputFingerprint === outFp,
-            );
-            if (matchIdx !== undefined) {
+          if (outFp && itemOutCounts.get(outFp) === 1) {
+            const matchIdx = uniqueOutputIndex.get(outFp);
+            if (matchIdx != null) {
               usedMappingIdx.add(matchIdx);
               reassignedIds.set(entry.itemIndex, mappings[matchIdx]!.itemId);
               continue;
@@ -1116,7 +1155,6 @@ export class AgyHistoryStore {
         // 2) 该签名只剩唯一一对候选时直接绑定。
         if (remainingItems.length === 1 && remainingMappingIndices.length === 1) {
           const onlyIdx = remainingMappingIndices[0]!;
-          usedMappingIdx.add(onlyIdx);
           reassignedIds.set(remainingItems[0]!.itemIndex, mappings[onlyIdx]!.itemId);
           continue;
         }
@@ -1148,7 +1186,6 @@ export class AgyHistoryStore {
             : [...remainingMappingIndices];
           for (let i = 0; i < remainingItems.length; i += 1) {
             const mapIdx = ordered[i]!;
-            usedMappingIdx.add(mapIdx);
             reassignedIds.set(remainingItems[i]!.itemIndex, mappings[mapIdx]!.itemId);
           }
         }

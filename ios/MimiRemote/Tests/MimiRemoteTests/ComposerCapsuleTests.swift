@@ -5,6 +5,79 @@ import XCTest
 
 @MainActor
 final class ComposerCapsuleTests: XCTestCase {
+    func testRunningIPadComposerFitsShortModelToVisibleCapsule() async throws {
+        let suite = "RunningIPadComposer.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(RunningTurnDelivery.queued.rawValue, forKey: RunningTurnDelivery.defaultStorageKey)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore()
+        )
+        let project = AgentProject(id: "project", name: "Test", path: "/test")
+        let session = AgentSession(
+            id: "running", projectID: project.id, project: project.name, dir: project.path,
+            title: "Layout", status: "running", source: "codex", runtimeProvider: "codex",
+            resumeID: nil, createdAt: nil, updatedAt: nil, activeTurnID: "active"
+        )
+        store.webSocketStatus = .connected
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        store.appServerModelOptions = [
+            CodexAppServerModelOption(
+                id: "short", title: "Pi", runtimeProvider: "codex", isDefault: true,
+                supportedReasoningEfforts: ["medium"], defaultReasoningEffort: "medium"
+            )
+        ]
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let theme = ThemeStore(defaults: defaults)
+        let capsule = UIHostingController(rootView: ComposerModelCapsule(title: "Pi", effort: "Medium")
+            .environmentObject(theme))
+        let reference = capsule.sizeThatFits(in: CGSize(width: 320, height: 120))
+        for width: CGFloat in [820, 600] {
+            let model = ComposerModelEntryTriggerBridge()
+            let root = ComposerView(availableWidth: width)
+                .environmentObject(store)
+                .environmentObject(store.conversationStore)
+                .environmentObject(theme)
+                .environment(\.horizontalSizeClass, .regular)
+                .environment(\.colorScheme, .dark)
+                .environment(\.composerModelEntryTriggerBridge, model)
+                .defaultAppStorage(defaults)
+                .frame(width: width)
+                .padding(12)
+                .background(Color(white: 0.07))
+            let host = UIHostingController(rootView: root)
+            host.safeAreaRegions = []
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: width + 24, height: 200)
+            window.overrideUserInterfaceStyle = .dark
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            host.view.layoutIfNeeded()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while model.triggerFrameInGlobal.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let frame = model.triggerFrameInGlobal
+            XCTAssertGreaterThanOrEqual(frame.width, ConversationMetrics.hitTarget)
+            XCTAssertEqual(frame.width, reference.width, accuracy: 1, "短模型与推理强度不应占满整个模型名预算")
+            XCTAssertGreaterThanOrEqual(frame.height, ConversationMetrics.hitTarget)
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "composer-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     func testVoiceKeepsItsEndButtonWhilePartialTranscriptIsSendable() {
         XCTAssertEqual(PhoneComposerPresentation.trailingAction(
             canSubmitDraft: true, isStopPrimaryAction: false, isVoiceActive: true
