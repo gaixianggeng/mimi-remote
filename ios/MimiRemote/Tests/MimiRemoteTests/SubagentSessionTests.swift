@@ -1776,3 +1776,159 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.context(for: "example")?.sources, [b, d])
     }
 }
+
+extension ConversationDataFlowTests {
+    private func replayMemberPage(_ store: SessionStore, parent: String, key: String? = nil, status: String = "completed") {
+        let sessionID = key ?? parent
+        var member = SessionContextSubagent(id: "member-\(parent)", parentThreadID: parent, status: status)
+        member.isHistory = true
+        let page = SessionContextSnapshot(sessionID: sessionID, threadID: parent, subagents: [member])
+        store.ingestMemberHistory(page, sessionID: sessionID, earlier: false)
+        store.conversationStore.appendSystem("Sample", sessionID: sessionID, createdAt: Date(timeIntervalSince1970: 1))
+    }
+
+    func testEvictedMemberHistoryReclaimsBothKeysAndRebuildsOnReopen() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let limit = ConversationStore.retainedSessionLimit
+        for index in 0..<(limit * 4) {
+            let parent = "parent-\(index)"
+            let alias = "codex_" + parent
+            replayMemberPage(store, parent: parent, key: index.isMultiple(of: 2) ? parent : alias)
+            for id in [parent, alias] {
+                XCTAssertEqual(contexts.context(for: id)?.subagents.first?.id, "member-" + parent)
+            }
+        }
+        for spelling in ["", "codex_"] {
+            let kept = (0..<(limit * 4)).filter { contexts.context(for: spelling + "parent-\($0)") != nil }
+            XCTAssertEqual(kept, Array((limit * 3)..<(limit * 4)))
+        }
+        for index in 0..<2 {
+            let parent = "parent-\(index)"
+            replayMemberPage(store, parent: parent, key: index == 0 ? parent : "codex_" + parent)
+            for id in [parent, "codex_" + parent] {
+                let member = try XCTUnwrap(contexts.context(for: id)?.subagents.first)
+                XCTAssertEqual(member.id, "member-" + parent)
+                XCTAssertEqual(member.parentThreadID, parent)
+            }
+        }
+    }
+
+    func testEvictionPreservesIndependentAndActiveAliasState() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        for parent in ["separate", "waiting", "running", "direct", "pending"] {
+            replayMemberPage(store, parent: parent, status: parent == "running" ? "running" : "completed")
+        }
+        contexts.upsert(.init(sessionID: "codex_separate", tasks: [.init(id: "task", kind: "task", title: "Test")]),
+                        fallbackSessionID: nil)
+        contexts.setSubagentPendingApproval(
+            parentSessionID: "waiting", childSessionID: "member-waiting",
+            approval: ApprovalSummary(id: "review", title: "Review", kind: "command", count: nil)
+        )
+        var row = SessionContextSubagent(id: "owner", parentThreadID: "direct", status: "running")
+        row.liveInputCount = 1
+        contexts.upsert(.init(sessionID: "direct", subagents: [row]), fallbackSessionID: nil)
+        store.queuedRunningTurnsBySessionID["codex_pending"] = [
+            QueuedTurnEntry(sessionID: "codex_pending", payload: .init(prompt: "Sample"), clientMessageID: "local", intent: .standard)
+        ]
+        for index in 0..<ConversationStore.retainedSessionLimit { replayMemberPage(store, parent: "new-\(index)") }
+        XCTAssertEqual(contexts.context(for: "codex_separate")?.tasks.first?.id, "task")
+        XCTAssertEqual(contexts.context(for: "codex_waiting")?.subagents.first?.pendingApproval?.id, "review")
+        XCTAssertEqual(contexts.context(for: "codex_running")?.subagents.first?.status, "running")
+        XCTAssertEqual(contexts.context(for: "codex_direct")?.subagents.last?.liveInputCount, 1)
+        XCTAssertEqual(contexts.context(for: "codex_pending")?.subagents.first?.id, "member-pending")
+        store.queuedRunningTurnsBySessionID["codex_pending"] = nil
+        store.trimListContexts(keeping: [])
+        XCTAssertNil(contexts.context(for: "codex_pending"))
+    }
+
+    func testReplayedAliasesRespectProfileAndIndependentHistory() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let original = store.appStore.activeHostScope.profileID
+        replayMemberPage(store, parent: "same")
+        replayMemberPage(store, parent: "owned")
+        // An independent page can be byte-for-byte identical to the derived entry.
+        replayMemberPage(store, parent: "owned", key: "codex_owned")
+        for index in 0..<(ConversationStore.retainedSessionLimit - 1) {
+            replayMemberPage(store, parent: "sample-\(index)")
+        }
+        XCTAssertNil(contexts.context(for: "codex_same"))
+        XCTAssertEqual(contexts.context(for: "codex_owned")?.subagents.first?.id, "member-owned")
+
+        let second = original + "-other"
+        contexts.activate(profileID: second)
+        store.conversationStore.activate(profileID: second)
+        replayMemberPage(store, parent: "sample-0")
+        contexts.turnProgress.remove(scope: ScopedSessionID(profileID: original, sessionID: "sample-0"))
+        XCTAssertEqual(contexts.context(for: "codex_sample-0")?.subagents.first?.id, "member-sample-0")
+        contexts.activate(profileID: original)
+        XCTAssertNil(contexts.context(for: "codex_sample-0"))
+        contexts.remove(profileID: second)
+        contexts.activate(profileID: second)
+        XCTAssertNil(contexts.context(for: "codex_sample-0"))
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testClearingMemberHistoryRestoresListBudgetAndPreservesSparseUpdates() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let limit = ConversationStore.retainedSessionLimit
+        let ids = (0..<(limit * 5)).map { "listed-\($0)" }
+        for offset in stride(from: 0, to: ids.count, by: limit) {
+            let page = ids[offset..<(offset + limit)].map { historyRow($0) }
+            store.replaceSessionsIfChanged(with: page, projectID: "sample")
+            for row in page { replayMemberPage(store, parent: row.id) }
+            if offset == 0 {
+                contexts.updateStatus(sessionID: ids[0], status: "running")
+                contexts.upsert(.init(sessionID: ids[1], sources: [
+                    .init(id: "external", kind: "source", label: "Retain")
+                ]), fallbackSessionID: nil)
+            }
+        }
+        store.replaceSessionsIfChanged(with: [], projectID: "sample")
+        XCTAssertEqual(contexts.context(for: ids[0])?.status?.type, "active")
+        XCTAssertEqual(contexts.context(for: ids[1])?.sources.map(\.id), ["external", "session_source"])
+        XCTAssertEqual(ids.filter { contexts.context(for: $0) != nil }.count, limit * 2 + 2)
+        XCTAssertEqual(ids.filter { contexts.context(for: "codex_" + $0) != nil }.count, limit)
+
+        let evicted = ids[2]
+        XCTAssertNil(contexts.context(for: evicted))
+        store.replaceSessionsIfChanged(with: [historyRow(evicted)], projectID: "sample")
+        replayMemberPage(store, parent: evicted)
+        let restored = try XCTUnwrap(contexts.context(for: evicted))
+        XCTAssertEqual(restored.sources.first?.id, "session_source")
+        XCTAssertEqual(restored.subagents.first?.id, "member-" + evicted)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testSelectedMemberHistorySurvivesEvictionUntilSelectionChanges() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let page = ["visible", "queued"].map { historyRow($0) }
+        store.replaceSessionsIfChanged(with: page, projectID: "sample")
+        store.selectedSessionID = "visible"
+        store.queuedRunningTurnsBySessionID["queued"] = [
+            QueuedTurnEntry(sessionID: "queued", payload: .init(prompt: "Sample"), clientMessageID: "draft", intent: .standard)
+        ]
+        for row in page { replayMemberPage(store, parent: row.id) }
+        for index in 0..<ConversationStore.retainedSessionLimit {
+            replayMemberPage(store, parent: "inactive-\(index)")
+        }
+        for row in page {
+            XCTAssertTrue(store.conversationStore.messages(for: row.id).isEmpty)
+            XCTAssertEqual(contexts.context(for: row.id)?.subagents.first?.id, "member-" + row.id)
+        }
+        store.selectedSessionID = nil
+        store.queuedRunningTurnsBySessionID["queued"] = nil
+        store.replaceSessionsIfChanged(with: [historyRow("next")], projectID: "sample")
+        for row in page {
+            let snapshot = try XCTUnwrap(contexts.context(for: row.id))
+            XCTAssertTrue(snapshot.subagents.isEmpty)
+            XCTAssertEqual(snapshot.threadID, row.id)
+        }
+    }
+}

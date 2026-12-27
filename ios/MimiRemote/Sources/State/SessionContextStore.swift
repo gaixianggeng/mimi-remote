@@ -27,14 +27,67 @@ final class SessionContextStore: ObservableObject {
     private let maxTasks = 8
     private var memberIndices: [ScopedSessionID: [String: Int]] = [:]
 
+    // Each derived member list names its actual source page. A pinned page
+    // can also own its own rows after its messages leave the transcript LRU.
+    private var memberHistoryOwners: [ScopedSessionID: ScopedSessionID] = [:]
+    var retainsHistoryScope: ((ScopedSessionID, _ includingTranscript: Bool) -> Bool)?
+
+    private static func alternateKey(for key: ScopedSessionID) -> ScopedSessionID {
+        let prefix = "codex_"
+        let id = key.sessionID
+        let other = id.hasPrefix(prefix) ? String(id.dropFirst(prefix.count)) : prefix + id
+        return ScopedSessionID(profileID: key.profileID, sessionID: other)
+    }
+
+    private static func isHistoryShell(_ context: SessionContextSnapshot, key: ScopedSessionID) -> Bool {
+        guard context.threadID == nil || context.threadID == key.sessionID
+                || key.sessionID == "codex_" + (context.threadID ?? "") else { return false }
+        return context == SessionContextSnapshot(
+            sessionID: key.sessionID, threadID: context.threadID, subagents: context.subagents, updatedAt: context.updatedAt
+        )
+    }
+
+    private static func canRebuildMembers(_ context: SessionContextSnapshot) -> Bool {
+        !context.subagents.isEmpty && context.subagents.allSatisfy { member in
+            guard member.isHistory, !member.harnessMember else { return false }
+            let status = SubagentStatusPresentation.productStatus(for: member)
+            return status.isTerminal || status == .unknown
+        }
+    }
+
+    private func discardReleasedMembers(at key: ScopedSessionID, owner: ScopedSessionID) {
+        guard memberHistoryOwners[key] == owner, historyOrdinals[owner] == nil,
+              retainsHistoryScope?(key, true) != true else { return }
+        memberHistoryOwners[key] = nil
+        guard historyOrdinals[key] == nil, var context = contextsBySessionID[key],
+              !turnProgress.hasState(for: key), harnessLedgers[key] == nil, harnessDirectory[key] == nil,
+              Self.canRebuildMembers(context) else { return }
+        let onlyMembers = Self.isHistoryShell(context, key: key)
+        guard owner == key || (onlyMembers && providers[key] == nil) else { return }
+        memberIndices[key] = nil
+        turnProgress.removeDirectory(for: key)
+        context.subagents = []
+        setContext(onlyMembers ? nil : context, for: key)
+    }
+
     init() {
         turnProgress.didRemoveScope = { [weak self] key in
             guard let self else { return }
             if self.harnessLedgers.removeValue(forKey: key) != nil, key.profileID == self.activeProfileID {
                 self.onHarnessMembers?([key.sessionID: []])
             }
-            self.historyOrdinals[key] = nil
+            let hadPage = self.historyOrdinals.removeValue(forKey: key) != nil
+            let wasDerived = self.memberHistoryOwners.removeValue(forKey: key) != nil
+            if hadPage, !self.memberHistoryOwners.isEmpty {
+                self.discardReleasedMembers(at: Self.alternateKey(for: key), owner: key)
+            }
             guard var context = self.contextsBySessionID[key] else { return }
+            let replayedPage = (hadPage || wasDerived) && Self.canRebuildMembers(context)
+            if replayedPage, self.retainsHistoryScope?(key, false) == true {
+                self.memberHistoryOwners[key] = key
+                self.turnProgress.directory(for: key).update(context.subagents)
+                return
+            }
             // Match the transcript LRU. Live rows may still own a request.
             context.subagents.removeAll { row in
                 let status = SubagentStatusPresentation.productStatus(for: row)
@@ -44,6 +97,10 @@ final class SessionContextStore: ObservableObject {
             context.harnessTeam = nil
             if context.subagents.isEmpty {
                 self.memberIndices[key] = nil
+                if replayedPage, Self.isHistoryShell(context, key: key) {
+                    self.setContext(nil, for: key)
+                    return
+                }
             } else {
                 self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
                 self.turnProgress.directory(for: key).update(context.subagents)
@@ -81,6 +138,7 @@ final class SessionContextStore: ObservableObject {
 
     func remove(profileID: String) {
         turnProgress.remove(profileID: profileID)
+        memberHistoryOwners = memberHistoryOwners.filter { $0.key.profileID != profileID }
         listOrder[profileID] = nil
         harnessLedgers = harnessLedgers.filter { $0.key.profileID != profileID }
         harnessDirectory = harnessDirectory.filter { $0.key.profileID != profileID }
@@ -113,10 +171,24 @@ final class SessionContextStore: ObservableObject {
 
     private func setContext(_ context: SessionContextSnapshot?, for key: ScopedSessionID) {
         notifyContextChange()
+        // An overlay of history members can fall away when the transcript is
+        // reclaimed. Keep its list position only if the other fields agree.
+        if listOrder[key.profileID]?[key.sessionID] != nil,
+           !Self.sameListFields(contextsBySessionID[key], context) {
+            listOrder[key.profileID]?[key.sessionID] = nil
+        }
+        if let owner = memberHistoryOwners[key], owner != key || contextsBySessionID[key]?.subagents != context?.subagents {
+            memberHistoryOwners[key] = nil
+        }
         contextsBySessionID[key] = context
-        // A later live event, member attachment or history read may be richer
-        // than the list projection. Only a new list row can nominate it again.
-        listOrder[key.profileID]?[key.sessionID] = nil
+    }
+
+    private static func sameListFields(_ lhs: SessionContextSnapshot?, _ rhs: SessionContextSnapshot?) -> Bool {
+        guard var lhs, var rhs else { return false }
+        lhs.subagents = []
+        rhs.subagents = []
+        lhs.updatedAt = rhs.updatedAt
+        return lhs == rhs
     }
 
     // Merge in order so later rows see earlier ownership and member updates.
@@ -142,6 +214,10 @@ final class SessionContextStore: ObservableObject {
     }
 
     func trimListSummaries(keeping current: Set<SessionID>, isProtected: (SessionID) -> Bool) {
+        // A selection or pending operation may have ended since eviction.
+        for (key, owner) in memberHistoryOwners where key.profileID == activeProfileID {
+            discardReleasedMembers(at: key, owner: owner)
+        }
         let limit = ConversationStore.retainedSessionLimit
         guard let order = listOrder[activeProfileID], order.count > limit else { return }
         let outside = order.filter { !current.contains($0.key) }
@@ -173,7 +249,7 @@ final class SessionContextStore: ObservableObject {
         }
     }
 
-    private static func requiresLiveState(_ session: AgentSession) -> Bool {
+    static func requiresLiveState(_ session: AgentSession) -> Bool {
         session.isRunning || session.activeTurnID != nil || session.pendingApproval != nil
             || session.pendingUserInput != nil || session.isLocalDraft || session.writerHeldElsewhere == true
     }
@@ -206,6 +282,10 @@ final class SessionContextStore: ObservableObject {
         var next = context
         next.sessionID = sessionID
         let scopedSessionID = scopedSessionID(for: sessionID)
+        // Even an identical direct observation has independent ownership.
+        if let owner = memberHistoryOwners[scopedSessionID], owner != scopedSessionID {
+            memberHistoryOwners[scopedSessionID] = nil
+        }
         if let provider = context.environment?.runtimeProvider, !provider.isEmpty {
             if let previous = providers[scopedSessionID], previous != provider {
                 turnProgress.remove(scope: scopedSessionID)
@@ -544,6 +624,16 @@ final class SessionContextStore: ObservableObject {
             }
             for candidate in candidates where candidate != merged.sessionID {
                 let key = scopedSessionID(for: candidate)
+                let historyOwner: ScopedSessionID?
+                if candidates.count == 2, let source = merged.sessionID, candidates.contains(source),
+                   updates.allSatisfy(\.isHistory) {
+                    let owner = scopedSessionID(for: source)
+                    let derived = contextsBySessionID[key] == nil || memberHistoryOwners[key] == owner
+                    historyOwner = derived && historyOrdinals[owner] != nil ? owner : nil
+                } else {
+                    historyOwner = nil
+                }
+                if historyOwner == nil { memberHistoryOwners[key] = nil }
                 let update = SessionContextSnapshot(
                     sessionID: candidate, threadID: parent, subagents: updates, updatedAt: merged.updatedAt
                 )
@@ -557,6 +647,7 @@ final class SessionContextStore: ObservableObject {
                 }
                 if contextsBySessionID[key] != next {
                     setContext(next, for: key)
+                    if let historyOwner { memberHistoryOwners[key] = historyOwner }
                 }
             }
         }
@@ -577,6 +668,7 @@ final class SessionContextStore: ObservableObject {
         _ context: SessionContextSnapshot?, parent: SessionID, earlier: Bool
     ) -> SessionContextSnapshot? {
         let key = scopedSessionID(for: parent)
+        memberHistoryOwners[key] = nil
         if earlier {
             historyOrdinals[key, default: 0] -= 1
         } else {

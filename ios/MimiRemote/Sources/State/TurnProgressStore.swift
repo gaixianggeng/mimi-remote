@@ -555,8 +555,12 @@ final class TurnProgressStore {
         slots[scope] != nil || owners[scope] != nil || latestSequence[scope] != nil || layouts[scope] != nil
     }
 
-    func remove(scope: ScopedSessionID) {
+    func removeDirectory(for scope: ScopedSessionID) {
         directories.removeValue(forKey: scope)?.update([])
+    }
+
+    func remove(scope: ScopedSessionID) {
+        removeDirectory(for: scope)
         latestSequence[scope] = nil
         slots[scope] = nil
         owners[scope] = nil

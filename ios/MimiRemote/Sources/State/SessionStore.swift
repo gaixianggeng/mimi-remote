@@ -955,6 +955,9 @@ final class SessionStore: ObservableObject {
         reloadSessionControlStates()
         reloadSessionReminders()
         reloadQueuedTurns()
+        self.contextStore.retainsHistoryScope = { [weak self] key, includingTranscript in
+            self?.retainsHistoryScope(key, includingTranscript: includingTranscript) ?? true
+        }
         installSessionIndexObserver()
         notificationNavigation.onNavigation = { [weak self] in
             // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。

@@ -911,7 +911,16 @@ extension SessionStore {
         }
     }
 
-    private func retainsContextOutsideList(_ id: SessionID) -> Bool {
+    func retainsHistoryScope(_ key: ScopedSessionID, includingTranscript: Bool) -> Bool {
+        guard key.profileID == appStore.activeHostScope.profileID else { return false }
+        let id = key.sessionID
+        // The evicted transcript is still in the published dictionary during the callback.
+        if let session = sessionsByID[id], SessionContextStore.requiresLiveState(session) { return true }
+        return retainsContextOutsideList(id, includingTranscript: includingTranscript)
+            || remoteSessionSearchResults.contains { $0.id == id }
+    }
+
+    private func retainsContextOutsideList(_ id: SessionID, includingTranscript: Bool = true) -> Bool {
         if id == selectedSessionID || id == connectedSessionID || id == relatedSessionSocketID
             || pinnedSessionIDs.contains(id) || id == selectedCarStatusSession?.sessionID { return true }
         if queuedRunningTurnsBySessionID[id] != nil || pendingPermissionTurnBoundariesBySessionID[id] != nil
@@ -919,7 +928,8 @@ extension SessionStore {
             || pendingApprovalDecisionIDsBySessionID[id] != nil || pendingUserInputRequestsBySessionID[id] != nil
             || pendingUserInputResponseIDsBySessionID[id] != nil { return true }
         return missingRunningSessionStateByID[id] != nil || missingRunningSessionReconciliationTasksByID[id] != nil
-            || conversationStore.hasLoadedHistory(sessionID: id) || !conversationStore.messages(for: id).isEmpty
+            || (includingTranscript && (conversationStore.hasLoadedHistory(sessionID: id)
+                || !conversationStore.messages(for: id).isEmpty))
     }
 
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
