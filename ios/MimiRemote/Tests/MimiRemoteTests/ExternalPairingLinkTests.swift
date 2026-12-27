@@ -682,6 +682,89 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(try app.client().endpoint, direct.endpoint)
     }
 
+    func testForegroundDuringTunnelActivationCannotRouteNewHostThroughPreviousTunnel() async throws {
+        try await checkExternalTunnelHandoff(losingPrepared: false)
+    }
+
+    func testLostPreparedTunnelNeverRestartsPreviousHostUnderNewCredentials() async throws {
+        try await checkExternalTunnelHandoff(losingPrepared: true)
+    }
+
+    private func checkExternalTunnelHandoff(losingPrepared: Bool) async throws {
+        let defaults = isolatedDefaults()
+        let (_, app, keychain) = makeIdentityStores(defaults: defaults)
+        let original = try await saveProfile("a", in: app)
+        try app.setActiveConnectionProfileRoute(.managedTailcat)
+        let storage = TokenStore(keychain: keychain)
+        let oldAddress = UUID().uuidString
+        try storage.saveTailcatAddress(oldAddress, profileID: original.id)
+        let runtime = TailcatExperimentRuntimeStub(startResults: (1...6).map { .success("http://localhost:980\($0)") })
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: storage, runtime: runtime,
+            localEndpointProbe: { _ in true },
+            bridge: .init(
+                isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let store = makeSessionStore(app, controller: controller)
+        let initial = await controller.recoverRouteFromForeground(
+            appStore: app, refreshPathDiagnosticAfterPreparation: false
+        )
+        XCTAssertTrue(initial)
+        let gate = PairingActivationGate()
+        await runtime.interceptNextActivation(gate: losingPrepared ? nil : gate, losingPrepared: losingPrepared)
+        let url = try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL))
+        let opening = Task { await store.openPairingLink(url) }
+        defer {
+            gate.release()
+            opening.cancel()
+        }
+        if losingPrepared {
+            await opening.value
+            // 模拟候选已在激活前丢失。即使档案已提交，也不能把失效端口交给下一次请求。
+            let live = await runtime.currentEndpoint()
+            XCTAssertTrue(app.tailcatExperimentEndpoint == live)
+        } else {
+            try await waitUntil { gate.isBlocking }
+            XCTAssertEqual(app.activeConnectionProfile?.installationID, "installation-b")
+            store.suspendForBackground()
+            app.suspendCredentialsForBackground()
+            try await app.restoreCredentialsForForeground()
+            // 释放任务排在当前 MainActor 调用首次挂起之后。恢复必须认出 B，或等待交接结束。
+            Task { @MainActor in gate.release() }
+            _ = await controller.recoverRouteFromForeground(
+                appStore: app, refreshPathDiagnosticAfterPreparation: false
+            )
+            await store.resumeFromForeground(resumesRemoteWork: false)
+            await opening.value
+        }
+
+        let paired = try XCTUnwrap(app.activeConnectionProfile)
+        XCTAssertEqual(paired.installationID, "installation-b")
+        XCTAssertNotEqual(paired.id, original.id)
+        XCTAssertTrue(paired.connectionRoute.usesTailcat)
+        XCTAssertTrue(app.isTailcatExperimentModeEnabled)
+        XCTAssertTrue(try app.token == storage.load(profileID: paired.id))
+        let newAddress = try storage.loadTailcatAddress(profileID: paired.id)
+        XCTAssertFalse(newAddress.isEmpty)
+        XCTAssertTrue(newAddress != oldAddress)
+        XCTAssertTrue(try storage.loadTailcatAddress(profileID: original.id) == oldAddress)
+
+        let recovered = await controller.recoverRouteFromForeground(
+            appStore: app, refreshPathDiagnosticAfterPreparation: false
+        )
+        XCTAssertTrue(recovered)
+        let starts = await runtime.startedAddresses
+        XCTAssertTrue(starts.first == oldAddress)
+        XCTAssertTrue(starts.dropFirst().allSatisfy { $0 == newAddress })
+        XCTAssertTrue(controller.address == newAddress)
+        let live = await runtime.currentEndpoint()
+        XCTAssertNotNil(live)
+        XCTAssertTrue(app.tailcatExperimentEndpoint == live)
+        XCTAssertTrue(try app.client().endpoint == live)
+    }
+
     func testStagedPairingRejectsTemporaryRoutesAndLateForegroundRecoveryUntilCommit() async throws {
         let defaults = isolatedDefaults()
         let (_, app, _) = makeIdentityStores(defaults: defaults)

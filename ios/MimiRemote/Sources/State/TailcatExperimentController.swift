@@ -1424,17 +1424,24 @@ final class TailcatExperimentController: ObservableObject {
         if let profileID = pendingPairing.targetProfileID {
             profileRoutes(profileID).commit(pendingPairing.routeChanges)
         }
-        self.pendingPairing = nil
+        // 凭据和档案已属于新电脑。先同步恢复地址，激活结束前继续独占暂存线路，
+        // 避免前台恢复、探测或临时切换重启上一台电脑的代理。
+        let legacyWasAssigned = pendingPairing.previousRoute.legacyAddress == pendingPairing.stableAddress
+        if pendingPairing.targetProfileID != nil,
+           appStore.connectionProfiles.count == 1 || legacyWasAssigned {
+            try? tokenStore.deleteTailcatExperimentAddress()
+            defaults.removeObject(forKey: Self.enabledKey)
+        }
+        address = pendingPairing.stableAddress
+        isEnabled = true
+        var activationFailure: Error?
         do {
             try await runtime.activatePrepared(endpoint: pendingPairing.localEndpoint)
         } catch {
-            guard ownsOperation(
-                generation: pendingPairing.generation,
-                activeProfileID: committedProfileID,
-                appStore: appStore
-            ), self.pendingPairing == nil else { return }
-            state = .failed(message: error.localizedDescription)
-            return
+            activationFailure = error
+        }
+        if self.pendingPairing?.generation == pendingPairing.generation {
+            self.pendingPairing = nil
         }
         guard ownsOperation(
             generation: pendingPairing.generation,
@@ -1444,14 +1451,12 @@ final class TailcatExperimentController: ObservableObject {
             if !hasStagedRoute { try? await runtime.stop(ifCurrentEndpoint: pendingPairing.localEndpoint) }
             return
         }
-        let legacyWasAssigned = pendingPairing.previousRoute.legacyAddress == pendingPairing.stableAddress
-        if pendingPairing.targetProfileID != nil,
-           appStore.connectionProfiles.count == 1 || legacyWasAssigned {
-            try? tokenStore.deleteTailcatExperimentAddress()
-            defaults.removeObject(forKey: Self.enabledKey)
+        if let activationFailure {
+            // 激活失败不能继续访问未经确认的端点。后续重试只按新电脑的地址重建。
+            appStore.setTailcatExperimentEndpoint(nil)
+            state = .failed(message: activationFailure.localizedDescription)
+            return
         }
-        address = pendingPairing.stableAddress
-        isEnabled = true
         appStore.setTailcatExperimentEndpoint(pendingPairing.localEndpoint)
         appStore.setTailcatExperimentModeEnabled(true)
         state = .connected(endpoint: pendingPairing.localEndpoint)
