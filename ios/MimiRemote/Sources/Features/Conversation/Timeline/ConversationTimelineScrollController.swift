@@ -96,6 +96,7 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private(set) var scope: ScopedSessionID?
     @ObservationIgnored private(set) var revision = 0
     @ObservationIgnored private var isActive = false
+    @ObservationIgnored private var onReadingListBound: (() -> Void)?
     @ObservationIgnored private var hasContent = false
     @ObservationIgnored private var tail: ConversationTimelineTailDescriptor?
     @ObservationIgnored private var rowIDs: [String] = []
@@ -263,6 +264,8 @@ final class ConversationTimelineScrollController {
     func bind(scrollView: UIScrollView, epoch expectedEpoch: Int) {
         guard isActive, epoch == expectedEpoch else { return }
         viewport.bind(scrollView)
+        onReadingListBound?()
+        onReadingListBound = nil
         scheduleNativeTailHandoffIfReady()
         schedulePending()
     }
@@ -545,7 +548,9 @@ final class ConversationTimelineScrollController {
     }
 
     /// 新列表尚未挂载。先取消首屏贴尾，再用历史补页的原文定位与行 ID 回退完成交接。
-    func resumeLayoutReading(_ position: ReadingPosition, in snapshot: ConversationTimelineSnapshot) {
+    func resumeLayoutReading(
+        _ position: ReadingPosition, in snapshot: ConversationTimelineSnapshot, onBound: @escaping () -> Void
+    ) {
         guard mode == .initialPositioning, isActive, scope == position.scope,
               snapshot.scope == position.scope,
               snapshot.rows.contains(where: { row in
@@ -560,6 +565,11 @@ final class ConversationTimelineScrollController {
         isHistoryAnchor = true
         updateAnchorFallback(in: snapshot.rows)
         pending = .anchor
+        if viewport.scrollView != nil {
+            onBound()
+        } else {
+            onReadingListBound = onBound
+        }
     }
 
     func beginLoadingEarlierHistory() {
@@ -580,6 +590,7 @@ final class ConversationTimelineScrollController {
         cancelPending()
         releaseAnchor()
         execute = nil
+        onReadingListBound = nil
         viewport.reset()
         expansion = nil
         isActive = false

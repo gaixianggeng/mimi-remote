@@ -85,38 +85,76 @@ final class TimelineLayoutHandoff {
         let localSubmission: UInt64
     }
 
-    private weak var current: ConversationTimelineScrollController?
-    private var rendered: ReadingContext?
+    private struct RenderedTimeline {
+        weak var controller: ConversationTimelineScrollController?
+        let epoch: Int
+        let compact: Bool
+        var context: ReadingContext
+
+        @MainActor var isVisible: Bool {
+            guard let list = controller?.viewport.scrollView, let window = list.window,
+                  list.convert(list.bounds, to: window).intersects(window.bounds) else { return false }
+            var ancestor: UIView? = list
+            while let view = ancestor {
+                guard !view.isHidden, view.alpha > 0.01 else { return false }
+                ancestor = view.superview
+            }
+            return true
+        }
+    }
+
+    private var rendered: [RenderedTimeline] = []
     private var pending: (
         position: ConversationTimelineScrollController.ReadingPosition,
-        context: ReadingContext, capturedAt: Date
+        source: RenderedTimeline, capturedAt: Date, id: UUID
     )?
 
     func capture(lease: SessionSelectionLease, now: Date = Date()) {
         pending = nil
-        guard let rendered, rendered.lease == lease,
-              let position = current?.readingPositionForLayoutChange(),
+        // 从紧凑导航切回侧栏时，SwiftUI 还可能创建一份短命的过渡列表。
+        // 最后注册的未必是用户正在看的那份。只认当前窗口中可见且唯一的列表。
+        let candidates = rendered.filter { $0.context.lease == lease && $0.isVisible }
+        guard candidates.count == 1, let source = candidates.first,
+              let position = source.controller?.readingPositionForLayoutChange(),
               position.scope.sessionID == lease.sessionID,
               position.scope.profileID == lease.hostScope.profileID else { return }
-        pending = (position, rendered, now)
+        pending = (position, source, now, UUID())
     }
 
     func attach(
         _ controller: ConversationTimelineScrollController, snapshot: ConversationTimelineSnapshot,
-        lease: SessionSelectionLease, versions: ConversationTimelineSourceVersions, now: Date = Date()
+        lease: SessionSelectionLease, versions: ConversationTimelineSourceVersions,
+        compact: Bool, now: Date = Date()
     ) {
         // 新树的首轮投影也会报告早先的发送。只让换树期间的新发送覆盖原阅读位置。
         let context = ReadingContext(
             lease: lease, lifetime: versions.lifetime, localSubmission: versions.localSubmission
         )
-        rendered = context
-        guard current !== controller else { return }
-        current = controller
+        rendered.removeAll { $0.controller == nil || $0.controller?.epoch != $0.epoch }
+        if let index = rendered.firstIndex(where: { $0.controller === controller }) {
+            rendered[index].context = context
+            return
+        }
+        rendered.append(RenderedTimeline(
+            controller: controller, epoch: controller.epoch, compact: compact, context: context
+        ))
         guard let saved = pending else { return }
-        pending = nil
-        guard saved.context == context,
-              (0...ComposerLayoutHandoff.restoreWindow).contains(now.timeIntervalSince(saved.capturedAt)) else { return }
-        controller.resumeLayoutReading(saved.position, in: snapshot)
+        guard saved.source.context == context,
+              (0...ComposerLayoutHandoff.restoreWindow).contains(now.timeIntervalSince(saved.capturedAt)) else {
+            pending = nil
+            return
+        }
+        guard saved.source.compact != compact else { return }
+        if let source = saved.source.controller, source.epoch == saved.source.epoch,
+           source.mode == .followingTail || source.isInteracting {
+            pending = nil
+            return
+        }
+        // 过渡列表也会收到首屏投影。只有绑定滚动视图才算完成交接。
+        controller.resumeLayoutReading(saved.position, in: snapshot) { [weak self, id = saved.id] in
+            guard self?.pending?.id == id else { return }
+            self?.pending = nil
+        }
     }
 }
 

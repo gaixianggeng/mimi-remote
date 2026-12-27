@@ -1205,6 +1205,11 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         )
         let controller = ConversationTimelineScrollController()
         let list = UIScrollView(frame: CGRect(x: 0, y: 0, width: 500, height: 600))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.addSubview(list)
+        window.isHidden = false
+        defer { window.isHidden = true }
         list.contentSize.height = 2_400
         list.contentOffset.y = 1_800
         controller.prepare(snapshot)
@@ -1228,32 +1233,86 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         let initial = lease()
         let version = ConversationTimelineSourceVersions(lifetime: 1, revision: 10, localSubmission: 7)
         let now = Date()
+        enum Transition { case normal, hiddenCopy, oldTree, temporaryFirst, reused, alreadyBound, returnToTail }
+
         func canResume(
+            _ transition: Transition = .normal,
             captured: SessionSelectionLease = initial, target: SessionSelectionLease = initial,
             next: ConversationTimelineSourceVersions = version, delay: TimeInterval = 0
         ) -> Bool {
             let handoff = TimelineLayoutHandoff()
-            handoff.attach(controller, snapshot: snapshot, lease: initial, versions: version)
+            handoff.attach(controller, snapshot: snapshot, lease: initial, versions: version, compact: false)
+            let extra = ConversationTimelineScrollController()
+            extra.prepare(snapshot)
+            let otherList = UIScrollView(frame: list.frame)
+            defer { otherList.removeFromSuperview() }
+            func registerExtra() {
+                handoff.attach(
+                    extra, snapshot: snapshot, lease: initial, versions: version, compact: transition != .oldTree
+                )
+            }
+            if transition == .hiddenCopy || transition == .reused {
+                registerExtra()
+                if transition == .hiddenCopy {
+                    window.addSubview(otherList)
+                    otherList.isHidden = true
+                    extra.bind(scrollView: otherList, epoch: extra.epoch)
+                } else {
+                    extra.invalidate()
+                }
+            }
             handoff.capture(lease: captured, now: now)
-            let replacement = ConversationTimelineScrollController()
+            if transition == .temporaryFirst || transition == .alreadyBound || transition == .oldTree {
+                registerExtra()
+                if transition == .alreadyBound || transition == .oldTree {
+                    window.addSubview(otherList)
+                    extra.bind(scrollView: otherList, epoch: extra.epoch)
+                    extra.invalidate()
+                }
+            }
+            if transition == .returnToTail { controller.returnToTail() }
+            let replacement = transition == .reused ? extra : ConversationTimelineScrollController()
             replacement.prepare(snapshot)
             handoff.attach(
-                replacement, snapshot: snapshot, lease: target, versions: next, now: now.addingTimeInterval(delay)
+                replacement, snapshot: snapshot, lease: target, versions: next, compact: true,
+                now: now.addingTimeInterval(delay)
             )
             return replacement.mode == .readingHistory
         }
 
         XCTAssertTrue(canResume())
+        XCTAssertTrue(canResume(.hiddenCopy))
+        XCTAssertTrue(canResume(.oldTree))
+        XCTAssertTrue(canResume(.temporaryFirst))
+        XCTAssertTrue(canResume(.reused))
+        XCTAssertFalse(canResume(.alreadyBound))
         XCTAssertFalse(canResume(captured: lease(selection: 3), target: lease(selection: 3)))
         XCTAssertFalse(canResume(target: lease(host: 2)))
         XCTAssertFalse(canResume(target: lease(selection: 2)))
         XCTAssertFalse(canResume(next: .init(lifetime: 2, revision: 11, localSubmission: 7)))
         XCTAssertFalse(canResume(next: .init(lifetime: 1, revision: 11, localSubmission: 11)))
         XCTAssertFalse(canResume(delay: ComposerLayoutHandoff.restoreWindow + 1))
+        XCTAssertFalse(canResume(.returnToTail))
     }
 
     func testSingleReplyKeepsReadingAcrossCompactPadRoundTrip() async throws {
         try await exercisePadRoundTrip(reading: true)
+    }
+
+    func testReadingSurvivesResizingOldNavigationBeforeCompactPadCommit() async throws {
+        try await exercisePadRoundTrip(reading: true, wrapping: true, delayedNavigation: true)
+    }
+
+    func testReadingRunningReplyWithLongDraftThroughSecondCompactPadRoundTrip() async throws {
+        try await exercisePadRoundTrip(reading: true, running: true, priorRotation: true)
+    }
+
+    func testRepeatedRotationThenReadingPriorReplyAcrossCompactNavigation() async throws {
+        try await exercisePadRoundTrip(reading: true, priorRotation: true)
+    }
+
+    func testRunningReplyReadingOnFirstCompactRotation() async throws {
+        try await exercisePadRoundTrip(reading: true, running: true)
     }
 
     func testSingleReplyFollowsTailAcrossCompactPadRoundTrip() async throws {
@@ -1290,7 +1349,8 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
 
     private func exercisePadRoundTrip(
         reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false,
-        fitsPortrait: Bool = false, returnInPortrait: Bool = false, delayedKeyboard: Bool = false
+        fitsPortrait: Bool = false, returnInPortrait: Bool = false, delayedKeyboard: Bool = false,
+        running: Bool = false, delayedNavigation: Bool = false, priorRotation: Bool = false
     ) async throws {
         let suite = "WorkbenchReading.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1300,10 +1360,14 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             prefersLocalConnection: false, nativeHarnessFactory: { _, _ in nil }
         )
         let project = makeProject(id: "rotation")
-        let session = makeSession(
-            id: "reading", projectID: project.id, title: "阅读位置", status: "completed",
-            source: "codex", runtimeProvider: "codex", resumeID: "reading"
+        let provider = running ? "claude" : "codex"
+        var session = makeSession(
+            id: "reading", projectID: project.id, title: "阅读位置", status: running ? "running" : "completed",
+            source: provider, runtimeProvider: provider, resumeID: "reading", activeTurnID: running ? "turn-0" : nil
         )
+        if running {
+            session.rateLimit = RateLimitSummary(limitName: "Codex", primaryUsedPercent: 85, primaryResetsAt: 1_799_999_999)
+        }
         let suffix = wrapping ? String(repeating: "隔着窗看街上的人行道，雨点敲着玻璃。", count: 4) : ""
         let shortCount = delayedKeyboard ? 10 : (separateRows ? 12 : 16)
         let paragraphCount = fitsPortrait ? shortCount : (wrapping ? 42 : 100)
@@ -1316,7 +1380,8 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             CodexHistoryMessage(
                 id: "reply-\(index)", role: "assistant", content: content,
                 createdAt: start.addingTimeInterval(Double(index)),
-                turnID: "turn-\(index)", itemID: "reply-\(index)", turnLifecycle: .completed
+                turnID: "turn-\(index)", itemID: "reply-\(index)", sendStatus: running ? .sending : .confirmed,
+                turnLifecycle: running ? .inProgress : .completed
             )
         }
         let client = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: history)
@@ -1330,6 +1395,14 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         store.selectedSessionID = session.id
         store.sessionControlStateByID[session.id] = .takenOver
         store.conversationStore.setHistory(history, sessionID: session.id)
+        if running {
+            store.availableRuntimeProviders = ["codex", "claude"]
+            store.turnSteerRuntimeProviders = ["codex", "claude"]
+            store.webSocketStatus = .connected
+            var draft = ComposerState()
+            draft.draft = String(repeating: "olive river garden ", count: 38)
+            store.saveObservedComposerDraft(draft.draftSnapshot(), for: .session(session.id))
+        }
         if priorSubmission {
             store.conversationStore.appendLocalUser("继续", sessionID: session.id, clientMessageID: "earlier")
             XCTAssertGreaterThan(store.conversationStore.timelineSource(for: session.id).versions.localSubmission, 0)
@@ -1394,7 +1467,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
 
         // 每次重新取当前控制器和真实列表，容器切换后旧列表的 offset 不再代表屏幕。
         // 等待几何稳定时不要求某个滚动模式，保证回底故障时仍能同时检验竖屏和回横。
-        func settled(_ size: CGSize, _ stage: String) async throws -> UICollectionView {
+        func settled(_ size: CGSize, _ stage: String, sidebar: Bool? = nil) async throws -> UICollectionView {
             let deadline = ContinuousClock.now + .seconds(6)
             var last: [CGFloat] = []
             weak var lastList: UICollectionView?
@@ -1418,7 +1491,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
                 let viewport = list.bounds.inset(by: list.adjustedContentInset)
                 let height = layout.collectionViewContentSize.height
                 guard abs(window.bounds.width - size.width) < 1, abs(window.bounds.height - size.height) < 1,
-                      (frame.minX >= WorkbenchSidebarSurfaceMetrics.overlayWidth - 2) == (size == wide || fitsPortrait),
+                      (frame.minX >= WorkbenchSidebarSurfaceMetrics.overlayWidth - 2) == (sidebar ?? (size == wide || fitsPortrait)),
                       abs(frame.maxX - size.width) < 2, viewport.height > (fitsPortrait ? 100 : 200),
                       height > 400, fitsPortrait || height - viewport.height > 600,
                       abs(height - list.contentSize.height) < 1 else {
@@ -1453,8 +1526,13 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             XCTAssertNotNil(button(), detail)
         }
 
-        let list = try await settled(wide, "初次横屏")
+        var list = try await settled(wide, "初次横屏")
         checkTail(list, "初次横屏")
+        if priorRotation {
+            checkTail(try await settled(narrow, "先转竖屏"), "先转竖屏")
+            list = try await settled(wide, "首次恢复横屏")
+            checkTail(list, "首次恢复横屏")
+        }
         if delayedKeyboard {
             // M5 全屏中，列表已经横置，底部的键盘与 858 字草稿才先后结算。
             // 内容未变，不会再有一轮消息更新替本轮恢复位置。
@@ -1523,7 +1601,25 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         if fitsPortrait, !returnInPortrait {
             turns.append(contentsOf: [(narrow, "再次竖屏"), (wide, "再次横屏")])
         }
+        func transitionGate(in controller: UIViewController) -> WorkbenchLayoutModeCommitGate? {
+            if let observer = controller as? WorkbenchSizeTransitionObserver.Controller { return observer.gate }
+            for child in controller.children {
+                if let gate = transitionGate(in: child) { return gate }
+            }
+            return nil
+        }
+
         for (size, stage) in turns {
+            if delayedNavigation {
+                // UIKit 先按新窗口尺寸布局旧导航，结束转场后才允许切换容器。
+                let gate = try XCTUnwrap(transitionGate(in: host))
+                XCTAssertTrue(gate.hostView?.window === window)
+                let finish = gate.sizeTransitionWillBegin()
+                let intermediate = try await settled(size, "切换前" + stage, sidebar: false)
+                XCTAssertEqual(observed?.mode, .readingHistory)
+                XCTAssertGreaterThan(distanceFromBottom(intermediate), 120)
+                finish()
+            }
             let current = try await settled(size, stage)
             if fitsPortrait, size == narrow {
                 let area = current.bounds.inset(by: current.adjustedContentInset)
