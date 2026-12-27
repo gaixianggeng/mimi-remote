@@ -174,6 +174,30 @@ final class HostStatusStoreTests: XCTestCase {
         XCTAssertEqual(HostStatusURLProtocol.requestedHosts(), ["100.64.0.20"])
     }
 
+    func testProbeQueuedOnRetiredRouteWaitsForRefreshOnCurrentGeneration() async throws {
+        let fixture = try makeFixture(
+            inactiveExpectedInstallationID: "installation-b",
+            returnedInstallationID: "installation-b"
+        )
+        let app = fixture.appStore
+        let status = fixture.statusStore
+        let host = app.activeHostScope
+        let old = ConnectionProbeScope(app)
+        status.refreshIfNeeded(appStore: app, sessionStore: fixture.sessionStore)
+        // 主线程还没让出执行权，此时队列中的探活仍属于旧路由。
+        app.setTailcatExperimentModeEnabled(true)
+        XCTAssertEqual(host, app.activeHostScope)
+        XCTAssertNotEqual(old, ConnectionProbeScope(app))
+        await status.waitForRefreshForTesting()
+        XCTAssertTrue(HostStatusURLProtocol.requestedHosts().isEmpty)
+        XCTAssertEqual(status.status(for: fixture.inactiveProfile).state, .unknown)
+
+        status.refreshIfNeeded(appStore: app, sessionStore: fixture.sessionStore)
+        await status.waitForRefreshForTesting()
+        XCTAssertEqual(HostStatusURLProtocol.requestedPaths(), ["/api/version"])
+        XCTAssertEqual(status.status(for: fixture.inactiveProfile).state, .available)
+    }
+
     func testIdentityMismatchBecomesTerminalForUnchangedProfile() async throws {
         let fixture = try makeFixture(
             inactiveExpectedInstallationID: "installation-b",

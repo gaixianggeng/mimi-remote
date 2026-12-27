@@ -13,16 +13,35 @@ struct RecentWorkspaceReconciliation: Equatable {
 }
 
 enum WorkspacePathIdentity {
+    /// 远端文件名可以以空白结尾。保留服务端使用的目录分隔符，让存储、重载、
+    /// 再次打开时的空白清理都不会把它变成同名的另一个目录。
+    private static func protectingLastComponent(_ path: String) -> String {
+        guard let last = path.unicodeScalars.last,
+              CharacterSet.whitespacesAndNewlines.contains(last) else { return path }
+        if path.hasPrefix("/") { return path + "/" }
+        if path.hasPrefix("\\\\") { return path + "\\" }
+        let prefix = Array(path.prefix(3))
+        if prefix.count == 3, prefix[0].isLetter, prefix[1] == ":",
+           prefix[2] == "/" || prefix[2] == "\\" {
+            return path + String(prefix[2])
+        }
+        return path
+    }
+
+    static func hostDirectoryPath(_ rawPath: String) -> String {
+        protectingLastComponent(rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// 工作区路径属于远端 Mac，不能在 iPad 上调用 resolvingSymlinksInPath。
     /// 这里只做不会访问本地文件系统的词法归一化；符号链接等价关系由 agentd resolve
     /// 返回的 canonical path 与本次用户输入路径共同补充。
     static func normalizedPath(_ rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = hostDirectoryPath(rawPath)
         guard !trimmed.isEmpty else {
             return ""
         }
         guard trimmed.hasPrefix("/") else {
-            return normalizedNonPOSIXPath(trimmed)
+            return protectingLastComponent(normalizedNonPOSIXPath(trimmed))
         }
 
         var components: [Substring] = []
@@ -46,7 +65,7 @@ enum WorkspacePathIdentity {
             path = "/private" + path
             break
         }
-        return path
+        return protectingLastComponent(path)
     }
 
     private static func normalizedNonPOSIXPath(_ rawPath: String) -> String {
@@ -327,7 +346,7 @@ struct RecentWorkspaceStore {
             let winner = remaining.removeFirst()
             var group = [winner]
             var claimedIDs = Set([winner.id])
-            var claimedPaths = Set([WorkspacePathIdentity.normalizedPath(winner.path)])
+            var claimedPaths = Set([winner.path])
             if winner.id == preferredWorkspaceID {
                 claimedPaths.formUnion(preferredAliases)
             }
@@ -337,7 +356,7 @@ struct RecentWorkspaceStore {
                 foundMatch = false
                 var unmatched: [AgentWorkspace] = []
                 for candidate in remaining {
-                    let candidatePath = WorkspacePathIdentity.normalizedPath(candidate.path)
+                    let candidatePath = candidate.path
                     if claimedIDs.contains(candidate.id) || claimedPaths.contains(candidatePath) {
                         group.append(candidate)
                         claimedIDs.insert(candidate.id)

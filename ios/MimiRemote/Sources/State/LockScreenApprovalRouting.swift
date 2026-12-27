@@ -36,6 +36,12 @@ enum LockScreenApprovalRouting {
         recoverRouteFromBackground: Bool = true,
         navigationIntent: UUID? = nil
 	) async throws -> (profileID: String, client: AgentAPIClient) {
+        if let navigationIntent {
+            // 直连通知在切机前就要读取来源凭据，必须等已撤销的外链完成回滚。
+            try await sessionStore.waitForRetiredPairingPreparation {
+                sessionStore.notificationNavigation.isCurrent(navigationIntent)
+            }
+        }
 		guard let profileID = localProfileID(
 			for: notification,
 			profiles: appStore.connectionProfiles

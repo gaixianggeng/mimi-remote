@@ -118,9 +118,12 @@ final class SessionStore: ObservableObject {
     @Published var sessionWorkspaceIDs: Set<String>? = nil
     @Published var sessionRemindersByID: [SessionID: SessionReminder] = [:]
     @Published var selectedProjectID: String?
+    // 与回执的本机请求时间同一时钟。预留导航意图不会结束当前停留。
+    var sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
     @Published var selectedSessionID: String? {
         didSet {
             if selectedSessionID != oldValue {
+                sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
                 if let oldValue { clearResumingTurnWait(for: oldValue) }
@@ -290,7 +293,9 @@ final class SessionStore: ObservableObject {
     var lastPairingLinkRoute: ConnectionProfileRoute?
     var lastPairingOnboardingError: MappedPairingError?
     var lastReportedPairingLinkFailure: String?
-    var activePairingLinkAttempt: PairingLinkAttemptOwnership?
+    var activePairingLinkAttempt: PairingLinkAttemptOwnership? {
+        didSet { appStore.deferHostMetadataDuringPairing(activePairingLinkAttempt != nil) }
+    }
     var externalPairingPreparationGeneration: Int?
     @Published private(set) var latestFileUploadCompletion: FileUploadCompletionEvent?
     /// 首次连接这台电脑的预热窗口。冷启动的隧道建立、agentd 网关上游就绪都允许失败重试，
@@ -681,6 +686,7 @@ final class SessionStore: ObservableObject {
     }
     var historyLoadJobTokenBySessionID: [SessionID: Int] = [:]
     var historyLoadedSignatureBySessionID: [SessionID: HistoryLoadSignature] = [:]
+    var historyReadEvidenceBySessionID: [SessionID: (latestTurn: HistoryTurnState?, replyID: MessageID?)] = [:]
     var historyLoadedQualityBySessionID: [SessionID: HistoryLoadQuality] = [:]
     var historyItemEnrichmentBySessionID: [SessionID: HistoryItemEnrichmentState] = [:]
     /// 运行中的 full 历史可能暂时携带大量过程输出。命中网关单包上限后先显示 summary，
@@ -954,6 +960,13 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        notificationNavigation.onNavigation = { [weak self] in
+            // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。
+            guard let self, let generation = self.externalPairingPreparationGeneration,
+                  generation == self.inFlightConnectionChangeGeneration,
+                  generation == self.connectionChangeGeneration else { return }
+            self.invalidatePreparedConnectionChange()
+        }
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in

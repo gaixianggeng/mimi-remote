@@ -326,12 +326,19 @@ struct ConversationTimelineView: View {
                 sessionStore.notificationNavigation.reading = nil
             }
         }
-        .task(id: readTarget) {
-            guard let readTarget else { return }
-            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            await sessionStore.acknowledgeVisibleResult(readTarget) {
-                !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
-                    && scrollController.visibleTailRows.contains(readTarget.messageID)
+        .background {
+            // 行更新时目标会短暂为空。只让实际可见的回复持有计时任务，避免空目标替换掉新行的确认。
+            if let readTarget {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .task(id: readTarget) {
+                        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                        await sessionStore.acknowledgeVisibleResult(readTarget) {
+                            !Task.isCancelled && !scrollController.isInteracting && scrollController.mode == .followingTail
+                                && scrollController.visibleTailRows.contains(readTarget.messageID)
+                        }
+                    }
             }
         }
         .onAppear {
@@ -829,8 +836,8 @@ struct ConversationTimelineView: View {
         let lease = sessionStore.currentSelectionLease()
         let connection = session.codexStateConnection
         var local: VisibleSessionResult.Local?
-        if connection == nil {
-            guard sessionStore.deferredNotificationRead?.lease == lease,
+        if session.codexReceipt == nil {
+            guard connection != nil || sessionStore.deferredNotificationRead?.lease == lease,
                   let completion = sessionStore.historyReadStateBySessionID[id]?.latestCompletion else { return nil }
             local = .init(completion: completion, revision: revision, replyID: latest)
         }
