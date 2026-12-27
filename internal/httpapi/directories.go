@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"container/heap"
+	"context"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -30,6 +33,33 @@ type directoryEntry struct {
 	CanOpen    bool   `json:"can_open"`
 	CanBrowse  bool   `json:"can_browse"`
 	CanPreview bool   `json:"can_preview,omitempty"`
+
+	// 缓存排序键。扫描和响应共用一页，补全路径时释放，避免复制整个列表。
+	foldedName string
+}
+
+// 列表项和上级路径是文件系统返回的绝对路径，末尾空白属于名字。
+// 空输入和手动填写的相对路径沿用原来的清理规则。
+func browserRequestPath(raw string) string {
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (r *Router) browserPathScope(path string) (gatewayScope, bool) {
+	scope, _, ok := r.gatewayScopeForExactPathWithPendingUse(path, false)
+	return scope, ok
+}
+
+// 已安装的客户端会在打开工作区前清理输入框两端的空白。对这种目录使用
+// 带分隔符的等价写法，保护最后一个路径分量。授权和工作区 ID 仍按真实路径计算。
+func clientDirectoryPath(path string) string {
+	// Foundation 的 whitespacesAndNewlines 还包含 Go 的 TrimSpace 不处理的 U+200B。
+	if filepath.IsAbs(path) && (strings.TrimSpace(path) != path || strings.HasSuffix(path, "\u200b")) {
+		return path + string(filepath.Separator)
+	}
+	return path
 }
 
 // directoryListHandler 只服务于“选择工作区/预览文件”的轻量浏览：仅列一级内容、不递归，
@@ -41,11 +71,11 @@ func (r *Router) directoryListHandler(w http.ResponseWriter, req *http.Request) 
 	}
 
 	var payload directoryListRequest
-	if !decodeJSONRequest(w, req, &payload) {
+	if !decodeJSONRequest(w, req, &payload) || req.Context().Err() != nil {
 		return
 	}
 
-	path := strings.TrimSpace(payload.Path)
+	path := browserRequestPath(payload.Path)
 	if path == "" {
 		path = r.defaultBrowseRoot()
 		if path == "" {
@@ -53,7 +83,7 @@ func (r *Router) directoryListHandler(w http.ResponseWriter, req *http.Request) 
 			return
 		}
 	}
-	scope, ok := r.gatewayScopeForPath(path)
+	scope, ok := r.browserPathScope(path)
 	if !ok {
 		// 与 workspace resolve 一致：不区分“不存在”和“不在 allowlist 内”，避免变成文件系统探测接口。
 		writeError(w, http.StatusForbidden, "路径不在允许范围内或不可访问")
@@ -73,7 +103,10 @@ func (r *Router) directoryListHandler(w http.ResponseWriter, req *http.Request) 
 		writeError(w, http.StatusBadRequest, "路径不是目录")
 		return
 	}
-	dirEntries, err := os.ReadDir(realPath)
+	entries, truncated, err := r.listDirectory(req.Context(), realPath)
+	if req.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		if msg, ok := pathAccessDeniedMessage(err); ok {
 			writeError(w, http.StatusForbidden, msg)
@@ -83,69 +116,127 @@ func (r *Router) directoryListHandler(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	entries := make([]directoryEntry, 0, len(dirEntries))
-	truncated := false
-	for _, entry := range dirEntries {
-		name := entry.Name()
-		if skipBrowseDir(name) {
-			continue
-		}
-		childPath := filepath.Join(realPath, name)
-		isDir := false
-		isRegularFile := false
-		switch {
-		case entry.IsDir():
-			// realPath 已经过 EvalSymlinks，真实子目录必然仍在允许根内。
-			isDir = true
-		case entry.Type()&fs.ModeSymlink != 0:
-			resolved, err := filepath.EvalSymlinks(childPath)
-			if err != nil {
-				continue
-			}
-			resolvedStat, err := os.Stat(resolved)
-			if err != nil {
-				continue
-			}
-			if !r.allowedRealPath(resolved) {
-				// symlink 跳出允许根：不展示，避免目录浏览/预览变成边界绕过入口。
-				continue
-			}
-			isDir = resolvedStat.IsDir()
-			isRegularFile = resolvedStat.Mode().IsRegular()
-		case entry.Type().IsRegular():
-			isRegularFile = true
-		default:
-			continue
-		}
-		if !isDir && !isRegularFile {
-			continue
-		}
-		if len(entries) >= maxDirectoryListEntries {
-			truncated = true
-			break
-		}
-		entries = append(entries, directoryEntry{
-			Name:       name,
-			Path:       childPath,
-			IsDir:      isDir,
-			CanOpen:    isDir,
-			CanBrowse:  isDir,
-			CanPreview: isRegularFile,
-		})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir != entries[j].IsDir {
-			return entries[i].IsDir
-		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
-	})
-
 	writeJSON(w, http.StatusOK, directoryListResponse{
-		Path:       realPath,
+		Path:       clientDirectoryPath(realPath),
 		ParentPath: r.browsableParent(realPath),
 		Entries:    entries,
 		Truncated:  truncated,
 	})
+}
+
+func compareDirectoryEntries(a, b directoryEntry) int {
+	if a.IsDir != b.IsDir {
+		if a.IsDir {
+			return -1
+		}
+		return 1
+	}
+	if order := strings.Compare(a.foldedName, b.foldedName); order != 0 {
+		return order
+	}
+	return strings.Compare(a.Name, b.Name)
+}
+
+// File.ReadDir 按文件系统顺序分批返回。溢出后，最大堆顶是本页优先级最低的一项。
+type directoryPage []directoryEntry
+
+func (p directoryPage) Len() int           { return len(p) }
+func (p directoryPage) Less(i, j int) bool { return compareDirectoryEntries(p[i], p[j]) > 0 }
+func (p directoryPage) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
+func (p *directoryPage) Push(x any)        { *p = append(*p, x.(directoryEntry)) }
+func (p *directoryPage) Pop() any {
+	last := len(*p) - 1
+	x := (*p)[last]
+	(*p)[last] = directoryEntry{}
+	*p = (*p)[:last]
+	return x
+}
+
+func (r *Router) listDirectory(ctx context.Context, root string) ([]directoryEntry, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return nil, false, err
+	}
+	defer dir.Close()
+
+	var page directoryPage
+	truncated := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		batch, readErr := dir.ReadDir(maxDirectoryListEntries)
+		if readErr != nil && readErr != io.EOF {
+			return nil, false, readErr
+		}
+		if page == nil {
+			page = make(directoryPage, 0, len(batch))
+		}
+		for _, entry := range batch {
+			name := entry.Name()
+			if skipBrowseDir(name) {
+				continue
+			}
+			if truncated && page[0].IsDir && entry.Type().IsRegular() {
+				// 堆顶已是目录，整页都是目录。普通文件不可能入选。
+				continue
+			}
+			candidate := directoryEntry{Name: name, foldedName: strings.ToLower(name), IsDir: entry.IsDir()}
+			if entry.Type()&fs.ModeSymlink != 0 {
+				// 已确认截断，且即使按目录排名也进不了前一页时，跳过链接解析。
+				candidate.IsDir = true
+				if truncated && compareDirectoryEntries(candidate, page[0]) >= 0 {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+				resolved, err := filepath.EvalSymlinks(filepath.Join(root, name))
+				if err != nil || !r.allowedRealPath(resolved) {
+					continue
+				}
+				info, err := os.Stat(resolved)
+				if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
+					continue
+				}
+				candidate.IsDir = info.IsDir()
+			} else if !candidate.IsDir && !entry.Type().IsRegular() {
+				continue
+			}
+
+			if len(page) < maxDirectoryListEntries {
+				page = append(page, candidate)
+				continue
+			}
+			if !truncated {
+				truncated = true
+				heap.Init(&page)
+			}
+			if compareDirectoryEntries(candidate, page[0]) < 0 {
+				page[0] = candidate
+				heap.Fix(&page, 0)
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	slices.SortFunc(page, compareDirectoryEntries)
+	for i := range page {
+		entry := &page[i]
+		entry.foldedName = ""
+		entry.Path = filepath.Join(root, entry.Name)
+		if entry.IsDir {
+			entry.Path = clientDirectoryPath(entry.Path)
+		}
+		entry.CanOpen = entry.IsDir
+		entry.CanBrowse = entry.IsDir
+		entry.CanPreview = !entry.IsDir
+	}
+	return page, truncated, nil
 }
 
 // defaultBrowseRoot 让 iPad 端不带 path 也能进入浏览：优先第一个 browse root，
@@ -183,6 +274,7 @@ func (r *Router) browsableParent(realPath string) *string {
 	if !r.allowedRealPath(parent) {
 		return nil
 	}
+	parent = clientDirectoryPath(parent)
 	return &parent
 }
 
