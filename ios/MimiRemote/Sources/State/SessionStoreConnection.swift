@@ -2627,15 +2627,8 @@ extension SessionStore {
 
     func sessionForExplicitSelection(_ item: AgentSession) -> AgentSession? {
         if let origin = item.sessionIndexPreviewOrigin {
-            // 点击时捕获的占位行不能覆盖新状态或复活已经消失的会话。
-            // 返回当前行，让选中即读的判断也使用当前连接与回执。
-            guard origin == sessionIndexPreviewOrigin,
-                  let current = sessionsByID[item.id],
-                  current.projectID == retainedWorkspaceID(for: item.projectID),
-                  SessionIndexStore.isSession(current, inRuntime: item.runtimeProvider ?? item.source),
-                  !unavailableWorkspaceIDs.contains(current.projectID),
-                  !archivedSessionIDs.contains(item.id) else { return nil }
-            return current
+            guard origin == sessionIndexPreviewOrigin else { return nil }
+            return currentSessionMatchingPreview(item)
         }
         if let workspace = workspaceForSession(item) {
             let aligned = session(item, in: workspace)

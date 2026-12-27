@@ -54,6 +54,92 @@ final class SessionHistoryReadStateTests: XCTestCase {
         return try XCTUnwrap(states[sessionID])
     }
 
+    func testSceneCannotResurrectRemovedPreviewOrCompletePendingTurnOnFailedRestore() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: false, online: false)
+    }
+
+    func testSceneRestoresOnlyCurrentPreviewAfterAnotherOfflineLaunch() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: true, online: false)
+    }
+
+    func testSceneCanRestoreConfirmedSessionAfterPreviewWasRemoved() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: false, online: true)
+    }
+
+    private func checkPreviewSceneRestoration(keepIndex: Bool, online: Bool) async throws {
+        let profile = "scene-preview"
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://example.invalid",
+            token: "fixture",
+            profileTarget: .newProfile(id: profile, displayName: "Demo"),
+            installationID: "fixture"
+        ))
+        let workspace = AgentWorkspace(id: projectID, name: "Scene", path: "/work/scene")
+        let recent = RecentWorkspaceStore(defaults: defaults)
+        recent.save([workspace], profileID: profile)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let disk = SessionIndexDiskCache(directoryURL: directory)
+        defer { disk.removeAll() }
+        let live = makeSession(
+            id: sessionID, projectID: projectID, title: "Live", status: "running",
+            source: "codex", runtimeProvider: "codex", activeTurnID: "pending", updatedAt: Date()
+        )
+        XCTAssertTrue(disk.save(profileID: profile, sessions: [live]))
+        var running = SessionHistoryReadState()
+        running.observedRunning = true
+        running.pendingTurnID = "pending"
+        readStateStore.save([sessionID: running], profileID: profile)
+        func launch() -> SessionStore {
+            let client = MockSessionStoreClient(
+                projects: [], sessions: [],
+                workspaceSessions: online ? [projectID: [live]] : [:],
+                workspaceSessionsError: online ? [:] : [projectID: URLError(.notConnectedToInternet)]
+            )
+            let store = SessionStore(
+                appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, sessionHistoryReadStateStore: readStateStore,
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+                sessionIndexDiskCache: disk
+            )
+            store.reloadRecentWorkspaces()
+            return store
+        }
+
+        let first = launch()
+        let preview = try XCTUnwrap(first.sessionsByID[sessionID])
+        XCTAssertNotNil(preview.sessionIndexPreviewOrigin)
+        let snapshot = SessionRestoreSnapshot(profileID: profile, endpoint: appStore.endpoint, session: preview)
+        let saved = try JSONEncoder().encode(snapshot).base64EncodedString()
+        let route = WorkbenchRestorationRoute.session(id: sessionID, source: .sessions)
+        let decoded = try XCTUnwrap(route.restoreSnapshot(
+            from: saved, currentProfileID: profile, currentEndpoint: appStore.endpoint
+        ))
+        XCTAssertTrue(decoded.endpoint.isEmpty)
+        XCTAssertNil(decoded.session.sessionIndexPreviewOrigin)
+        XCTAssertNil(route.restoreSnapshot(
+            from: saved, currentProfileID: "another", currentEndpoint: appStore.endpoint
+        ))
+        if !keepIndex { disk.remove(profileID: profile) }
+        let next = launch()
+        defer { next.cancelPendingSessionIndexDiskCachePersist() }
+        XCTAssertEqual(next.isCachedPreviewSession(sessionID), keepIndex)
+        let restored = await next.resolveSessionForRestore(decoded)
+        if online {
+            XCTAssertEqual(restored?.title, live.title)
+            XCTAssertFalse(next.isCachedPreviewSession(sessionID))
+        } else if keepIndex {
+            XCTAssertNotEqual(preview.sessionIndexPreviewOrigin, restored?.sessionIndexPreviewOrigin)
+            XCTAssertEqual(restored?.sessionIndexPreviewOrigin, next.sessionIndexPreviewOrigin)
+            XCTAssertTrue(next.isCachedPreviewSession(sessionID))
+        } else {
+            XCTAssertNil(restored)
+            XCTAssertNil(next.sessionsByID[sessionID])
+        }
+        XCTAssertEqual(next.historyReadStateBySessionID[sessionID]?.observedRunning, true)
+        XCTAssertEqual(next.historyReadStateBySessionID[sessionID]?.pendingTurnID, "pending")
+        XCTAssertNil(next.historyReadStateBySessionID[sessionID]?.latestCompletion)
+    }
+
     func testBackdatedActivityAfterUpgradeKeepsReadAndLaterContinuationStillMarksUnread() throws {
         // 旧 bridge：桌面端续期把 mtime 改成 2000，列表首次见到时建立已读基线。
         let legacyStore = makeStore()

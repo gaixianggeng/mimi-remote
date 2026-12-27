@@ -1652,11 +1652,14 @@ struct SessionRestoreSnapshot: Codable, Equatable {
     let profileID: String?
     let endpoint: String
     let session: AgentSession
+    /// 预览的来源代次只在进程内有效。跨启动只保留约束，不能把占位内容当作联机详情兜底。
+    let requiresCurrentIndexEntry: Bool?
 
     init(profileID: String, endpoint: String, session: AgentSession) {
         self.profileID = profileID
-        self.endpoint = endpoint
+        self.endpoint = session.sessionIndexPreviewOrigin == nil ? endpoint : ""
         self.session = session
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
     }
 
     /// 兼容 V1 测试和旧 SceneStorage；新写入一律使用 profileID。
@@ -1664,6 +1667,7 @@ struct SessionRestoreSnapshot: Codable, Equatable {
         profileID = nil
         self.endpoint = endpoint
         self.session = session
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
     }
 
     func matches(profileID currentProfileID: String?, endpoint currentEndpoint: String) -> Bool {

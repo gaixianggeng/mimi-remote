@@ -34,6 +34,17 @@ extension SessionStore {
         cachedPreviewSessionIDs.contains(sessionID)
     }
 
+    /// 延迟点击和场景恢复均以当前索引为准。命中联机行时直接使用最新能力和回执。
+    func currentSessionMatchingPreview(_ preview: AgentSession) -> AgentSession? {
+        guard connectionTermination == nil, !appStore.requiresRePairing,
+              let current = sessionsByID[preview.id],
+              current.projectID == retainedWorkspaceID(for: preview.projectID),
+              SessionIndexStore.isSession(current, inRuntime: preview.runtimeProvider ?? preview.source),
+              !unavailableWorkspaceIDs.contains(current.projectID),
+              !archivedSessionIDs.contains(current.id) else { return nil }
+        return current
+    }
+
     func isListableLiveSession(_ session: AgentSession) -> Bool {
         isListableSession(session) && !cachedPreviewSessionIDs.contains(session.id)
     }
