@@ -1491,13 +1491,19 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
 
         // 每次重新取当前控制器和真实列表，容器切换后旧列表的 offset 不再代表屏幕。
         // 等待几何稳定时不要求某个滚动模式，保证回底故障时仍能同时检验竖屏和回横。
-        func settled(_ size: CGSize, _ stage: String, sidebar: Bool? = nil) async throws -> UICollectionView {
-            let deadline = ContinuousClock.now + .seconds(6)
+        func settled(
+            _ size: CGSize, _ stage: String, sidebar: Bool? = nil, initialPresentation: Bool = false
+        ) async throws -> UICollectionView {
+            // 首次挂载工作台可能占去大部分等待时间。首屏就绪和后续连续
+            // 8 次几何稳定分别计时，换列表、布局抖动均不重置稳定期截止时间。
+            let readyDeadline = ContinuousClock.now + .seconds(6)
+            var stabilityDeadline: ContinuousClock.Instant?
+            var samples = 0
             var last: [CGFloat] = []
             weak var lastList: UICollectionView?
             var lastFrame: CGRect = .zero
             var stable = 0
-            while ContinuousClock.now < deadline {
+            while ContinuousClock.now < (stabilityDeadline ?? readyDeadline) {
                 try await Task.sleep(for: .milliseconds(30))
                 window.frame = CGRect(origin: .zero, size: size)
                 host.view.frame = window.bounds
@@ -1522,13 +1528,17 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
                     stable = 0
                     continue
                 }
+                if initialPresentation && stabilityDeadline == nil {
+                    stabilityDeadline = ContinuousClock.now + .seconds(6)
+                }
+                samples += 1
                 let values = [viewport.width, viewport.height, viewport.minY, height].map { ($0 * 2).rounded() / 2 }
                 stable = lastList === list && last == values ? stable + 1 : 1
                 lastList = list
                 last = values
                 if stable >= 8 { return list }
             }
-            let reason = "\(stage) 未获得稳定且可滚动的时间线，列表 \(lastFrame)，视口和内容 \(last)"
+            let reason = "\(stage) 时间线未稳定，合格采样 \(samples) 次，连续稳定 \(stable)/8，列表 \(lastFrame)，视口和内容 \(last)"
             XCTFail(reason)
             return try XCTUnwrap(observed?.viewport.scrollView as? UICollectionView, stage)
         }
@@ -1550,7 +1560,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             XCTAssertNotNil(button(), detail)
         }
 
-        var list = try await settled(wide, "初次横屏")
+        var list = try await settled(wide, "初次横屏", initialPresentation: true)
         checkTail(list, "初次横屏")
         if priorRotation {
             checkTail(try await settled(narrow, "先转竖屏"), "先转竖屏")
