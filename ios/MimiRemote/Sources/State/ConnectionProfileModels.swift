@@ -506,7 +506,7 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
 /// 只按存盘顺序和切换菜单使用的连接方式编号。编号不写进档案，也不能作为改名初值。
 struct ConnectionProfileDisplayNames {
     private var names: [String: String] = [:]
-    private var ambiguousNames = Set<String>()
+    private var qualifiedNames: [String: String] = [:]
     private var methods: [String: HostSwitchConnectionMethod] = [:]
 
     init(_ profiles: [ConnectionProfile]) {
@@ -533,19 +533,30 @@ struct ConnectionProfileDisplayNames {
 
         // 不同线路分别编号后，自动编号仍可能和另一条线路的原名重合。
         var seen = Set<String>()
+        var ambiguousNames = Set<String>()
         for name in names.values where !seen.insert(name).inserted {
             ambiguousNames.insert(name)
         }
-        for profile in profiles where ambiguousNames.contains(profile.displayName) && methods[profile.id] == nil {
-            methods[profile.id] = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+        // 拼接线路后也可能撞上用户自己取的完整名字。保留所有现有名称，只给生成的提示补号。
+        for profile in profiles {
+            guard let name = names[profile.id], ambiguousNames.contains(name) else { continue }
+            let method = methods[profile.id] ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+            methods[profile.id] = method
+            let base = "\(name) · \(method.displayTitle)"
+            var candidate = base
+            var ordinal = 2
+            while !seen.insert(candidate).inserted {
+                candidate = "\(base) (\(ordinal))"
+                ordinal += 1
+            }
+            qualifiedNames[profile.id] = candidate
         }
     }
 
     /// 没有独立线路标签的提示和确认框，只有在最终显示名相同时才需要补上线路。
     func standaloneName(for id: String?) -> String? {
-        guard let id, let name = names[id] else { return nil }
-        guard ambiguousNames.contains(name), let method = methodTitle(for: id) else { return name }
-        return "\(name) · \(method)"
+        guard let id else { return nil }
+        return qualifiedNames[id] ?? names[id]
     }
 
     subscript(id: String?) -> String? { id.flatMap { names[$0] } }

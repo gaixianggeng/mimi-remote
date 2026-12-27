@@ -69,6 +69,25 @@ final class ConnectionProfileRenameTests: XCTestCase {
         XCTAssertNil(updated.standaloneName(for: "removed"))
     }
 
+    func testStandaloneNamesReserveLiteralMethodSuffixesRegardlessOfSavedOrder() {
+        let direct = makeProfile(id: "a", displayName: "Studio")
+        let web = ConnectionProfile(
+            id: "b", displayName: "Studio", endpoint: "https://desktop.example.invalid", lastSuccessfulAt: nil
+        )
+        let literal = makeProfile(id: "c", displayName: "Studio · HTTPS")
+        let numbered = makeProfile(id: "d", displayName: "Studio · HTTPS (2)")
+        for profiles in [[direct, web, literal, numbered], [numbered, literal, web, direct]] {
+            let model = ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "b")
+            XCTAssertEqual(model.current?.displayName, "Studio")
+            XCTAssertEqual(model.current?.standaloneName, "Studio · HTTPS (3)")
+            XCTAssertEqual(model.current?.profile.displayName, "Studio")
+            let names = ConnectionProfileDisplayNames(profiles)
+            XCTAssertEqual(names.standaloneName(for: "c"), literal.displayName)
+            XCTAssertEqual(names.standaloneName(for: "d"), numbered.displayName)
+            XCTAssertEqual(Set(profiles.compactMap { names.standaloneName(for: $0.id) }).count, profiles.count)
+        }
+    }
+
     func testSwitchFailureResolvesBothNamesForAlertInlineRowAndVoiceOver() {
         var profiles = ["a", "b", "c"].map { makeProfile(id: $0, displayName: "Studio") }
         let failure = HostSwitchFailure.make(

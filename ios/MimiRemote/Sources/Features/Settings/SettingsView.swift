@@ -621,7 +621,7 @@ struct SettingsView: View {
 
     private var settingsDeviceCardName: String {
         let current = appStore.connectionProfileSettingsModel.current
-        let trimmed = current?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmed = current?.standaloneName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? L10n.text("ui.current_mac") : trimmed
     }
 
@@ -671,7 +671,7 @@ struct SettingsView: View {
     private var quotaComputerDisplayName: String? {
         Self.quotaHeaderComputerName(
             isConfigured: appStore.isConfigured,
-            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.displayName
+            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.standaloneName
         )
     }
 
