@@ -158,7 +158,7 @@ extension SessionStore {
         }
     }
 
-    private func stopPollingPreservingAgyRelease(sessionID: SessionID, hostScope: HostScope) {
+    func stopPollingPreservingAgyRelease(sessionID: SessionID, hostScope: HostScope) {
         if externalLiveSyncState.agyRelease?.lease == HostSessionLease(hostScope: hostScope, sessionID: sessionID) {
             stopExternalPolling(sessionID: sessionID)
         } else {

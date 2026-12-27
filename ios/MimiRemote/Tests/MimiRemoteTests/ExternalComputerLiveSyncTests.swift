@@ -2167,6 +2167,10 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         store.applyLiveSessionIndexUpdate(row)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(reads, 1, "行内清除持有信息后仍能识别重复释放")
+        store.applyWebSocketStatus(.connected, sessionID: row.id)
+        store.applyLiveSessionIndexUpdate(row)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(reads, 1, "同一会话重连后重放相同释放，不应再次请求历史")
         row.externalSyncState?.transcriptRevision = "release-2"
         store.applyLiveSessionIndexUpdate(row)
         try await waitUntil { reads >= 2 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
@@ -2206,6 +2210,7 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         )
         store.applyLiveSessionIndexUpdate(row)
         try await waitUntil { !reads.isEmpty }
+        store.applyWebSocketStatus(.connected, sessionID: row.id)
         for index in 2...100 {
             row.externalSyncState?.transcriptRevision = "r" + String(index)
             store.applyLiveSessionIndexUpdate(row)

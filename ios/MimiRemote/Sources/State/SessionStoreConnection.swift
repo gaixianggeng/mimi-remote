@@ -440,7 +440,8 @@ extension SessionStore {
             if sessionsByID[sessionID]?.isHeldOnComputer == true {
                 reconcileExternalLiveSyncForSelectedSession()
             } else {
-                stopExternalLiveSync(sessionID: sessionID)
+                // 同一会话重连不代表已读到电脑端最后一条记录，保留 AGY 终态对账和重试间隔。
+                stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: appStore.activeHostScope)
             }
             setWebSocketStatus(.connected)
             if selectedSessionID == sessionID {
