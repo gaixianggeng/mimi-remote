@@ -330,34 +330,35 @@ final class A2UICardRuntime: ObservableObject, Identifiable {
         return selected == branch.equals ? branch.child : branch.otherwise
     }
 
-    func hasVisibleRing(for fieldID: String) -> Bool {
-        guard let rootNode = surfaceViewModel.rootNode else { return false }
-        func visit(_ node: Node) -> Bool {
+    /// 按当前可见的组件树顺序配对。同一输入关联多个环时，首个显式指定颜色的环优先。
+    var visibleRingsByFieldID: [String: A2UIProgressRing] {
+        guard !document.visuals.rings.isEmpty, let rootNode = surfaceViewModel.rootNode else { return [:] }
+        var paired: [String: A2UIProgressRing] = [:]
+        func visit(_ node: Node) {
             switch node.type {
             case "Column", "Row":
-                return node.children(for: "children").contains(where: visit)
+                for child in node.children(for: "children") { visit(child) }
             case "Conditional":
                 guard let branch = document.visuals.conditionals[node.id],
-                      let targetID = activeChildID(for: branch) else {
-                    return false
-                }
+                      let targetID = activeChildID(for: branch) else { return }
                 if let child = node.child(for: "child"), child.id == targetID {
-                    return visit(child)
+                    visit(child)
+                } else if let otherwise = node.child(for: "otherwise"), otherwise.id == targetID {
+                    visit(otherwise)
                 }
-                if let otherwise = node.child(for: "otherwise"), otherwise.id == targetID {
-                    return visit(otherwise)
-                }
-                return false
             case "Illustration":
-                guard let child = node.child(for: "child") else { return false }
-                return visit(child)
+                if let child = node.child(for: "child") { visit(child) }
             case "ProgressRing":
-                return document.visuals.rings[node.id]?.input == .field(fieldID)
+                guard let ring = document.visuals.rings[node.id],
+                      case .field(let fieldID) = ring.input,
+                      paired[fieldID]?.tint == nil else { return }
+                paired[fieldID] = ring
             default:
-                return false
+                break
             }
         }
-        return visit(rootNode)
+        visit(rootNode)
+        return paired
     }
 
     func fraction(for ring: A2UIProgressRing) -> Double? {

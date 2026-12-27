@@ -35,7 +35,35 @@ extension SessionStore {
     /// 具体工作区和侧栏使用目录查询确认过的投影；全部会话保留受控全局发现的结果。
     var openedWorkspaceSessionLibrarySessions: [AgentSession] {
         cachedOpenedWorkspaceSessionLibrarySessions {
-            sessionLibrarySessions.compactMap(sessionAlignedToOpenedWorkspace)
+            let rows = sessionLibrarySessions
+            guard rows.count > 1 else { return rows.compactMap(sessionAlignedToOpenedWorkspace) }
+            var lookup = DirectorySessionLookup()
+            return rows.compactMap { item in
+                lookup.workspace(for: item, in: self).map { session(item, in: $0) }
+            }
+        }
+    }
+
+    /// 仅在一次同步投影内复用。目录键仍按当前主机、路径和运行时查证，下一批重新读取。
+    struct DirectorySessionLookup {
+        private typealias Directory = (workspace: AgentWorkspace, ids: Set<SessionID>)
+        private var directoriesByRuntime: [String: [Directory]] = [:]
+
+        @MainActor
+        mutating func workspace(for item: AgentSession, in store: SessionStore) -> AgentWorkspace? {
+            guard store.controlledGlobalSessionIDs.contains(item.id) else {
+                return store.recentWorkspaces.first { $0.id == item.projectID }
+            }
+            let runtime = SessionStore.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
+            if directoriesByRuntime[runtime] == nil {
+                // 保持最近工作区顺序，复用现有集合。搜索只返回少数结果时也不遍历全部会话 ID。
+                directoriesByRuntime[runtime] = store.recentWorkspaces.compactMap { workspace in
+                    let key = store.workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime)
+                    guard let ids = store.workspaceDirectorySessionIDsByKey[key], !ids.isEmpty else { return nil }
+                    return (workspace, ids)
+                }
+            }
+            return directoriesByRuntime[runtime]?.first { $0.ids.contains(item.id) }?.workspace
         }
     }
 

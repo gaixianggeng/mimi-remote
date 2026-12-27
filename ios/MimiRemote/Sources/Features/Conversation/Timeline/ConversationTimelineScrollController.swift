@@ -96,6 +96,9 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private(set) var scope: ScopedSessionID?
     @ObservationIgnored private(set) var revision = 0
     @ObservationIgnored private var isActive = false
+    @ObservationIgnored private var onReadingListBound: (() -> Void)?
+    @ObservationIgnored private var readingBeforeResize: ConversationTimelineViewport.Anchor?
+    @ObservationIgnored private var restoredReadingY: CGFloat?
     @ObservationIgnored private var hasContent = false
     @ObservationIgnored private var tail: ConversationTimelineTailDescriptor?
     @ObservationIgnored private var rowIDs: [String] = []
@@ -167,10 +170,11 @@ final class ConversationTimelineScrollController {
             && tail?.renderFingerprint != snapshot.tail?.renderFingerprint
         let visibleTailChanged = structureChanged || assistantTextChanged
         let liveTailChanged = snapshot.changes.contains(.live) && visibleTailChanged
-        let keepsReadingAnchor = (isMediaAnchor || isHistoryAnchor) && anchor != nil && mode == .readingHistory
-            && !isInteracting && !snapshot.rows.isEmpty
+        // 普通的尾部刷新并不代表用户改变了阅读位置。
+        let updatingWhileReading = mode == .readingHistory && !isInteracting && !snapshot.rows.isEmpty
             && !snapshot.changes.contains(.localSubmission) && !snapshot.changes.contains(.presentation)
-        if !keepsReadingAnchor { beginInput() }
+        let keepsReadingAnchor = updatingWhileReading && (isMediaAnchor || isHistoryAnchor) && anchor != nil
+        if !keepsReadingAnchor { beginInput(preservingResize: updatingWhileReading) }
         revision = snapshot.revision
         hasContent = !snapshot.rows.isEmpty
         tail = snapshot.tail
@@ -263,6 +267,8 @@ final class ConversationTimelineScrollController {
     func bind(scrollView: UIScrollView, epoch expectedEpoch: Int) {
         guard isActive, epoch == expectedEpoch else { return }
         viewport.bind(scrollView)
+        onReadingListBound?()
+        onReadingListBound = nil
         scheduleNativeTailHandoffIfReady()
         schedulePending()
     }
@@ -377,6 +383,7 @@ final class ConversationTimelineScrollController {
         ConversationScrollDiagnostics.shared.record("phase", "\(phase)")
         let userDriven = Self.isUserDriven(phase) || (phase == .animating && !ownsAnimation)
         if userDriven, !isInteracting || phase == .tracking {
+            forgetReadingBeforeResize()
             isInteracting = true
             let startPosition = viewport.metrics ?? metrics
             interactionStartOffset = startPosition?.contentOffsetY
@@ -532,6 +539,64 @@ final class ConversationTimelineScrollController {
         return true
     }
 
+    struct ReadingPosition {
+        let scope: ScopedSessionID
+        let anchor: ConversationTimelineViewport.Anchor
+        let hasUnseenTail: Bool
+    }
+
+    // 旋转结束时，旧列表可能已按新宽度折行并补偿整行高度。
+    // 在转场开始前记下原文，等实际换树时再用最新的会话、未读和手势状态确认是否交接。
+    func rememberReadingBeforeResize() {
+        guard isActive, isReadable, mode == .readingHistory, !isInteracting, !viewport.isUserScrolling else { return }
+        readingBeforeResize = viewport.captureVisibleAnchor(
+            preferText: true, preferredLineY: restoredReadingY, retaining: false
+        )
+    }
+
+    func finishResize() {
+        readingBeforeResize = nil
+    }
+
+    func forgetReadingBeforeResize() {
+        finishResize()
+        restoredReadingY = nil
+    }
+
+    func readingPositionForLayoutChange() -> ReadingPosition? {
+        guard isActive, isReadable, mode == .readingHistory, !isInteracting, let scope,
+              let position = readingBeforeResize ?? viewport.captureVisibleAnchor(
+                  preferText: true, preferredLineY: restoredReadingY, retaining: false
+              ) else { return nil }
+        return ReadingPosition(scope: scope, anchor: position, hasUnseenTail: hasUnseenTail)
+    }
+
+    /// 新列表尚未挂载。先取消首屏贴尾，再用历史补页的原文定位与行 ID 回退完成交接。
+    func resumeLayoutReading(
+        _ position: ReadingPosition, in snapshot: ConversationTimelineSnapshot, onBound: @escaping () -> Void
+    ) {
+        guard mode == .initialPositioning, isActive, scope == position.scope,
+              snapshot.scope == position.scope,
+              snapshot.rows.contains(where: { row in
+                  position.anchor.candidates.contains { row.anchorMessageIDs.contains($0.id) }
+              }) else { return }
+        beginInput()
+        mode = .readingHistory
+        isReadable = true
+        isNearBottom = false
+        hasUnseenTail = position.hasUnseenTail
+        anchor = position.anchor
+        restoredReadingY = position.anchor.readingLineY
+        isHistoryAnchor = true
+        updateAnchorFallback(in: snapshot.rows)
+        pending = .anchor
+        if viewport.scrollView != nil {
+            onBound()
+        } else {
+            onReadingListBound = onBound
+        }
+    }
+
     func beginLoadingEarlierHistory() {
         mode = .readingHistory
         beginInput()
@@ -546,10 +611,12 @@ final class ConversationTimelineScrollController {
     }
 
     func invalidate() {
+        forgetReadingBeforeResize()
         endInteractionForHiddenTimeline()
         cancelPending()
         releaseAnchor()
         execute = nil
+        onReadingListBound = nil
         viewport.reset()
         expansion = nil
         isActive = false
@@ -577,7 +644,8 @@ final class ConversationTimelineScrollController {
         ConversationScrollDiagnostics.shared.record("session_switch")
     }
 
-    private func beginInput() {
+    private func beginInput(preservingResize: Bool = false) {
+        if !preservingResize { forgetReadingBeforeResize() }
         cancelPending()
         releaseAnchor()
         expansion = nil
@@ -717,6 +785,8 @@ final class ConversationTimelineScrollController {
             reason = mode == .initialPositioning ? .initial : source
         case .anchor:
             guard mode == .readingHistory, let anchor else { self.pending = nil; return }
+            // 换树时首个执行器可能迟于旧表的保位时限才可用，从新表能实际定位时开始计时。
+            if isHistoryAnchor, anchorExpiration == nil { scheduleAnchorExpiration() }
             if let offset = viewport.correctedOffset(for: anchor), let native = viewport.metrics {
                 guard abs(offset - native.contentOffsetY) >= 0.5 else { self.pending = nil; return }
                 target = .offset((offset * 2).rounded() / 2)

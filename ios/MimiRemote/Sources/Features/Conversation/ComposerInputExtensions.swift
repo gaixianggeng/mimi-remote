@@ -857,10 +857,11 @@ extension ComposerView {
 
     func expandIPadComposer() {
         guard isIPadComposer else { return }
-        expandComposer()
+        let selection = composerTextSubmitBridge.consumeCollapsedSelection(contentRevision: composerState.contentRevision)
+        expandComposer(restoring: selection)
     }
 
-    func expandComposer() {
+    func expandComposer(restoring selection: ComposerLayoutSelection? = nil) {
         if isExternalQuestionFieldEditing {
             isExternalQuestionFieldEditing = false
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -868,7 +869,14 @@ extension ComposerView {
         isComposerCollapsed = false
         // 焦点请求只服务于这一次“点开输入框”；UITextView 消费后会清空 token，
         // 后续因附件或语音状态重建完整输入框时不会再次误弹键盘。
-        composerTextFocusRequestID = UUID()
+        let requestID = UUID()
+        composerTextFocusRequestID = requestID
+        if let selection {
+            composerTextSubmitBridge.pendingLayoutSelection = .init(
+                requestID: requestID, revision: composerTextExternalRevision,
+                selection: selection, store: sessionStore
+            )
+        }
     }
 
     func collapseIPadComposer() {
@@ -877,6 +885,10 @@ extension ComposerView {
     }
 
     func collapseComposer() {
+        // 先记住同一篇已确认的草稿位置。仅在主动点开预览且正文没有变动时交还选区。
+        composerTextSubmitBridge.rememberSelectionBeforeCollapse(
+            lease: sessionStore.currentSelectionLease(), contentRevision: composerState.contentRevision
+        )
         // 先让输入法提交 marked text，再把最终文本同步回草稿；折叠只改变展示，不丢编辑状态。
         composerTextSubmitBridge.resignFirstResponder()
         synchronizeComposerTextBeforeDraftScopeChange()
@@ -905,8 +917,9 @@ extension ComposerView {
         if !composerState.attachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    let ids = composerState.attachmentIDs
                     ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
-                        attachmentChip(item, index: index)
+                        attachmentChip(item, id: ids[index], index: index)
                     }
                 }
             }
@@ -914,7 +927,7 @@ extension ComposerView {
     }
 
     @ViewBuilder
-    func attachmentChip(_ item: CodexAppServerUserInput, index: Int) -> some View {
+    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
         switch item {
         case .skill(let name, let path):
             let capability = enabledSkillShortcuts.first { $0.path == path || $0.name == name }
@@ -926,7 +939,7 @@ extension ComposerView {
             .environmentObject(themeStore)
         case .image(let url, _):
             ComposerImageAttachmentThumbnail(
-                id: item.id,
+                id: id,
                 source: .dataURL(url),
                 accessibilityLabel: item.previewText,
                 canPreview: canPreviewAttachment(item),
@@ -936,7 +949,7 @@ extension ComposerView {
             .environmentObject(themeStore)
         case .localImage(let path, _):
             ComposerImageAttachmentThumbnail(
-                id: item.id,
+                id: id,
                 source: .localPath(path),
                 accessibilityLabel: item.previewText,
                 canPreview: canPreviewAttachment(item),

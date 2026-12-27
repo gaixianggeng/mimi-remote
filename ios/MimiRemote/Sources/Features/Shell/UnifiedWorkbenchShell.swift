@@ -50,7 +50,6 @@ struct UnifiedWorkbenchShell: View {
     @State private var notificationVisibilitySceneID = UUID()
     @State var navigationBindingScheduler = WorkbenchNavigationBindingScheduler()
     @State private var layoutModeCommitGate = WorkbenchLayoutModeCommitGate()
-    @State private var composerLayoutHandoff = ComposerLayoutHandoff()
     @StateObject private var sidebarHighlightCoordinator = SessionSidebarHighlightCoordinator()
     @State private var didApplyDebugLaunchRoute = false
     @State private var selectedRelatedSubagent: SessionContextSubagent?
@@ -79,9 +78,9 @@ struct UnifiedWorkbenchShell: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let scope = sessionScopeSync
+        let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
 
         GeometryReader { proxy in
-            let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
             let makeLayout = { (keepsCompactNavigation: Bool?) in
                 WorkbenchLayout(
                     containerWidth: proxy.size.width,
@@ -114,6 +113,7 @@ struct UnifiedWorkbenchShell: View {
                     floatingLayoutBox(
                         layout: layout,
                         tokens: tokens,
+                        top: proxy.frame(in: .global).minY,
                         bottomSafeAreaInset: proxy.safeAreaInsets.bottom
                     )
                 } else {
@@ -244,7 +244,8 @@ struct UnifiedWorkbenchShell: View {
                 updateVisibleSessionNotificationRoute(nil)
             }
         }
-        .environment(\.composerLayoutHandoff, composerLayoutHandoff)
+        .environment(\.composerLayoutHandoff, layoutModeCommitGate.composerHandoff)
+        .environment(\.timelineLayoutHandoff, interfaceIdiom == .pad ? layoutModeCommitGate.timelineHandoff : nil)
         .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
@@ -267,6 +268,7 @@ struct UnifiedWorkbenchShell: View {
                 networkUnavailableBanner(tokens: tokens)
             }
         }
+        .modifier(PadComposerKeyboardScope())
     }
 
     var opensRepairInSettingsSheet: Bool { settingsSheetOpensRepair }
@@ -426,8 +428,9 @@ struct UnifiedWorkbenchShell: View {
         .navigationSplitViewStyle(.balanced)
     }
 
-    var floatingSidebarProgress: CGFloat {
-        didRestoreFloatingSidebarVisibility
+    func floatingSidebarProgress(for layout: WorkbenchLayout) -> CGFloat {
+        guard layout.hasRoomForFloatingSidebar else { return 0 }
+        return didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.renderTargetProgress
             : (storedFloatingSidebarVisible ? 1 : 0)
     }
@@ -435,12 +438,13 @@ struct UnifiedWorkbenchShell: View {
     func floatingLayout(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
+        top: CGFloat,
         bottomSafeAreaInset: CGFloat
     ) -> some View {
         let sidebarWidth = WorkbenchSidebarSurfaceMetrics.overlayWidth
-        let keepsOpenSurfaceInteractive = didRestoreFloatingSidebarVisibility
+        let keepsOpenSurfaceInteractive = layout.hasRoomForFloatingSidebar && (didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.keepsOpenSurfaceInteractive
-            : storedFloatingSidebarVisible
+            : storedFloatingSidebarVisible)
         let showsClosedControls = didRestoreFloatingSidebarVisibility
             ? floatingSidebarPresentation.isIdleClosed
             : !storedFloatingSidebarVisible
@@ -488,10 +492,11 @@ struct UnifiedWorkbenchShell: View {
                         )
                 }
             }
+            .modifier(FloatingSidebarKeyboardHeight(top: top))
         }
         .modifier(
             FloatingSidebarProgressModifier(
-                progress: floatingSidebarProgress,
+                progress: floatingSidebarProgress(for: layout),
                 tracker: floatingSidebarRenderedProgress
             )
         )
@@ -499,7 +504,7 @@ struct UnifiedWorkbenchShell: View {
         // gutter、主列表与会话画布共用宽屏基底，任何两块相邻面之间都不留同亮度色差。
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         .overlay(alignment: .topLeading) {
-            if showsClosedControls {
+            if showsClosedControls && layout.hasRoomForFloatingSidebar {
                 WorkbenchFloatingSidebarRevealButton(
                     tokens: tokens,
                     showsAttentionBadge: hasWideSidebarAttention
@@ -519,7 +524,7 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if keepsClosedEdgeInteractive {
+            if keepsClosedEdgeInteractive && layout.hasRoomForFloatingSidebar {
                 GeometryReader { proxy in
                     let hitFrame = FloatingSidebarGestureHitRegion.closedEdgeFrame(
                         containerSize: proxy.size,
@@ -878,7 +883,19 @@ struct UnifiedWorkbenchShell: View {
     }
 
     func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
-        guard !appStore.hasNoConfiguredHost else { return [] }
+        sidebarSnapshot(now: now).sections
+    }
+
+    func sidebarSnapshot(now: Date) -> WorkbenchSidebarShortcutCache.Snapshot {
+        guard !appStore.hasNoConfiguredHost else {
+            return .init(sections: [], workspaceCounts: [:], shortcuts: [])
+        }
+        return sidebarShortcutCache.snapshot(sessionStore: sessionStore, now: now) {
+            makeSidebarMonitorSections(now: now)
+        }
+    }
+
+    func makeSidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
         let chronologicallySortedSessions = SessionStore.sortedSessions(
             sessionStore.openedWorkspaceSessionLibrarySessions
         )
@@ -1560,7 +1577,8 @@ struct UnifiedWorkbenchShell: View {
     /// 导航同步与换树同属一个无动画事务：紧凑栈第一帧就带着当前会话，不会先显示根页再 push。
     private func commitLayoutMode(_ layout: WorkbenchLayout) {
         guard layout.usesCompactNavigation != lastCompactNavigation else { return }
-        composerLayoutHandoff.capture()
+        layoutModeCommitGate.composerHandoff.capture()
+        layoutModeCommitGate.timelineHandoff.capture(lease: sessionStore.currentSelectionLease())
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {

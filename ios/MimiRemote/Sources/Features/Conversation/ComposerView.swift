@@ -41,6 +41,7 @@ struct ComposerView: View {
     @Environment(\.phoneConversationKeyboardVisible) var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) var isPhoneDetailActive
     @Environment(\.phoneConversationAvailableHeight) var phoneConversationAvailableHeight
+    @Environment(\.padComposerEditorLimit) private var padEditorLimit
     var typography = ConversationTypography()
     @ScaledMetric(relativeTo: .subheadline) var modelLabelSize: CGFloat = ConversationMetrics.metadataSize
     @State var composerState = ComposerState()
@@ -100,13 +101,16 @@ struct ComposerView: View {
     @State var composerLayoutBaseTier: ComposerLayoutTier?
 
     var availableWidth: CGFloat?
+    private let onPadEditingChange: ((Bool) -> Void)?
 
     init(
         availableWidth: CGFloat? = nil,
         initialGoalStatusExpanded: Bool = false,
-        initialComposerCollapsed: Bool? = nil
+        initialComposerCollapsed: Bool? = nil,
+        onPadEditingChange: ((Bool) -> Void)? = nil
     ) {
         self.availableWidth = availableWidth
+        self.onPadEditingChange = onPadEditingChange
         _isGoalStatusExpanded = State(initialValue: initialGoalStatusExpanded)
         _isComposerCollapsed = State(initialValue: initialComposerCollapsed ?? false)
     }
@@ -217,6 +221,7 @@ struct ComposerView: View {
             }
             composerLayoutHandoff?.unregister(composerInstanceID)
             isComposerTextEditing = false
+            onPadEditingChange?(false)
             synchronizeComposerTextBeforeDraftScopeChange()
             sessionStore.saveObservedComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
             sessionStore.saveComposerModelSelection(
@@ -711,6 +716,7 @@ struct ComposerView: View {
         guard activeComposerDraftScope != nextScope else {
             return
         }
+        composerTextSubmitBridge.collapsedSelection = nil
         let previousScope = activeComposerDraftScope
         let isOptimisticHandoff = isOptimisticSessionHandoff(from: previousScope, to: nextScope)
         let restoredSendMode = sessionStore.composerSendModeForScopeActivation(
@@ -1240,6 +1246,9 @@ struct ComposerView: View {
     }
 
     func composerTextArea(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
+        // 只约束显示高度，继续按原上限测量正文。键盘收起时不需要再等一次输入事件。
+        let editorHeight = singleLine ? singleLinePhoneEditorHeight
+            : min(composerTextHeight, max(composerMinHeight, padEditorLimit ?? .infinity))
         let topInset = singleLine
             ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
             : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
@@ -1251,6 +1260,7 @@ struct ComposerView: View {
                 textColor: UIColor(tokens.conversationPrimaryText),
                 tintColor: UIColor(tokens.accent),
                 externalTextRevision: composerTextExternalRevision,
+                contentRevision: composerState.contentRevision,
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
                 maxHeight: composerMaxHeight,
@@ -1262,6 +1272,9 @@ struct ComposerView: View {
                     }
                 },
                 onCompositionStateChange: { isComposing in
+                    if !isComposing {
+                        composerLayoutHandoff?.onCompositionEnded?()
+                    }
                     if isComposerTextComposing != isComposing {
                         isComposerTextComposing = isComposing
                     }
@@ -1290,9 +1303,27 @@ struct ComposerView: View {
                     activeSkillQuery = nil
                 },
                 onPasteImages: composerPasteImagesHandler,
-                onEditingStateChange: phoneKeyboardVisible == nil ? nil : { isComposerTextEditing = $0 }
+                onEditingStateChange: { editing in
+                    if phoneKeyboardVisible == nil { onPadEditingChange?(editing) }
+                    if phoneKeyboardVisible != nil {
+                        isComposerTextEditing = editing
+                    } else if editing {
+                        // 窄窗自动展开后重新编辑，放宽窗口时不能再沿用先前的收起状态。
+                        if isComposerCollapsed {
+                            isComposerCollapsed = false
+                            composerTextSubmitBridge.collapsedSelection = nil
+                        }
+                    } else {
+                        // 点收起会立即停用编辑器，不能依赖下一轮才送达的组词结束回调。
+                        composerLayoutHandoff?.onCompositionEnded?()
+                    }
+                }
             )
-            .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
+            .frame(height: editorHeight)
+            .preference(
+                key: PadComposerHeights.self,
+                value: .init(editor: onPadEditingChange == nil ? 0 : editorHeight)
+            )
 
             if composerState.draft.isEmpty && !isComposerTextComposing {
                 // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
@@ -1319,6 +1350,7 @@ struct ComposerView: View {
                     return
                 }
                 composerState.draft = newValue
+                composerTextSubmitBridge.latestInputRevision = composerState.contentRevision
                 clearVoiceTransientStatus()
             }
         )

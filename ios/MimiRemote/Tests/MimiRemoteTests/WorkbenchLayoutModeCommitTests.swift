@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 import XCTest
@@ -7,6 +8,529 @@ import XCTest
 @MainActor
 final class WorkbenchLayoutModeCommitTests: XCTestCase {
     private var scheduled: [@MainActor () -> Void] = []
+
+    func testInspectorWidthChangeKeepsFocusedEditorAndMarkedText() throws {
+        let suite = "ComposerInspector.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "inspector", title: "Inspector")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let theme = ThemeStore(defaults: defaults)
+        func root(_ width: CGFloat) -> some View {
+            ComposerView(availableWidth: 680, initialComposerCollapsed: false)
+                .modifier(InspectorWidthHarness(width: width))
+                .environmentObject(store)
+                .environmentObject(store.contextStore)
+                .environmentObject(theme)
+                .defaultAppStorage(defaults)
+                .transaction { $0.disablesAnimations = true }
+        }
+        let hosted = makeHostedView(root(1032))
+        defer { hosted.teardown() }
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        input.setMarkedText("duqu", selectedRange: NSRange(location: 4, length: 0))
+        input.delegate?.textViewDidChange?(input)
+        hosted.pump()
+        XCTAssertNotNil(input.markedTextRange)
+        // 两端均为双栏导航，仅右侧详情检视器的呈现方式变化。
+        for width: CGFloat in [1376, 1032, 1180, 1179] {
+            hosted.host.rootView = root(width)
+            hosted.pump()
+            let next = try XCTUnwrap(editor(in: hosted.host.view))
+            XCTAssertTrue(next === input, "不应因未打开的检视器替换编辑器")
+            XCTAssertTrue(next.isFirstResponder)
+            let marked = try XCTUnwrap(next.markedTextRange)
+            XCTAssertEqual(next.text(in: marked), "duqu")
+        }
+        input.insertText("读取")
+        hosted.pump()
+        XCTAssertEqual(input.text, "读取")
+    }
+
+    func testComposerRecomputesHeightAtNewWidthWithoutTyping() throws {
+        let draft = String(repeating: "0123456789", count: 62)
+        let bridge = ComposerTextSubmitBridge()
+        var heights: [CGFloat] = []
+        func root(_ width: CGFloat) -> some View {
+            ComposerTextView(
+                text: .constant(draft),
+                submitBridge: bridge,
+                font: .monospacedDigitSystemFont(ofSize: 17, weight: .regular),
+                textColor: .label,
+                tintColor: .systemBlue,
+                externalTextRevision: 0,
+                focusRequestID: .constant(nil),
+                minHeight: 44,
+                maxHeight: 248,
+                onSubmit: { false },
+                onContentHeightChange: { heights.append($0) },
+                onCompositionStateChange: { _ in },
+                onVoiceShortcutPressChanged: { _ in },
+                skillAutocompleteActive: false,
+                onSkillQueryChange: { _ in },
+                onSkillAutocompleteMove: { _ in },
+                onSkillAutocompleteCommit: {},
+                onSkillAutocompleteDismiss: {}
+            )
+            .frame(width: width, height: 128)
+        }
+        let hosted = makeHostedView(root(604))
+        defer { hosted.teardown() }
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let selection = NSRange(location: 530, length: 3)
+        input.selectedRange = selection
+        for width: CGFloat in [604, 844, 604, 844] {
+            let prior = input.contentSize
+            hosted.host.rootView = root(width)
+            hosted.pump()
+            // 真正的旋转动画中 TextKit 可能先更新 bounds，contentSize 仍保留上一方向的高度。
+            // 有时宽度已同步，有时整个 contentSize 都滞后一轮。
+            input.contentSize = CGSize(width: width == 844 ? width : prior.width, height: prior.height)
+            input.onContentLayoutChanged?(input)
+            hosted.pump()
+            XCTAssertTrue(editor(in: hosted.host.view) === input)
+            XCTAssertEqual(input.bounds.width, width, accuracy: 0.5)
+            let fitting = input.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            let expected = min(248, ceil(fitting.height))
+            XCTAssertEqual(try XCTUnwrap(heights.last), expected, accuracy: 0.5, "未输入新字符时就应使用当前宽度")
+            XCTAssertEqual(input.selectedRange, selection)
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(heights.first), try XCTUnwrap(heights.last))
+    }
+
+    func testRetiringComposerCannotReleaseReplacementKeyboard() {
+        let keyboard = PadComposerKeyboard()
+        let old = UUID()
+        let next = UUID()
+        keyboard.setEditing(true, for: old)
+        keyboard.updateDockedTop(386)
+        keyboard.setEditing(true, for: next)
+        keyboard.setEditing(false, for: old)
+        XCTAssertEqual(keyboard.owner, next)
+        XCTAssertEqual(keyboard.dockedTop, 386)
+        keyboard.setEditing(false, for: next)
+        XCTAssertNil(keyboard.owner)
+    }
+
+    func testFloatingLayoutUsesVisibleHeightOnlyForDockedComposerKeyboard() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        keyboard.updateDockedTop(386)
+        XCTAssertNil(keyboard.visibleHeight(from: 32), "搜索框等其他焦点继续由系统避让")
+        keyboard.setEditing(true, for: id)
+        XCTAssertEqual(keyboard.visibleHeight(from: 32), 354)
+        XCTAssertEqual(keyboard.visibleHeight(from: 80), 306, "窗口顶部有提示条")
+        keyboard.updateDockedTop(nil)
+        XCTAssertNil(keyboard.visibleHeight(from: 32))
+        keyboard.updateDockedTop(386)
+        keyboard.setEditing(false, for: id)
+        XCTAssertNil(keyboard.visibleHeight(from: 32))
+    }
+
+    func testDockedKeyboardSizesFloatingSidebarWithoutShorteningDetail() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        var sidebar = CGRect.zero
+        var detail = CGRect.zero
+        func root(_ height: CGFloat) -> some View {
+            Color.clear.overlay(alignment: .top) {
+                FloatingSidebarAnimatedScene(sidebarWidth: 120) {
+                    Color.clear.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { detail = $0 }
+                } sidebar: {
+                    Color.clear
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { sidebar = $0 }
+                        .modifier(FloatingSidebarKeyboardHeight(top: 32))
+                }
+                .environment(\.padComposerKeyboard, keyboard)
+                .frame(height: height)
+                .padding(.top, 32)
+            }
+        }
+        let hosted = makeHostedView(root(704))
+        defer { hosted.teardown() }
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        XCTAssertEqual(sidebar.maxY, 736, accuracy: 1)
+        keyboard.setEditing(true, for: id)
+        keyboard.updateDockedTop(386)
+        // 首次聚焦只缩短了快捷栏、正常避让和转屏后导航栈溢出三种提案都不能同时裁小详情。
+        for height: CGFloat in [649, 354, 864, 704] {
+            hosted.host.rootView = root(height)
+            hosted.pump()
+            XCTAssertEqual(sidebar.minY, 32, accuracy: 1)
+            XCTAssertEqual(sidebar.maxY, 386, accuracy: 1)
+            XCTAssertEqual(detail.height, height, accuracy: 1)
+        }
+        keyboard.setEditing(false, for: id)
+        hosted.pump()
+        XCTAssertEqual(sidebar.maxY, 736, accuracy: 1)
+    }
+
+    func testDuplicateKeyboardFrameAndFocusDoNotInvalidateLayout() {
+        let keyboard = PadComposerKeyboard()
+        let id = UUID()
+        keyboard.setEditing(true, for: id)
+        keyboard.updateDockedTop(386)
+        withObservationTracking {
+            _ = keyboard.visibleHeight(from: 32)
+            _ = keyboard.padding(detailBottom: 896)
+        } onChange: {
+            XCTFail("同一帧的 will/did 两次通知不应反复刷新布局")
+        }
+        keyboard.setEditing(true, for: id)
+        keyboard.setEditing(false, for: UUID())
+        keyboard.updateDockedTop(386)
+    }
+
+    func testPadComposerUsesDetailBottomEvenWhenNavigationExtendsPastTheWindow() {
+        let keyboard = PadComposerKeyboard()
+        keyboard.updateDockedTop(386)
+        XCTAssertEqual(keyboard.padding(detailBottom: 736), 350)
+        keyboard.updateDockedTop(803)
+        XCTAssertEqual(keyboard.padding(detailBottom: 1138), 335)
+        keyboard.updateDockedTop(386)
+        XCTAssertEqual(keyboard.padding(detailBottom: 896), 510, "转回横屏时导航栈比窗口有效底边低 160pt")
+        XCTAssertEqual(keyboard.padding(detailBottom: 386), 0, "系统已避开键盘")
+        XCTAssertEqual(keyboard.padding(detailBottom: 370), 0)
+        keyboard.updateDockedTop(nil)
+        XCTAssertEqual(keyboard.padding(detailBottom: 736), 0)
+    }
+
+    private struct MiniComposer {
+        let input: CommandSubmitTextView
+        let list: UICollectionView
+        let keyboard: PadComposerKeyboard
+        let pump: () -> Void
+        let gap: (CGFloat) -> CGFloat
+        let toolbar: CGFloat
+        let teardown: () -> Void
+    }
+
+    private func makeMiniComposer(
+        store: SessionStore,
+        theme: ThemeStore,
+        defaults: UserDefaults,
+        width: CGFloat = 858
+    ) throws -> MiniComposer {
+        let keyboard = PadComposerKeyboard()
+        let hosted = makeHostedView(
+            Color.clear.overlay(alignment: .top) {
+                ConversationView()
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environmentObject(theme)
+                    .environment(\.padComposerKeyboard, keyboard)
+                    .defaultAppStorage(defaults)
+                    .environment(\.horizontalSizeClass, .regular)
+                    .dynamicTypeSize(.large)
+                    .frame(width: width, height: 650)
+                    .padding(.top, 86)
+                    .transaction { $0.disablesAnimations = true }
+            }
+        )
+        var ready = false
+        defer {
+            if !ready { hosted.teardown() }
+        }
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        let list = try XCTUnwrap(timeline(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        keyboard.updateDockedTop(386)
+        hosted.pump()
+        func gap(_ top: CGFloat) -> CGFloat {
+            top - input.convert(input.bounds, to: hosted.window).maxY
+        }
+        let toolbar = gap(386)
+        XCTAssertGreaterThanOrEqual(toolbar, ConversationMetrics.hitTarget)
+        ready = true
+        return MiniComposer(
+            input: input, list: list, keyboard: keyboard, pump: hosted.pump,
+            gap: gap, toolbar: toolbar, teardown: hosted.teardown
+        )
+    }
+
+    private func withRunningMiniComposer(width: CGFloat, check: (MiniComposer) throws -> Void) throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1133))
+        let session = AgentSession(
+            id: "pad-running", projectID: "project-a", project: "Demo", dir: "/demo",
+            title: "Running", status: "running", source: "claude", runtimeProvider: "claude",
+            resumeID: nil, createdAt: nil, updatedAt: nil, activeTurnID: "current",
+            rateLimit: RateLimitSummary(limitName: "Codex", primaryUsedPercent: 85, primaryResetsAt: 1_799_999_999)
+        )
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults, width: width)
+        defer { mini.teardown() }
+        try check(mini)
+    }
+
+    func testMiniRunningComposerShowsThirdLineWithoutCoveringHistory() throws {
+        try withRunningMiniComposer(width: 858) { mini in
+            let input = mini.input
+            let list = mini.list
+            input.insertText("Olive garden\nRiver bank")
+            mini.pump()
+            mini.pump()
+            let twoLines = input.bounds.height
+            input.insertText("\n")
+            mini.pump()
+            mini.pump()
+            let line = try XCTUnwrap(input.font).lineHeight
+            XCTAssertGreaterThanOrEqual(input.bounds.height - twoLines, line * 0.5)
+            XCTAssertGreaterThanOrEqual(input.bounds.height + 1, input.contentSize.height, "三行草稿还有空间时不裁首行")
+            input.insertText(String(repeating: "olive river garden ", count: 60))
+            mini.pump()
+            mini.pump()
+            let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
+            XCTAssertGreaterThanOrEqual(available, 80)
+            XCTAssertEqual(mini.gap(386), mini.toolbar, accuracy: 1)
+        }
+    }
+
+    func testMiniTallKeyboardShowsTwoLinesWhileKeepingHistoryAndCaretVisible() throws {
+        try withRunningMiniComposer(width: 833) { mini in
+            let input = mini.input
+            mini.keyboard.updateDockedTop(316)
+            mini.pump()
+            let line = ceil(try XCTUnwrap(input.font).lineHeight)
+            let parts = ["Olive garden\nRiver bank", "\nSilver lake", String(repeating: " garden lake", count: 60)]
+            for (index, text) in parts.enumerated() {
+                input.insertText(text)
+                mini.pump()
+                let deadline = ProcessInfo.processInfo.systemUptime + 1
+                repeat {
+                    mini.pump()
+                } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+                XCTAssertFalse(input.isScrollAnimating)
+                XCTAssertGreaterThanOrEqual(input.bounds.height + 1, 2 * line)
+                XCTAssertEqual(input.text, parts.prefix(index + 1).joined())
+                if index == 0 {
+                    // 顶部留白可以滚走，首行正文必须仍在视口内。
+                    XCTAssertLessThanOrEqual(input.contentOffset.y, input.textContainerInset.top + 1)
+                    let start = input.caretRect(for: input.beginningOfDocument)
+                    XCTAssertGreaterThanOrEqual(start.minY, input.bounds.minY - 1)
+                }
+                let end = input.caretRect(for: input.endOfDocument)
+                XCTAssertLessThanOrEqual(end.maxY, input.bounds.maxY + 1)
+                XCTAssertEqual(mini.gap(316), mini.toolbar, accuracy: 1)
+                let history = mini.list.bounds.inset(by: mini.list.adjustedContentInset)
+                XCTAssertGreaterThanOrEqual(history.height, 48)
+            }
+        }
+    }
+
+    func testLongDraftKeepsTimelineAndCaretAboveDockedKeyboard() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "pad-long-draft", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let mini = try makeMiniComposer(store: store, theme: theme, defaults: defaults)
+        defer { mini.teardown() }
+        let input = mini.input
+        let list = mini.list
+        let draft = String(repeating: "olive river garden ", count: 96)
+        input.insertText(draft)
+        // mini 横屏仅余 300pt。收起、恢复及改变键盘高度时，编辑框本身的宽度不变。
+        for top: CGFloat? in [386, nil, 534, 386] {
+            mini.keyboard.updateDockedTop(top)
+            mini.pump()
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            repeat {
+                mini.pump()
+            } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertTrue(input.isFirstResponder)
+            XCTAssertEqual(input.text, draft)
+            guard let top else {
+                XCTAssertEqual(input.bounds.height, 300, accuracy: 1, "浮动或收起键盘时释放编辑区限高")
+                continue
+            }
+            let available = list.bounds.height - list.adjustedContentInset.top - list.adjustedContentInset.bottom
+            XCTAssertGreaterThanOrEqual(available, 87, "键盘上方必须还看得见两行消息及时间")
+            XCTAssertEqual(mini.gap(top), mini.toolbar, accuracy: 1)
+            let end = try XCTUnwrap(input.selectedTextRange?.end)
+            let caret = input.caretRect(for: end)
+            XCTAssertGreaterThanOrEqual(caret.minY, input.bounds.minY - 1)
+            XCTAssertLessThanOrEqual(caret.maxY, input.bounds.maxY + 1)
+        }
+
+        func settleScroll() {
+            let deadline = ProcessInfo.processInfo.systemUptime + 1
+            repeat {
+                mini.pump()
+            } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertFalse(input.isScrollAnimating)
+        }
+
+        mini.keyboard.updateDockedTop(534)
+        mini.pump()
+        settleScroll()
+        // 像用户开始拖动一样，先结束前一次键盘过渡的滚动，再建立可核对的阅读位置。
+        input.stopScrollingAndZooming()
+        input.setContentOffset(CGPoint(x: 0, y: 42), animated: false)
+        mini.pump()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1)
+        mini.keyboard.updateDockedTop(386)
+        mini.pump()
+        mini.pump()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1, "正在回看草稿时不能强行拉到文末光标")
+        // 键盘完成过渡后才来的一次自动滚动不应破坏阅读。用户另移选区仍能正常滚动。
+        let bottom = CGPoint(x: 0, y: input.contentSize.height - input.bounds.height)
+        input.setContentOffset(bottom, animated: true)
+        settleScroll()
+        XCTAssertEqual(input.contentOffset.y, 42, accuracy: 1)
+        input.selectedRange = NSRange(location: 0, length: 0)
+        input.setContentOffset(.zero, animated: true)
+        settleScroll()
+        XCTAssertEqual(input.contentOffset.y, 0, accuracy: 1)
+    }
+
+    func testPadConversationKeepsEditorAtKeyboardWhenNavigationBottomMoves() throws {
+        let suite = "ConversationKeyboard.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "pad-keyboard", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let keyboard = PadComposerKeyboard()
+        func root(_ height: CGFloat) -> some View {
+            Color.clear.overlay(alignment: .top) {
+                ConversationView()
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environmentObject(theme)
+                    .environment(\.padComposerKeyboard, keyboard)
+                    .defaultAppStorage(defaults)
+                    .frame(height: height)
+            }
+        }
+
+        let hosted = makeHostedView(root(736))
+        defer { hosted.teardown() }
+        // 固定输入给详情的可用高度，独立模拟旋转造成的导航栈越界，避免依赖模拟器是否连接硬件键盘。
+        hosted.host.safeAreaRegions = []
+        hosted.pump()
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        let list = try XCTUnwrap(timeline(in: hosted.host.view))
+        func editorY() -> CGFloat { input.convert(input.bounds, to: hosted.window).minY }
+        func visibleBottom() -> CGFloat {
+            list.convert(list.bounds, to: hosted.window).maxY - list.adjustedContentInset.bottom
+        }
+        let restingY = editorY()
+        XCTAssertTrue(input.becomeFirstResponder())
+        keyboard.updateDockedTop(386)
+        hosted.pump()
+        let editingY = editorY()
+        let readingBottom = visibleBottom()
+        XCTAssertEqual(restingY - editingY, 350, accuracy: 1)
+        XCTAssertLessThan(readingBottom, editingY)
+
+        for height: CGFloat in [896, 736, 896, 736] {
+            hosted.host.rootView = root(height)
+            hosted.pump()
+            XCTAssertTrue(input.isFirstResponder)
+            XCTAssertEqual(editorY(), editingY, accuracy: 1)
+            XCTAssertEqual(visibleBottom(), readingBottom, accuracy: 1)
+        }
+        XCTAssertTrue(input.resignFirstResponder())
+        hosted.pump()
+        XCTAssertEqual(editorY(), restingY, accuracy: 1, "失焦时即使键盘仍属于另一个输入框，也不再推高详情")
+    }
+
+    func testPadComposerOwnsKeyboardOnlyDuringEditingAcrossLayoutHandoff() {
+        let pad = ConversationKeyboardAvoidance.resolve(isPad: true, usesPhoneChrome: false, hasDesktopQueue: false)
+        XCTAssertEqual(pad, .padComposer)
+        XCTAssertFalse(pad.handlesKeyboard(editing: false))
+        XCTAssertTrue(pad.handlesKeyboard(editing: true))
+
+        let queue = ConversationKeyboardAvoidance.resolve(isPad: true, usesPhoneChrome: false, hasDesktopQueue: true)
+        XCTAssertEqual(queue, .desktopQueue)
+        XCTAssertTrue(queue.handlesKeyboard(editing: false), "电脑模式继续由队列自己的输入框避让")
+        for hasQueue in [true, false] {
+            let phone = ConversationKeyboardAvoidance.resolve(
+                isPad: false, usesPhoneChrome: true, hasDesktopQueue: hasQueue
+            )
+            XCTAssertEqual(phone, .system)
+            XCTAssertFalse(phone.handlesKeyboard(editing: true))
+        }
+        XCTAssertEqual(
+            ConversationKeyboardAvoidance.resolve(isPad: false, usesPhoneChrome: false, hasDesktopQueue: false),
+            .system
+        )
+    }
+
+    func testPadComposerDockedKeyboardUsesCurrentWindowAfterRotation() {
+        let landscape = CGRect(x: 0, y: 0, width: 1158, height: 756)
+        let portrait = CGRect(x: 0, y: 0, width: 756, height: 1158)
+        let horizontal = CGRect(x: 0, y: 386, width: 1158, height: 370)
+        let vertical = CGRect(x: 0, y: 803, width: 756, height: 355)
+        func inset(_ bounds: CGRect, _ keyboard: CGRect) -> CGFloat {
+            DesktopKeyboardInset.height(window: bounds, bottomSafeArea: 20, keyboard: keyboard)
+        }
+        XCTAssertEqual(inset(landscape, horizontal), 350)
+        XCTAssertEqual(inset(portrait, horizontal), 0, "上一方向的键盘没有贴住新窗口底边")
+        XCTAssertEqual(inset(portrait, vertical), 335)
+        XCTAssertEqual(inset(landscape, vertical), 0)
+        XCTAssertEqual(inset(landscape, horizontal), 350)
+        XCTAssertEqual(inset(landscape, .zero), 0)
+    }
+
+    func testRestoredIPadKeyboardWithoutHeightRequiresExplicitShowAndCurrentWindow() {
+        let window = CGRect(x: 0, y: 0, width: 1376, height: 1032)
+        let restored = CGRect(x: 0, y: 534, width: 1376, height: 0)
+        func inset(_ frame: CGRect, show: Bool = true, active: Bool = true, local: Bool = true) -> CGFloat {
+            DesktopKeyboardInset.height(
+                window: window, bottomSafeArea: 20, keyboard: frame,
+                isActiveWindow: active, isLocal: local, isPadKeyboardShow: show
+            )
+        }
+        XCTAssertEqual(inset(restored), 478, "浮层退出后停靠键盘恢复，顶边仍有效")
+        XCTAssertEqual(inset(restored, show: false), 0, "普通零高帧不能把键盘重新顶起")
+        XCTAssertEqual(inset(restored, active: false), 0)
+        XCTAssertEqual(inset(restored, local: false), 0)
+        XCTAssertEqual(inset(CGRect(x: 0, y: 534, width: 1032, height: 0)), 0, "上一方向的宽度")
+        XCTAssertEqual(inset(CGRect(x: 210, y: 534, width: 340, height: 0)), 0, "浮动键盘")
+        XCTAssertEqual(inset(restored.offsetBy(dx: -110, dy: 0)), 0, "另一个窗口")
+        XCTAssertEqual(inset(restored.offsetBy(dx: 0, dy: 498)), 0, "收起在屏幕外")
+        XCTAssertEqual(inset(restored.offsetBy(dx: 0, dy: -534)), 0, "无有效顶边")
+    }
+
+    func testPadComposerIgnoresOtherWindowsAndUndockedKeyboards() {
+        let window = CGRect(x: 0, y: 0, width: 812, height: 1050)
+        let keyboard = CGRect(x: -50, y: 730, width: 940, height: 390)
+        func inset(_ frame: CGRect, active: Bool = true, local: Bool = true) -> CGFloat {
+            DesktopKeyboardInset.height(
+                window: window, bottomSafeArea: 24, keyboard: frame, isActiveWindow: active, isLocal: local
+            )
+        }
+        XCTAssertEqual(inset(keyboard), 296, "只取当前窗口与停靠键盘的重叠，扣一次安全区")
+        XCTAssertEqual(inset(keyboard, active: false), 0)
+        XCTAssertEqual(inset(keyboard, local: false), 0)
+        XCTAssertEqual(inset(CGRect(x: 390, y: 800, width: 330, height: 250)), 0, "浮动键盘")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 390, width: 812, height: 260)), 0, "未停靠的分离键盘")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 1026, width: 812, height: 24)), 0, "只有底部安全区")
+        XCTAssertEqual(inset(CGRect(x: 0, y: 984, width: 812, height: 66)), 42, "外接键盘只避让实际快捷栏")
+    }
 
     private func makeGate() -> WorkbenchLayoutModeCommitGate {
         WorkbenchLayoutModeCommitGate { [unowned self] action in
@@ -18,6 +542,17 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         let actions = scheduled
         scheduled.removeAll()
         actions.forEach { $0() }
+    }
+
+    func testDeferredWideTreeGivesNarrowWindowTheFullEditorWidth() {
+        for width: CGFloat in [472, 784, 859, 860, 1032] {
+            let layout = WorkbenchLayout(
+                containerWidth: width, horizontalSizeClass: width < 760 ? .compact : .regular,
+                isPad: true, keepsCompactNavigation: false
+            )
+            XCTAssertTrue(layout.usesFloatingSidebarSurface, "组词期间保留原来的导航树")
+            XCTAssertEqual(layout.hasRoomForFloatingSidebar, width >= 860)
+        }
     }
 
     func testCommitWaitsForNextTurnWithoutSizeTransition() {
@@ -173,6 +708,304 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
 
         XCTAssertEqual(handoff.consume(scope: scope), snapshot)
         XCTAssertNil(handoff.consume(scope: scope), "同一次换树只恢复一次")
+    }
+
+    func testHandoffPreservesFocusedCaretAndSelectionThroughEditorReplacement() throws {
+        let suite = "ComposerHandoff.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "rotation", title: "Rotation")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let gate = makeGate()
+        let handoff = gate.composerHandoff
+        func root(_ id: Int) -> some View {
+            ComposerView(availableWidth: 398)
+                .id(id)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, handoff)
+                .defaultAppStorage(defaults)
+        }
+        let hosted = makeHostedView(root(0))
+        defer { hosted.teardown() }
+        func replacementEditor(after previous: CommandSubmitTextView, id: Int) throws -> CommandSubmitTextView {
+            // 新树先以单行高度出现，之后异步接手焦点和正文高度。只等这两个布局条件，
+            // 不依赖固定一帧，也不把选区或滚动结果当作等待条件。
+            let height = previous.bounds.height
+            hosted.host.rootView = root(id)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+                if let next = editor(in: hosted.host.view), next !== previous, next.isFirstResponder,
+                   abs(next.bounds.height - height) <= 1 {
+                    return next
+                }
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            XCTFail("新的草稿编辑器未接手焦点或未恢复同宽下的编辑高度")
+            return try XCTUnwrap(editor(in: hosted.host.view))
+        }
+        var active = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(active.becomeFirstResponder())
+        // UIKit 已经开始组词，回写 SwiftUI 前跨过分界也不能把旧编辑器换掉。
+        active.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        active.delegate?.textViewDidChange?(active)
+        var commits: [Int] = []
+        gate.request { commits.append(1) }
+        runScheduled()
+        hosted.pump()
+        XCTAssertTrue(handoff.hasActiveComposition)
+        XCTAssertNotNil(active.markedTextRange)
+        XCTAssertTrue(commits.isEmpty)
+        let end = gate.sizeTransitionWillBegin()
+        gate.request { commits.append(2) }
+        runScheduled()
+        end()
+        XCTAssertTrue(commits.isEmpty)
+        active.insertText("你好")
+        active.delegate?.textViewDidChange?(active)
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while scheduled.isEmpty, ProcessInfo.processInfo.systemUptime < deadline {
+            hosted.pump()
+        }
+        XCTAssertFalse(scheduled.isEmpty, "组词结束后应重新调度布局切换")
+        XCTAssertTrue(commits.isEmpty)
+        runScheduled()
+        XCTAssertFalse(handoff.hasActiveComposition)
+        XCTAssertEqual(commits, [2])
+        XCTAssertEqual(active.text, "你好")
+        let draft = "编辑🧩\n继续验证草稿" + String(repeating: "长草稿 0123456789 ", count: 125)
+        active.text = draft
+        active.delegate?.textViewDidChange?(active)
+        hosted.pump()
+        let ranges = [
+            NSRange(location: draft.utf16.count, length: 0),
+            NSRange(location: 850, length: 0),
+            (draft as NSString).range(of: "🧩")
+        ]
+        for (index, range) in ranges.enumerated() {
+            active.selectedRange = range
+            hosted.pump()
+            let originalEnd = try XCTUnwrap(active.selectedTextRange?.end)
+            let y = max(0, active.caretRect(for: originalEnd).maxY - active.bounds.height)
+            active.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            active.layoutIfNeeded()
+            let original = active.caretRect(for: originalEnd)
+            XCTAssertTrue(active.bounds.intersects(original), "原选区 \(original) 应在 \(active.bounds) 内")
+            handoff.capture()
+            let replacement = try replacementEditor(after: active, id: index + 1)
+            XCTAssertFalse(active === replacement)
+            XCTAssertTrue(replacement.isFirstResponder)
+            XCTAssertEqual(replacement.text, draft)
+            XCTAssertEqual(replacement.selectedRange, range)
+            let end = try XCTUnwrap(replacement.selectedTextRange?.end)
+            let rect = replacement.caretRect(for: end)
+            XCTAssertTrue(replacement.bounds.intersects(rect), "位置 \(range.location) 的选区末端 \(rect) 应在 \(replacement.bounds) 内")
+            active = replacement
+        }
+        active.selectedRange = NSRange(location: draft.utf16.count - 8, length: 5)
+        active.setContentOffset(.zero, animated: false)
+        active.layoutIfNeeded()
+        handoff.capture()
+        let reading = try replacementEditor(after: active, id: ranges.count + 1)
+        XCTAssertEqual(reading.selectedRange, NSRange(location: draft.utf16.count - 8, length: 5))
+        XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1,
+                       "主动上滚阅读时，切换布局不能把视口拖回文末选区")
+        // 系统窗口换树后，键盘结束重排时还会再次要求显示原来离屏的选区。
+        let tail = CGPoint(x: 0, y: reading.contentSize.height - reading.bounds.height)
+        func scrollToEnd() {
+            reading.setContentOffset(tail, animated: true)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+            } while reading.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertFalse(reading.isScrollAnimating)
+        }
+        reading.setContentOffset(reading.contentOffset, animated: true)
+        scrollToEnd()
+        XCTAssertEqual(reading.contentOffset.y, -reading.adjustedContentInset.top, accuracy: 1)
+        reading.selectedRange = NSRange(location: draft.utf16.count, length: 0)
+        scrollToEnd()
+        XCTAssertEqual(reading.contentOffset.y, tail.y, accuracy: 1)
+        reading.selectedRange = NSRange(location: draft.utf16.count - 8, length: 5)
+        handoff.capture()
+        store.reserveSelectionIntent()
+        let changed = try replacementEditor(after: reading, id: ranges.count + 2)
+        XCTAssertEqual(changed.text, draft)
+        XCTAssertEqual(changed.selectedRange.length, 0, "同名草稿的导航意图已经改变，不沿用旧选区")
+    }
+
+    func testHandoffKeepsLongDraftReadingPositionWithoutRestoringFocus() throws {
+        let suite = "DraftReading.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "reading", title: "Reading")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let handoff = ComposerLayoutHandoff()
+        func root(_ id: Int) -> some View {
+            ComposerView(availableWidth: id.isMultiple(of: 2) ? 900 : 472)
+                .id(id)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, handoff)
+                .defaultAppStorage(defaults)
+        }
+        let hosted = makeHostedView(root(0))
+        defer { hosted.teardown() }
+        hosted.host.traitOverrides.userInterfaceIdiom = .pad
+        hosted.pump()
+        var input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let draft = (1...240).map { "第\($0)行继续核对草稿内容" }.joined(separator: " ")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        hosted.pump()
+        XCTAssertTrue(input.resignFirstResponder())
+        hosted.pump()
+
+        for index in 1...3 {
+            let offset = draft.utf16.count / (index + 1)
+            let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: offset))
+            let y = input.caretRect(for: marker).minY - 30
+            input.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+            input.layoutIfNeeded()
+            XCTAssertTrue(input.bounds.intersects(input.caretRect(for: marker)))
+            handoff.capture()
+            if index == 3 { store.reserveSelectionIntent() }
+            hosted.host.rootView = root(index)
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            repeat {
+                hosted.pump()
+                if let next = editor(in: hosted.host.view), next !== input, next.bounds.height > 80 { break }
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            let next = try XCTUnwrap(editor(in: hosted.host.view))
+            XCTAssertFalse(next === input)
+            XCTAssertEqual(next.text, draft)
+            XCTAssertFalse(next.isFirstResponder)
+            let position = try XCTUnwrap(next.position(from: next.beginningOfDocument, offset: offset))
+            XCTAssertEqual(next.bounds.intersects(next.caretRect(for: position)), index < 3)
+            input = next
+        }
+    }
+
+    func testEditingInNarrowWindowClearsPreviousCollapseAndReleasesLayoutOnExit() throws {
+        let suite = "ComposerResize.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeShortcutStore()
+        let session = makeSampleSession(id: "resize", title: "Resize")
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        let theme = ThemeStore(defaults: defaults)
+        let gate = makeGate()
+        func composer(width: CGFloat, initial: Bool = false) -> some View {
+            ComposerView(availableWidth: width, initialComposerCollapsed: initial)
+                .id(initial)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.composerLayoutHandoff, gate.composerHandoff)
+                .defaultAppStorage(defaults)
+                .transaction { $0.disablesAnimations = true }
+        }
+        let hosted = makeHostedView(composer(width: 700, initial: true))
+        defer { hosted.teardown() }
+        XCTAssertNil(editor(in: hosted.host.view))
+        gate.composerHandoff.capture()
+        hosted.host.rootView = composer(width: 700)
+        hosted.pump()
+        XCTAssertNil(editor(in: hosted.host.view), "主动收起后若立即切换导航，输入卡仍应保持收起")
+        hosted.host.rootView = composer(width: 400)
+        hosted.pump()
+        let active = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(active.becomeFirstResponder())
+        active.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0))
+        active.delegate?.textViewDidChange?(active)
+        hosted.pump()
+        hosted.host.rootView = composer(width: 600)
+        hosted.pump()
+        XCTAssertTrue(editor(in: hosted.host.view) === active)
+        XCTAssertTrue(active.isFirstResponder)
+        XCTAssertNotNil(active.markedTextRange)
+
+        var commits = 0
+        gate.request { commits += 1 }
+        runScheduled()
+        XCTAssertEqual(commits, 0)
+        // 收起箭头先结束编辑，随即停用旧编辑器，下一轮的组词回调已被取消。
+        XCTAssertTrue(active.resignFirstResponder())
+        active.retireFromComposer()
+        hosted.pump()
+        runScheduled()
+        XCTAssertEqual(commits, 1)
+        runScheduled()
+        XCTAssertEqual(commits, 1)
+    }
+
+    func testLayoutSelectionSkipsUnfocusedMarkedOrReplacedText() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let editor = CommandSubmitTextView(frame: controller.view.bounds, textContainer: nil)
+        controller.view.addSubview(editor)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let bridge = ComposerTextSubmitBridge()
+        bridge.attach(editor)
+        let store = makeShortcutStore()
+        let lease = store.currentSelectionLease()
+        XCTAssertNil(bridge.layoutSelection(for: lease))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.text = "éx"
+        editor.selectedRange = NSRange(location: 1, length: 0)
+        let selection = try XCTUnwrap(bridge.layoutSelection(for: lease))
+        bridge.rememberSelectionBeforeCollapse(lease: lease, contentRevision: 4)
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 5))
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 4))
+        bridge.rememberSelectionBeforeCollapse(lease: lease, contentRevision: 5)
+        XCTAssertEqual(bridge.consumeCollapsedSelection(contentRevision: 5), selection)
+        XCTAssertNil(bridge.consumeCollapsedSelection(contentRevision: 5))
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        let undo = editor.undoManager
+        let couldUndo = undo?.canUndo
+        let pending = ComposerTextSubmitBridge.PendingLayoutSelection(
+            requestID: UUID(), revision: 1, selection: selection, store: store
+        )
+        pending.restore(in: editor, revision: 2)
+        XCTAssertEqual(editor.selectedRange.location, 0)
+        pending.restore(in: editor, revision: 1)
+        XCTAssertEqual(editor.selectedRange, selection.range)
+        XCTAssertTrue(editor.undoManager === undo)
+        XCTAssertEqual(editor.undoManager?.canUndo, couldUndo)
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        store.reserveSelectionIntent()
+        pending.restore(in: editor, revision: 1)
+        XCTAssertEqual(editor.selectedRange.location, 0)
+        for changed in ["yx", "e\u{301}x"] {
+            editor.text = changed
+            editor.selectedRange = NSRange(location: 0, length: 0)
+            selection.restore(in: editor)
+            XCTAssertEqual(editor.selectedRange.location, 0)
+            XCTAssertTrue(editor.text.utf16.elementsEqual(changed.utf16))
+        }
+        editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNil(bridge.layoutSelection(for: lease))
+        selection.restore(in: editor)
+        XCTAssertNotNil(editor.markedTextRange)
+        editor.unmarkText()
+        editor.resignFirstResponder()
+        editor.text = selection.text
+        editor.selectedRange = NSRange(location: 0, length: 0)
+        selection.restore(in: editor)
+        XCTAssertEqual(editor.selectedRange.location, 0)
     }
 
     func testHandoffIgnoresOtherScopeAndClearsRecord() {
@@ -474,6 +1307,53 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(rebuilds, 3)
     }
 
+    func testSidebarSnapshotSharesCountsAndInvalidatesAcrossScopeAndTimeChanges() {
+        let cache = WorkbenchSidebarShortcutCache()
+        let store = makeShortcutStore()
+        let now = Date(timeIntervalSince1970: 1_700_000_100)
+        let sample = makeSampleSession(id: "one", title: "Original")
+        store.sessions = [sample]
+        let layout = WorkbenchLayout(containerWidth: 1200, horizontalSizeClass: .regular, isPad: true)
+        var builds = 0
+        func sections(at time: Date) -> [SessionSidebarSection] {
+            builds += 1
+            return SessionListPresentation.sidebarSections(
+                store.openedWorkspaceSessionLibrarySessions,
+                completionObservedAtByID: store.historyCompletionObservedAtBySessionID,
+                now: time
+            )
+        }
+        func snapshot(_ time: Date) -> WorkbenchSidebarShortcutCache.Snapshot {
+            cache.snapshot(sessionStore: store, now: time) { sections(at: time) }
+        }
+        XCTAssertEqual(snapshot(now).workspaceCounts, ["project-a": 1])
+        let keys = cache.shortcuts(
+            layout: layout, hasConfiguredHost: true, sessionStore: store, now: now, monitorSections: { sections(at: now) }
+        )
+        XCTAssertEqual(keys.map(\.id), ["one"])
+        XCTAssertEqual(builds, 1)
+        store.controlledGlobalSessionIDs = [sample.id]
+        XCTAssertEqual(store.sessionLibrarySessions(workspaceID: "all").count, 1)
+        XCTAssertTrue(snapshot(now).workspaceCounts.isEmpty)
+        XCTAssertTrue(snapshot(now).sections.isEmpty)
+        XCTAssertEqual(builds, 2)
+        store.recordWorkspaceDirectorySessionPage(
+            [sample], in: store.recentWorkspaces[0], runtimeProvider: "codex", replacing: true
+        )
+        XCTAssertEqual(snapshot(now).workspaceCounts, ["project-a": 1])
+        XCTAssertEqual(builds, 3)
+        store.setHistoryCompletionObservedAtBySessionID([sample.id: now])
+        let expires = now.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow)
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(expires).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(expires.addingTimeInterval(1)).sections.map(\.kind), [.recent])
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(now.addingTimeInterval(-1)).sections.map(\.kind), [.recent])
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        let other = makeShortcutStore()
+        XCTAssertTrue(cache.snapshot(sessionStore: other, now: now, monitorSections: { [] }).workspaceCounts.isEmpty)
+    }
+
     func testCompactNavigationSkipsSidebarLifecycleObservations() {
         let sampleSessions = (1...12).map { index in
             makeSampleSession(id: "session-\(index)", title: "Session \(index)")
@@ -653,6 +1533,24 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         return store
     }
 
+    private func timeline(in view: UIView) -> UICollectionView? {
+        if let list = view as? UICollectionView, list.collectionViewLayout is ConversationTimelineCollectionLayout {
+            return list
+        }
+        for child in view.subviews {
+            if let list = timeline(in: child) { return list }
+        }
+        return nil
+    }
+
+    private func editor(in view: UIView) -> CommandSubmitTextView? {
+        if let input = view as? CommandSubmitTextView { return input }
+        for child in view.subviews {
+            if let input = editor(in: child) { return input }
+        }
+        return nil
+    }
+
     private func makeHostedView<Content: View>(
         _ view: Content
     ) -> (window: UIWindow, host: UIHostingController<Content>, pump: () -> Void, teardown: () -> Void) {
@@ -713,6 +1611,26 @@ private final class BrowseSelectionShellHarnessController: ObservableObject {
     func switchHost() {
         observedBox?.reset()
         hostSwitchGeneration += 1
+    }
+}
+
+private struct InspectorWidthHarness: ViewModifier {
+    let width: CGFloat
+    @Namespace private var namespace
+
+    func body(content: Content) -> some View {
+        content.sessionInspectorPresentation(
+            isPresented: .constant(false),
+            layout: WorkbenchLayout(containerWidth: width, horizontalSizeClass: .regular, isPad: true),
+            transitionContext: nil,
+            presentationNamespace: namespace,
+            relatedSubagent: .constant(nil),
+            parentSessionID: .constant(nil),
+            onOpenSubagent: { _ in },
+            onCloseRelatedSubagent: {},
+            onRequestDismiss: {},
+            onDismiss: {}
+        )
     }
 }
 
