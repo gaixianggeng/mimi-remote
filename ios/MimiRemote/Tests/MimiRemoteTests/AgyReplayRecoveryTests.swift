@@ -380,6 +380,58 @@ extension AgyReplayRecoveryTests {
     }
 
     @MainActor
+    func testWideLibraryOffersAgyOnlyRetryAfterResidentConnectionLimit() async throws {
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [],
+            runtimeChannelAvailability: ["claude": true, "agy": true],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let app = makeIsolatedAppStore()
+        app.endpoint = endpoint
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        let pages = WideWorkspaceSessionPages()
+        func context(_ selection: WorkspaceSessionBrowseScope) -> WideSessionListContext {
+            WideSessionListContext(
+                selectedWorkspaceID: "all", selectedProject: nil, projectIcon: nil,
+                browseScope: .constant(selection), enabledRuntimes: [.claude, .agy],
+                onOpenGitChanges: nil, onCustomizeWorkspaceIcon: nil, onRemoveWorkspace: nil,
+                onSelectWorkspace: { _ in }
+            )
+        }
+        let failure = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32081, message: "busy", data: .object(["code": .string("AGY_ADAPTER_LIMIT_EXCEEDED")])
+        ))
+        do {
+            _ = try await store.requestSessionListPage(scope: app.activeHostScope, workspace: nil, runtime: "agy") {
+                throw failure
+            }
+            XCTFail("The resident connection should have been rejected")
+        } catch CodexAppServerConnectionError.appServer(let rejection) {
+            XCTAssertEqual(rejection.data?.objectValue?["code"]?.stringValue, "AGY_ADAPTER_LIMIT_EXCEEDED")
+            XCTAssertFalse(CodexAppServerConnectionError.isAgyAdapterStartFailure(failure))
+        }
+        _ = try await store.requestSessionListPage(scope: app.activeHostScope, workspace: nil, runtime: "claude") {
+            SessionsPage(sessions: [])
+        }
+        let all = context(.all)
+        let key = "ui.workspace_agy_connection_limit"
+        let expected = L10n.text(key)
+        XCTAssertNotEqual(expected, key)
+        XCTAssertEqual(all.agyListNotice(store: store, pages: pages, directory: nil)?.message, expected)
+        XCTAssertEqual(context(.single(.agy)).agyListNotice(store: store, pages: pages, directory: nil)?.message, expected)
+        XCTAssertNil(context(.single(.claude)).agyListNotice(store: store, pages: pages, directory: nil))
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        await all.retryAgyList(store: store, pages: pages, directory: nil)
+        XCTAssertEqual(client.requestedControlledGlobalRuntimes, ["agy"])
+        XCTAssertNil(app.currentAgyListError)
+    }
+
+    @MainActor
     func testWideDirectoryAgyRetryPreservesOtherStreamsAndRechecksDisabledProvider() async throws {
         let project = makeProject(id: "wide-recovery")
         let workspace = AgentWorkspace(project: project)

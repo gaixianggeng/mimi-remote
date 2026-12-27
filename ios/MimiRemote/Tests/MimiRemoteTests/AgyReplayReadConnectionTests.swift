@@ -15,9 +15,10 @@ final class AgyReplayReadConnectionTests: XCTestCase {
             methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"],
             capabilities: nil
         )
+        let config = makeDirectAppServerConfig(project: project, channels: [channel])
         let runtime = CodexAppServerSessionRuntime(
             endpoint: endpoint, token: "fixture", runtimeProvider: "agy", transportFactory: { pool.make() },
-            initialConfig: makeDirectAppServerConfig(project: project, channels: [channel])
+            initialConfig: config, configProvider: { config }
         )
         return (runtime, pool)
     }
@@ -165,6 +166,37 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         _ = try await list.value
         XCTAssertNil(pool.transport(at: 2))
         await runtime.shutdownForHostSwitch()
+    }
+
+    func testSamePageSearchRetryKeepsReaderBusyUntilItCompletes() async throws {
+        let (runtime, pool) = fixture()
+        addTeardownBlock { await runtime.shutdownForHostSwitch() }
+        let search = Task { try await runtime.globalThreadListSearchPage(query: "latest", limit: 20) }
+        defer { search.cancel() }
+        let resident = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        _ = try await waitForFakeAppServerRequest(resident, method: "initialize")
+        replay(resident, count: 80)
+        let reader = try await waitForFakeAppServerTransport(in: pool, index: 1)
+        try await initialize(reader)
+        let first = try await waitForFakeAppServerRequest(reader, method: "thread/list")
+        let offset = await reader.sentMessages().count
+        transportResponse(reader, id: first.id, result: """
+        {"data":[],"nextCursor":"retry","listMeta":{"schemaVersion":1,"complete":true,"pageDisposition":"same_page_retry"}}
+        """)
+        let retry = try await waitForFakeAppServerRequest(reader, method: "thread/list", after: offset)
+        XCTAssertEqual(retry.params?.objectValue?["cursor"]?.stringValue, "retry")
+        // 不等待真实的空闲计时。若仍挂着首个请求的释放任务，立即模拟它到期。
+        let prematureRelease = await runtime.agyReads.releaseID
+        XCTAssertTrue(prematureRelease == nil, "同页搜索重试仍在进行时，读连接不应进入空闲倒计时")
+        if let prematureRelease { await runtime.closeAgyReader(ifIdle: prematureRelease) }
+        let row = appServerThreadJSON(id: "latest", cwd: project.path, source: "cli", updatedAt: 1780490300)
+        transportResponse(reader, id: retry.id, result: appServerThreadListResult([row], nextCursor: nil))
+        let page = try await search.value
+        XCTAssertEqual(page.sessions.map(\.id), ["latest"])
+        XCTAssertEqual(page.unavailableRuntimeProviders, [])
+        let released = await runtime.agyReads.releaseID
+        XCTAssertNotNil(released)
+        XCTAssertNil(pool.transport(at: 2))
     }
 
     func testSmallReplayStaysOnResidentConnection() async throws {
