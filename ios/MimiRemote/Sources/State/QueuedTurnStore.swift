@@ -102,6 +102,33 @@ struct QueuedTurnProfileSnapshot: Codable, Equatable {
     }
 }
 
+struct QueuedTurnRestoreFailure {
+    let error: Error
+    private let affectedSessionIDs: Set<SessionID>?
+
+    init(error: Error, repair: QueuedTurnProfileSnapshot?) {
+        self.error = error
+        // A failed recovery write follows a validated read. Retain only the
+        // affected IDs so unrelated idle conversations can still resume.
+        affectedSessionIDs = repair.map { snapshot in
+            var ids = Set(snapshot.queuesBySessionID.compactMap { $1.isEmpty ? nil : $0 })
+            ids.formUnion(snapshot.pendingPermissionTurnBoundariesBySessionID.compactMap { $1.isEmpty ? nil : $0 })
+            ids.formUnion(snapshot.permissionTurnRetryRequirementsByClientMessageID.values.map(\.sessionID))
+            return ids
+        }
+    }
+
+    func blocksResume(_ id: SessionID) -> Bool {
+        if let affectedSessionIDs { return affectedSessionIDs.contains(id) }
+        // An invalid or incompatible file stays read-only. It cannot supply
+        // a deliverable queue and must not permanently lock every conversation.
+        if error is DecodingError || error is QueuedTurnStoreError { return false }
+        if (error as? CocoaError)?.code == .fileReadCorruptFile { return false }
+        // A temporarily inaccessible file may still contain a valid queue.
+        return true
+    }
+}
+
 enum QueuedTurnStoreError: LocalizedError {
     case invalidProfile
     case unsupportedVersion(Int)

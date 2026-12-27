@@ -1132,20 +1132,9 @@ extension SessionStore {
             return false
         }
 
-        let selectedSessionHasQueuedTurns = targetSession.map {
-            queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionHasPendingPermissionBoundary = targetSession.map {
-            pendingPermissionTurnBoundariesBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionAwaitsAcceptedTurnStart = targetSession.map {
-            queuedTurnAwaitingStartSessionIDs.contains($0.id)
-        } ?? false
+        guard prepareQueuedSubmission(for: targetSession, delivery: runningDelivery) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued
-                && (selectedSessionHasQueuedTurns
-                    || selectedSessionHasPendingPermissionBoundary
-                    || selectedSessionAwaitsAcceptedTurnStart)) {
+           session.isRunning || (runningDelivery == .queued && hasQueuedTurnBarrier(session.id)) {
             // 排队目标必须把“设置目标 + 启动 turn”作为同一个本地队列项保存；
             // 若在这里提前写远端目标，App 被挂起时会留下“目标已改、任务没发”的半完成状态。
             if runningDelivery == .queued {
@@ -1296,20 +1285,9 @@ extension SessionStore {
         }
         let prompt = payload.previewText
 
-        let selectedSessionHasQueuedTurns = targetSession.map {
-            queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionHasPendingPermissionBoundary = targetSession.map {
-            pendingPermissionTurnBoundariesBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionAwaitsAcceptedTurnStart = targetSession.map {
-            queuedTurnAwaitingStartSessionIDs.contains($0.id)
-        } ?? false
+        guard prepareQueuedSubmission(for: targetSession, delivery: runningDelivery) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued
-                && (selectedSessionHasQueuedTurns
-                    || selectedSessionHasPendingPermissionBoundary
-                    || selectedSessionAwaitsAcceptedTurnStart)) {
+           session.isRunning || (runningDelivery == .queued && hasQueuedTurnBarrier(session.id)) {
             guard canControlSession(session) else {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
@@ -1525,10 +1503,8 @@ extension SessionStore {
             return await retryLegacyUserMessage(message.id, sessionID: session.id, payload: payload, context: context)
         }
 
-        if session.isRunning
-            || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
-            || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
-            || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
+        guard prepareQueuedSubmission(for: session, delivery: .queued) else { return false }
+        if session.isRunning || hasQueuedTurnBarrier(session.id) {
             guard canControlSession(session) else {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
@@ -1553,10 +1529,7 @@ extension SessionStore {
                         requiresNewTurn: true
                     )
                     : nil)
-            if session.activeTurnID != nil
-                || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
-                || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
-                || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
+            if session.activeTurnID != nil || hasQueuedTurnBarrier(session.id) {
                 let queueCount = queuedRunningTurnsBySessionID[session.id]?.count ?? 0
                 guard queueCount < Self.queuedTurnLimitPerSession else {
                     setErrorMessage(L10n.format("ui.each_session_retains_a_maximum_of_value_messages", Self.queuedTurnLimitPerSession))

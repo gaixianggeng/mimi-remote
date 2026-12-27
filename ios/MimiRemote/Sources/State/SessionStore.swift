@@ -598,7 +598,7 @@ final class SessionStore: ObservableObject {
     var currentQueuedTurnProfileID: String?
     // A failed read leaves no trustworthy snapshot to edit. Keep it separate
     // from transient save errors, which roll back and are safe to retry.
-    private var queuedTurnRestoreFailure: Error?
+    private var queuedTurnRestoreFailure: QueuedTurnRestoreFailure?
     var queuedCommandActionRuns: [QueuedCommandActionRun] = []
     var projectsByID: [String: AgentProject] = [:]
     var workspacesByID: [String: AgentWorkspace] = [:]
@@ -1547,6 +1547,24 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    // A restore failure leaves the in-memory queue empty. Recheck before an
+    // idle resume can overtake an older message or its permission boundary.
+    func prepareQueuedSubmission(for session: AgentSession?, delivery: RunningTurnDelivery) -> Bool {
+        guard delivery == .queued, let session, !session.isLocalDraft,
+              queuedTurnRestoreFailure != nil else { return true }
+        guard currentQueuedTurnProfileID == appStore.notificationRoutingProfileID else { return false }
+        reloadQueuedTurns()
+        guard let failure = queuedTurnRestoreFailure else { return true }
+        // A running turn always needs a writable queue, including a queued goal.
+        return !session.isRunning && !failure.blocksResume(session.id)
+    }
+
+    func hasQueuedTurnBarrier(_ id: SessionID) -> Bool {
+        queuedRunningTurnsBySessionID[id]?.isEmpty == false
+            || pendingPermissionTurnBoundariesBySessionID[id]?.isEmpty == false
+            || queuedTurnAwaitingStartSessionIDs.contains(id)
+    }
+
     func retryQueuedTurnRestoreIfNeeded() {
         guard queuedTurnRestoreFailure != nil,
               currentQueuedTurnProfileID == appStore.notificationRoutingProfileID else { return }
@@ -1558,6 +1576,7 @@ final class SessionStore: ObservableObject {
         currentQueuedTurnProfileID = profileID
         queuedServerSubmissionAwaitingOutcomeBySessionID.removeAll()
         queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.removeAll()
+        var repair: QueuedTurnProfileSnapshot?
         do {
             var snapshot = try queuedTurnStore.load(profileID: profileID)
             guard snapshot.profileID == profileID else { throw QueuedTurnStoreError.invalidProfile }
@@ -1577,6 +1596,7 @@ final class SessionStore: ObservableObject {
                 snapshot.queuesBySessionID[sessionID] = queue
             }
             if didRecoverAmbiguousDispatch {
+                repair = snapshot
                 try queuedTurnStore.save(snapshot)
             }
             queuedTurnRestoreFailure = nil
@@ -1586,7 +1606,7 @@ final class SessionStore: ObservableObject {
             queuedTurnStorageErrorMessage = nil
         } catch {
             // Empty in-memory state must never overwrite an unreadable file.
-            queuedTurnRestoreFailure = error
+            queuedTurnRestoreFailure = QueuedTurnRestoreFailure(error: error, repair: repair)
             queuedRunningTurnsBySessionID = [:]
             pendingPermissionTurnBoundariesBySessionID = [:]
             permissionTurnRetryRequirementsByClientMessageID = [:]
@@ -1595,7 +1615,7 @@ final class SessionStore: ObservableObject {
     }
 
     func persistQueuedTurns() throws {
-        if let queuedTurnRestoreFailure { throw queuedTurnRestoreFailure }
+        if let queuedTurnRestoreFailure { throw queuedTurnRestoreFailure.error }
         let profileID = currentQueuedTurnProfileID ?? appStore.notificationRoutingProfileID
         let snapshot = QueuedTurnProfileSnapshot(
             profileID: profileID,
@@ -1609,7 +1629,7 @@ final class SessionStore: ObservableObject {
     @discardableResult
     func mutateAndPersistQueuedTurns(_ mutation: () -> Void) -> Bool {
         if let queuedTurnRestoreFailure {
-            reportQueuedTurnStorageError(queuedTurnRestoreFailure, fallback: L10n.text("ui.queue_restore_failed"))
+            reportQueuedTurnStorageError(queuedTurnRestoreFailure.error, fallback: L10n.text("ui.queue_restore_failed"))
             return false
         }
         let previous = queuedRunningTurnsBySessionID

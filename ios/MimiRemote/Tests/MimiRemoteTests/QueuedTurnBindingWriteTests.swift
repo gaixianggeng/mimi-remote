@@ -161,16 +161,21 @@ extension ConversationDataFlowTests {
 private final class QueueWriteRecorder: QueuedTurnPersisting {
     var initial: QueuedTurnProfileSnapshot?
     var failOnAttempt: Int?
+    var readError: Error?
+    var rejectWrites = false
+    private(set) var loads = 0
     private(set) var attempts = 0
     private(set) var savedQueues: [[QueuedTurnEntry]] = []
 
     func load(profileID: String) throws -> QueuedTurnProfileSnapshot {
-        initial ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
+        loads += 1
+        if let readError { throw readError }
+        return initial ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
     }
 
     func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
         attempts += 1
-        if attempts == failOnAttempt { throw CocoaError(.fileWriteOutOfSpace) }
+        if rejectWrites || attempts == failOnAttempt { throw CocoaError(.fileWriteOutOfSpace) }
         savedQueues.append(snapshot.queuesBySessionID["active"] ?? [])
     }
 
@@ -502,5 +507,199 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(store.updateQueuedTurn(clientMessageID: first.id, payload: .init(prompt: edited)))
         XCTAssertEqual(disk.attempts, 1)
         XCTAssertEqual(disk.savedQueues.last?.first?.payload.textPrompt.utf8.map { $0 }, Array(edited.utf8))
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    private func idleSubmissionFixture(
+        owner: SessionID = "active",
+        state: QueuedTurnDispatchState = .needsConfirmation,
+        readError: Error? = CocoaError(.fileReadNoPermission),
+        rejectRepair: Bool = false
+    ) -> (SessionStore, QueueWriteRecorder, MockSessionStoreClient, MockWebSocketClient) {
+        let app = makeIsolatedAppStore()
+        let project = makeProject(id: "sample")
+        let session = makeSession(id: "active", projectID: project.id, title: "Idle",
+                                  status: "completed", source: "codex", resumeID: "active")
+        let old = QueuedTurnEntry(
+            sessionID: owner, payload: .init(prompt: "older"), clientMessageID: "older",
+            intent: .standard, dispatchState: state
+        )
+        let disk = QueueWriteRecorder()
+        disk.initial = .init(profileID: app.notificationRoutingProfileID, queuesBySessionID: [owner: [old]])
+        disk.readError = readError
+        disk.rejectWrites = rejectRepair
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], messagesResult: [])
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk, clientFactory: { client }, webSocketFactory: { socket }
+        )
+        store.projects = [project]
+        store.sessions = [session]
+        store.selectedProjectID = project.id
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        return (store, disk, client, socket)
+    }
+
+    private var idleSubmissionPayload: CodexAppServerTurnPayload {
+        var payload = CodexAppServerTurnPayload(prompt: "newer")
+        payload.options.runtimeProvider = "codex"
+        payload.options.modelSelectionPolicy = .allowUnlisted
+        payload.options.model = "offline"
+        return payload
+    }
+
+    func testIdleMessageAndGoalRecoverQueueBeforeResuming() async throws {
+        for goal in [false, true] {
+            let (store, disk, client, socket) = idleSubmissionFixture()
+            XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+            func submit() async -> Bool {
+                if goal { return await store.startGoalTurn(payload: idleSubmissionPayload, objective: "keep order") }
+                return await store.sendTurn(idleSubmissionPayload)
+            }
+
+            let locked = await submit()
+            XCTAssertFalse(locked)
+            XCTAssertTrue(client.createPayloads.isEmpty)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            XCTAssertEqual(disk.attempts, 0)
+            XCTAssertEqual(disk.loads, 2)
+
+            disk.readError = nil
+            let enqueued = await submit()
+            XCTAssertTrue(enqueued)
+            XCTAssertTrue(client.createPayloads.isEmpty)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            XCTAssertNil(store.queuedTurnStorageErrorMessage)
+            XCTAssertEqual(disk.loads, 3)
+            XCTAssertEqual(disk.attempts, 1)
+            let queue = try XCTUnwrap(disk.savedQueues.last)
+            XCTAssertEqual(queue.map(\.previewText), ["older", "newer"])
+            XCTAssertEqual(queue.map(\.dispatchState), [.needsConfirmation, .waiting])
+            XCTAssertEqual(queue.last?.intent, goal ? .goal(objective: "keep order", tokenBudget: nil) : .standard)
+        }
+    }
+
+    func testIdleFailedMessageRetryRecoversQueueBeforeResuming() async throws {
+        let (store, disk, client, socket) = idleSubmissionFixture()
+        let payload = idleSubmissionPayload
+        store.conversationStore.appendLocalUser(
+            payload.previewText, sessionID: "active", clientMessageID: "retry",
+            sendStatus: .failed, turnPayload: payload
+        )
+        let failed = try XCTUnwrap(store.conversationStore.messages(for: "active").first)
+        let locked = await store.retryFailedUserMessage(failed)
+        XCTAssertFalse(locked)
+        XCTAssertEqual(disk.attempts, 0)
+        disk.readError = nil
+        let accepted = await store.retryFailedUserMessage(failed)
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        XCTAssertEqual(disk.savedQueues.last?.map(\.clientMessageID), ["older", "retry"])
+    }
+
+    func testIdleRecoveryDoesNotQueueBehindAnotherSessionOrRereadHealthyStorage() async {
+        for failedAtStartup in [true, false] {
+            let (store, disk, client, _) = idleSubmissionFixture(
+                owner: "other", readError: failedAtStartup ? CocoaError(.fileReadNoPermission) : nil
+            )
+            disk.readError = nil
+            _ = await store.sendTurn(idleSubmissionPayload)
+            XCTAssertEqual(client.createPayloads.map(\.resumeID), ["active"])
+            XCTAssertEqual(disk.loads, failedAtStartup ? 2 : 1)
+            XCTAssertEqual(disk.attempts, 0)
+            XCTAssertEqual(store.queuedTurns(sessionID: "other").map(\.clientMessageID), ["older"])
+        }
+    }
+
+    func testRepairWriteFailureOnlyBlocksSessionsWithRecoveredState() async throws {
+        for owner in ["active", "other"] {
+            let (store, disk, client, socket) = idleSubmissionFixture(
+                owner: owner, state: .dispatching, readError: nil, rejectRepair: true
+            )
+            XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+            _ = await store.sendTurn(idleSubmissionPayload)
+            XCTAssertEqual(client.createPayloads.count, owner == "active" ? 0 : 1)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            XCTAssertEqual(disk.attempts, 2)
+            XCTAssertTrue(disk.savedQueues.isEmpty)
+            if owner == "active" {
+                disk.rejectWrites = false
+                let sent = await store.sendTurn(idleSubmissionPayload)
+                XCTAssertTrue(sent)
+                XCTAssertEqual(disk.savedQueues.first?.map(\.dispatchState), [.needsConfirmation])
+                XCTAssertEqual(disk.savedQueues.last?.map(\.dispatchState), [.needsConfirmation, .waiting])
+                XCTAssertTrue(client.createPayloads.isEmpty)
+            }
+        }
+    }
+
+    func testUnusableQueueStaysReadOnlyWithoutLockingIdleConversations() async {
+        let failures: [Error] = [
+            QueuedTurnStoreError.unsupportedVersion(99),
+            CocoaError(.fileReadCorruptFile),
+            DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "corrupt fixture"))
+        ]
+        for failure in failures {
+            let (store, disk, client, _) = idleSubmissionFixture(readError: failure)
+            _ = await store.sendTurn(idleSubmissionPayload)
+            XCTAssertEqual(client.createPayloads.map(\.resumeID), ["active"])
+            XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+            XCTAssertThrowsError(try store.persistQueuedTurns())
+            XCTAssertEqual(disk.attempts, 0)
+        }
+    }
+
+    func testIdleQueueRecoveryRequiresCurrentProfileAndSkipsNewThreads() async {
+        let (store, disk, client, _) = idleSubmissionFixture()
+        XCTAssertTrue(store.prepareQueuedSubmission(for: nil, delivery: .queued))
+        XCTAssertTrue(store.prepareQueuedSubmission(for: store.selectedSession, delivery: .guided))
+        store.currentQueuedTurnProfileID = "another"
+        disk.readError = nil
+        let sent = await store.sendTurn(idleSubmissionPayload)
+        XCTAssertFalse(sent)
+        XCTAssertEqual(disk.loads, 1)
+        XCTAssertTrue(client.createPayloads.isEmpty)
+        XCTAssertEqual(disk.attempts, 0)
+    }
+
+    func testRecoveryWriteFailureProtectsBothKindsOfPermissionBoundary() {
+        for pending in [true, false] {
+            let (store, disk, client, _) = idleSubmissionFixture(
+                owner: "other", state: .dispatching, readError: nil, rejectRepair: true
+            )
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: "permission",
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            if pending {
+                disk.initial?.pendingPermissionTurnBoundariesBySessionID["active"] = [boundary]
+            } else {
+                disk.initial?.permissionTurnRetryRequirementsByClientMessageID["permission"] = boundary
+            }
+            XCTAssertFalse(store.prepareQueuedSubmission(for: store.selectedSession, delivery: .queued))
+            XCTAssertTrue(client.createPayloads.isEmpty)
+            XCTAssertTrue(disk.savedQueues.isEmpty)
+            disk.rejectWrites = false
+            XCTAssertTrue(store.prepareQueuedSubmission(for: store.selectedSession, delivery: .queued))
+            XCTAssertEqual(store.hasQueuedTurnBarrier("active"), pending)
+            if !pending {
+                XCTAssertEqual(store.permissionTurnRetryRequirementsByClientMessageID["permission"], boundary)
+            }
+        }
+    }
+
+    func testLockedQueueDoesNotBlockCreatingAnUnrelatedThread() async {
+        let (store, disk, client, _) = idleSubmissionFixture()
+        store.selectedSessionID = nil
+        _ = await store.sendTurn(idleSubmissionPayload)
+        XCTAssertEqual(client.createPayloads.map(\.resumeID), [""])
+        XCTAssertEqual(disk.loads, 1)
+        XCTAssertEqual(disk.attempts, 0)
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
     }
 }
