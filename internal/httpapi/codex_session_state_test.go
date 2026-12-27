@@ -163,8 +163,23 @@ func TestCodexVisibleReceiptBatch(t *testing.T) {
 		payload := fmt.Sprintf(`{"id":1,"result":{"data":[{"id":%q,"cwd":%q}],"nextCursor":null,"readStates":{"allowed":{"revision":"v"},"other":{"revision":"private"}}}}`, returned, dir)
 		result, forward, policyErr := p.observeUpstreamFrame(websocket.TextMessage, []byte(payload))
 		if returned == "allowed" {
-			if policyErr != nil || !forward || !bytes.Contains(result, []byte("readStates")) || bytes.Contains(result, []byte("private")) {
-				t.Fatalf("incorrect authorized batch %v", policyErr)
+			if policyErr != nil || !forward {
+				t.Fatalf("incorrect authorized batch: forward=%v err=%v", forward, policyErr)
+			}
+			// cwd 也可能含 private。按回执键和值核对授权范围，不把目录名当作泄漏的版本。
+			var response struct {
+				Result struct {
+					ReadStates map[string]struct {
+						Revision string `json:"revision"`
+					} `json:"readStates"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(result, &response); err != nil {
+				t.Fatalf("decode authorized batch: %v", err)
+			}
+			states := response.Result.ReadStates
+			if len(states) != 1 || states["allowed"].Revision != "v" || bytes.Contains(result, []byte(`"private"`)) {
+				t.Fatal("expected only the requested thread and its authorized revision")
 			}
 		} else if forward || policyErr == nil {
 			t.Fatal("upstream ignored filter")
