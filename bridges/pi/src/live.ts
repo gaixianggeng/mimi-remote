@@ -67,6 +67,7 @@ export class LiveSession {
     if (!link) return;
     this.driver = link.driver;
     this.updateSelection(link.state);
+    if (!link.driver.terminal) this.writerBranch = link.rpcBranch;
     this.setModel(modelInfo(link.state.model, "live"));
     if (link.driver.terminal && (link.state.running || (this.leaf && record.file && existsSync(record.file)))) this.discover();
     if (link.state.running && !this.turn) {
@@ -92,7 +93,7 @@ export class LiveSession {
   private updateSelection(state: Wire) {
     this.leaf = state.leafId;
     this.selectedBranch = state.selectedBranch;
-    this.writerBranch = this.driver?.terminal ? state.writerBranch : undefined;
+    if (this.driver?.terminal) this.writerBranch = state.writerBranch;
   }
 
   private discover() {
@@ -230,7 +231,10 @@ export class LiveSession {
     if (!this.driver || this.driver.terminal) return;
     // The RPC process is the sole writer until exit, even after agent_settled.
     // A fast follow-up must wait, not write into its closing stdin or socket.
-    this.opening = this.driver.close().then(() => this.restoreModel()).finally(() => { this.opening = undefined; });
+    const previousBranch = this.writerBranch;
+    this.writerBranch = undefined;
+    this.opening = this.driver.close().then(() => this.restoreModel(previousBranch))
+      .finally(() => { this.opening = undefined; });
     this.driver = undefined;
     this.leaf = undefined;
   }

@@ -399,11 +399,38 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
       });
       expect((await receive("turn/completed")).params.turn.status).toBe("completed");
     }
+    const startSteeredTurn = () => request("turn/start", {
+      threadId: original, cwd, piBranchId: beforeTitle, clientUserMessageId: "before-native-steer",
+      input: [{ type: "text", text: "wait for steer" }],
+    });
+    const steered = await startSteeredTurn();
+    desktop.stdin!.write("interrupted turn\n");
+    expect((await receive("turn/completed")).params.turn).toMatchObject({ id: steered.turn.id, status: "interrupted" });
+    expect((await startSteeredTurn()).turn).toMatchObject({ id: steered.turn.id, status: "interrupted" });
     desktop.stdin!.end();
     await once(desktop, "close");
     const reopened = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
-    expect(reopened.data).toHaveLength(finalPage.data.length + 2);
+    expect(reopened.data).toHaveLength(finalPage.data.length + 3);
+    const final = reopened.data.at(-1);
+    expect(final).toMatchObject({ id: steered.turn.id, status: "interrupted" });
+    expect(final.items[2]).toMatchObject({ type: "userMessage", clientId: expect.stringMatching(/^pi-native-/) });
     expect(JSON.stringify(reopened.data)).not.toContain("unaccepted input");
+
+    const fresh = (await request("thread/start", { cwd })).thread;
+    inbox.length = 0;
+    await request("turn/start", {
+      threadId: fresh.id, cwd, piBranchId: fresh.piBranchId, clientUserMessageId: "rpc-title",
+      input: [{ type: "text", text: "rename during RPC" }],
+    });
+    await receive("turn/completed");
+    const changedAfterRPC = await request("thread/read", { threadId: fresh.id });
+    expect(changedAfterRPC.thread.piBranchId).not.toBe(fresh.piBranchId);
+    expect(inbox.some((frame) => frame.method === "_mimi/pi/branchChanged" && frame.params.threadId === fresh.id)).toBe(true);
+    await request("turn/start", {
+      threadId: fresh.id, cwd, piBranchId: changedAfterRPC.thread.piBranchId, clientUserMessageId: "new-branch",
+      input: [{ type: "text", text: "continued" }],
+    });
+    expect((await receive("turn/completed")).params.turn.status).toBe("completed");
   } finally {
     socket?.destroy();
     desktop?.kill();

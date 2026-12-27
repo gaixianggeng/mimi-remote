@@ -20,6 +20,7 @@ export class Driver {
                     event: (data: Wire) => void, ended: (driver: Driver) => void) {
     const socketPath = `${base(record.id)}.sock`;
     let driver: Driver;
+    let rpcBranch: string | undefined;
     let input: Readable;
     // get_state can name a file before Pi has accepted its first message.
     // Pin the path only after materialization; never recreate a lost transcript.
@@ -62,6 +63,7 @@ export class Driver {
         }
         // A TUI can exit between the last page read and this writer lease.
         const { branch } = await history(record);
+        rpcBranch = branch.id;
         if (branch.id !== expectedBranch && branch.from !== expectedBranch) {
           throw RpcError.invalidParams("Pi 历史分支已变更，请刷新后重试");
         }
@@ -110,7 +112,7 @@ export class Driver {
         candidate = state.sessionFile;
         registerSavedFile();
       }
-      return { driver, state };
+      return { driver, state, rpcBranch };
     } catch (error) {
       await driver.close();
       throw error;

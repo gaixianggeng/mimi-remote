@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Server, Socket } from "node:net";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
-import { branchIdentity, inputSignature, lookup, modelInfo, receipts, selectedBranch, textOf, updateReceipt, type Receipt } from "./history.ts";
+import { branchIdentity, inputSignature, lookup, modelInfo, receipts, recordContinuation, selectedBranch, textOf, updateReceipt, type Receipt } from "./history.ts";
 import { base, claim, prepareDirectory, SocketPathTooLong, promptStartTimeoutMs, register, threadId } from "./registration.ts";
 
 // Structural subset of Pi's extension API. The extension is loaded by the
@@ -213,6 +213,7 @@ export default function mimi(pi: Api) {
           receipt = runReceipt;
           runReceipt = undefined;
         } else {
+          recordContinuation(id, event.message.timestamp, running);
           const signature = inputSignature(true, textOf(event.message), String(running));
           receipt = receipts(id).find((entry) => entry.timestamp === undefined && entry.turn === String(running) && entry.signature === signature);
         }

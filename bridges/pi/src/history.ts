@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
@@ -51,6 +51,26 @@ export function updateReceipt(id: string, receipt: Receipt, action: "save" | "re
   if (action === "save") recent.push(receipt);
   writeFileSync(tmp, JSON.stringify(recent.slice(-128)), { mode: 0o600 });
   renameSync(tmp, path);
+}
+
+// A native terminal steer has no phone receipt. Store just the two native
+// timestamps, without evicting mobile retry IDs or changing Pi's transcript.
+export function recordContinuation(id: string, timestamp: number, turn: number) {
+  if (!Number.isSafeInteger(timestamp) || !Number.isSafeInteger(turn) || timestamp === turn) return;
+  // Start a fresh line even if the previous process stopped during its last append.
+  appendFileSync(base(id) + ".continuations", "\n" + timestamp + " " + turn + "\n", { mode: 0o600 });
+}
+
+function continuations(id: string) {
+  const path = base(id) + ".continuations";
+  const result = new Map<number, string>();
+  if (existsSync(path)) {
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      const pair = /^(\d+) (\d+)$/.exec(line);
+      if (pair) result.set(Number(pair[1]), pair[2]!);
+    }
+  }
+  return result;
 }
 
 export function lookup(id: string, cwd?: string): Registration {
@@ -164,6 +184,7 @@ export async function history(record: Registration, leaf?: string | null) {
     if (entry.type === "message" && entry.message) branch.push(entry.message);
     id = entry.parentId;
   }
+  const continued = continuations(record.id);
   const submitted = new Map(receipts(record.id).map((receipt) => [receipt.timestamp, receipt]));
   // Native files are appended before the agent settles. A user message or a
   // tool result alone says nothing about successful completion. readThread
@@ -180,7 +201,8 @@ export async function history(record: Registration, leaf?: string | null) {
     const client = msg.role === "user" ? submitted.get(msg.timestamp) : undefined;
     if (msg.role === "user") {
       preview ||= textOf(msg).slice(0, 240);
-      if (!client || client.turn !== turns.at(-1)?.id) {
+      const origin = client?.turn ?? continued.get(msg.timestamp);
+      if (!origin || origin !== turns.at(-1)?.id) {
         closeTurn();
         turns.push(newTurn(msg.timestamp));
       }

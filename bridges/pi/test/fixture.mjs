@@ -54,6 +54,10 @@ function prompt(text, images) {
         emit("message_update", { message, assistantMessageEvent: { type: "text_delta", delta } });
       }
     }
+    if (rpc && text === "rename during RPC" && role === "assistant") {
+      // Pi writes --name before the second terminal gets to the extension.
+      appendFileSync(file, JSON.stringify({ type: "session_info", id: "title", parentId: leaf, name: "Office" }) + "\n");
+    }
     const entry = { type: "message", id: String(counter++), parentId: leaf, message };
     leaf = entry.id;
     entries.push(entry);
