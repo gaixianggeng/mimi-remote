@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -278,6 +278,60 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     }
     const outcomes = (await request("thread/turns/list", { threadId: retryThread, sortDirection: "asc" })).data;
     expect(outcomes.map((turn: { status: string }) => turn.status)).toEqual(["interrupted", "failed"]);
+
+    // A dead terminal must not strand the same native file. A second live
+    // terminal, however, must never displace its owner.
+    const args = ["--session", `${cwd}/native.jsonl`];
+    const socketName = `${cwd}/.mimi-pi/${original}.sock`;
+    const crash = async () => {
+      desktop = spawn(pi, args, { cwd, env });
+      const ready = once(desktop.stdout!, "data").then(() => true);
+      const closed = once(desktop, "close");
+      expect(await Promise.race([ready, closed.then(() => false)])).toBe(true);
+      expect(spawnSync(pi, args, { cwd, env, input: "", timeout: 3000 }).status).toBe(4);
+      desktop.kill("SIGKILL");
+      await closed;
+      expect(existsSync(socketName)).toBe(true);
+    };
+    await crash();
+    const proof = readFileSync(socketName + ".owner", "utf8");
+    const prior = JSON.parse(proof);
+    for (const invalid of [null, { ...prior, pid: process.pid }, { ...prior, identity: "replaced" }]) {
+      writeFileSync(socketName + ".owner", JSON.stringify(invalid));
+      expect(spawnSync(pi, args, { cwd, env, input: "", timeout: 3000 }).status).toBe(4);
+      expect(existsSync(socketName)).toBe(true);
+    }
+    writeFileSync(socketName + ".owner", proof);
+    const snapshot = (await request("thread/read", { threadId: original })).thread;
+    expect(snapshot.preview).toBe("first on desktop");
+    const resume = () => request("turn/start", {
+      threadId: original, cwd, piBranchId: snapshot.piBranchId,
+      input: [{ type: "text", text: "after crash" }], clientUserMessageId: "after-crash",
+    });
+    inbox.length = 0;
+    const afterCrash = await resume();
+    expect((await receive("turn/completed")).params.turn.status).toBe("completed");
+    expect((await resume()).turn.id).toBe(afterCrash.turn.id);
+    while (existsSync(socketName)) await Bun.sleep(5);
+    await crash();
+    const contenders = [0, 1].map(() => {
+      const proc = spawn(pi, args, { cwd, env });
+      const closed = once(proc, "close");
+      const ready = Promise.race([once(proc.stdout, "data").then(() => true), closed.then(() => false)]);
+      return { proc, ready, closed };
+    });
+    try {
+      const admitted = await Promise.all(contenders.map(({ ready }) => ready));
+      expect(admitted.filter(Boolean)).toHaveLength(1);
+      const winner = contenders[admitted.indexOf(true)]!;
+      winner.proc.stdin.end("after restart\n");
+      expect((await winner.closed)[0]).toBe(0);
+      expect((await contenders[admitted.indexOf(false)]!.closed)[0]).toBe(4);
+    } finally {
+      for (const { proc } of contenders) if (proc.exitCode === null) proc.kill();
+    }
+    const recovered = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
+    expect(recovered.data).toHaveLength(3);
   } finally {
     socket?.destroy();
     desktop?.kill();

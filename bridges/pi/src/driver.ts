@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import type { Readable, Writable } from "node:stream";
 import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
-import { base, claim, register, type Registration } from "./registration.ts";
+import { base, claim, recoverTerminal, register, type Registration } from "./registration.ts";
 import { history, lookup, type Wire } from "./history.ts";
 
 // The TUI extension exports the same four commands as the CLI's stdio RPC.
@@ -29,21 +29,26 @@ export class Driver {
       register({ ...record, file: candidate });
       candidate = undefined;
     }
-    if (existsSync(socketPath)) {
-      const socket = createConnection(socketPath);
+    let socket = existsSync(socketPath) ? createConnection(socketPath) : undefined;
+    if (socket) {
       try {
         await once(socket, "connect");
-      } catch {
-        // An interrupted terminal may have left a socket. History is still
-        // readable, but we cannot safely replace the owner or start RPC.
+      } catch (error) {
+        socket.destroy();
         if (expectedBranch === undefined) return;
-        throw RpcError.invalidParams("Pi 终端连接不可用，请在电脑上检查会话");
+        if ((error as NodeJS.ErrnoException).code !== "ECONNREFUSED" || !recoverTerminal(record.id)) {
+          throw RpcError.invalidParams("Pi 终端连接不可用，请在电脑上检查会话");
+        }
+        socket = undefined;
       }
-      driver = new Driver(socket, true, async () => { socket.destroy(); });
-      input = socket;
+    }
+    if (socket) {
+      const terminal = socket;
+      driver = new Driver(terminal, true, async () => { terminal.destroy(); });
+      input = terminal;
     } else {
       if (expectedBranch === undefined) return;
-      const lease = await claim(record.id, (socket) => socket.destroy()).catch(() => {
+      const lease = await claim(record.id, "rpc", (socket) => socket.destroy()).catch(() => {
         throw RpcError.invalidParams("Pi 会话正由其他进程打开或不可用，请刷新后重试");
       });
       try {

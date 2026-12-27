@@ -115,7 +115,7 @@ export default function mimi(pi: Api) {
     try {
       prepareDirectory();
       const id = threadId(ctx.cwd, nativeId);
-      server = await claim(id, (socket) => {
+      server = await claim(id, "terminal", (socket) => {
         clients.add(socket);
         socket.on("close", () => clients.delete(socket));
         socket.on("error", () => socket.destroy());

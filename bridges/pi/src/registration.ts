@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { lstatSync, mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -61,12 +61,70 @@ export function register(session: Registration) {
   renameSync(tmp, name);
 }
 
-// bind(2) elects exactly one writer across the TUI, RPC and multiple agentd
-// processes. Never unlink an occupied endpoint to make a new writer fit.
-export async function claim(id: string, accept: (socket: Socket) => void) {
+// A crashed TUI leaves the socket name bound on disk. PID alone is not a
+// lease: a successor can already own a different socket at that path.
+function socketIdentity(path: string) {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isSocket() || stat.uid !== BigInt(process.getuid!())) throw new Error("Invalid Pi socket");
+  return [stat.dev, stat.ino, stat.ctimeNs].join(":");
+}
+
+function deadTerminal(path: string) {
+  if (!lstatSync(path + ".owner").isFile()) return false;
+  const owner = JSON.parse(readFileSync(path + ".owner", "utf8"));
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0) return false;
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (error) {
+    // Check the inode *after* ESRCH. A live owner might close, exit and
+    // hand the path to another writer while we were fetching its PID.
+    return (error as NodeJS.ErrnoException).code === "ESRCH" && owner.identity === socketIdentity(path);
+  }
+}
+
+export function recoverTerminal(id: string) {
   const path = socketPath(id);
+  try {
+    if (!deadTerminal(path)) return false;
+    // Serialize the check and unlink across *all* recovery contenders. The
+    // kernel releases the SQLite file lock even if recovery itself crashes.
+    // Load SQLite only for an apparent orphan, never in the normal TUI path.
+    const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite") | undefined;
+    if (!sqlite) return false;
+    const guard = new sqlite.DatabaseSync(join(directory, "recovery.sqlite"));
+    try {
+      guard.exec("BEGIN EXCLUSIVE");
+      if (!deadTerminal(path)) return false;
+      unlinkSync(path);
+      return true;
+    } finally {
+      guard.close();
+    }
+  } catch {
+    // Missing evidence, busy guard, inaccessible PID or a non-socket: fail closed.
+    return false;
+  }
+}
+
+// bind(2) remains the only writer election. Never infer abandonment from
+// ECONNREFUSED: bind can succeed before the new process calls listen.
+export async function claim(id: string, kind: "terminal" | "rpc", accept: (socket: Socket) => void) {
+  const path = socketPath(id);
+  if (kind === "terminal" && existsSync(path)) recoverTerminal(id);
   const server = createServer(accept);
   server.listen(path);
   await once(server, "listening");
-  return server;
+  try {
+    // RPC has a separate child writer. Adapter death alone must never allow
+    // taking over that child's transcript.
+    const owner = kind === "terminal" ? { pid: process.pid, identity: socketIdentity(path) } : {};
+    const tmp = path + "." + process.pid + ".tmp";
+    writeFileSync(tmp, JSON.stringify(owner), { mode: 0o600 });
+    renameSync(tmp, path + ".owner");
+    return server;
+  } catch (error) {
+    server.close();
+    throw error;
+  }
 }
