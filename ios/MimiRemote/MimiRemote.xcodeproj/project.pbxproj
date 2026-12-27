@@ -514,6 +514,8 @@
 		95E0641F9574D3CEF0139F1B /* MimiRelayPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFF9381119C82315B63F37FE /* MimiRelayPresentationTests.swift */; };
 		95E58ED34246B1C5A5074D3E /* SessionLibraryStartupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18AF5C5FFC9DF5EDC0B3C8A3 /* SessionLibraryStartupTests.swift */; };
 		95F2C85D9F4714CEB69F61AE /* HTMLPreviewPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 860A67288502F5E2AAA02EDF /* HTMLPreviewPlayer.swift */; };
+		95F4CC2BA225E5F8E3749823 /* SessionStoreSeededHostReplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9727D61296305B0C981358A1 /* SessionStoreSeededHostReplayTests.swift */; };
+		95F50246F8F0768096A1257D /* SessionStoreSeededReplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 972C26B95C57F3003AD905C5 /* SessionStoreSeededReplayTests.swift */; };
 		9608F5673B444BD42591AF22 /* SubagentStatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 575793E822FE2CAE6FA54A83 /* SubagentStatusPresentation.swift */; };
 		96582EDFBF509B97ACBF2AAE /* HarnessInteractionStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31CBE4531184D77053CA806 /* HarnessInteractionStoreTests.swift */; };
 		965835A69D581299526A3FED /* ComposerClipboardImageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F5B0EE3BA43B5345AF34840 /* ComposerClipboardImageTests.swift */; };
@@ -1453,6 +1455,8 @@
 		96828E6273D517310CB01F52 /* SettingsDashboardViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsDashboardViews.swift; sourceTree = "<group>"; };
 		968975C14D11B3E505D38FEE /* testRunningProcessStepsStayCompactAboveLiveStatus.phone-light.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "testRunningProcessStepsStayCompactAboveLiveStatus.phone-light.png"; sourceTree = "<group>"; };
 		96CBD8DCD9F60D5DEDEDB480 /* testQuotaCardOnIPhoneLight.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testQuotaCardOnIPhoneLight.1.png; sourceTree = "<group>"; };
+		9727D61296305B0C981358A1 /* SessionStoreSeededHostReplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreSeededHostReplayTests.swift; sourceTree = "<group>"; };
+		972C26B95C57F3003AD905C5 /* SessionStoreSeededReplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreSeededReplayTests.swift; sourceTree = "<group>"; };
 		977DCCE8164F84E5D8E96787 /* testCommentaryAndTrailingActivitiesRendering.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testCommentaryAndTrailingActivitiesRendering.1.png; sourceTree = "<group>"; };
 		9780397FF2CE07EEB329D676 /* ConversationTimelineCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTimelineCache.swift; sourceTree = "<group>"; };
 		97A0B761520F7AEF2F16D3DC /* SessionStoreConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreConnection.swift; sourceTree = "<group>"; };
@@ -2197,6 +2201,8 @@
 				268E2FA26BA617522D45D5C7 /* SessionObservationLeaseTests.swift */,
 				FF05DA7F5D79908E657BE936 /* SessionStorePermissionUpdateTests.swift */,
 				A9FACE95D1FBC7FAE3F8354B /* SessionStorePublishBudgetTests.swift */,
+				9727D61296305B0C981358A1 /* SessionStoreSeededHostReplayTests.swift */,
+				972C26B95C57F3003AD905C5 /* SessionStoreSeededReplayTests.swift */,
 				2ADF7C1BCDC8114BB0CC589D /* SettingsChoiceRowSnapshotTests.swift */,
 				F394E738574CBD9914E54047 /* SettingsConnectionCardSnapshotTests.swift */,
 				3388111250A907D789E03F95 /* SettingsRowStyleTests.swift */,
@@ -3798,6 +3804,8 @@
 				FD19571B042E77CF2FBABBAA /* SessionObservationLeaseTests.swift in Sources */,
 				07B38DE9983A5E006294F853 /* SessionStorePermissionUpdateTests.swift in Sources */,
 				16C4CAB9992A5C6A156C496D /* SessionStorePublishBudgetTests.swift in Sources */,
+				95F4CC2BA225E5F8E3749823 /* SessionStoreSeededHostReplayTests.swift in Sources */,
+				95F50246F8F0768096A1257D /* SessionStoreSeededReplayTests.swift in Sources */,
 				3B7C6F8101AC352585369923 /* SettingsChoiceRowSnapshotTests.swift in Sources */,
 				1199D418934DD1AD5951DB65 /* SettingsConnectionCardSnapshotTests.swift in Sources */,
 				E3774BED8A2283A64C65E278 /* SettingsRowStyleTests.swift in Sources */,
