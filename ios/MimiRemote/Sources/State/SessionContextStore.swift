@@ -215,10 +215,14 @@ final class SessionContextStore: ObservableObject {
         // page only, so a later language change still updates the projection.
         lazy var localLabel = L10n.text("ui.local")
         for session in sessions {
-            mergeSession(session, localLabel: localLabel)
-            if Self.requiresLiveState(session)
-                || session.context?.sessionID.map({ $0 != session.id }) == true
-                || contextsBySessionID[scopedSessionID(for: session.id)]?.git != session.context?.git {
+            let key = scopedSessionID(for: session.id)
+            let hadContext = contextsBySessionID[key] != nil
+            let listed = Self.listSnapshot(session, localLabel: localLabel)
+            upsert(listed, fallbackSessionID: session.id)
+            // A placeholder resume ID or a partial list row cannot rebuild a
+            // distinct thread, runtime or metadata learned from another input.
+            if Self.requiresLiveState(session) || listed.sessionID != session.id
+                || (hadContext && !Self.sameListFields(contextsBySessionID[key], listed)) {
                 listOrder[activeProfileID]?[session.id] = nil
                 continue
             }
@@ -243,7 +247,7 @@ final class SessionContextStore: ObservableObject {
         for (key, context) in contextsBySessionID where key.profileID == activeProfileID {
             guard let parent = context.parentThreadID, !parent.isEmpty else { continue }
             parents.insert(parent)
-            if !parent.hasPrefix("codex_") { parents.insert("codex_" + parent) }
+            parents.insert(Self.alternateKey(for: scopedSessionID(for: parent)).sessionID)
         }
         let reusable = outside.filter { id, _ in
             guard !parents.contains(id), !isProtected(id) else { return false }
@@ -390,7 +394,8 @@ final class SessionContextStore: ObservableObject {
         }
         guard contextsBySessionID[scopedSessionID] != merged else {
             // The parent's transcript may have been retained after its copy was evicted.
-            if !next.subagents.isEmpty, historyOrdinals[scopedSessionID] != nil,
+            if !next.subagents.isEmpty,
+               historyOrdinals[scopedSessionID] != nil || memberOrigins[scopedSessionID]?.fromHistory == true,
                contextsBySessionID[Self.alternateKey(for: scopedSessionID)]?.subagents.isEmpty != false {
                 attachSubagentsToParents(changes: next.subagents, merged: merged, missingOnly: true)
             }
@@ -515,7 +520,7 @@ final class SessionContextStore: ObservableObject {
         if Self.requiresLiveState(session) {
             listOrder[activeProfileID]?[session.id] = nil
         }
-        mergeSession(session, localLabel: L10n.text("ui.local"))
+        upsert(Self.listSnapshot(session, localLabel: L10n.text("ui.local")), fallbackSessionID: session.id)
     }
 
     private static func runtimeForList(_ session: AgentSession) -> String? {
@@ -529,7 +534,9 @@ final class SessionContextStore: ObservableObject {
         return known.contains(runtime) ? runtime : nil
     }
 
-    private func mergeSession(_ session: AgentSession, localLabel: @autoclosure () -> String) {
+    private static func listSnapshot(
+        _ session: AgentSession, localLabel: @autoclosure () -> String
+    ) -> SessionContextSnapshot {
         let runtime = Self.runtimeForList(session)
         if var context = session.context {
             if context.sessionID == nil || context.sessionID == session.id {
@@ -556,10 +563,10 @@ final class SessionContextStore: ObservableObject {
                 update: session.isSubagent,
                 hasParent: context.parentThreadID != nil
             )
-            upsert(context, fallbackSessionID: session.id)
-            return
+            context.sessionID = context.sessionID ?? session.id
+            return context
         }
-        let context = SessionContextSnapshot(
+        return SessionContextSnapshot(
             sessionID: session.id,
             threadID: session.resumeID,
             createdAt: session.createdAt,
@@ -579,7 +586,6 @@ final class SessionContextStore: ObservableObject {
             sources: [SessionContextSource(id: "session_source", kind: "session", label: session.source, subtitle: nil)],
             updatedAt: session.updatedAt
         )
-        upsert(context, fallbackSessionID: session.id)
     }
 
     func updateStatus(sessionID: SessionID, status: String) {
@@ -725,14 +731,16 @@ final class SessionContextStore: ObservableObject {
                     ) else { continue }
                     let backed = historyOrdinals[owner] != nil || memberOrigins[owner]?.fromHistory == true
                     projection = MemberOrigin(source: owner, fromHistory: backed)
-                    // A live update can arrive before the first history replay.
-                    // Rebuild missing siblings from the retained parent in order.
-                    if empty, let retained = directory?.subagents, retained.count > updates.count {
+                    // Equal-size updates can still be sparse, reordered or
+                    // duplicated. Only the merged directory owns the labels,
+                    // order and most recent progress for a missing copy.
+                    if empty, let retained = directory?.subagents {
                         rows = retained.filter {
                             $0.parentThreadID == parent && !$0.harnessMember && $0.claude == nil && $0.swarm == nil
                                 && $0.liveApprovals?.first?.sourceMemberID == nil
                                 && memberOrigins[owner]?.copies.contains($0.id) != true
                         }
+                        guard !rows.isEmpty else { continue }
                     }
                 } else {
                     projection = nil
