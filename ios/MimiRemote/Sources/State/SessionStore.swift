@@ -599,6 +599,11 @@ final class SessionStore: ObservableObject {
     // A failed read leaves no trustworthy snapshot to edit. Keep it separate
     // from transient save errors, which roll back and are safe to retry.
     private var queuedTurnRestoreFailure: QueuedTurnRestoreFailure?
+    private struct InterruptedAtLimit {
+        let originalError: String?
+        let notice: String
+    }
+    private var interruptedAtQueueLimit: [ClientMessageID: InterruptedAtLimit] = [:]
     var queuedCommandActionRuns: [QueuedCommandActionRun] = []
     var projectsByID: [String: AgentProject] = [:]
     var workspacesByID: [String: AgentWorkspace] = [:]
@@ -1576,6 +1581,7 @@ final class SessionStore: ObservableObject {
         currentQueuedTurnProfileID = profileID
         queuedServerSubmissionAwaitingOutcomeBySessionID.removeAll()
         queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.removeAll()
+        interruptedAtQueueLimit.removeAll()
         var repair: QueuedTurnProfileSnapshot?
         do {
             var snapshot = try queuedTurnStore.load(profileID: profileID)
@@ -1583,27 +1589,38 @@ final class SessionStore: ObservableObject {
             try snapshot.validateRouting()
             // 没有 server receipt 的 dispatching 项在 RPC 确认前中断，必须阻止盲目重放。
             // 已持久化 submissionID 的项已确认入队，重启后保持 dispatching 并等 items 对账。
-            var didRecoverAmbiguousDispatch = false
+            var interrupted: [ClientMessageID: InterruptedAtLimit] = [:]
+            lazy var notice = L10n.text("ui.the_last_sending_was_interrupted_before_confirmation_checking")
             for sessionID in snapshot.queuesBySessionID.keys {
                 guard var queue = snapshot.queuesBySessionID[sessionID] else { continue }
                 for index in queue.indices
                 where queue[index].dispatchState == .dispatching
                     && queue[index].serverSubmissionID == nil {
+                    interrupted[queue[index].id] = InterruptedAtLimit(originalError: queue[index].lastError, notice: notice)
                     queue[index].dispatchState = .needsConfirmation
-                    queue[index].lastError = L10n.text("ui.the_last_sending_was_interrupted_before_confirmation_checking")
-                    didRecoverAmbiguousDispatch = true
+                    queue[index].lastError = notice
                 }
                 snapshot.queuesBySessionID[sessionID] = queue
             }
-            if didRecoverAmbiguousDispatch {
+            var sizeWarning: QueuedTurnStoreError?
+            if !interrupted.isEmpty {
                 repair = snapshot
-                try queuedTurnStore.save(snapshot)
+                do {
+                    try queuedTurnStore.save(snapshot)
+                } catch QueuedTurnStoreError.storageTooLarge(let limit) {
+                    // The original v1 file was valid. Its unreceipted dispatches
+                    // still require confirmation on every restart. Show that
+                    // state so a user can shrink the queue. Any edit or dispatch
+                    // must pass the ordinary atomic save before it takes effect.
+                    interruptedAtQueueLimit = interrupted
+                    sizeWarning = .storageTooLarge(maximumBytes: limit)
+                }
             }
             queuedTurnRestoreFailure = nil
             queuedRunningTurnsBySessionID = snapshot.queuesBySessionID.filter { !$0.value.isEmpty }
             pendingPermissionTurnBoundariesBySessionID = snapshot.pendingPermissionTurnBoundariesBySessionID
             permissionTurnRetryRequirementsByClientMessageID = snapshot.permissionTurnRetryRequirementsByClientMessageID
-            queuedTurnStorageErrorMessage = nil
+            queuedTurnStorageErrorMessage = sizeWarning?.localizedDescription
         } catch {
             // Empty in-memory state must never overwrite an unreadable file.
             queuedTurnRestoreFailure = QueuedTurnRestoreFailure(error: error, repair: repair)
@@ -1623,7 +1640,32 @@ final class SessionStore: ObservableObject {
             pendingPermissionTurnBoundariesBySessionID: pendingPermissionTurnBoundariesBySessionID,
             permissionTurnRetryRequirementsByClientMessageID: permissionTurnRetryRequirementsByClientMessageID
         )
-        try queuedTurnStore.save(snapshot)
+        do {
+            try queuedTurnStore.save(snapshot)
+            interruptedAtQueueLimit.removeAll()
+        } catch QueuedTurnStoreError.storageTooLarge(let limit) where !interruptedAtQueueLimit.isEmpty {
+            // Several recovery notices can exceed the space freed by one removal.
+            // Preserve only untouched interruptions in their original v1 form.
+            // A dispatch without a receipt is always ambiguous at load time.
+            var compact = snapshot
+            var remaining: [ClientMessageID: InterruptedAtLimit] = [:]
+            for (id, entries) in snapshot.queuesBySessionID {
+                var queue = entries
+                for index in entries.indices {
+                    let entry = entries[index]
+                    guard let original = interruptedAtQueueLimit[entry.id], entry.dispatchState == .needsConfirmation,
+                          entry.serverSubmissionID == nil, entry.lastError == original.notice else { continue }
+                    queue[index].dispatchState = .dispatching
+                    queue[index].lastError = original.originalError
+                    remaining[entry.id] = original
+                }
+                compact.queuesBySessionID[id] = queue
+            }
+            guard !remaining.isEmpty else { throw QueuedTurnStoreError.storageTooLarge(maximumBytes: limit) }
+            try queuedTurnStore.save(compact)
+            interruptedAtQueueLimit = remaining
+            queuedTurnStorageErrorMessage = QueuedTurnStoreError.storageTooLarge(maximumBytes: limit).localizedDescription
+        }
     }
 
     @discardableResult
@@ -1639,7 +1681,7 @@ final class SessionStore: ObservableObject {
         mutation()
         do {
             try persistQueuedTurns()
-            queuedTurnStorageErrorMessage = nil
+            if interruptedAtQueueLimit.isEmpty { queuedTurnStorageErrorMessage = nil }
             return true
         } catch {
             queuedRunningTurnsBySessionID = previous

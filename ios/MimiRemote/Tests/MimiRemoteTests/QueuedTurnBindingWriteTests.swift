@@ -703,3 +703,156 @@ extension ConversationDataFlowTests {
         XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
     }
 }
+
+extension ConversationDataFlowTests {
+    func testQueueRepairAtByteLimitStillAllowsSafeReduction() throws {
+        for hasAttemptTime in [true, false] {
+            let directory = try isolatedQueueFolder()
+            let app = makeIsolatedAppStore()
+            let profile = app.notificationRoutingProfileID
+            var interrupted = waitingEntry("uncertain")
+            interrupted.payload = .init(prompt: String(repeating: "A", count: 900))
+            interrupted.dispatchState = .dispatching
+            interrupted.lastAttemptAt = hasAttemptTime ? Date(timeIntervalSince1970: 50) : nil
+            interrupted.expectedTurnID = nil
+            var receipt = waitingEntry("accepted")
+            receipt.dispatchState = .dispatching
+            receipt.serverSubmissionID = "already-accepted"
+            let remaining = waitingEntry("following")
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: interrupted.id,
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            let snapshot = QueuedTurnProfileSnapshot(
+                profileID: profile, queuesBySessionID: ["active": [interrupted, receipt, remaining]],
+                pendingPermissionTurnBoundariesBySessionID: ["active": [boundary]]
+            )
+            let disk = FileQueuedTurnStore(directoryURL: directory)
+            try disk.save(snapshot)
+            let url = disk.fileURL(profileID: profile)
+            let original = try Data(contentsOf: url)
+            let full = FileQueuedTurnStore(directoryURL: directory, maximumEncodedByteCount: original.count)
+            let socket = MockWebSocketClient()
+            func open() -> SessionStore {
+                SessionStore(
+                    appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                    queuedTurnStore: full, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+                    webSocketFactory: { socket }
+                )
+            }
+            let store = open()
+            let queue = store.queuedTurns(sessionID: "active")
+            XCTAssertEqual(queue.map(\.id), [interrupted.id, receipt.id, remaining.id])
+            XCTAssertEqual(queue.map(\.dispatchState), [.needsConfirmation, .dispatching, .waiting])
+            XCTAssertEqual(queue.first?.lastAttemptAt, interrupted.lastAttemptAt)
+            XCTAssertEqual(queue.first?.payload, interrupted.payload)
+            XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary])
+            XCTAssertTrue(store.hasQueuedTurnBarrier("active"))
+            XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+            XCTAssertTrue(try Data(contentsOf: url) == original)
+            store.sessions = [
+                makeSession(id: "active", projectID: "sample", title: "Queue", status: "completed", source: "codex")
+            ]
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            let larger = CodexAppServerTurnPayload(prompt: String(repeating: "A", count: 1_400))
+            XCTAssertFalse(store.updateQueuedTurn(clientMessageID: interrupted.id, payload: larger))
+            XCTAssertEqual(store.queuedTurns(sessionID: "active"), queue)
+            XCTAssertTrue(try Data(contentsOf: url) == original)
+
+            let reopened = open()
+            XCTAssertEqual(reopened.queuedTurns(sessionID: "active"), queue)
+            XCTAssertTrue(reopened.updateQueuedTurn(clientMessageID: interrupted.id, payload: .init(prompt: "short")))
+            XCTAssertNil(reopened.queuedTurnStorageErrorMessage)
+            let persisted = try full.load(profileID: profile)
+            let rows = try XCTUnwrap(persisted.queuesBySessionID["active"])
+            XCTAssertEqual(rows.first?.dispatchState, .needsConfirmation)
+            XCTAssertEqual(rows.first?.payload.textPrompt, "short")
+            XCTAssertEqual(Array(rows.dropFirst()), [receipt, remaining])
+            XCTAssertEqual(persisted.pendingPermissionTurnBoundariesBySessionID["active"], [boundary])
+            XCTAssertEqual(open().queuedTurns(sessionID: "active"), rows)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+        }
+    }
+
+    func testDeletingInterruptedItemAtByteLimitPreservesUnrelatedQueue() throws {
+        let directory = try isolatedQueueFolder()
+        let app = makeIsolatedAppStore()
+        let profile = app.notificationRoutingProfileID
+        var interrupted = waitingEntry("uncertain")
+        interrupted.dispatchState = .dispatching
+        let other = QueuedTurnEntry(
+            sessionID: "other", payload: .init(prompt: "keep"), clientMessageID: "other-message", intent: .standard
+        )
+        let disk = FileQueuedTurnStore(directoryURL: directory)
+        try disk.save(.init(profileID: profile, queuesBySessionID: ["active": [interrupted], "other": [other]]))
+        let bytes = try Data(contentsOf: disk.fileURL(profileID: profile))
+        let full = FileQueuedTurnStore(directoryURL: directory, maximumEncodedByteCount: bytes.count)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: full, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+        XCTAssertTrue(store.deleteQueuedTurn(clientMessageID: interrupted.id))
+        XCTAssertEqual(try full.load(profileID: profile).queuesBySessionID, ["other": [other]])
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testAFullQueueWithSeveralInterruptionsCanBeReducedOneRowAtATime() throws {
+        let directory = try isolatedQueueFolder()
+        let app = makeIsolatedAppStore()
+        let profile = app.notificationRoutingProfileID
+        let disk = FileQueuedTurnStore(directoryURL: directory)
+        let items = (0..<12).map { n in
+            QueuedTurnEntry(
+                sessionID: "group-\(n)", payload: .init(prompt: "next"), clientMessageID: "item-\(n)",
+                intent: .standard, dispatchState: .dispatching, lastAttemptAt: Date(timeIntervalSince1970: 10)
+            )
+        }
+        let queues = Dictionary(uniqueKeysWithValues: items.map { ($0.sessionID, [$0]) })
+        try disk.save(.init(profileID: profile, queuesBySessionID: queues))
+        let url = disk.fileURL(profileID: profile)
+        let bytes = try Data(contentsOf: url)
+        let full = FileQueuedTurnStore(directoryURL: directory, maximumEncodedByteCount: bytes.count)
+        func open() -> SessionStore {
+            SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: full, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+            )
+        }
+        let first = open()
+        XCTAssertTrue(try Data(contentsOf: url) == bytes)
+        XCTAssertEqual(first.queuedRunningTurnsBySessionID.count, items.count)
+        XCTAssertTrue(first.deleteQueuedTurn(clientMessageID: items[0].id))
+        let smaller = try Data(contentsOf: url)
+        XCTAssertLessThan(smaller.count, bytes.count)
+        let reopened = open()
+        XCTAssertTrue(reopened.queuedTurns(sessionID: items[0].sessionID).isEmpty)
+        for item in items.dropFirst() {
+            let row = try XCTUnwrap(reopened.queuedTurns(sessionID: item.sessionID).first)
+            XCTAssertEqual(row.id, item.id)
+            XCTAssertEqual(row.payload, item.payload)
+            XCTAssertEqual(row.lastAttemptAt, item.lastAttemptAt)
+            XCTAssertEqual(row.dispatchState, .needsConfirmation)
+        }
+        XCTAssertTrue(reopened.deleteQueuedTurn(clientMessageID: items[1].id))
+        XCTAssertEqual(try full.load(profileID: profile).queuesBySessionID.count, items.count - 2)
+        let edited = items[2]
+        XCTAssertTrue(reopened.updateQueuedTurn(clientMessageID: edited.id, payload: .init(prompt: "changed")))
+        let afterEdit = try full.load(profileID: profile).queuesBySessionID[edited.sessionID]?.first
+        XCTAssertEqual(afterEdit?.dispatchState, .needsConfirmation)
+        XCTAssertEqual(afterEdit?.payload.textPrompt, "changed")
+        let afterRestart = open()
+        XCTAssertEqual(afterRestart.queuedTurns(sessionID: edited.sessionID).first, afterEdit)
+        for item in items.dropFirst(3) {
+            XCTAssertEqual(afterRestart.queuedTurns(sessionID: item.sessionID).first?.dispatchState, .needsConfirmation)
+            XCTAssertTrue(afterRestart.deleteQueuedTurn(clientMessageID: item.id))
+        }
+        XCTAssertNil(afterRestart.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(try full.load(profileID: profile).queuesBySessionID.count, 1)
+        XCTAssertEqual(open().queuedTurns(sessionID: edited.sessionID).first, afterEdit)
+    }
+}
