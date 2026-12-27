@@ -151,7 +151,10 @@ async function list(params: Wire, session: Session) {
 }
 
 async function resume(id: string, cwd: string | undefined, session: Session) {
-  const thread = await readThread(id, false, cwd, session);
+  const thread = await readThread(id, true, cwd, session);
+  // Resume can precede the first history page. Supply the current turn ID for
+  // stop/steer, or its terminal status after reconnect. Items stay paginated.
+  thread.turns = thread.turns.slice(-1).map((turn) => ({ ...turn, items: [], itemsView: "notLoaded" }));
   return { thread, model: thread.model, modelProvider: "pi", cwd: thread.cwd, reasoningEffort: null,
     approvalPolicy: "never", approvalsReviewer: "user", sandbox: { type: "dangerFullAccess" },
     serviceTier: null, disabledPluginIds: [], instructionSources: [], activePermissionProfile: null,

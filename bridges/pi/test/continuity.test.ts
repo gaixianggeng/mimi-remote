@@ -342,13 +342,19 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     while (existsSync(socketName)) await Bun.sleep(5);
     await crash();
     const contenders = [0, 1].map(() => {
-      const proc = spawn(pi, args, { cwd, env });
+      const proc = spawn(pi, args, { cwd, env: { ...env, TEST_PAUSE_BEFORE_CLAIM: "1" } });
+      const loaded = once(proc.stdout, "data");
       const closed = once(proc, "close");
-      const ready = Promise.race([once(proc.stdout, "data").then(() => true), closed.then(() => false)]);
-      return { proc, ready, closed };
+      return { proc, loaded, closed };
     });
     try {
-      const admitted = await Promise.all(contenders.map(({ ready }) => ready));
+      // Release both contenders at the same point in startup. Neither can
+      // clear a socket already acquired by the other.
+      await Promise.all(contenders.map(({ loaded }) => loaded));
+      const ready = contenders.map(({ proc, closed }) =>
+        Promise.race([once(proc.stdout, "data").then(() => true), closed.then(() => false)]));
+      for (const { proc } of contenders) proc.stdin.write("claim\n");
+      const admitted = await Promise.all(ready);
       expect(admitted.filter(Boolean)).toHaveLength(1);
       const winner = contenders[admitted.indexOf(true)]!;
       winner.proc.stdin.end("after restart\n");
@@ -370,6 +376,15 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     inbox.length = 0;
     const work = await pending();
     expect(work.turn.status).toBe("inProgress");
+    // A newly attached phone must know which turn to stop before the history page arrives.
+    const opened = (await request("thread/resume", { threadId: original, cwd })).thread;
+    expect(opened.turns).toHaveLength(1);
+    expect(opened.turns[0]).toMatchObject({ id: work.turn.id, status: "inProgress", items: [], itemsView: "notLoaded" });
+    const listedWhileRunning = (await request("thread/list", { cwd })).data.find((t: any) => t.id === original);
+    expect(listedWhileRunning.turns).toEqual([]);
+    const detailed = (await request("thread/turns/list", { threadId: original, sortDirection: "desc", itemsView: "full" })).data;
+    expect(detailed[0].id).toBe(work.turn.id);
+    expect(detailed[0].items.length).toBeGreaterThan(0);
     const killedDuringReply = once(desktop, "close");
     desktop.kill("SIGKILL");
     await killedDuringReply;
@@ -377,6 +392,11 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     expect(terminalStatus).toMatchObject({ id: work.turn.id, status: "failed" });
     const interrupted = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
     expect(interrupted.data.at(-1)).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
+    const ended = (await request("thread/resume", { threadId: original, cwd })).thread;
+    expect(ended.turns).toHaveLength(1);
+    expect(ended.turns[0]).toMatchObject({
+      id: work.turn.id, status: "failed", completedAt: null, durationMs: null, items: [], itemsView: "notLoaded",
+    });
     const retriedFailure = (await pending()).turn;
     expect(retriedFailure).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
     for (const failed of [terminalStatus, interrupted.data.at(-1), retriedFailure]) {

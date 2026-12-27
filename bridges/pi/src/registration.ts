@@ -94,7 +94,10 @@ export function recoverTerminal(id: string) {
     if (!sqlite) return false;
     const guard = new sqlite.DatabaseSync(join(directory, "recovery.sqlite"));
     try {
-      guard.exec("BEGIN EXCLUSIVE");
+      // Reserve the single writer slot without upgrading two simultaneous
+      // readers to exclusive locks. A brief overlap should still elect one
+      // successor. If another process keeps the reservation, fail closed.
+      guard.exec("PRAGMA busy_timeout = 250; BEGIN IMMEDIATE");
       if (!deadTerminal(path)) return false;
       unlinkSync(path);
       return true;
