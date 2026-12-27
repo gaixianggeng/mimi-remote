@@ -29,9 +29,12 @@ extension SessionStore {
         remainingListRecoveryRetries: Int = 0,
         isBackgroundPoll: Bool = false
     ) async {
+        // 同一首屏的轮询和手动恢复各自保留发起时的版本。晚到的成功或失败都不能处理新错误。
+        let foregroundErrorRevision = errorMessageRevision
         let canReportForeground: () -> Bool = {
             (foregroundLease.map(self.isSelectionLeaseCurrent) ?? true)
-                && (clearErrorOnSuccess || self.errorMessage == nil)
+                && (self.errorMessage == nil
+                    || (clearErrorOnSuccess && self.errorMessageRevision == foregroundErrorRevision))
         }
         var projectID = projectID
         guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
@@ -152,7 +155,11 @@ extension SessionStore {
                     runtime: runtime,
                     consistency: consistency,
                     reportForeground: canReportForeground(),
-                    canApplyAfterAvailabilityCheck: { clearErrorOnSuccess || canReportForeground() }
+                    canApplyAfterAvailabilityCheck: {
+                        !Task.isCancelled && generation == self.appStore.connectionGeneration
+                            && self.isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0)
+                            && self.selectedProjectID == projectID && canReportForeground()
+                    }
                 )
             }
         }

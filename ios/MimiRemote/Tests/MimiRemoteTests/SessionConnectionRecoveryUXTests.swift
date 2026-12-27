@@ -1242,6 +1242,55 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         XCTAssertEqual(store.errorPresentation, rejection, "主机预检成功不能抹掉在途会话明确拒绝")
     }
 
+    func testManualRetryStopsIfTheVerifiedTailcatPortIsReusedDuringWorkspaceReload() async throws {
+        let suite = "SessionRecovery.RouteReused.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        app.endpoint = "https://recovery.invalid"
+        app.token = UUID().uuidString
+        let endpoint = "http://localhost:49281"
+        app.setTailcatExperimentModeEnabled(true)
+        defer { app.setTailcatExperimentModeEnabled(false) }
+        app.setTailcatExperimentEndpoint(endpoint)
+        app.connectionStatus = .failed("timeout")
+        let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        let coordinator = SessionConnectionAutoRecovery()
+        var reloaded = false
+        let recovered = await coordinator.performManualRetry(
+            appStore: app, sessionStore: store, tailcatController: nil,
+            refreshActiveWorkspace: {
+                XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+                reloaded = true
+                // 模拟等待宽屏目录期间切网重建代理，恰好分配到相同端口。
+                app.setTailcatExperimentEndpoint(nil)
+                app.setTailcatExperimentEndpoint(endpoint)
+            }
+        )
+        XCTAssertTrue(reloaded)
+        XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+        XCTAssertFalse(recovered, "旧线路预检成功不能冒充新线路已恢复")
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty, "重建后须等待新握手才能继续补刷")
+        let retried = await coordinator.performManualRetry(
+            appStore: app, sessionStore: store, tailcatController: nil
+        )
+        XCTAssertTrue(retried)
+        XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+        XCTAssertTrue(client.requestedWorkspaceIDs.contains(project.id))
+    }
+
     func testHostRetryKeepsIdenticalCallbackThroughSelectedProjectRefresh() async throws {
         let suite = "SessionRecovery.IdenticalCallback.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1277,6 +1326,76 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         XCTAssertTrue(recovered)
         XCTAssertTrue(client.requestedWorkspaceIDs.contains(project.id))
         XCTAssertEqual(store.errorMessage, "timeout", "相同来源和相同文案的第二次写入仍属于新操作")
+    }
+
+    func testARejectionDuringWorkspaceAvailabilityCheckSurvivesRecovery() async throws {
+        enum Refresh { case initial, network, manual }
+        for entry in [Refresh.initial, .network, .manual] {
+            let suite = "SessionRecovery.Recheck.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let app = AppStore(
+                defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false, routeProbe: { _, _, _ in }
+            )
+            app.endpoint = "https://recovery.invalid"
+            app.token = UUID().uuidString
+            let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+            let session = makeSession(id: "selected", project: project)
+            let workspace = AgentWorkspace(project: project)
+            let checking = expectation(description: "列表失败后复核工作区")
+            let availability = AsyncStepGate()
+            let client = MockSessionStoreClient(
+                projects: [project], sessions: [session],
+                workspaceSessionsError: [project.id: URLError(.timedOut)],
+                resolveWorkspaceHandler: { _ in
+                    checking.fulfill()
+                    await availability.wait()
+                    return workspace
+                }
+            )
+            let socket = MockWebSocketClient()
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+                clientFactory: { client }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            defer { store.disconnectWebSocket() }
+            store.projects = [project]
+            store.rememberWorkspace(workspace)
+            store.loadedWorkspaceCatalogScope = app.activeHostScope
+            store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+            store.sessions = [session]
+            store.selectedProjectID = project.id
+            store.selectedSessionID = session.id
+            store.connectWebSocket(session, allowNonRunning: true)
+            let selection = store.currentSelectionLease()
+            let refresh = Task { @MainActor in
+                switch entry {
+                case .initial:
+                    _ = await store.refreshAll(autoAttach: true)
+                case .network:
+                    await store.refreshSelectedProjectSessions(showLoading: false)
+                case .manual:
+                    _ = await SessionConnectionAutoRecovery().performManualRetry(
+                        appStore: app, sessionStore: store, tailcatController: nil
+                    )
+                }
+            }
+            await fulfillment(of: [checking], timeout: 3)
+            let policy = "-32080: gateway policy rejected thread/resume"
+            socket.emitStatus(.failed(policy))
+            await waitUntilCondition { store.errorPresentation?.category == .policyRejected }
+            let rejection = store.errorPresentation
+            await availability.release()
+            await refresh.value
+            XCTAssertEqual(rejection?.category, .policyRejected)
+            XCTAssertEqual(store.errorPresentation, rejection, "复核结束时须重新判断拒绝状态 \(entry)")
+            XCTAssertTrue(store.isSelectionLeaseCurrent(selection))
+            XCTAssertEqual(store.webSocketStatus, .failed(policy))
+            XCTAssertEqual(socket.connectedSessionIDs, [session.id])
+        }
     }
 
     func testAutomaticRecoveryStopsWhenSelectedSessionRejectsDuringCatalogLoad() async throws {
@@ -1368,6 +1487,74 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         XCTAssertTrue(recovered)
         XCTAssertEqual(store.loadedWorkspaceCatalogScope, app.activeHostScope)
         XCTAssertEqual(store.errorMessageOrigin, .writerConflict)
+    }
+
+    func testOlderVisiblePollCannotEraseAnIdenticalErrorReceivedDuringManualRetry() async throws {
+        for recheck in [false, true] {
+            let suite = "SessionRecovery.Poll.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let probing = expectation(description: "手动预检正在等待")
+            let handshake = AsyncStepGate()
+            let app = AppStore(
+                defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+                prefersLocalConnection: false, routeProbe: { _, _, _ in
+                    probing.fulfill()
+                    await handshake.wait()
+                }
+            )
+            app.endpoint = "https://recovery.invalid"
+            app.token = UUID().uuidString
+            app.connectionStatus = .failed("timeout")
+            let project = AgentProject(id: "project", name: "Fixture", path: "/fixture")
+            let waiting = expectation(description: "旧轮询或其目录复核正在等待")
+            let page = AsyncStepGate()
+            let client = MockSessionStoreClient(
+                projects: [project], sessions: [],
+                resolveWorkspaceHandler: { _ in
+                    waiting.fulfill()
+                    await page.wait()
+                    return AgentWorkspace(project: project)
+                }
+            )
+            client.workspacePageHandler = { _, _ in
+                if recheck { throw URLError(.timedOut) }
+                waiting.fulfill()
+                await page.wait()
+                return SessionsPage(sessions: [])
+            }
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+                clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.loadedWorkspaceCatalogScope = app.activeHostScope
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            store.setErrorMessage("timeout")
+            let poll = Task { @MainActor in
+                await store.refreshSessions(forProjectID: project.id, showLoading: false, isBackgroundPoll: true)
+            }
+            await fulfillment(of: [waiting], timeout: 3)
+            let retry = Task { @MainActor in
+                await SessionConnectionAutoRecovery().performManualRetry(
+                    appStore: app, sessionStore: store, tailcatController: nil
+                )
+            }
+            await fulfillment(of: [probing], timeout: 3)
+            store.setErrorMessage("timeout")
+            let revision = store.errorMessageRevision
+            await page.release()
+            await poll.value
+            XCTAssertEqual(store.errorMessage, "timeout", "旧轮询成功不能清除新错误")
+            XCTAssertEqual(store.errorMessageRevision, revision, "目录复核返回后不能覆盖新错误")
+            client.workspacePageHandler = nil
+            await handshake.release()
+            let recovered = await retry.value
+            XCTAssertTrue(recovered)
+            XCTAssertEqual(store.errorMessage, "timeout")
+            XCTAssertEqual(store.errorMessageRevision, revision)
+        }
     }
 
     func testSuccessfulManualAndSilentRecoveryClearsStaleSessionStoreErrorMessage() async throws {

@@ -562,8 +562,14 @@ final class SessionConnectionAutoRecovery: ObservableObject {
             }
         }
 
+        // 本轮允许先重建隧道。开始预检后，旧任务不能继续使用随后换代的线路。
+        let preflightRoute = ConnectionProbeScope(appStore)
+        func canUsePreflightRoute() -> Bool {
+            isStillValid() && preflightRoute.canVerify(appStore)
+                && (!appStore.isTailcatExperimentModeEnabled || appStore.hasVerifiedActiveTailcatRoute)
+        }
         let preflightSucceeded = await appStore.preflightConnection(force: true)
-        guard isStillValid() else { return false }
+        guard canUsePreflightRoute() else { return false }
         let isConnected = preflightSucceeded
             || (appStore.connectionStatus.isConnected && !sessionStore.isMissingTailcatEndpoint)
         guard isConnected else { return false }
@@ -583,7 +589,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         if needsWorkspaceCatalog {
             // 静默恢复已有会话时只补目录，避免整页进入加载态。
             if mode == .automatic, hasVisibleSessions {
-                if (try? await sessionStore.refreshWorkspaceCatalog()) != nil, isStillValid() {
+                if (try? await sessionStore.refreshWorkspaceCatalog()) != nil, canUsePreflightRoute() {
                     sessionStore.loadedWorkspaceCatalogScope = scope
                 }
             } else {
@@ -591,16 +597,16 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                     autoAttach: selection.projectID == nil, recoverySelection: selection, preserveSessionErrors: true
                 )
             }
-            guard isStillValid() else { return false }
+            guard canUsePreflightRoute() else { return false }
         }
 
         await sessionStore.resumeSuspendedSessionAfterPreflight(
-            selection: selection, pathGeneration: pathGeneration, isCurrent: isStillValid
+            selection: selection, pathGeneration: pathGeneration, isCurrent: canUsePreflightRoute
         )
-        guard isStillValid() else { return false }
+        guard canUsePreflightRoute() else { return false }
         if let refreshActiveWorkspace {
             await refreshActiveWorkspace()
-            guard isStillValid() else { return false }
+            guard canUsePreflightRoute() else { return false }
         }
         if mode == .automatic || !needsWorkspaceCatalog,
            let projectID = selection.projectID, sessionStore.isSelectionLeaseCurrent(selection) {
@@ -608,11 +614,11 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 forProjectID: projectID, showLoading: false, clearErrorOnSuccess: false,
                 activatesProject: false, foregroundLease: selection
             )
-            guard isStillValid() else { return false }
+            guard canUsePreflightRoute() else { return false }
         }
         await sessionStore.refreshSessionLibraryIndex(authoritative: mode == .manual)
 
-        return isStillValid()
+        return canUsePreflightRoute()
             && appStore.connectionStatus.isConnected
             && !sessionStore.isMissingTailcatEndpoint
     }

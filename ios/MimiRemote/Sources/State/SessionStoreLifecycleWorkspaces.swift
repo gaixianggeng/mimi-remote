@@ -736,8 +736,11 @@ extension SessionStore {
             !Task.isCancelled && probeScope == ConnectionProbeScope(appStore)
         }
         // 主机恢复已清理自己的旧错误。目录请求返回时不能清掉会话拒绝或重建被拒绝的订阅。
+        let foregroundErrorRevision = errorMessageRevision
         func canUpdateForeground(_ lease: SessionSelectionLease) -> Bool {
-            isSelectionLeaseCurrent(lease) && (!preserveSessionErrors || errorMessage == nil)
+            isSelectionLeaseCurrent(lease)
+                && (errorMessage == nil
+                    || (!preserveSessionErrors && errorMessageRevision == foregroundErrorRevision))
         }
         var didObserveHost = false
         var shouldRefreshSessionLibrary = false
@@ -966,7 +969,8 @@ extension SessionStore {
                     consistency: consistency,
                     reportForeground: canUpdateForeground(foregroundLease),
                     canApplyAfterAvailabilityCheck: {
-                        isCurrent() && (!preserveSessionErrors || canUpdateForeground(foregroundLease))
+                        isCurrent() && canUpdateForeground(foregroundLease)
+                            && self.isCurrentSessionPageRequest(projectID: activeWorkspace.id, token: requestToken ?? 0)
                     }
                 )
             } else if canUpdateForeground(foregroundLease) {
