@@ -793,7 +793,8 @@ func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWrit
 
 func forwardClaudeBridgeFrameWithContext(ctx context.Context, payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
 	policyStart := time.Now()
-	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
+	inbound := decodeGatewayUpstreamFrame(payload)
+	decision := policy.observeDecodedUpstreamFrame(websocket.TextMessage, inbound)
 	if len(decision.upstreamRequest) > 0 {
 		if !policy.canSendAgyGlobalListContinuation() {
 			decision.abortUpstreamRequest()
@@ -832,9 +833,7 @@ func forwardClaudeBridgeFrameWithContext(ctx context.Context, payload []byte, cl
 		return "", false
 	}
 	frame, finishArtifacts := policy.prepareHTMLDelivery(client, policy.activeSinkGen(), decision.forwardPayload, decision.artifactHistory)
-	if finishArtifacts == nil && len(frame) == len(decision.forwardPayload) && bytes.Equal(frame, decision.forwardPayload) {
-		frame = append([]byte(nil), decision.forwardPayload...)
-	}
+	// WriteMessage 同步消费只读帧，返回后才会读取下一行，无需再复制整页历史。
 	writeStart := time.Now()
 	err := writeWebSocketFrame(client, clientWriteMu, websocket.TextMessage, frame)
 	if finishArtifacts != nil {
@@ -845,7 +844,7 @@ func forwardClaudeBridgeFrameWithContext(ctx context.Context, payload []byte, cl
 	}
 	pinGrace = appServerHistoryMediaReadGrace
 	if monitor != nil {
-		monitor.recordForward("upstream_to_client", len(payload), len(frame), policyDuration, time.Since(writeStart), frame)
+		monitor.recordUpstreamForward(len(payload), inbound, frame, policyDuration, time.Since(writeStart))
 	}
 	return "", false
 }

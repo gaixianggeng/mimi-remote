@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"image"
 	"net/http"
@@ -22,7 +21,7 @@ const fileContentVersionHeader = "X-Mimi-If-Content-Version"
 func writeFileReadResult(w http.ResponseWriter, req *http.Request, path, contentType string, source []byte) {
 	variant := req.URL.Query().Get("variant")
 	knownVersion := req.Header.Get(fileContentVersionHeader)
-	response := fileReadResponse{Path: path, Name: filepath.Base(path), ContentType: contentType}
+	response := fileReadPayload{Path: path, Name: filepath.Base(path), ContentType: contentType}
 	switch variant {
 	case "preview":
 		if !strings.HasPrefix(contentType, "image/") {
@@ -66,7 +65,7 @@ func writeFileReadResult(w http.ResponseWriter, req *http.Request, path, content
 		}
 	}
 	response.Size = int64(len(data))
-	response.ContentBase64 = base64.StdEncoding.EncodeToString(data)
+	response.Content = fileReadContent(data)
 	writeJSON(w, http.StatusOK, response)
 }
 
