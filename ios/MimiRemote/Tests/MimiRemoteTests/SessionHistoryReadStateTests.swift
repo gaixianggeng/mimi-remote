@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -413,5 +414,97 @@ extension CodexSessionStateTests {
             XCTAssertEqual(store.codexSessionSync.manualUnread[seed.id], lease)
             XCTAssertNil(ready)
         }
+    }
+}
+
+extension SessionHistoryReadStateTests {
+    func testVisibleSecondReplyConfirmsLocalCompletionWithoutReopeningOrScrolling() async throws {
+        try await checkVisibleSecondReply(leaveEarly: false)
+    }
+
+    func testLeavingVisibleReplyBeforeDwellDoesNotAcknowledgeIt() async throws {
+        try await checkVisibleSecondReply(leaveEarly: true)
+    }
+
+    private func checkVisibleSecondReply(leaveEarly: Bool) async throws {
+        let store = makeStore()
+        let id = "local"
+        var session = makeSession(id: id, projectID: projectID, title: "本机会话", status: "history",
+                                  source: "codex", runtimeProvider: "codex", resumeID: id)
+        session.writerHeldElsewhere = true
+        session.codexStateConnection = UUID()
+        store.upsert(session)
+        func complete(_ turn: String) {
+            store.updateSession(id) { $0.desktopTurn = .running(turn) }
+            store.updateSession(id) { $0.desktopTurn = .ended(turn) }
+        }
+        func append(_ turn: String) -> String {
+            let reply = ConversationMessage(
+                stableID: "reply-" + turn, turnID: turn, role: .assistant, content: "回复 " + turn,
+                sendStatus: .confirmed, turnLifecycle: .completed
+            )
+            store.conversationStore.append(reply, sessionID: id)
+            return ConversationTimelineItem.message(reply).id
+        }
+        complete("one")
+        let old = append("one")
+        complete("two")
+        _ = store.commitSelection(projectID: nil, sessionID: id, reason: .userOpen)
+        XCTAssertEqual(store.historyReadStateBySessionID[id]?.latestCompletion?.turnID, "two")
+        let timeline = ConversationTimelineView(layout: ConversationLayout(
+            containerWidth: 800, horizontalSizeClass: .regular
+        ))
+        .frame(width: 800, height: 240)
+        .environmentObject(store)
+        .environmentObject(store.conversationStore)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environment(\.phoneConversationDetailIsActive, true)
+        .environment(\.scenePhase, .active)
+        let host = UIHostingController(rootView: timeline)
+        weak var observed: ConversationTimelineScrollController?
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let previous = ConversationTimelineView.testingRowObserver
+        ConversationTimelineView.testingRowObserver = { _, controller in observed = controller }
+        defer {
+            ConversationTimelineView.testingRowObserver = previous
+            window.isHidden = true
+            store.returnToSessionList()
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        func waitForRow(_ row: String) async throws {
+            for _ in 0..<100 {
+                if observed?.visibleTailRows.contains(row) == true { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("挂载后没有采到回复")
+        }
+        try await waitForRow(old)
+        let controller = try XCTUnwrap(observed)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(id), "第一轮不能确认第二轮")
+
+        let latest = append("two")
+        try await waitForRow(latest)
+        XCTAssertTrue(controller.isReadable)
+        XCTAssertEqual(controller.mode, .followingTail)
+        XCTAssertTrue(controller.isTailVisible)
+        XCTAssertNil(store.sessionsByID[id]?.codexReceipt)
+        if leaveEarly {
+            // 选择不变，只移走时间线，验证离屏后不会由残留计时器写回。
+            window.rootViewController = nil
+            try await Task.sleep(for: .milliseconds(550))
+            XCTAssertEqual(store.selectedSessionID, id)
+            XCTAssertTrue(store.unreadHistorySessionIDs.contains(id))
+            XCTAssertNotEqual(store.historyReadStateBySessionID[id]?.readCompletion?.turnID, "two")
+            return
+        }
+        for _ in 0..<100 {
+            if !store.unreadHistorySessionIDs.contains(id) { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(store.historyReadStateBySessionID[id]?.readCompletion?.turnID, "two")
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains(id))
     }
 }
