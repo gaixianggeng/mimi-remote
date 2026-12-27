@@ -546,9 +546,6 @@ final class SessionStore: ObservableObject {
     /// 记录按工作区真实目录查询到的会话 ID。默认列表只用这份证据接纳全局发现结果。
     @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:] {
         didSet {
-            if !sessionIndexWarmAliases.isEmpty {
-                sessionIndexWarmAliases = sessionIndexWarmAliases.filter { workspaceDirectorySessionIDsByKey[$0.value.scope] == nil }
-            }
             if workspaceDirectorySessionIDsByKey.isEmpty && !sessionLibraryDirectoryResets.isEmpty {
                 sessionLibraryDirectoryResets = [:]
             }

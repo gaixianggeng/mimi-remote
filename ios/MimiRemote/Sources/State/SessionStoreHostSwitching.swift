@@ -984,17 +984,23 @@ extension SessionStore {
         }
         let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        var offlineAliases = Set<SessionID>()
         let globalOnly = firstPageSessions.compactMap { session -> SessionID? in
             guard let workspace = workspacesByID[session.projectID] else {
                 return controlledGlobalSessionIDs.contains(session.id) ? session.id : nil
             }
-            guard needsSessionIndexDirectoryConfirmation(session, in: workspace, host: host) else { return nil }
-            let key = WorkspaceDirectorySessionScopeKey(
-                hostScope: host, workspaceID: workspace.id,
-                workspacePath: standardizedSessionListPath(workspace.path),
-                runtimeProvider: Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
-            )
-            return workspaceDirectorySessionIDsByKey[key]?.contains(session.id) == true ? nil : session.id
+            switch sessionIndexDirectoryEvidence(for: session, in: workspace, host: host) {
+            case .local:
+                return nil
+            case .directory:
+                if session.dir != workspace.path { offlineAliases.insert(session.id) }
+                return nil
+            case .warmAlias:
+                offlineAliases.insert(session.id)
+                return controlledGlobalSessionIDs.contains(session.id) ? session.id : nil
+            case .missing:
+                return session.id
+            }
         }
         return HostWarmSnapshot(
             profileID: host.profileID,
@@ -1003,6 +1009,7 @@ extension SessionStore {
             sidebarProjects: Array(sidebarProjects.prefix(50)),
             sessions: firstPageSessions,
             globalOnlySessionIDs: Set(globalOnly),
+            offlineAliasSessionIDs: offlineAliases,
             selectedProjectID: selectedProjectID,
             selectedSessionID: selectedSessionID,
             selectedProjectCursor: selectedProjectID.flatMap { sessionPageCursorByProjectID[$0] },
@@ -1032,7 +1039,7 @@ extension SessionStore {
             controlledGlobalSessionIDs = snapshot.globalOnlySessionIDs
         }
         sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
-        hydrateSessionIndexFromDiskCacheIfNeeded(restoringWarmSnapshot: true)
+        hydrateSessionIndexFromDiskCacheIfNeeded(warmSnapshot: snapshot)
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

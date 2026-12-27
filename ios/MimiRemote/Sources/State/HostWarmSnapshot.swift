@@ -8,6 +8,8 @@ struct HostWarmSnapshot: Codable, @unchecked Sendable {
     let sessions: [AgentSession]
     // 仅全局发现的行仍可展示在全部会话中，不能在切回后仅凭项目 ID 进入某个目录。
     var globalOnlySessionIDs: Set<SessionID> = []
+    // 仅允许保留磁盘上已经确认的目录别名，不能让全局行进入目录列表。
+    var offlineAliasSessionIDs: Set<SessionID> = []
     let selectedProjectID: String?
     let selectedSessionID: String?
     let selectedProjectCursor: String?

@@ -51,7 +51,7 @@ extension SessionStore {
     }
 
     /// 暖快照仅覆盖首屏。重叠行保留内存内容及磁盘原确认时间，其余有效磁盘行仍按预览回放。
-    func hydrateSessionIndexFromDiskCacheIfNeeded(restoringWarmSnapshot: Bool = false) {
+    func hydrateSessionIndexFromDiskCacheIfNeeded(warmSnapshot: HostWarmSnapshot? = nil) {
 #if DEBUG
         guard !appStore.shouldSeedDebugWorkbenchUI, !isDebugWorkbenchUISeedActive else {
             return
@@ -62,7 +62,7 @@ extension SessionStore {
               appStore.ephemeralLocalProfileID != appStore.activeHostScope.profileID,
               connectionTermination == nil,
               !appStore.requiresRePairing,
-              sessions.isEmpty || restoringWarmSnapshot
+              sessions.isEmpty || warmSnapshot != nil
         else {
             return
         }
@@ -114,10 +114,8 @@ extension SessionStore {
             if let warm = sessionsByID[record.id] {
                 guard warm.projectID == workspace.id,
                       SessionIndexStore.isSession(warm, inRuntime: record.runtimeProvider) else { continue }
-                // 暖快照将无目录依据的行标为仅全局可见。此处还必须与同档案的有效磁盘记录相交，
-                // 才能在切回后首次目录查询超时时保留此前已确认的符号链接别名。
-                if restoringWarmSnapshot, !controlledGlobalSessionIDs.contains(record.id),
-                   warm.dir != workspace.path {
+                // 跨电脑只复用内存与同档案有效磁盘行共同确认的别名，不改变实时目录成员。
+                if warmSnapshot?.offlineAliasSessionIDs.contains(record.id) == true {
                     let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: record.runtimeProvider)
                     sessionIndexWarmAliases[record.id] = (key, warm.dir)
                 }
@@ -228,7 +226,8 @@ extension SessionStore {
               appStore.ephemeralLocalProfileID != appStore.activeHostScope.profileID else { return }
         hasObservedLiveSessionIndexForActiveScope = true
         let now = sessionListNow()
-        for id in liveIDs {
+        // 全局发现或状态推送可以更新内容，但不能替代目录查询给旧别名续期。
+        for id in liveIDs where sessionIndexWarmAliases[id] == nil {
             sessionIndexConfirmedAtByID[id] = now
         }
         guard !cachedPreviewSessionIDs.isEmpty else { return }
@@ -438,22 +437,45 @@ extension SessionStore {
         return true
     }
 
-    // 通知直读可早于全局发现，并借用根项目 ID。离线行没有原始 cwd，不能因此把外部
-    // Worktree 或子目录改写成根目录。经过该目录查询确认的符号链接别名仍可保留。
-    func needsSessionIndexDirectoryConfirmation(
-        _ session: AgentSession, in workspace: AgentWorkspace, host: HostScope
-    ) -> Bool {
-        if controlledGlobalSessionIDs.contains(session.id) { return true }
-        if session.dir == workspace.path { return false }
-        let path = standardizedSessionListPath(workspace.path)
-        if standardizedSessionListPath(session.dir) == path { return false }
-        // 当前主机一旦取得该目录的新结果（即便为空），旧依据就不能再放行。
-        guard let alias = sessionIndexWarmAliases[session.id], alias.dir == session.dir,
-              alias.scope.hostScope == host, alias.scope.workspaceID == workspace.id,
-              alias.scope.workspacePath == path,
-              alias.scope.runtimeProvider == Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source),
-              workspaceDirectorySessionIDsByKey[alias.scope] == nil else { return true }
-        return false
+    /// 新建与增量页只确认本次命中的 ID。权威首页即使没有改变成员集合，也会替换旧目录依据。
+    func reconcileSessionIndexWarmAliases(
+        in scope: WorkspaceDirectorySessionScopeKey, pageIDs: Set<SessionID>, replacing: Bool
+    ) {
+        guard !sessionIndexWarmAliases.isEmpty else { return }
+        sessionIndexWarmAliases = sessionIndexWarmAliases.filter { id, alias in
+            alias.scope != scope || (!replacing && !pageIDs.contains(id))
+        }
+    }
+
+    // 远端 Mac 的系统别名由工作区存储统一规范化。含父级跳转的路径可能跨越符号链接，
+    // 此时不能单靠客户端折叠路径来判断归属。
+    func matchesSessionIndexDirectory(_ dir: String, _ workspacePath: String) -> Bool {
+        guard !dir.isEmpty, !workspacePath.isEmpty else { return false }
+        if dir == workspacePath { return true }
+        guard !dir.split(separator: "/").contains(".."),
+              !workspacePath.split(separator: "/").contains("..") else { return false }
+        return WorkspacePathIdentity.normalizedPath(dir) == WorkspacePathIdentity.normalizedPath(workspacePath)
+    }
+
+    enum SessionIndexDirectoryEvidence {
+        case local, directory, warmAlias, missing
+    }
+
+    // 通知和全局发现可以借用根项目 ID。离线行没有原始 cwd，不能把外部工作树当作根目录。
+    func sessionIndexDirectoryEvidence(
+        for session: AgentSession, in workspace: AgentWorkspace, host: HostScope
+    ) -> SessionIndexDirectoryEvidence {
+        if !controlledGlobalSessionIDs.contains(session.id),
+           matchesSessionIndexDirectory(session.dir, workspace.path) { return .local }
+        let key = WorkspaceDirectorySessionScopeKey(
+            hostScope: host, workspaceID: workspace.id, workspacePath: standardizedSessionListPath(workspace.path),
+            runtimeProvider: Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
+        )
+        if workspaceDirectorySessionIDsByKey[key]?.contains(session.id) == true { return .directory }
+        if let alias = sessionIndexWarmAliases[session.id], alias.scope == key, alias.dir == session.dir {
+            return .warmAlias
+        }
+        return .missing
     }
 
     private func makeDiskCachePersistPayload(for hostScope: HostScope) -> (
@@ -463,13 +485,6 @@ extension SessionStore {
     ) {
         let profileID = hostScope.profileID
         // 切机提交后 AppStore 已指向新电脑，目录依据仍属于待保存的那一台。
-        // 全局 Worktree 可以与根目录共用项目 ID，只有精确目录查询才能确认归属。
-        var directoryIDs: [String: [String: Set<SessionID>]] = [:]
-        for (key, ids) in workspaceDirectorySessionIDsByKey where key.hostScope == hostScope {
-            guard let workspace = workspacesByID[key.workspaceID],
-                  standardizedSessionListPath(workspace.path) == key.workspacePath else { continue }
-            directoryIDs[key.workspaceID, default: [:]][key.runtimeProvider] = ids
-        }
         let preferences = committedSessionListPreferences(profileID: profileID)
         let now = sessionListNow()
         // 先按活动时间裁剪，再生成预算内的磁盘记录。
@@ -479,11 +494,9 @@ extension SessionStore {
                   !preferences.archivedSessionIDs.contains(session.id),
                   !unavailableWorkspaceIDs.contains(session.projectID),
                   let workspace = workspacesByID[session.projectID],
-                  CachedSessionIndexRecord.canCache(session) else { return nil }
-            if needsSessionIndexDirectoryConfirmation(session, in: workspace, host: hostScope) {
-                let runtime = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
-                guard directoryIDs[session.projectID]?[runtime]?.contains(session.id) == true else { return nil }
-            }
+                  CachedSessionIndexRecord.canCache(session),
+                  sessionIndexDirectoryEvidence(for: session, in: workspace, host: hostScope) != .missing
+            else { return nil }
 
             // 本地投影可能尚未提交，不能让它改变离线排序。
             var remote = session

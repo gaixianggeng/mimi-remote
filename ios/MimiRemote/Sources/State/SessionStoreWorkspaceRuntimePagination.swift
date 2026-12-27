@@ -653,6 +653,7 @@ extension SessionStore {
         // 不并回去就会在下一轮全局发现后被过滤掉。
         let created = workspaceCreatedSessionIDsByKey[key] ?? []
         next[key] = replacing ? pageIDs.union(created) : next[key, default: []].union(pageIDs)
+        reconcileSessionIndexWarmAliases(in: key, pageIDs: pageIDs, replacing: replacing)
         guard next[key] != workspaceDirectorySessionIDsByKey[key] else { return false }
         workspaceDirectorySessionIDsByKey = next
         return true
@@ -1245,6 +1246,7 @@ extension SessionStore {
             })
             let created = workspaceCreatedSessionIDsByKey[directoryKey] ?? []
             let replacing = consistency == .authoritative && entry.requestedCursor == nil
+            reconcileSessionIndexWarmAliases(in: directoryKey, pageIDs: pageIDs, replacing: replacing)
             nextDirectoryIDs[directoryKey] = replacing
                 ? pageIDs.union(created)
                 : nextDirectoryIDs[directoryKey, default: []].union(pageIDs)

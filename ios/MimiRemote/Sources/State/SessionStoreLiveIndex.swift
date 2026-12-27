@@ -43,6 +43,18 @@ extension SessionStore {
         let previousSession = existing
         let wasRunning = existing.isRunning
         let wasPreview = isCachedPreviewSession(incoming.id)
+        if wasPreview {
+            // 状态推送不负责重建目录归属。失效、迁移或同 ID 的异目录预览要等真实页面重新确认。
+            guard !existing.isUnavailableSessionPreview,
+                  connectionTermination == nil, !appStore.requiresRePairing,
+                  !unavailableWorkspaceIDs.contains(existing.projectID),
+                  existing.projectID == incoming.projectID,
+                  SessionIndexStore.isSession(incoming, inRuntime: existing.runtimeProvider ?? existing.source),
+                  let workspace = workspacesByID[existing.projectID],
+                  matchesSessionIndexDirectory(existing.dir, workspace.path),
+                  matchesSessionIndexDirectory(incoming.dir, workspace.path)
+            else { return }
+        }
         clearCachedPreviewMarkers(for: [incoming.id])
         var didChange = false
         var clearedApproval = false
@@ -51,7 +63,6 @@ extension SessionStore {
             let previous = item
             if wasPreview {
                 item.sessionIndexPreviewOrigin = incoming.sessionIndexPreviewOrigin
-                item.isUnavailableSessionPreview = false
                 // 实时索引可能早于列表响应。撤下缓存标记时也要替换离线占位文案。
                 if !incoming.title.isEmpty { item.title = incoming.title }
                 if listProjectionBySessionID[incoming.id] == nil {

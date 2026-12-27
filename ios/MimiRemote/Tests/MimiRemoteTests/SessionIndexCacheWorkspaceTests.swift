@@ -119,7 +119,23 @@ extension SessionIndexDiskCacheTests {
         XCTAssertFalse(persisted.sessions.contains { $0.projectID == w2.id })
     }
 
+    private enum BeforeDirectory {
+        case unrelated, creation, global
+    }
+
     func testDirectNotificationOnlyCachesMatchingOrDirectoryConfirmedRows() async throws {
+        try await verifyWarmDirectoryAlias(beforeDirectory: .unrelated)
+    }
+
+    func testCreationDoesNotReplaceWarmDirectoryEvidence() async throws {
+        try await verifyWarmDirectoryAlias(beforeDirectory: .creation)
+    }
+
+    func testGlobalDiscoveryDoesNotRevokeOrExtendWarmDirectoryEvidence() async throws {
+        try await verifyWarmDirectoryAlias(beforeDirectory: .global)
+    }
+
+    private func verifyWarmDirectoryAlias(beforeDirectory: BeforeDirectory) async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "notification")
         let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: Date())
         let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
@@ -186,26 +202,51 @@ extension SessionIndexDiskCacheTests {
         XCTAssertTrue(store.controlledGlobalSessionIDs.isSuperset(of: [child.id, external.id]))
         XCTAssertEqual(store.sessionsByID[alias.id]?.dir, alias.dir)
         XCTAssertTrue(store.workspaceDirectorySessionIDsByKey.isEmpty)
-        store.mergeSessionPage([local])
+        let confirmation = try XCTUnwrap(store.sessionIndexConfirmedAtByID[alias.id])
+        let created = cachedWorkspaceRow("created", in: workspace)
+        var expected: Set<SessionID> = [local.id]
+        switch beforeDirectory {
+        case .unrelated:
+            store.mergeSessionPage([local])
+        case .creation:
+            store.recordWorkspaceCreatedSession(created, in: workspace, runtimeProvider: "codex")
+            store.mergeSessionPage([created])
+            expected.insert(created.id)
+        case .global:
+            store.commitControlledGlobalSessions(
+                [SessionsPage(sessions: [alias])], ids: [alias.id], revokedSessionIDs: [],
+                settledControlledGlobalIDs: [child.id, external.id, alias.id],
+                hostScope: app.activeHostScope, generation: app.connectionGeneration
+            )
+            XCTAssertTrue(store.controlledGlobalSessionIDs.contains(alias.id))
+            XCTAssertNil(store.workspaceForDirectoryScopedSession(alias))
+        }
         await store.sessionIndexDiskCachePersistTask?.value
-        XCTAssertEqual(Set(makeStore().sessions.map(\.id)), [local.id, alias.id])
-        // 本轮目录刷新明确没有返回别名。分页状态被重置后也不能恢复旧依据。
-        XCTAssertTrue(store.recordWorkspaceDirectorySessionPage(
+        XCTAssertEqual(Set(makeStore().sessions.map(\.id)), expected.union([alias.id]))
+        let savedAlias = disk.load(profileID: profileID, now: Date())?.sessions.first { $0.id == alias.id }
+        XCTAssertEqual(savedAlias?.lastConfirmedAt, confirmation)
+        // 新建已登记的 ID 与空页合并后集合可以原样不变，真实目录结果仍须撤销旧依据。
+        let changed = store.recordWorkspaceDirectorySessionPage(
             [], in: workspace, runtimeProvider: "codex", replacing: true
-        ))
+        )
+        XCTAssertEqual(changed, beforeDirectory != .creation)
         store.workspaceDirectorySessionIDsByKey = [:]
         await store.persistSessionIndexSnapshotNow()
-        XCTAssertEqual(makeStore().sessions.map(\.id), [local.id])
+        XCTAssertEqual(Set(makeStore().sessions.map(\.id)), expected)
     }
 
     private enum NextAction {
-        case list, tap, notification, live
+        case list, tap, notification, live, foreignPush
     }
 
     func testInvalidSelectedPreviewStaysReadOnlyWithoutReenteringListsOrDisk() async throws {
         for next in [NextAction.list, .tap, .notification] {
             try await invalidateSelectedPreview(next: next)
         }
+    }
+
+    func testForeignPushCannotReopenOrPersistInvalidSelectedPreview() async throws {
+        try await invalidateSelectedPreview(next: .foreignPush)
     }
 
     func testARealPageCanReplaceInvalidSelectedPreview() async throws {
@@ -232,6 +273,15 @@ extension SessionIndexDiskCacheTests {
         let preview = try XCTUnwrap(store.sessionsByID["preview"])
         let live = cachedWorkspaceRow("live", in: other)
         store.mergeSessionPage([live])
+        if next == .foreignPush {
+            let moved = AgentWorkspace(id: stale.id, name: stale.name, path: "/work/moved", lastOpenedAt: now)
+            let renamed = AgentWorkspace(id: other.id, name: other.name, path: stale.path, lastOpenedAt: now)
+            for foreign in [moved, renamed] {
+                store.applyLiveSessionIndexUpdate(cachedWorkspaceRow(preview.id, in: foreign))
+                XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+                XCTAssertEqual(store.sessionsByID[preview.id], preview)
+            }
+        }
         store.commitSelection(projectID: stale.id, sessionID: preview.id, reason: .userOpen)
         XCTAssertEqual(store.sessionLibrarySessions.count, 2)
         XCTAssertEqual(store.directoryScopedSessions(workspaceID: stale.id, runtimeProvider: "codex").count, 1)
@@ -252,6 +302,21 @@ extension SessionIndexDiskCacheTests {
         await store.persistSessionIndexSnapshotNow()
         XCTAssertEqual(disk.load(profileID: profileID, now: Date())?.sessions.map(\.id), [live.id])
         switch next {
+        case .foreignPush:
+            var incoming = cachedWorkspaceRow(preview.id, in: other)
+            incoming.canAcceptDirectInput = true
+            store.applyLiveSessionIndexUpdate(incoming)
+            // 仅推送状态也无法重新确认已撤销的目录，需等待有效的联机会话行。
+            store.applyLiveSessionIndexUpdate(cachedWorkspaceRow(preview.id, in: stale))
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+            XCTAssertTrue(try XCTUnwrap(store.selectedSession).isUnavailableSessionPreview)
+            XCTAssertFalse(try XCTUnwrap(store.selectedSession).allowsDirectInput)
+            XCTAssertNil(store.sessionIndexConfirmedAtByID[preview.id])
+            XCTAssertEqual(store.sessionLibrarySessions.map(\.id), [live.id])
+            XCTAssertNil(store.sessionForExplicitSelection(preview))
+            XCTAssertEqual(disk.load(profileID: profileID, now: Date())?.sessions.map(\.id), [live.id])
+            store.returnToSessionList()
         case .live:
             store.mergeSessionPage([cachedWorkspaceRow(preview.id, in: stale)])
             XCTAssertFalse(store.isCachedPreviewSession(preview.id))

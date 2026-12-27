@@ -1701,9 +1701,10 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         recent.save([workspace], profileID: profileID)
         let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
         let rows = ["codex", "claude"].map { provider in
-            makeSession(
-                id: "row-\(provider)", projectID: workspace.id, title: "Live \(provider)", status: "history",
-                source: provider, runtimeProvider: provider, preview: "First line", updatedAt: now
+            AgentSession(
+                id: "row-\(provider)", projectID: workspace.id, project: workspace.name, dir: workspace.path,
+                title: "Live \(provider)", status: "history", source: provider, runtimeProvider: provider,
+                resumeID: nil, createdAt: now, updatedAt: now, preview: "First line"
             )
         }
         XCTAssertTrue(cache.save(profileID: profileID, sessions: rows, capturedAt: now))
@@ -2127,6 +2128,10 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         prior.latestCompletion = SessionCompletionVersion(session: live)
         store.historyReadStateBySessionID[live.id] = prior
         live.codexStateConnection = UUID()
+        // 磁盘恢复使用规范路径，实时页可保留 Mac 系统目录的原始别名。
+        XCTAssertNotEqual(preview.dir, live.dir)
+        XCTAssertTrue(store.matchesSessionIndexDirectory(live.dir, preview.dir))
+        XCTAssertFalse(store.matchesSessionIndexDirectory(live.dir + "/linked/..", preview.dir))
         store.applyLiveSessionIndexUpdate(live)
         XCTAssertTrue(store.unreadHistorySessionIDs.contains(live.id))
         let opened = await store.selectSession(preview)
