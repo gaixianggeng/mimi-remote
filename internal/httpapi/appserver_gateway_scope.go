@@ -585,7 +585,11 @@ func (r *Router) gatewayScopeForPath(raw string) (gatewayScope, bool) {
 }
 
 func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse bool) (gatewayScope, string, bool) {
-	path := strings.TrimSpace(raw)
+	return r.gatewayScopeForExactPathWithPendingUse(strings.TrimSpace(raw), acquirePendingUse)
+}
+
+// 文件系统返回的名字可能以空白结尾。只分离输入清理，所有入口仍共用同一套路径解析和授权。
+func (r *Router) gatewayScopeForExactPathWithPendingUse(path string, acquirePendingUse bool) (gatewayScope, string, bool) {
 	if path == "" {
 		return gatewayScope{}, "", false
 	}
