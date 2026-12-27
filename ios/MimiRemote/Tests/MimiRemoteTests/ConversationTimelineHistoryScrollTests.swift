@@ -1195,7 +1195,7 @@ private struct ScrollMediaTestView: View {
 }
 
 @MainActor
-final class WorkbenchTimelineRotationTests: XCTestCase, HostedAccessibilityQuerying {
+extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
     func testOnlyCurrentSelectionAndPreviouslyDeliveredSubmissionCanResume() throws {
         let scope = ScopedSessionID(profileID: "profile", sessionID: "conversation")
         let message = ConversationMessage(role: .assistant, content: "先前的回复")
