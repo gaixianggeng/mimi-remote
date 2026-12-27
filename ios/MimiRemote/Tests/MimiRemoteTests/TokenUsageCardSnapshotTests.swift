@@ -91,8 +91,9 @@ final class TokenUsageCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
         add(image)
         XCTAssertEqual(refreshCount, refreshing ? 0 : 1)
         let (title, refresh, content) = (snapshot.frames[0], snapshot.frames[1], snapshot.frames[2])
-        XCTAssertGreaterThanOrEqual(refresh.width, 44)
-        XCTAssertGreaterThanOrEqual(refresh.height, 44)
+        // 在系统半高浮层中观测到约 96% 的整体缩放，不能只按展开时的 44 pt 留位。
+        XCTAssertGreaterThanOrEqual(refresh.width, 48)
+        XCTAssertGreaterThanOrEqual(refresh.height, 48)
         XCTAssertGreaterThanOrEqual(refresh.minX - title.maxX, 7)
         XCTAssertLessThanOrEqual(title.maxY, content.minY)
         return (title, refresh, content)

@@ -377,12 +377,13 @@ struct CompactMeHeroCard: View {
                         ProgressView().controlSize(dynamicTypeSize.isAccessibilitySize ? .small : .mini)
                     }
                 }
-                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                // 系统半高浮层会整体缩小。给触控区留出缩放余量，图标仍与右边缘对齐。
+                .frame(minWidth: 48, minHeight: 48, alignment: .trailing)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         // 普通字号保留半高浮层原有的紧凑行距，辅助字号给刷新控件完整的行高。
-        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 0 : -14)
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 0 : -16)
         .disabled(isRefreshingQuota)
         .accessibilityLabel(
             isRefreshingQuota
@@ -390,6 +391,21 @@ struct CompactMeHeroCard: View {
                 : L10n.format("ui.refresh_value_usage", "Token")
         )
         .accessibilityIdentifier("settings.tokenUsage.refresh")
+    }
+
+    @ViewBuilder
+    private func quotaResetLabel(_ text: String) -> some View {
+        let suffix = L10n.format("ui.value_reset", "").trimmingCharacters(in: .whitespaces)
+        if dynamicTypeSize.isAccessibilitySize, !suffix.isEmpty, text.hasSuffix(suffix) {
+            // 一行放不下时把重置说明整体移到下一行，避免末字单独成行。
+            let time = text.dropLast(suffix.count).trimmingCharacters(in: .whitespaces)
+            ViewThatFits(in: .horizontal) {
+                Text(text).fixedSize()
+                Text(time + "\n" + suffix)
+            }
+        } else {
+            Text(text)
+        }
     }
 
     private func quotaTile(_ item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
@@ -434,7 +450,7 @@ struct CompactMeHeroCard: View {
             .frame(height: CompactMeSheetSurfaceStyle.quotaTrackHeight)
             .padding(.bottom, 4)
 
-            Text(resetText)
+            quotaResetLabel(resetText)
                 .settingsFont(size: 10.5, relativeTo: .caption2)
                 .monospacedDigit()
                 .foregroundStyle(tokens.tertiaryText)
