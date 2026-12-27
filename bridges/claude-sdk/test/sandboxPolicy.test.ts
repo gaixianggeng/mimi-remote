@@ -182,7 +182,7 @@ describe("执行策略", () => {
 });
 
 /** 最小 Query 双向流：验证真实运行时是否在下一条输入前切换执行边界。 */
-function runtimeHarness() {
+function runtimeHarness(pendingResult?: Promise<void>) {
   const calls: Options[] = [];
   const sent: unknown[] = [];
   const completed: string[] = [];
@@ -199,6 +199,7 @@ function runtimeHarness() {
         async *[Symbol.asyncIterator]() {
           for await (const message of input) {
             sent.push(message.message.content);
+            if (pendingResult) await pendingResult;
             yield { type: "result", subtype: "success", user_message_uuids: [message.uuid], usage: {} } as unknown as SDKMessage;
           }
         },
@@ -276,7 +277,11 @@ for (const sandbox of ["danger-full-access", "workspace-write", "read-only"]) {
       expect(await list()).toEqual(before);
       const skill: UserInput = { type: "skill", name: "probe", path: file };
       const body: UserInput = { type: "text", text: "body", text_elements: [] };
-      for (const input of [[skill], [body, skill]]) {
+      const otherFile = path.join(sub, ".claude", "skills", "ok", "SKILL.md");
+      await mkdir(path.dirname(otherFile), { recursive: true });
+      await writeFile(otherFile, "another skill");
+      const other: UserInput = { type: "skill", name: "ok", path: otherFile };
+      for (const input of [[skill], [body, skill], [body, skill, other], [body, other, skill]]) {
         await expect(runtime.startTurn({ input, clientUserMessageId: null, settings: {} }))
           .rejects.toMatchObject({
             code: -32602,
@@ -289,6 +294,45 @@ for (const sandbox of ["danger-full-access", "workspace-write", "read-only"]) {
       await complete(runtime, harness, {}, [body]);
       expect(harness.sent).toEqual(["body"]);
     } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+      await runtime.close();
+    }
+  });
+
+  test(`追加消息也检查排在有效技能之后的同名冲突（${sandbox}）`, async () => {
+    const repo = path.join(root, "steer-" + sandbox);
+    const sub = path.join(repo, "sub");
+    await mkdir(path.join(repo, ".git"), { recursive: true });
+    const input: UserInput[] = [{ type: "text", text: "body", text_elements: [] }];
+    for (const name of ["ok", "probe"]) {
+      const file = path.join(sub, ".claude", "skills", name, "SKILL.md");
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, "synthetic skill");
+      input.push({ type: "skill", name, path: file });
+    }
+    const commands = path.join(repo, ".claude", "commands");
+    await mkdir(commands, { recursive: true });
+    await writeFile(path.join(commands, "probe.md"), "other command");
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, "empty-config");
+    let release!: () => void;
+    const harness = runtimeHarness(new Promise<void>((resolve) => { release = resolve; }));
+    const runtime = new ThreadRuntime("steer-conflict", sub, harness.host, runSettingsFor({ sandbox }), false);
+    try {
+      const turn = await runtime.startTurn({ input: [input[0]!], clientUserMessageId: null, settings: {} });
+      const steer = async () => runtime.steer(turn.id, input, null);
+      await expect(steer()).rejects.toMatchObject({
+        code: -32602,
+        data: { accepted: false, reason: "skill_identity_conflict", retryable: false },
+      });
+      expect(runtime.activeTurnId).toBe(turn.id);
+      release();
+      for (let i = 0; i < 100 && !harness.completed.includes(turn.id); i++) await Bun.sleep(1);
+      expect(harness.completed).toContain(turn.id);
+      expect(harness.sent).toEqual(["body"]);
+    } finally {
+      release();
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = previous;
       await runtime.close();

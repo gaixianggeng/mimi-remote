@@ -2,7 +2,8 @@
 // （#775）。插件只含 skills/ 与 commands/，不带 hooks、MCP、agents 与设置；技能 frontmatter 里的
 // hook 由 sandboxPolicy 的 disableAllHooks 关闭。实测（Claude Code 2.1.294 / 2.1.301）：这样加载后
 // 技能照常展开，越界写入、出网与软链接逃逸仍被拒绝。
-import { cp, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { frontmatterName, projectDirs, typeable } from "./skillCommand.ts";
@@ -14,6 +15,8 @@ export interface SkillPlugin {
   path: string;
   /** 可以写成 `/名称` 的技能与命令名，发送前改写成 `/mimi:名称`。 */
   names: ReadonlySet<string>;
+  /** 加载时的唯一技能来源。names 同时包含命令与别名，不能据此核对附件。 */
+  hasSkill(skill: { name: string; path: string }): boolean;
   dispose(): Promise<void>;
 }
 
@@ -33,15 +36,21 @@ export async function createSkillPlugin(cwd: string, userDir: string, parent = o
   // 查找范围与提前技能的判断（skillCommand）共用，两边认的是同一批技能。
   const projects = projectDirs(cwd);
   const skills = new Map<string, string>();
-  const names = new Set<string>();
+  // 命令或不同来源的同名声明无法唯一对应技能。同一文件的目录别名仍算一处。
+  const sources = new Map<string, string | undefined>();
+  function record(name: string, source?: string) {
+    if (sources.has(name) && sources.get(name) !== source) sources.set(name, undefined);
+    else sources.set(name, source);
+  }
   for (const base of [path.join(userDir, "skills"), ...projects.map((dir) => path.join(dir, ".claude", "skills"))]) {
     for (const folder of await readdir(base).catch(() => [] as string[])) {
       const file = path.join(base, folder, "SKILL.md");
       if (skills.has(folder) || !typeable(folder) || !(await isKind(file, "file"))) continue;
       skills.set(folder, path.join(base, folder));
-      names.add(folder);
+      const source = await realpath(file).catch(() => undefined);
+      record(folder, source);
       const declared = frontmatterName(file);
-      if (declared && typeable(declared)) names.add(declared);
+      if (declared && typeable(declared)) record(declared, source);
     }
   }
   const commandDirs: string[] = [];
@@ -49,7 +58,7 @@ export async function createSkillPlugin(cwd: string, userDir: string, parent = o
     if (!(await isKind(commands, "directory"))) continue;
     commandDirs.push(commands);
     for (const file of await readdir(commands)) {
-      if (file.endsWith(".md") && typeable(file.slice(0, -3))) names.add(file.slice(0, -3));
+      if (file.endsWith(".md") && typeable(file.slice(0, -3))) record(file.slice(0, -3));
     }
   }
   if (!skills.size && !commandDirs.length) return undefined;
@@ -80,5 +89,15 @@ export async function createSkillPlugin(cwd: string, userDir: string, parent = o
     await dispose();
     throw error;
   }
-  return { path: root, names, dispose };
+  const names = new Set(sources.keys());
+  const hasSkill: SkillPlugin["hasSkill"] = ({ name, path: file }) => {
+    const source = sources.get(name);
+    if (!source) return false;
+    try {
+      return source === realpathSync(file) && source === realpathSync(path.join(root, "skills", name, "SKILL.md"));
+    } catch {
+      return false;
+    }
+  };
+  return { path: root, names, hasSkill, dispose };
 }

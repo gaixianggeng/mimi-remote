@@ -66,6 +66,16 @@ export interface TurnRequest {
 
 const INVALID_PARAMS = -32602;
 
+function skillPluginOutdated() {
+  return new RpcError(INVALID_PARAMS, "当前 Claude 进程未加载所选技能。请等任务结束后重试，或移除该技能附件。", {
+    accepted: false,
+    reason: "skill_identity_conflict",
+    retryable: false,
+  });
+}
+
+type PromotedSkill = Parameters<SkillCheck>[0];
+
 /** 主动结束进程的原因：空闲回收、让出给别处持有方、执行边界变化重启、适配器退出。 */
 type StopReason = "idle" | "yield" | "restart" | "close";
 
@@ -244,8 +254,7 @@ export class ThreadRuntime {
         retryable: false,
       });
     }
-    const promoted = new Set<string>();
-    const content = toClaudeContent(request.input, this.skillCheck(promoted));
+    const { content, promoted } = this.prepareInput(request.input);
     // 检查与预占之间没有 await：第一个异步操作之前就占住，后来的 turn/start 看到的是 active_turn。
     const turnId = randomUUID();
     this.suggestionTurnId = undefined;
@@ -258,7 +267,7 @@ export class ThreadRuntime {
         permissionMode: request.settings.permissionMode ?? this.settings.permissionMode,
         executionPolicy: request.settings.executionPolicy ?? this.settings.executionPolicy,
       };
-      await this.ensureQuery();
+      await this.ensureQuery(promoted);
     } catch (error) {
       this.settings = previousSettings;
       throw error;
@@ -304,8 +313,12 @@ export class ThreadRuntime {
         activeTurnId: turn.id,
       });
     }
-    const promoted = new Set<string>();
-    const content = this.commandFor(toClaudeContent(input, this.skillCheck(promoted)), promoted);
+    const { content, promoted } = this.prepareInput(input);
+    // 引导不能更换当前进程，也不能把新技能发到旧命令上。
+    if (promoted && this.settings.executionPolicy.type !== "dangerFullAccess" && !this.skillPlugin?.hasSkill(promoted)) {
+      throw skillPluginOutdated();
+    }
+    const message = this.commandFor(content, promoted);
     const id = randomUUID();
     this.suggestionTurnId = undefined;
     logger.debug("turn.steer", { thread: this.threadId, turn: turn.id, message: id });
@@ -313,7 +326,7 @@ export class ThreadRuntime {
     this.commands.set(id, turn);
     this.input.push({
       type: "user",
-      message: { role: "user", content },
+      message: { role: "user", content: message },
       parent_tool_use_id: null,
       uuid: id as UUID,
       priority: "now",
@@ -324,11 +337,12 @@ export class ThreadRuntime {
 
   /**
    * 技能附件能否写成开头的 `/名称`。受限档位不加载用户与项目设置，这些技能改经合成插件加载，查找范围与
-   * 优先顺序和完全访问档相同（见 claude/skillPlugin），所以两档用同一条规则；promoted 记下提前的技能名。
+   * 优先顺序和完全访问档相同。只记下实际提前的第一个技能，保留路径以核对常驻插件。
    */
-  private skillCheck(promoted: Set<string>): SkillCheck {
+  private prepareInput(input: UserInput[]) {
     const configDir = claudeConfigDir();
-    return (skill) => {
+    let promoted: PromotedSkill | undefined;
+    const content = toClaudeContent(input, (skill) => {
       const runs = runsAsClaudeCommand(skill, this.cwd, configDir);
       if (!runs && isCatalogSkillSource(skill, this.cwd, configDir)) {
         throw new RpcError(INVALID_PARAMS, "无法确认所选 Claude 技能对应的命令。请移除该技能附件后重试。", {
@@ -337,18 +351,21 @@ export class ThreadRuntime {
           retryable: false,
         });
       }
-      if (runs) promoted.add(skill.name);
+      if (runs) promoted ??= skill;
       return runs;
-    };
+    });
+    return { content, promoted };
   }
 
   /**
    * 受限档位的技能在 CLI 里登记为 `mimi:名称`，开头的 `/名称` 改写成带前缀的形式。提前的技能即使插件没能
    * 生成也带前缀：CLI 找不到时按原文交给模型（实测），不会落到同名的内置命令或自带技能上。
    */
-  private commandFor(content: ReturnType<typeof toClaudeContent>, promoted: ReadonlySet<string>): ReturnType<typeof toClaudeContent> {
+  private commandFor(content: ReturnType<typeof toClaudeContent>, promoted?: PromotedSkill): ReturnType<typeof toClaudeContent> {
     if (this.settings.executionPolicy.type === "dangerFullAccess") return content;
-    return qualifySkillCommand(content, new Set([...promoted, ...(this.skillPlugin?.names ?? [])]));
+    const names = new Set(this.skillPlugin?.names);
+    if (promoted) names.add(promoted.name);
+    return qualifySkillCommand(content, names);
   }
 
   async interrupt(turnId: string): Promise<void> {
@@ -372,7 +389,7 @@ export class ThreadRuntime {
   private readonly emit = (method: string, params: Record<string, unknown>) =>
     this.host.publish(this.threadId, method, params);
 
-  private async ensureQuery(): Promise<void> {
+  private async ensureQuery(promoted?: PromotedSkill): Promise<void> {
     const stopping = this.stopping;
     if (stopping) {
       await stopping.done;
@@ -383,12 +400,16 @@ export class ThreadRuntime {
     const fullAccessChanged =
       applied !== undefined && (applied.permissionMode === "bypassPermissions") !== (wanted.permissionMode === "bypassPermissions");
     const policyChanged = applied !== undefined && JSON.stringify(applied.executionPolicy) !== JSON.stringify(wanted.executionPolicy);
-    if (this.query && (fullAccessChanged || policyChanged)) {
+    // 目录刷新不改变常驻进程的插件。只在用户实际选中的技能来源有变化时重建，保留后台任务和待续写。
+    const refreshSkill = this.query && wanted.executionPolicy.type !== "dangerFullAccess"
+      && promoted && !this.skillPlugin?.hasSkill(promoted) ? promoted : undefined;
+    if (refreshSkill && (this.backgroundTasks.size || this.cliActive || this.notificationRunId)) throw skillPluginOutdated();
+    if (this.query && (fullAccessChanged || policyChanged || refreshSkill)) {
       if (await this.stopQuery("restart") !== "restart") return;
     }
     const query = this.query;
     if (!query) {
-      await this.startQuery(wanted);
+      await this.startQuery(wanted, refreshSkill);
       return;
     }
     let effectivePermissionMode = wanted.permissionMode;
@@ -423,10 +444,11 @@ export class ThreadRuntime {
     }
   }
 
-  private async startQuery(settings: RunSettings): Promise<void> {
+  private async startQuery(settings: RunSettings, refreshSkill?: PromotedSkill): Promise<void> {
     const skillPlugin = await this.skillPluginFor(settings.executionPolicy);
     let policyOptions: Partial<Options>;
     try {
+      if (refreshSkill && !skillPlugin?.hasSkill(refreshSkill)) throw skillPluginOutdated();
       policyOptions = await sandboxOptions(settings.executionPolicy, this.cwd, process.platform, skillPlugin?.path);
     } catch (error) {
       await skillPlugin?.dispose().catch(() => {});
