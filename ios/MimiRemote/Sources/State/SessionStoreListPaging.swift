@@ -1258,11 +1258,15 @@ extension SessionStore {
                         merged.codexPageReplacedRevisions = previous.codexPageReplacedRevisions
                         if let later = merged.codexReceipt, later.connectionID == prior.connectionID,
                            later.observed >= prior.observed {
-                            if later.revision != prior.revision {
+                            if later.position == .manual, later.sameVersion(as: prior) {
+                                // 后页仍负责排序。用户可能在翻页间隙打开会话，单独保留该标记的首次时间。
+                                merged.codexPageFirstManual = previous.codexPageFirstManual ?? prior
+                            } else if later.revision != prior.revision {
                                 CodexReceiptOrder.remember(prior.revision, in: &merged.codexPageReplacedRevisions)
                             }
                         } else {
                             merged.codexReceipt = prior
+                            merged.codexPageFirstManual = previous.codexPageFirstManual
                         }
                     }
                     collectedSessions[index] = merged

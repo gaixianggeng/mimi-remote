@@ -275,4 +275,143 @@ extension CodexSessionStateTests {
         XCTAssertEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
         XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
     }
+
+    func testSameManualMarkAcrossWorkspacePagesKeepsFirstProjectionAndLastRequest() async throws {
+        try await checkRepeatedManualPage(.same)
+    }
+
+    func testSameFirstManualMarkSurvivesSparseAndRepeatedWorkspacePages() async throws {
+        try await checkRepeatedManualPage(.noPriorWithSparsePage)
+    }
+
+    func testDifferentManualMarkOnNextWorkspacePageProtectsCurrentVisit() async throws {
+        try await checkRepeatedManualPage(.differentMark)
+    }
+
+    func testInterveningWorkspaceReadRestartsManualMarkProtection() async throws {
+        try await checkRepeatedManualPage(.interveningPage)
+    }
+
+    func testInterveningCommittedReadRestartsManualMarkProtection() async throws {
+        try await checkRepeatedManualPage(.interveningCommit)
+    }
+
+    func testLaterManualNotificationWinsOverRepeatedWorkspacePage() async throws {
+        try await checkRepeatedManualPage(.newerPush)
+    }
+
+    func testRepeatedManualRevisionOnNewWorkspaceConnectionStartsNewProtection() async throws {
+        try await checkRepeatedManualPage(.reconnected)
+    }
+
+    private enum RepeatedManualPage {
+        case same, noPriorWithSparsePage, differentMark, interveningPage, interveningCommit, newerPush, reconnected
+    }
+
+    private func pageReceipt(
+        _ revision: String, on connection: UUID, unread: Bool = true,
+        observed: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) throws -> CodexReadReceipt {
+        try XCTUnwrap(CodexReadReceipt(
+            .object([
+                "revision": .string(revision),
+                "firstUnread": unread ? .object(["type": .string("threadStart")]) : .null
+            ]),
+            connectionID: connection, observed: observed
+        ))
+    }
+
+    private func checkRepeatedManualPage(_ scenario: RepeatedManualPage) async throws {
+        let workspace = AgentWorkspace(project: makeProject(id: "work"))
+        let connection = UUID()
+        var existing = makeSession(
+            id: "same-thread", projectID: workspace.id, title: "回执补页", status: "history",
+            source: "codex", runtimeProvider: "codex", resumeID: "same-thread"
+        )
+        existing.codexStateConnection = connection
+        if scenario != .noPriorWithSparsePage {
+            existing.codexReceipt = try pageReceipt("before", on: connection, unread: false)
+        }
+        store.recentWorkspaces = [workspace]
+        store.upsert(existing)
+        let seed = existing
+        let first = try pageReceipt("manual", on: connection)
+        let client = MockSessionStoreClient(projects: [workspace.project], sessions: [])
+        client.workspacePageHandler = { [weak self, weak client] _, _ in
+            guard let self, let client else { throw CancellationError() }
+            return try await MainActor.run {
+                var row = seed
+                let pageNumber = client.requestedWorkspaceCursors.count
+                if pageNumber == 1 {
+                    row.codexReceipt = first
+                    return SessionsPage(sessions: [row], nextCursor: "again", hasMore: true)
+                }
+                if pageNumber == 2 {
+                    // 首次投影已在本次打开之前，Store 中此时仍是旧行。
+                    self.store.commitSelection(projectID: seed.projectID, sessionID: seed.id, reason: .userOpen)
+                    switch scenario {
+                    case .noPriorWithSparsePage:
+                        row.codexReceipt = nil
+                        return SessionsPage(sessions: [row], nextCursor: "last", hasMore: true)
+                    case .interveningPage:
+                        row.codexReceipt = try self.pageReceipt("between", on: connection, unread: false)
+                        return SessionsPage(sessions: [row], nextCursor: "last", hasMore: true)
+                    case .interveningCommit:
+                        let changed = try self.pageReceipt("between", on: connection, unread: false)
+                        self.store.acceptReceipt(changed, for: seed.id, source: .notification)
+                    default:
+                        break
+                    }
+                }
+                let finalConnection = scenario == .reconnected ? UUID() : connection
+                row.codexStateConnection = finalConnection
+                let version = scenario == .differentMark ? "other" : "manual"
+                row.codexReceipt = try self.pageReceipt(version, on: finalConnection)
+                if scenario == .newerPush {
+                    let mark = try self.pageReceipt("push", on: connection)
+                    self.store.acceptReceipt(mark, for: seed.id, source: .notification)
+                }
+                return SessionsPage(sessions: [row])
+            }
+        }
+
+        let page = try await store.sessionListPageFillingPresentationWindow(
+            client: client, workspace: workspace, runtimeProvider: "codex", cursor: nil, limit: 3,
+            consistency: .fastIndexed, source: .workspaceLoadMore, expectedHostScope: store.appStore.activeHostScope,
+            excludingListableSessionIDs: [seed.id]
+        )
+        let threePages = scenario == .noPriorWithSparsePage || scenario == .interveningPage
+        XCTAssertEqual(client.requestedWorkspaceCursors.count, threePages ? 3 : 2)
+        let last = try XCTUnwrap(page.sessions.first?.codexReceipt)
+        XCTAssertLessThan(first.projectedAt, store.sessionVisitStartedAt)
+        XCTAssertGreaterThanOrEqual(last.observed, store.sessionVisitStartedAt)
+
+        store.mergeFastIndexedSessionPagePreservingAuthoritativeFields(
+            store.sessions(page, in: workspace), workspace: workspace, runtimeProvider: "codex"
+        )
+        let mark = try XCTUnwrap(store.sessionsByID[seed.id]?.codexReceipt)
+        if scenario == .newerPush {
+            XCTAssertEqual(mark.revision, "push")
+            XCTAssertGreaterThan(mark.observed, last.observed)
+        } else {
+            XCTAssertEqual(mark, last, "必须沿用后页的回执及请求时间")
+        }
+        XCTAssertEqual(store.codexSessionSync.receiptOrder[seed.id]?.newest, mark.observed)
+        let stale = try pageReceipt("stale", on: connection, unread: false, observed: first.observed + 1)
+        store.acceptReceipt(stale, for: seed.id)
+        XCTAssertEqual(store.sessionsByID[seed.id]?.codexReceipt, mark, "两页间启动的迟到请求不能清掉未读")
+        let lease = store.currentSelectionLease()
+        let visible = VisibleSessionResult(
+            lease: lease, connectionID: mark.connectionID, receipt: mark, local: nil,
+            turnID: "latest", messageID: "reply"
+        )
+        let ready = await store.visibleSessionReadyToRead(visible)
+        if scenario == .same || scenario == .noPriorWithSparsePage {
+            XCTAssertNotEqual(store.codexSessionSync.manualUnread[seed.id], lease)
+            XCTAssertEqual(ready?.codexReceipt, mark)
+        } else {
+            XCTAssertEqual(store.codexSessionSync.manualUnread[seed.id], lease)
+            XCTAssertNil(ready)
+        }
+    }
 }

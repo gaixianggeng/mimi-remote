@@ -150,6 +150,7 @@ extension SessionStore {
         base.codexReceipt = incoming.codexReceipt
         base.codexPageNotices = incoming.codexPageNotices
         base.codexPageReplacedRevisions = incoming.codexPageReplacedRevisions
+        base.codexPageFirstManual = incoming.codexPageFirstManual
         base.writerHeldElsewhere = incoming.writerHeldElsewhere ?? existing.writerHeldElsewhere
         return base
     }
@@ -160,6 +161,8 @@ extension SessionStore {
         let id = session.id
         var notices = session.codexPageNotices
         session.codexPageNotices = []
+        let firstManual = session.codexPageFirstManual
+        session.codexPageFirstManual = nil
         let pageReplaced = session.codexPageReplacedRevisions
         session.codexPageReplacedRevisions = []
         if session.codexStateConnection == nil, let previous, previous.runtimeProvider == session.runtimeProvider {
@@ -203,12 +206,18 @@ extension SessionStore {
             codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
-        reconcileReceipt(&session, after: previous?.codexReceipt, source: .snapshot, pageReplaced: pageReplaced)
         codexSessionSync.deferredNotices.removeAll { notice in
             guard notice.id == id, notice.value.connectionID == connection else { return false }
             notices.append(notice.value)
             return true
         }
+        let firstStamp = firstManualPageStamp(
+            firstManual, for: session, prior: previous?.codexReceipt, notices: notices
+        )
+        reconcileReceipt(
+            &session, after: previous?.codexReceipt, source: .snapshot,
+            pageReplaced: pageReplaced, firstManualStamp: firstStamp
+        )
         guard !notices.isEmpty,
               appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { return }
         // 同一行可同时出现在补页请求和滚动队列中。按实际收到的顺序回放一次。
@@ -219,9 +228,25 @@ extension SessionStore {
         }
     }
 
+    private func firstManualPageStamp(
+        _ first: CodexReadReceipt?, for row: AgentSession, prior: CodexReadReceipt?, notices: [CodexReadReceipt]
+    ) -> UInt64? {
+        guard let first, first.position == .manual, let latest = row.codexReceipt,
+              first.sameVersion(as: latest), first.observed <= latest.observed else { return nil }
+        // 版本可能在另一端撤销后再次出现。两页之间若已有更新或待核实的不同推送，
+        // 不能把后来的手动标记当作进入前的回声。此处须在 accept 推进水位前判断。
+        let order = codexSessionSync.receiptOrder[row.id]
+        guard first.observed >= max(prior?.observed ?? 0, order?.newest ?? 0, order?.snapshotFloor ?? 0),
+              !notices.contains(where: {
+                  $0.connectionID == first.connectionID && $0.observed > first.observed
+                      && $0.observed <= latest.observed && !$0.sameVersion(as: first)
+              }) else { return nil }
+        return prior == nil ? first.observed : first.projectedAt
+    }
+
     private func reconcileReceipt(
         _ session: inout AgentSession, after prior: CodexReadReceipt?, source: CodexReceiptSource,
-        pageReplaced: [String] = []
+        pageReplaced: [String] = [], firstManualStamp: UInt64? = nil
     ) {
         let id = session.id
         if let value = session.codexReceipt, value.connectionID == session.codexStateConnection,
@@ -235,7 +260,7 @@ extension SessionStore {
             } else if selectedSessionID == id {
                 // 已有回执的列表请求在进入前发出、进入后才返回时，仍须保护其它客户端的新操作。
                 // 已经返回但因滚动而延迟提交的旧页，以及进入前发出的首次请求，不锁住新停留。
-                let stamp = source == .snapshot && prior != nil ? value.projectedAt : value.observed
+                let stamp = firstManualStamp ?? (source == .snapshot && prior != nil ? value.projectedAt : value.observed)
                 if stamp >= sessionVisitStartedAt {
                     codexSessionSync.manualUnread[id] = currentSelectionLease()
                 }

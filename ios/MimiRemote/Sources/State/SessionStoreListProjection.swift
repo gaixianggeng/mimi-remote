@@ -331,6 +331,7 @@ extension SessionStore {
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
+        projected.codexPageFirstManual = item.codexPageFirstManual
         projected.copyCodexConnection(from: item)
         projected.desktopTurn = item.desktopTurn
         return projected
