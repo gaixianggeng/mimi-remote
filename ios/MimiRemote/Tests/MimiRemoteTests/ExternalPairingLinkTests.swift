@@ -501,6 +501,43 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(launch().activeConnectionProfileID, target.id)
     }
 
+    func testFailedExternalPairingKeepsQuarantinedManagedRouteClosedAfterRestart() async throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let (_, initial, keychain) = makeIdentityStores(defaults: defaults)
+        let saved = try await saveProfile("a", in: initial)
+        try initial.setActiveConnectionProfileRoute(.managedTailcat)
+        let storage = TokenStore(keychain: keychain)
+        let routes = TailcatProfileRoutes(profileID: saved.id, defaults: defaults, tokenStore: storage)
+        // 在地址暂存后中断。原机的凭据和托管档案有效，但候选地址不能使用。
+        _ = try routes.stage(primary: UUID().uuidString, free: nil)
+        let app = AppStore(defaults: defaults, tokenStore: storage, prefersLocalConnection: false)
+        let runtime = TailcatExperimentRuntimeStub(startResults: [.failure(.startFailed)])
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: storage, runtime: runtime,
+            bridge: .init(
+                isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let store = makeSessionStore(app, controller: controller)
+        XCTAssertTrue(controller.hasDeferredStartupRoute)
+        XCTAssertTrue(app.isTailcatExperimentModeEnabled)
+        let blocked = app.connectionEndpoint
+        XCTAssertNotEqual(blocked, saved.endpoint)
+
+        await store.openPairingLink(try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL)))
+
+        let attempts = await runtime.startCallCount()
+        XCTAssertEqual(attempts, 1)
+        XCTAssertNotNil(app.lastError)
+        XCTAssertThrowsError(try routes.address(.primary))
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.activeConnectionProfile?.connectionRoute, .managedTailcat)
+        XCTAssertTrue(app.isTailcatExperimentModeEnabled)
+        XCTAssertEqual(app.connectionEndpoint, blocked)
+        XCTAssertEqual(try app.client().endpoint, blocked)
+    }
+
     func testInterruptedRouteRepairCannotExposeUnverifiedBackupOrUndoNewerPairing() throws {
         let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
         let storage = TokenStore(keychain: TestKeychainOperations())
@@ -588,6 +625,61 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfileID, saved.id)
         let attempted = await runtime.preparedAddresses()
         XCTAssertTrue(attempted.last == primary)
+    }
+
+    func testForegroundDuringOldTunnelShutdownCannotRouteNewDirectHostThroughOldHost() async throws {
+        let defaults = isolatedDefaults()
+        let (_, app, keychain) = makeIdentityStores(defaults: defaults)
+        let original = try await saveProfile("a", in: app)
+        try app.setActiveConnectionProfileRoute(.managedTailcat)
+        let storage = TokenStore(keychain: keychain)
+        try storage.saveTailcatAddress(UUID().uuidString, profileID: original.id)
+        let runtime = TailcatExperimentRuntimeStub(startResults: [
+            .success("http://127.0.0.1:9801"), .success("http://127.0.0.1:9802")
+        ])
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: storage, runtime: runtime,
+            localEndpointProbe: { _ in true },
+            bridge: .init(
+                isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let store = makeSessionStore(app, controller: controller)
+        let ready = await controller.recoverRouteFromForeground(
+            appStore: app, refreshPathDiagnosticAfterPreparation: false
+        )
+        XCTAssertTrue(ready)
+        await runtime.blockNextStop()
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        defer {
+            opening.cancel()
+            Task { await runtime.releaseBlockedStop() }
+        }
+        await runtime.waitForBlockedStop()
+        let direct = try XCTUnwrap(app.activeConnectionProfile)
+        XCTAssertEqual(direct.installationID, "installation-b")
+        XCTAssertFalse(direct.connectionRoute.usesTailcat)
+        XCTAssertFalse(app.isTailcatExperimentModeEnabled)
+
+        // 模拟前后台切换。此时 B 的凭据已提交，但 A 的代理仍在退出。
+        store.suspendForBackground()
+        app.suspendCredentialsForBackground()
+        try await app.restoreCredentialsForForeground()
+        _ = await controller.recoverRouteFromForeground(
+            appStore: app, refreshPathDiagnosticAfterPreparation: false
+        )
+        await store.resumeFromForeground(resumesRemoteWork: false)
+        await runtime.releaseBlockedStop()
+        await opening.value
+
+        let starts = await runtime.startCallCount()
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(app.activeConnectionProfileID, direct.id)
+        XCTAssertFalse(controller.isEnabled)
+        XCTAssertFalse(app.isTailcatExperimentModeEnabled)
+        XCTAssertNil(app.tailcatExperimentEndpoint)
+        XCTAssertEqual(try app.client().endpoint, direct.endpoint)
     }
 
     func testStagedPairingRejectsTemporaryRoutesAndLateForegroundRecoveryUntilCommit() async throws {

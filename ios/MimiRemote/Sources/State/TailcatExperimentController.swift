@@ -1394,20 +1394,10 @@ final class TailcatExperimentController: ObservableObject {
     func commitPreparedRouteIfNeeded(_ prepared: PreparedConnectionSettings, appStore: AppStore) async {
         guard prepared.route.usesTailcat else {
             guard !hasStagedRoute else { return }
-            let scope = appStore.activeHostScope
-            let activeProfileID = appStore.activeConnectionProfileID
+            // AppStore 已切到直连电脑。先同步撤下旧隧道的恢复信息，避免等待关闭时
+            // 前台恢复用上一台电脑的地址为当前电脑重启代理。
             pendingPairing = nil
             generation &+= 1
-            let operationGeneration = generation
-            try? await runtime.stop()
-            guard ownsRouteOperation(
-                generation: operationGeneration,
-                activeProfileID: activeProfileID,
-                scope: scope,
-                appStore: appStore
-            ) else {
-                return
-            }
             isEnabled = false
             defaults.removeObject(forKey: Self.enabledKey)
             if let profileID = appStore.activeConnectionProfileID {
@@ -1419,6 +1409,7 @@ final class TailcatExperimentController: ObservableObject {
             appStore.setTailcatExperimentEndpoint(nil)
             appStore.setTailcatExperimentModeEnabled(false)
             state = isAvailable ? .disabled : .unavailable
+            try? await runtime.stop()
             return
         }
         guard let pendingPairing else { return }
@@ -1855,13 +1846,19 @@ final class TailcatExperimentController: ObservableObject {
             state = .usingTemporaryRoute(route)
             return
         }
-        guard previousRoute.enabled, !previousRoute.address.isEmpty else {
+        guard previousRoute.enabled else {
             appStore.setTailcatExperimentEndpoint(nil)
             appStore.setTailcatExperimentModeEnabled(false)
             state = isAvailable ? .disabled : .unavailable
             return
         }
         appStore.setTailcatExperimentModeEnabled(true)
+        // 冷启动时隔离中的地址与缺失地址都会为空。配对失败不能替用户选用直连。
+        guard !previousRoute.address.isEmpty else {
+            appStore.setTailcatExperimentEndpoint(nil)
+            state = .needsAddress
+            return
+        }
         appStore.setTailcatExperimentEndpoint(restoredEndpoint)
         state = restoredEndpoint.map { .connected(endpoint: $0) } ?? .starting
     }
