@@ -878,7 +878,19 @@ struct UnifiedWorkbenchShell: View {
     }
 
     func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
-        guard !appStore.hasNoConfiguredHost else { return [] }
+        sidebarSnapshot(now: now).sections
+    }
+
+    func sidebarSnapshot(now: Date) -> WorkbenchSidebarShortcutCache.Snapshot {
+        guard !appStore.hasNoConfiguredHost else {
+            return .init(sections: [], workspaceCounts: [:], shortcuts: [])
+        }
+        return sidebarShortcutCache.snapshot(sessionStore: sessionStore, now: now) {
+            makeSidebarMonitorSections(now: now)
+        }
+    }
+
+    func makeSidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
         let chronologicallySortedSessions = SessionStore.sortedSessions(
             sessionStore.openedWorkspaceSessionLibrarySessions
         )
