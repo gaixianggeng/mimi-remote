@@ -177,3 +177,102 @@ final class SessionHistoryReadStateTests: XCTestCase {
         )
     }
 }
+
+// Codex 手动未读必须保护当前停留，列表中的操作不应锁住之后打开的会话。
+extension CodexSessionStateTests {
+    func testManualEditSubmittedBeforeOpeningDoesNotLockNewVisitWhenAckArrivesFirst() async throws {
+        try await checkManualEditAcrossOpening(echoFirst: false)
+    }
+
+    func testManualEditSubmittedBeforeOpeningDoesNotLockNewVisitWhenEchoArrivesFirst() async throws {
+        try await checkManualEditAcrossOpening(echoFirst: true)
+    }
+
+    func testDelayedLocalAckDoesNotUnlockDifferentManualMarkFromThisVisit() async throws {
+        try await checkManualEditAcrossOpening(echoFirst: true, otherClient: true)
+    }
+
+    private func checkManualEditAcrossOpening(echoFirst: Bool, otherClient: Bool = false) async throws {
+        let transport = try await startReceiptGateway()
+        let row = try XCTUnwrap(store.sessionsByID["s"])
+        let edit = Task { await store.submitReceipt(row, read: false, visibleTurn: nil) }
+        let request = try await waitForFakeAppServerRequest(transport, method: "thread/readState/update")
+        let beforeRepeat = await transport.sentMessages().count
+        await store.submitReceipt(row, read: false, visibleTurn: nil)
+        let afterRepeat = await transport.sentMessages().count
+        XCTAssertEqual(beforeRepeat, afterRepeat)
+
+        store.commitSelection(projectID: row.projectID, sessionID: row.id, reason: .userOpen)
+        let manualMark = #"{"revision":"local","firstUnread":{"type":"threadStart"}}"#
+        if echoFirst { try await pushReceipt(manualMark, over: transport) }
+        if otherClient {
+            try await pushReceipt(#"{"revision":"other","firstUnread":{"type":"threadStart"}}"#, over: transport)
+        }
+        func target() throws -> VisibleSessionResult {
+            let mark = try XCTUnwrap(store.sessionsByID["s"]?.codexReceipt)
+            XCTAssertEqual(mark.position, .manual)
+            return VisibleSessionResult(
+                lease: store.currentSelectionLease(), connectionID: mark.connectionID, receipt: mark,
+                local: nil, turnID: "latest", messageID: "reply"
+            )
+        }
+        var waiting: Task<AgentSession?, Never>?
+        if echoFirst {
+            let visible = try target()
+            waiting = Task { await store.visibleSessionReadyToRead(visible) }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        transportResponse(transport, id: request.id, result: #"{"readState":\#(manualMark)}"#)
+        await edit.value
+        if !echoFirst { try await pushReceipt(manualMark, over: transport) }
+        let ready: AgentSession?
+        if let waiting {
+            ready = await waiting.value
+        } else {
+            ready = await store.visibleSessionReadyToRead(try target())
+        }
+        XCTAssertTrue(store.isHistorySessionUnread(row), "可见性检查本身不写回")
+        if otherClient {
+            XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "other")
+            XCTAssertEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
+            XCTAssertNil(ready)
+        } else {
+            XCTAssertNotEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
+            XCTAssertEqual(ready?.codexReceipt?.revision, "local")
+        }
+    }
+
+    func testOldBufferedManualPageWithPriorReceiptDoesNotLockNewVisit() async throws {
+        let transport = try await startReceiptGateway()
+        var row = try XCTUnwrap(store.sessionsByID["s"])
+        let mark = try XCTUnwrap(CodexReadReceipt(
+            .object(["revision": .string("archived-mark"), "firstUnread": .object(["type": .string("threadStart")])]),
+            connectionID: try XCTUnwrap(row.codexStateConnection), observed: DispatchTime.now().uptimeNanoseconds
+        ))
+        row.codexReceipt = mark
+        let owner = deferFirstDirectoryPage(row)
+        store.commitSelection(projectID: row.projectID, sessionID: row.id, reason: .userOpen)
+        store.setSessionListScrollActive(false, owner: owner)
+        try await pushReceipt(#"{"revision":"archived-mark","firstUnread":{"type":"threadStart"}}"#, over: transport)
+        let visible = VisibleSessionResult(
+            lease: store.currentSelectionLease(), connectionID: mark.connectionID, receipt: mark,
+            local: nil, turnID: "latest", messageID: "reply"
+        )
+        let ready = await store.visibleSessionReadyToRead(visible)
+        XCTAssertEqual(ready?.id, row.id)
+    }
+
+    func testInFlightSnapshotThatFirstSeesAnotherClientsManualMarkDuringVisitIsProtected() async throws {
+        _ = try await startReceiptGateway()
+        var row = try XCTUnwrap(store.sessionsByID["s"])
+        let requestStarted = DispatchTime.now().uptimeNanoseconds
+        store.commitSelection(projectID: row.projectID, sessionID: row.id, reason: .userOpen)
+        row.codexReceipt = try XCTUnwrap(CodexReadReceipt(
+            .object(["revision": .string("remote"), "firstUnread": .object(["type": .string("threadStart")])]),
+            connectionID: try XCTUnwrap(row.codexStateConnection), observed: requestStarted
+        ))
+        store.upsert(row)
+        XCTAssertEqual(store.codexSessionSync.manualUnread["s"], store.currentSelectionLease())
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("s"))
+    }
+}

@@ -232,10 +232,13 @@ extension SessionStore {
                 session.codexReceipt = prior
             } else if value.position != .manual {
                 codexSessionSync.manualUnread[id] = nil
-            } else if selectedSessionID == id, prior != nil || value.observed >= sessionVisitStartedAt {
-                // 第一次收到的手动未读可能先由列表返回，随后推送仅是同版本回声。
-                // 打开前发出的首次请求不属于本次停留，仍可在真正看到回复后正常确认。
-                codexSessionSync.manualUnread[id] = currentSelectionLease()
+            } else if selectedSessionID == id {
+                // 已有回执的列表请求在进入前发出、进入后才返回时，仍须保护其它客户端的新操作。
+                // 已经返回但因滚动而延迟提交的旧页，以及进入前发出的首次请求，不锁住新停留。
+                let stamp = source == .snapshot && prior != nil ? value.projectedAt : value.observed
+                if stamp >= sessionVisitStartedAt {
+                    codexSessionSync.manualUnread[id] = currentSelectionLease()
+                }
             }
         } else {
             // Incomplete snapshots (including search and reconnect) cannot
@@ -305,10 +308,17 @@ extension SessionStore {
         defer {
             if appStore.activeHostScope == host { codexSessionSync.pendingEdits.remove(id) }
         }
+        let submittedAt = DispatchTime.now().uptimeNanoseconds
         do {
             let value = try await bundle.codex.editReceipt(id: id, seen: seen, read: read, visibleTurn: visibleTurn)
             guard appStore.activeHostScope == host, appStore.activeRuntimeBundle === bundle else { return }
             acceptReceipt(value, for: id, source: .edit)
+            // 同一笔本机操作的回声可能先于确认到达。只解除已由本机确认、跨过打开边界的那一版。
+            if !read, submittedAt < sessionVisitStartedAt, selectedSessionID == id,
+               sessionsByID[id]?.codexReceipt?.sameVersion(as: value) == true,
+               codexSessionSync.manualUnread[id] == currentSelectionLease() {
+                codexSessionSync.manualUnread[id] = nil
+            }
         } catch {
             guard !Task.isCancelled, appStore.activeHostScope == host,
                   appStore.activeRuntimeBundle === bundle else { return }
@@ -333,7 +343,13 @@ extension SessionStore {
         while !Task.isCancelled, isSelectionLeaseCurrent(target.lease), notificationNavigation.reading == nil,
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
-              isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease {
+              isHistorySessionUnread(session) {
+            if session.codexReceipt != nil, codexSessionSync.pendingEdits.contains(id) {
+                guard ContinuousClock.now < deadline else { return nil }
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
+                continue
+            }
+            guard codexSessionSync.manualUnread[id] != target.lease else { return nil }
             if session.codexReceipt == nil {
                 // 有连接也可能没有共享回执。本机确认必须绑定本次停留期间的完成版本与实际可见的回复。
                 let source = conversationStore.timelineSource(for: id)
@@ -359,9 +375,7 @@ extension SessionStore {
                 checkedHistory = true
                 continue
             }
-            if !codexSessionSync.pendingEdits.contains(id) { return session }
-            guard ContinuousClock.now < deadline else { return nil }
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
+            return session
         }
         return nil
     }

@@ -8,7 +8,7 @@ final class CodexSessionStateTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_000)
     private var defaults: UserDefaults!
     private var app: AppStore!
-    private var store: SessionStore!
+    private(set) var store: SessionStore!
 
     override func setUp() {
         super.setUp()
@@ -301,7 +301,7 @@ final class CodexSessionStateTests: XCTestCase {
     }
 
     /// 只替换传输，保留实际列表、AppStore 观察者、写入确认和批量复核的时间戳。
-    private func startReceiptGateway() async throws -> FakeCodexAppServerTransport {
+    func startReceiptGateway() async throws -> FakeCodexAppServerTransport {
         let (transport, row) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
         store.upsert(row)
         XCTAssertEqual(store.sessionsByID["s"]?.codexReceipt?.revision, "z")
@@ -421,7 +421,7 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertFalse(store.unreadHistorySessionIDs.contains("s"))
     }
 
-    private func deferFirstDirectoryPage(_ first: AgentSession) -> UUID {
+    func deferFirstDirectoryPage(_ first: AgentSession) -> UUID {
         let workspace = AgentWorkspace(project: makeProject(id: "work"))
         store.recentWorkspaces = [workspace]
         let scope = app.activeHostScope
@@ -701,7 +701,7 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertFalse(store.canChangeHistoryReadState(saved))
     }
 
-    private func pushReceipt(_ state: String, over transport: FakeCodexAppServerTransport) async throws {
+    func pushReceipt(_ state: String, over transport: FakeCodexAppServerTransport) async throws {
         let receive = try XCTUnwrap(app.codexReceiptObserver)
         let delivered = expectation(description: "receipt delivered to the active store")
         app.codexReceiptObserver = { id, receipt in
