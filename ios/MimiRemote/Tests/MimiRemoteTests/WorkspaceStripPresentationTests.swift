@@ -46,7 +46,8 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                 L10n.text("ui.runtime_default"),
                 L10n.text("ui.runtime_optional"),
                 "Antigravity",
-                "DeepSeek"
+                "DeepSeek",
+                "Pi"
             ]
         )
     }

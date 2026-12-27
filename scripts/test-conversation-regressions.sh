@@ -396,6 +396,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testArchiveOldTokenCannotClearNewPendingAndPendingArchiveBlocksPin \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testArchivedSessionMustUnarchiveRemotelyBeforePinning \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testMarkHistorySessionUnreadKeepsCompletionObservationPersisted \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testWorkspaceRuntimeSettingsTitlesCoverAllChoices \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testWidePadSidebarSwitchesDirectoryScopeWithoutChangingRuntimePreferences \
   -only-testing:MimiRemoteTests/WorkspacePullRefreshTests \
   -only-testing:MimiRemoteTests/WorkspaceMergedSessionEngineTests \
   -only-testing:MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests \
