@@ -753,33 +753,27 @@ enum SessionListPresentation {
         recentLimit: Int = 8,
         members: MemberActivityGroups = .init()
     ) -> [SessionSidebarSection] {
-        var unclaimed = chronologicallySortedUniqueSessions(sessions)
-
-        func consume(where predicate: (AgentSession) -> Bool) -> [AgentSession] {
-            var consumed: [AgentSession] = []
-            var remaining: [AgentSession] = []
-            consumed.reserveCapacity(unclaimed.count)
-            remaining.reserveCapacity(unclaimed.count)
-
-            for session in unclaimed {
-                if predicate(session) {
-                    consumed.append(session)
-                } else {
-                    remaining.append(session)
-                }
-            }
-            unclaimed = remaining
-            return consumed
-        }
+        let ordered = chronologicallySortedUniqueSessions(sessions)
+        var needYou = [AgentSession]()
+        var running = [AgentSession]()
+        var unclaimed = [AgentSession]()
+        unclaimed.reserveCapacity(ordered.count)
 
         // 分类来自 SessionActivityState：等待审批 / 输入的会话即使还没拿到请求载荷也归「待你处理」；
         // 「进行中」含本 App 的运行时、电脑上正在处理的 Claude Code，以及尚未发送首条消息的本地草稿
         // （草稿固定留在这里，不能被 recent 上限截掉）。
         // 「待你处理」与工作区页同一判定：等待你的会话，加上 12 小时内失败的会话（#546）。
-        let needYou = consume { SessionAttentionPolicy.needsAttention($0, now: now, members: members) }
-        let running = consume { session in
+        for session in ordered {
+            if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
+                needYou.append(session)
+                continue
+            }
             let state = session.activityState
-            return state.isRunning || state == .draft || members[session] == .working
+            if state.isRunning || state == .draft || members[session] == .working {
+                running.append(session)
+            } else {
+                unclaimed.append(session)
+            }
         }
         let completionCandidates = unclaimed.enumerated().compactMap { index, session -> (AgentSession, Date, Int)? in
             guard let completionDate = completionObservedAtByID[session.id] else { return nil }
@@ -797,9 +791,15 @@ enum SessionListPresentation {
             .prefix(max(0, justCompletedLimit))
             .map { $0.0 }
         let justCompletedIDs = Set(justCompleted.map(\.id))
-        unclaimed.removeAll { justCompletedIDs.contains($0.id) }
-        let pinned = consume { pinnedIDs.contains($0.id) }
-        let recent = Array(unclaimed.prefix(max(0, recentLimit)))
+        var pinned = [AgentSession]()
+        var recent = [AgentSession]()
+        for session in unclaimed where !justCompletedIDs.contains(session.id) {
+            if pinnedIDs.contains(session.id) {
+                pinned.append(session)
+            } else if recent.count < recentLimit {
+                recent.append(session)
+            }
+        }
 
         var sections: [SessionSidebarSection] = []
         sections.reserveCapacity(SessionSidebarSectionKind.displayOrder.count)
@@ -865,17 +865,10 @@ enum SessionListPresentation {
 
     /// 按活动时间倒序排列；时间完全相同时保留输入顺序，避免刷新时同秒会话无意义跳动。
     private static func chronologicallySortedUniqueSessions(_ sessions: [AgentSession]) -> [AgentSession] {
-        let uniqueSessions = stableUniqueSessions(sessions)
-        let inputOrderByID = Dictionary(
-            uniqueKeysWithValues: uniqueSessions.enumerated().map { ($0.element.id, $0.offset) }
-        )
-
-        return uniqueSessions.sorted { lhs, rhs in
+        // Swift 的稳定排序保留时间相等时的输入次序，无需另建 ID 到下标的映射。
+        stableUniqueSessions(sessions).sorted { lhs, rhs in
             let leftDate = lhs.recencyAt ?? lhs.updatedAt ?? lhs.createdAt ?? .distantPast
             let rightDate = rhs.recencyAt ?? rhs.updatedAt ?? rhs.createdAt ?? .distantPast
-            if leftDate == rightDate {
-                return (inputOrderByID[lhs.id] ?? 0) < (inputOrderByID[rhs.id] ?? 0)
-            }
             return leftDate > rightDate
         }
     }
