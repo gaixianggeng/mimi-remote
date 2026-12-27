@@ -20,7 +20,7 @@ extension SessionStore {
             )
         }
         appStore.codexReceiptObserver = { [weak self] id, receipt in
-            self?.acceptReceipt(receipt, for: id)
+            self?.acceptReceipt(receipt, for: id, source: .notification)
         }
         appStore.piBranchObserver = { [weak self] id in
             self?.piBranchChanged(sessionID: id)
@@ -182,7 +182,8 @@ extension AppStore {
         let runtime = bundle.codex
         let receive: @Sendable (SessionID, CodexReadReceipt) -> Void = { [weak self, weak runtime] id, receipt in
             Task { @MainActor in
-                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime else { return }
+                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime,
+                      runtime.isCurrentReceiptConnection(receipt.connectionID) else { return }
                 self.codexReceiptObserver?(id, receipt)
             }
         }

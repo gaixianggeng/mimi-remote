@@ -586,6 +586,11 @@ extension SessionStore {
             authoritativeCompletedTurnItems: publication.authoritativeItems,
             timelineMutationKind: .enrichment
         )
+        // 只有本次首屏的最新一轮才可更新可读回复，较早回合的补页不参与。
+        if let latest = historyReadEvidenceBySessionID[sessionID]?.latestTurn, latest.lifecycle == .completed,
+           publication.authoritativeItems[latest.id] != nil || publication.messages.contains(where: { $0.turnID == latest.id }) {
+            recordHistoryReadEvidence(publication.messages, sessionID: sessionID, latestTurn: latest)
+        }
     }
 
     private static func shouldWaitForLatestTurnItems(_ continuation: HistoryTurnItemsContinuation) -> Bool {
