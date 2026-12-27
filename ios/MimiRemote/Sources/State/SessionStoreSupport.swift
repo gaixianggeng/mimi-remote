@@ -121,7 +121,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
     /// 权威展示窗口达到单批预算但仍欠填时，保存下一批唯一允许继续的 opaque cursor。
     let continuationCursor: String?
     /// 仅记录当前权威 cursor 链实际扫描过的有序 ID；不能用整个工作区缓存冒充权威种子。
-    let scannedSessionIDs: [SessionID]
+    var scannedSessionIDs: [SessionID]
     let completedAt: Date
     /// 仅观测：当前权威首屏 cursor 链累计实际推进的远端页数（`.samePageRetry` 不计入；不参与业务判等）。
     var observedAdvancedPageCount: Int = 0
@@ -140,7 +140,7 @@ struct SessionListFirstPageResult {
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
-    let requestLineage: UUID?
+    let requestLineage: SessionListRead?
 }
 
 enum SessionListRequestSource: String {
@@ -213,7 +213,7 @@ struct SessionListFirstPageInFlight {
     let id: UUID
     let task: Task<SessionsPage, Error>
     let traversalControl: SessionListFirstPageTraversalControl
-    let requestLineage: UUID
+    let requestLineage: SessionListRead
     var fillsPresentationWindow: Bool = true
 }
 

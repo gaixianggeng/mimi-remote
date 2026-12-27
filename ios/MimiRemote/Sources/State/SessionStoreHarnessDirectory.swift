@@ -323,13 +323,22 @@ extension SessionStore {
             }
             // 只读查询，走既有 client 与既有 `cwd` 授权提示（不进上游 args）。
             let client = try self.clientFactory()
-            return try await client.sessionsPage(
+            let request = self.beginIndependentSessionListRequest(
+                for: workspace, hostScope: query.hostScope, runtimeProvider: query.runtimeProvider
+            )
+            let page = try await client.sessionsPage(
                 workspace: workspace,
                 runtimeProvider: query.runtimeProvider,
                 cursor: nil,
                 limit: nil,
                 consistency: .fastIndexed
             )
+            // 交付前按现有取消路径收口，协调器保留上次成功页并继续处理尾随刷新。
+            guard request.accepts(page),
+                  self.isCurrentWorkspaceIdentity(workspace, hostScope: query.hostScope) else {
+                throw CancellationError()
+            }
+            return page
         }
 
         let deliver: HarnessSessionDirectory.Deliver = { [weak self] query, page in

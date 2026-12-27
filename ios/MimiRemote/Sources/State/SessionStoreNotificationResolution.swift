@@ -477,6 +477,9 @@ extension SessionStore {
         }
 
         for (attempt, runtime) in runtimes.enumerated() {
+            let request = beginIndependentSessionListRequest(
+                for: workspace, hostScope: hostScope, runtimeProvider: runtime
+            )
             let startedAt = Date()
             let page: SessionsPage
             do {
@@ -506,7 +509,8 @@ extension SessionStore {
             guard route.profileID == appStore.notificationRoutingProfileID else {
                 return .profileSwitched
             }
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else {
+            guard request.accepts(page),
+                  isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else {
                 return .missing
             }
             let refreshed = sessions(SessionsPage(sessions: page.sessions, requestedAt: startedAt), in: workspace)

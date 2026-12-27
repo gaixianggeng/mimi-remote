@@ -119,6 +119,466 @@ extension SessionIndexDiskCacheTests {
         XCTAssertFalse(persisted.sessions.contains { $0.projectID == w2.id })
     }
 
+    func testUnavailableWorkspaceRejectsLateNotificationListFallback() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "notificationList")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let target = AgentSession(
+            id: "target", projectID: root.id, project: root.name, dir: root.path, title: "Target",
+            status: "history", source: "claude", runtimeProvider: "claude", resumeID: "target", createdAt: nil, updatedAt: now
+        )
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [], workspaceSessions: [root.id: [target]],
+            sessionHandler: { _, _ in throw AgentAPIError.server(status: 404, message: "missing") },
+            resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))],
+            runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        store.setSelectedProjectID(root.id)
+        let route = SessionNotificationRoute.current(
+            profileID: profileID, projectID: root.id, sessionID: target.id, runtimeProvider: "claude"
+        )
+        client.workspacePageHandler = { [weak store] _, runtime in
+            guard runtime == "claude" else { throw URLError(.timedOut) }
+            await store?.refreshSelectedProjectSessions()
+            return SessionsPage(sessions: [target])
+        }
+        let result = try await store.refreshSessionForNotification(route)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedSessionIDs, [target.id])
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["claude", "codex"])
+        XCTAssertEqual(client.requestedResolvePaths, [root.path])
+        XCTAssertEqual(result, .missing)
+        XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertNil(store.sessionsByID[target.id])
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+
+        client.workspacePageHandler = nil
+        _ = try await store.refreshSessionForNotification(route)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertFalse(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [target.id])
+    }
+
+    func testUnavailableWorkspaceCannotReplayRecentOrCooldownPage() async throws {
+        for cooldown in [false, true] {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "recent")
+            var now = Date()
+            let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+            let other = AgentWorkspace(id: "other", name: "Other", path: "/work/other", lastOpenedAt: now)
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([root, other], profileID: profileID)
+            let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let old = cachedWorkspaceRow("old", in: root)
+            let valid = cachedWorkspaceRow("valid", in: other)
+            let client = MockSessionStoreClient(
+                projects: [root.project, other.project], sessions: [],
+                workspaceSessions: [root.id: [old], other.id: [valid]],
+                resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))]
+            )
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client },
+                sessionListNow: { now }, sessionListSleep: { _ in now = now.addingTimeInterval(1) },
+                sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            store.reloadRecentWorkspaces()
+            await store.refreshSessions(forProjectID: other.id, showLoading: false)
+            await store.refreshSessions(forProjectID: root.id, showLoading: false)
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.count, 2)
+
+            client.workspacePageHandler = { _, _ in throw URLError(.timedOut) }
+            await store.refreshSelectedProjectSessions()
+            XCTAssertEqual(client.requestedResolvePaths, [root.path])
+            XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+            XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [valid.id])
+            if cooldown {
+                now = now.addingTimeInterval(3)
+                store.sessionListCooldownUntilByBudgetKey[store.sessionListBudgetKey(for: root)] = now.addingTimeInterval(1)
+            } else {
+                await store.refreshSessions(forProjectID: other.id, showLoading: false, activatesProject: false)
+            }
+            await store.refreshSelectedProjectSessions(showLoading: false)
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(client.requestedWorkspaceIDs, [other.id, root.id, root.id, root.id])
+            XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+            XCTAssertNil(store.sessionIndexConfirmedAtByID[old.id])
+            XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [valid.id])
+        }
+    }
+
+    func testUnavailableWorkspaceRejectsAnotherRuntimeInFlightAndCachedPage() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "runtimes")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let old = AgentSession(
+            id: "old", projectID: root.id, project: root.name, dir: root.path, title: "Old",
+            status: "history", source: "claude", runtimeProvider: "claude", resumeID: "old", createdAt: nil, updatedAt: now
+        )
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [], workspaceSessions: [root.id: [old]],
+            resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        await store.refreshSessions(forProjectID: root.id, showLoading: false, recoveryRuntime: "claude")
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [old.id])
+
+        // Claude 仍在等待时，Codex 精确刷新先确认了目录不可用。
+        client.workspacePageHandler = { [weak store] _, runtime in
+            guard runtime == "claude" else { throw URLError(.timedOut) }
+            await store?.refreshSelectedProjectSessions()
+            return SessionsPage(sessions: [old])
+        }
+        await store.refreshSessions(forProjectID: root.id, consistency: .authoritative, recoveryRuntime: "claude")
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedResolvePaths, [root.path])
+        XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertNil(store.sessionIndexConfirmedAtByID[old.id])
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+
+        client.runtimeChannelAvailability = ["claude": true]
+        client.workspacePageHandler = nil
+        await store.refreshSelectedProjectSessions(showLoading: false)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["claude", "claude", "codex", "claude"])
+        XCTAssertFalse(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [old.id])
+    }
+
+    func testUnavailableWorkspaceDropsLateHarnessPageAndKeepsLastSuccessfulDirectory() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "nativeDirectory")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let runtime = SessionStore.nativeHarnessRuntimeProvider
+        func page(_ id: String) throws -> SessionsPage {
+            try HarnessSessionDirectoryDecoding.sessionsPage(
+                from: .object(["items": .array([.object(["sessionId": .string(id), "cwd": .string(root.path)])])]),
+                runtimeProvider: runtime, workspace: root
+            )
+        }
+        let previous = try page("previous")
+        let late = try page("late")
+        let fresh = try page("fresh")
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [], workspacePages: [root.id: previous],
+            resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))],
+            runtimeChannelAvailability: ["codex": true, runtime: true]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        store.setSelectedProjectID(root.id)
+        store.availableRuntimeProviders.insert(runtime)
+        await store.refreshNativeHarnessDirectory(workspace: root, hostScope: app.activeHostScope)
+        let directory = try XCTUnwrap(store.nativeHarnessDirectory)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), ["previous"])
+
+        client.workspacePageHandler = { [weak store] _, provider in
+            guard provider == runtime else { throw URLError(.timedOut) }
+            await store?.refreshSelectedProjectSessions()
+            return late
+        }
+        store.notifyNativeHarnessDirectoryMayHaveChanged()
+        await directory.waitForInFlightRequest()
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedResolvePaths, [root.path])
+        XCTAssertEqual(directory.state, .loaded)
+        XCTAssertEqual(directory.sessions.map(\.id), ["previous"])
+        XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertNil(store.sessionsByID["late"])
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+
+        client.workspacePageHandler = { _, _ in fresh }
+        store.notifyNativeHarnessDirectoryMayHaveChanged()
+        await directory.waitForInFlightRequest()
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(directory.sessions.map(\.id), ["fresh"])
+        XCTAssertFalse(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), ["fresh"])
+    }
+
+    func testGlobalRevocationCannotReplayOldDirectoryPage() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "revoked")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let old = cachedWorkspaceRow("old", in: root)
+        let fresh = cachedWorkspaceRow("fresh", in: root)
+        var global = [old]
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [], workspaceSessions: [root.id: [old]],
+            controlledGlobalSessionsHandler: { _, _ in SessionsPage(sessions: global) }
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now }, sessionListSleep: { _ in },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        await store.refreshSessions(forProjectID: root.id, showLoading: false)
+        await store.refreshSessionLibraryIndex()
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(old.id))
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [old.id])
+
+        global = []
+        client.workspacePageHandler = { _, _ in throw URLError(.timedOut) }
+        await store.refreshSessionLibraryIndex(authoritative: true)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertNil(store.sessionsByID[old.id])
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [fresh]) }
+        await store.refreshSelectedProjectSessions(showLoading: false)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertNil(store.sessionsByID[old.id])
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [fresh.id])
+    }
+
+    func testUnavailableWorkspaceCannotSeedRecoveryFromEarlierPartialPage() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "partial")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let old = cachedWorkspaceRow("old", in: root)
+        let fresh = cachedWorkspaceRow("fresh", in: root)
+        let retry = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [],
+            workspacePages: [root.id: SessionsPage(sessions: [old], nextCursor: "resume", hasMore: true)],
+            cursorPages: ["resume": SessionsPage(sessions: [], nextCursor: "resume", hasMore: true, listMeta: retry)],
+            resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        await store.refreshSessions(forProjectID: root.id, consistency: .authoritative)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [old.id])
+
+        client.workspacePageHandler = { _, _ in throw URLError(.timedOut) }
+        await store.refreshSelectedProjectSessions()
+        XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [fresh]) }
+        await store.refreshSelectedProjectSessions()
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "resume", "resume", nil])
+        XCTAssertNil(store.sessionIndexConfirmedAtByID[old.id])
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [fresh.id])
+    }
+
+    func testUnavailableWorkspaceRejectsLateDirectRuntimePages() async throws {
+        for fromLibrary in [true, false] {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "direct")
+            let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: Date())
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([root], profileID: profileID)
+            let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let old = AgentSession(
+                id: "late", projectID: root.id, project: root.name, dir: root.path, title: "Late",
+                status: "history", source: "claude", runtimeProvider: "claude", resumeID: "late", createdAt: nil, updatedAt: nil
+            )
+            let client = MockSessionStoreClient(
+                projects: [root.project], sessions: [],
+                resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))],
+                runtimeChannelAvailability: ["codex": true, "claude": true]
+            )
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client }, sessionListSleep: { _ in },
+                sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            store.reloadRecentWorkspaces()
+            store.setSelectedProjectID(root.id)
+            client.workspacePageHandler = { [weak store, weak client] _, runtime in
+                guard runtime == "claude" else { throw URLError(.timedOut) }
+                client?.workspacePageHandler = { _, nextRuntime in
+                    guard nextRuntime == "claude" else { throw URLError(.timedOut) }
+                    return SessionsPage(sessions: [])
+                }
+                await store?.refreshSelectedProjectSessions()
+                return SessionsPage(sessions: [old], nextCursor: "forbidden-next", hasMore: true)
+            }
+            if fromLibrary {
+                await store.refreshSessionLibraryIndex(authoritative: true)
+            } else {
+                do {
+                    _ = try await store.workspaceRuntimeSessionsPage(
+                        projectID: root.id, runtimeProvider: "claude", cursor: nil, limit: 20
+                    )
+                    XCTFail("目录失效后的迟到首屏不应交付")
+                } catch is CancellationError {}
+            }
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertEqual(client.requestedResolvePaths, [root.path])
+            XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+            XCTAssertNil(store.sessionsByID[old.id])
+            XCTAssertNil(disk.load(profileID: profileID, now: Date()))
+            XCTAssertFalse(client.requestedWorkspaceCursors.contains("forbidden-next"))
+        }
+    }
+
+    func testUnavailableWorkspaceRejectsLateRuntimeContinuationRetry() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "continuation")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        func row(_ id: String) -> AgentSession {
+            AgentSession(
+                id: id, projectID: root.id, project: root.name, dir: root.path, title: id,
+                status: "history", source: "claude", runtimeProvider: "claude", resumeID: id, createdAt: nil, updatedAt: now
+            )
+        }
+        let head = row("head")
+        let late = row("late")
+        let retry = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [],
+            workspacePages: [root.id: SessionsPage(sessions: [head], nextCursor: "older", hasMore: true)],
+            cursorPages: ["older": SessionsPage(sessions: [], nextCursor: "retry", hasMore: true, listMeta: retry)],
+            resolveResults: [root.path: .failure(AgentAPIError.server(status: 403, message: "denied"))],
+            runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        store.setSelectedProjectID(root.id)
+        let first = try await store.workspaceRuntimeSessionsPage(
+            projectID: root.id, runtimeProvider: "claude", cursor: nil, limit: SessionStore.initialSessionPageLimit
+        )
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [head.id])
+        XCTAssertEqual(first.nextCursor, "retry")
+
+        client.workspacePageHandler = { [weak store] _, runtime in
+            guard runtime == "claude" else { throw URLError(.timedOut) }
+            await store?.refreshSelectedProjectSessions()
+            return SessionsPage(sessions: [late])
+        }
+        do {
+            _ = try await store.workspaceRuntimeSessionsPage(
+                projectID: root.id, runtimeProvider: "claude", cursor: first.nextCursor,
+                limit: SessionStore.expandedSessionPageLimit, excludingListableSessionIDs: Set(first.sessions.map(\.id))
+            )
+            XCTFail("目录失效后的旧续页不能交付")
+        } catch is CancellationError {}
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older", "retry", nil])
+        XCTAssertEqual(client.requestedResolvePaths, [root.path])
+        XCTAssertTrue(store.unavailableWorkspaceIDs.contains(root.id))
+        XCTAssertNil(store.sessionsByID[late.id])
+        XCTAssertNil(disk.load(profileID: profileID, now: now))
+    }
+
+    func testLoadMoreCannotRestoreSessionRevokedByConcurrentGlobalRefresh() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "loadMore")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let head = cachedWorkspaceRow("head", in: root)
+        let old = cachedWorkspaceRow("old", in: root)
+        var global = [old]
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [],
+            workspacePages: [root.id: SessionsPage(sessions: [head], nextCursor: "older", hasMore: true)],
+            controlledGlobalSessionsHandler: { _, _ in SessionsPage(sessions: global) }
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now }, sessionListSleep: { _ in },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        await store.refreshSessions(forProjectID: root.id, showLoading: false)
+        await store.refreshSessionLibraryIndex()
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(old.id))
+        XCTAssertEqual(store.sessionPageCursorByProjectID[root.id], "older")
+
+        global = []
+        client.workspacePageHandler = { [weak store, weak client] _, _ in
+            client?.workspacePageHandler = nil
+            await store?.refreshSessionLibraryIndex()
+            return SessionsPage(sessions: [old])
+        }
+        await store.loadMoreSessions(projectID: root.id)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older"])
+        XCTAssertEqual(client.requestedControlledGlobalCursors.count, 2)
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(old.id))
+        XCTAssertNil(store.sessionsByID[old.id])
+        XCTAssertEqual(store.sessionPageCursorByProjectID[root.id], "older")
+        XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), [head.id])
+    }
+
+    func testIdenticalAuthoritativeRestartDoesNotCancelRuntimeContinuation() async throws {
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root")
+        let head = (0..<SessionStore.initialSessionPageLimit).map { cachedWorkspaceRow("head-\($0)", in: root) }
+        let older = cachedWorkspaceRow("older", in: root)
+        let client = MockSessionStoreClient(
+            projects: [root.project], sessions: [],
+            workspacePages: [root.id: SessionsPage(sessions: head, nextCursor: "more", hasMore: true)]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: makeIsolatedDefaults()), clientFactory: { client }
+        )
+        store.projects = [root.project]
+        try await store.refreshWorkspaceSessions(projectID: root.id)
+        client.workspacePageHandler = { [weak store, weak client] _, _ in
+            client?.workspacePageHandler = nil
+            try await store?.refreshWorkspaceSessions(projectID: root.id)
+            return SessionsPage(sessions: [older])
+        }
+        let page = try await store.workspaceRuntimeSessionsPage(
+            projectID: root.id, runtimeProvider: "codex", cursor: "more",
+            limit: SessionStore.expandedSessionPageLimit, excludingListableSessionIDs: Set(head.map(\.id))
+        )
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "more", nil])
+        XCTAssertEqual(page.sessions.map(\.id), [older.id])
+        XCTAssertNotNil(store.sessionsByID[older.id])
+    }
+
     private enum BeforeDirectory {
         case unrelated, creation, global
     }
@@ -445,5 +905,565 @@ extension SessionIndexDiskCacheTests {
             id: id, projectID: workspace.id, project: workspace.name, dir: workspace.path,
             title: id, status: "history", source: "codex", resumeID: id, createdAt: nil, updatedAt: nil
         )
+    }
+}
+
+extension SessionIndexDiskCacheTests {
+    func testBackgroundDuringHorizontalScrollExcludesDeferredGlobalRevocationFromDisk() async throws {
+        let (store, profileID) = try await makeStoreWithDeferredGlobalRevocation()
+        store.suspendForBackground()
+        XCTAssertEqual(store.sessionIndexDiskCache.load(profileID: profileID)?.sessions.map(\.id), ["kept"])
+        XCTAssertNotNil(store.sessionsByID["revoked"])
+        await store.persistSessionIndexSnapshotNow()
+        XCTAssertEqual(store.sessionIndexDiskCache.load(profileID: profileID)?.sessions.map(\.id), ["kept"])
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNil(store.sessionsByID["revoked"])
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
+    func testHostSwitchDuringHorizontalScrollExcludesDeferredGlobalRevocationFromWarmAndDiskSnapshots() async throws {
+        let (store, profileID) = try await makeStoreWithDeferredGlobalRevocation()
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "other", displayName: "Other"), installationID: "other"
+        ))
+        XCTAssertEqual(store.sessionIndexDiskCache.load(profileID: profileID)?.sessions.map(\.id), ["kept"])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.hostWarmSnapshotCache.snapshot(for: profileID) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let snapshot = try XCTUnwrap(store.hostWarmSnapshotCache.snapshot(for: profileID))
+        XCTAssertEqual(snapshot.sessions.map(\.id), ["kept"])
+        XCTAssertNil(snapshot.selectedSessionID)
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .existingProfile(id: profileID), installationID: "install-" + profileID
+        ))
+        XCTAssertEqual(store.sessions.map(\.id), ["kept"])
+        XCTAssertNil(store.selectedSessionID)
+    }
+
+    private func makeStoreWithDeferredGlobalRevocation() async throws -> (SessionStore, String) {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "swipe")
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: Date())
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        let workspace = try XCTUnwrap(store.workspacesByID[root.id])
+        let rows = ["kept", "revoked"].map { cachedWorkspaceRow($0, in: workspace) }
+        XCTAssertTrue(store.recordWorkspaceDirectorySessionPage(
+            rows, in: workspace, runtimeProvider: "codex", replacing: true
+        ))
+        let ids = Set(rows.map(\.id))
+        store.commitControlledGlobalSessions(
+            [SessionsPage(sessions: rows)], ids: ids, revokedSessionIDs: [], settledControlledGlobalIDs: ids,
+            hostScope: app.activeHostScope, generation: app.connectionGeneration
+        )
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID)?.sessions.count, 2)
+        store.commitSelection(projectID: workspace.id, sessionID: "revoked", reason: .userOpen)
+        store.setWorkspaceHorizontalScrollActive(true)
+        // 两行都失去全局资格，但本轮目录仍确认 kept，只有 revoked 需要从快照移除。
+        store.commitOrDeferControlledGlobalSessions(
+            [], ids: [], revokedSessionIDs: ["revoked"], settledControlledGlobalIDs: [],
+            hostScope: app.activeHostScope, generation: app.connectionGeneration
+        )
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+        XCTAssertEqual(Set(store.sessions.map(\.id)), ids)
+        return (store, profileID)
+    }
+}
+
+extension SessionIndexDiskCacheTests {
+    func testDeferredRevocationAfterWarmReturnPrunesPreviousSnapshotsBeforeFirstLivePage() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "warm-swipe")
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "other", displayName: "Other"), installationID: "other"
+        ))
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: Date())
+        let alias = AgentWorkspace(id: root.id, name: root.name, path: "/alias/root")
+        let kept = cachedWorkspaceRow("kept", in: root)
+        let revoked = cachedWorkspaceRow("revoked", in: alias)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        XCTAssertTrue(disk.save(profileID: profileID, sessions: [kept, revoked]))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: makeIsolatedDefaults()),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        // 暖切回时别名仍可离线回放，实时目录尚未确认，当前仅保留全局发现资格。
+        await store.hostWarmSnapshotCache.store(HostWarmSnapshot(
+            profileID: profileID, projects: [root.project], recentWorkspaces: [root], sidebarProjects: [],
+            sessions: [kept, revoked], globalOnlySessionIDs: [revoked.id], offlineAliasSessionIDs: [revoked.id],
+            selectedProjectID: root.id, selectedSessionID: nil, selectedProjectCursor: nil,
+            selectedProjectHasMore: false, blockingTaskCount: 0, capturedAt: Date()
+        ))
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .existingProfile(id: profileID), installationID: "install-" + profileID
+        ))
+        XCTAssertFalse(store.hasObservedLiveSessionIndexForActiveScope)
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(revoked.id))
+        XCTAssertNotNil(store.sessionIndexConfirmedAtByID[revoked.id])
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferControlledGlobalSessions(
+            [], ids: [], revokedSessionIDs: [revoked.id], settledControlledGlobalIDs: [],
+            hostScope: app.activeHostScope, generation: app.connectionGeneration
+        )
+        store.suspendForBackground()
+        XCTAssertEqual(disk.load(profileID: profileID)?.sessions.map(\.id), [kept.id])
+        XCTAssertNil(store.hostWarmSnapshotCache.snapshot(for: profileID)?.sessions.first { $0.id == revoked.id })
+        XCTAssertNotNil(store.sessionsByID[revoked.id])
+        store.mergeSessionPage([kept])
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertEqual(disk.load(profileID: profileID)?.sessions.map(\.id), [kept.id])
+    }
+}
+
+extension SessionIndexDiskCacheTests {
+    func testLateWorkspaceContinuationCannotRestoreGlobalRevocationAcrossHorizontalScroll() async throws {
+        for settlesBeforeReply in [false, true] {
+            let (app, profileID) = try await makeConfiguredAppStore(profileID: "swipe-page")
+            let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: Date())
+            let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+            recent.save([root], profileID: profileID)
+            let rows = (0..<SessionStore.initialSessionPageLimit).map { cachedWorkspaceRow("kept-\($0)", in: root) }
+            let old = cachedWorkspaceRow("old", in: root)
+            var global = [old]
+            let client = MockSessionStoreClient(
+                projects: [root.project], sessions: [],
+                workspacePages: [root.id: SessionsPage(sessions: rows, nextCursor: "next", hasMore: true)],
+                controlledGlobalSessionsHandler: { _, _ in SessionsPage(sessions: global) }
+            )
+            let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, clientFactory: { client },
+                sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+            )
+            store.reloadRecentWorkspaces()
+            store.setSelectedProjectID(root.id)
+            let first = try await store.workspaceRuntimeSessionsPage(
+                projectID: root.id, runtimeProvider: "codex", cursor: nil, limit: SessionStore.initialSessionPageLimit
+            )
+            let cursor = try XCTUnwrap(first.nextCursor)
+            await store.refreshSessionLibraryIndex()
+            XCTAssertTrue(store.controlledGlobalSessionIDs.contains(old.id))
+            XCTAssertNil(store.workspaceForDirectoryScopedSession(old))
+
+            // 续页已发出，当前目录复用首屏。让全局遍历先完成，固定旧响应在停稳前或停稳后到达。
+            global = []
+            store.setWorkspaceHorizontalScrollActive(true)
+            client.workspacePageHandler = { [weak store, weak client] _, _ in
+                client?.workspacePageHandler = nil
+                let store = try XCTUnwrap(store)
+                await store.refreshSessionLibraryIndex()
+                await MainActor.run {
+                    XCTAssertTrue(store.deferredSessionLibraryCommits.contains { commit in
+                        guard case let .controlledGlobal(_, _, revoked, _, _, _) = commit else { return false }
+                        return revoked.contains(old.id)
+                    })
+                    XCTAssertNotNil(store.sessionsByID[old.id])
+                    if settlesBeforeReply {
+                        store.setWorkspaceHorizontalScrollActive(false)
+                        XCTAssertNil(store.sessionsByID[old.id])
+                    }
+                }
+                return SessionsPage(sessions: [old])
+            }
+            do {
+                let page = try await store.workspaceRuntimeSessionsPage(
+                    projectID: root.id, runtimeProvider: "codex", cursor: cursor,
+                    limit: SessionStore.expandedSessionPageLimit, excludingListableSessionIDs: Set(first.sessions.map(\.id))
+                )
+                if settlesBeforeReply { XCTAssertFalse(page.sessions.contains { $0.id == old.id }) }
+            } catch is CancellationError {}
+            XCTAssertEqual(client.requestedWorkspaceCursors, [nil, cursor])
+            if !settlesBeforeReply {
+                await store.persistSessionIndexSnapshotNow()
+                XCTAssertFalse(try XCTUnwrap(disk.load(profileID: profileID)).sessions.contains { $0.id == old.id })
+                store.setWorkspaceHorizontalScrollActive(false)
+            }
+            await store.sessionIndexDiskCachePersistTask?.value
+            XCTAssertNil(store.sessionsByID[old.id])
+            XCTAssertNil(store.sessionIndexConfirmedAtByID[old.id])
+            let saved = try XCTUnwrap(disk.load(profileID: profileID))
+            XCTAssertEqual(Set(saved.sessions.map(\.id)), Set(rows.map(\.id)))
+        }
+    }
+}
+
+extension SessionIndexDiskCacheTests {
+    /// 首屏只确认 head。old 来自全局发现，下一次遍历撤销它，目录首屏和游标保持不变。
+    private func makeGlobalRevocationFixture(
+        rootLabel: Bool = false,
+        onCooldown: (() -> Void)? = nil
+    ) async throws -> (SessionStore, MockSessionStoreClient, AgentWorkspace, AgentSession) {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "global-page")
+        var now = Date()
+        let worktree = AgentWorkspace(
+            id: "ws_feature", name: "Feature", path: "/work/feature",
+            rootProjectID: "root", rootProjectName: "Root", rootProjectPath: "/work/root", lastOpenedAt: now
+        )
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([worktree], profileID: profileID)
+        let head = cachedWorkspaceRow("head", in: worktree)
+        let old = AgentSession(
+            id: "old", projectID: rootLabel ? "root" : worktree.id, project: rootLabel ? "Root" : worktree.name,
+            dir: worktree.path, title: "Old", status: "history", source: "codex", runtimeProvider: "codex",
+            resumeID: "old", createdAt: nil, updatedAt: now
+        )
+        var global = [old]
+        let client = MockSessionStoreClient(
+            projects: [worktree.project], sessions: [],
+            workspacePages: [worktree.id: SessionsPage(sessions: [head], nextCursor: "next", hasMore: true)],
+            sessionHandler: { _, _ in throw AgentAPIError.server(status: 404, message: "missing") },
+            controlledGlobalSessionsHandler: { _, _ in SessionsPage(sessions: global) }
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now },
+            sessionListSleep: { _ in
+                now = now.addingTimeInterval(2)
+                onCooldown?()
+            },
+            sessionIndexDiskCache: SessionIndexDiskCache(directoryURL: makeTempDirectory()),
+            sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        await store.refreshSessions(forProjectID: worktree.id, showLoading: false)
+        await store.refreshSessionLibraryIndex()
+        XCTAssertEqual(store.sessionsByID[old.id]?.projectID, old.projectID)
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(old.id))
+        XCTAssertNil(store.workspaceForDirectoryScopedSession(old))
+        XCTAssertEqual(store.sessionPageCursorByProjectID[worktree.id], "next")
+        global = []
+        return (store, client, worktree, old)
+    }
+
+    private func persistedWorkspaceSessionIDs(_ store: SessionStore) async throws -> Set<SessionID> {
+        await store.sessionIndexDiskCachePersistTask?.value
+        let snapshot = try XCTUnwrap(store.sessionIndexDiskCache.load(profileID: store.appStore.activeHostScope.profileID))
+        return Set(snapshot.sessions.map(\.id))
+    }
+
+    func testGlobalRevocationPreservesUnrelatedContinuationAndRetryCursor() async throws {
+        enum Reply: CaseIterable { case older, exhausted, retry }
+        for reply in Reply.allCases {
+            let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+            let retry = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+            let rows = reply == .older ? [cachedWorkspaceRow("older", in: workspace)] : []
+            let response = SessionsPage(
+                sessions: rows, nextCursor: reply == .retry ? "retry" : nil,
+                hasMore: reply == .retry, listMeta: reply == .retry ? retry : nil
+            )
+            client.workspacePageHandler = { [weak store] _, _ in
+                await store?.refreshSessionLibraryIndex()
+                return response
+            }
+            let page = try await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "codex", cursor: "next",
+                limit: SessionStore.expandedSessionPageLimit, excludingListableSessionIDs: ["head"]
+            )
+            XCTAssertEqual(page.sessions.map(\.id), rows.map(\.id))
+            XCTAssertEqual(page.hasMore, response.hasMore)
+            XCTAssertEqual(page.nextCursor, response.nextCursor)
+            XCTAssertEqual(page.listMeta, response.listMeta)
+            XCTAssertEqual(page.observedAdvancedPageCount, reply == .retry ? 0 : 1)
+            XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "next"])
+            XCTAssertNil(store.sessionsByID[old.id])
+            let saved = try await persistedWorkspaceSessionIDs(store)
+            XCTAssertEqual(saved, Set(["head"] + rows.map(\.id)))
+        }
+    }
+
+    func testRootLabeledGlobalRevocationRejectsOldWorktreePageButAllowsReauthorization() async throws {
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture(rootLabel: true)
+        XCTAssertNotEqual(old.projectID, workspace.id)
+        client.workspacePageHandler = { [weak store] _, _ in
+            await store?.refreshSessionLibraryIndex()
+            return SessionsPage(sessions: [old])
+        }
+        await store.loadMoreSessions(projectID: workspace.id)
+        XCTAssertNil(store.sessionsByID[old.id])
+        XCTAssertEqual(store.sessionPageCursorByProjectID[workspace.id], "next")
+        let before = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(before, ["head"])
+
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [old]) }
+        await store.loadMoreSessions(projectID: workspace.id)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "next", "next"])
+        XCTAssertEqual(store.sessionsByID[old.id]?.projectID, workspace.id)
+        XCTAssertNil(store.sessionPageCursorByProjectID[workspace.id])
+        let after = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(after, ["head", old.id])
+    }
+
+    func testGlobalRevocationLeavesUnrelatedNotificationFallbackUsable() async throws {
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+        let target = cachedWorkspaceRow("target", in: workspace)
+        client.workspacePageHandler = { [weak store] _, _ in
+            await store?.refreshSessionLibraryIndex()
+            return SessionsPage(sessions: [target])
+        }
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.activeHostScope.profileID, projectID: workspace.id,
+            sessionID: target.id, runtimeProvider: "codex"
+        )
+        let result = try await store.refreshSessionForNotification(route)
+        guard case let .found(row) = result else { return XCTFail("撤销无关行后仍应能从列表打开通知目标") }
+        XCTAssertEqual(row.id, target.id)
+        XCTAssertEqual(client.requestedSessionIDs, [target.id])
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil])
+        XCTAssertNil(store.sessionsByID[old.id])
+        let saved = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(saved, ["head", target.id])
+    }
+
+    // 此时目录 RPC 正在等待闸门。仅交付另一条全局遍历的结算，避免再发整库查询加入同一请求。
+    private func settleGlobalRevocation(_ id: SessionID, in store: SessionStore) {
+        store.commitOrDeferControlledGlobalSessions(
+            [], ids: [], revokedSessionIDs: [id], settledControlledGlobalIDs: [],
+            hostScope: store.appStore.activeHostScope, generation: store.appStore.connectionGeneration
+        )
+    }
+
+    func testRevokedDirectorySeedCannotReappearThroughGlobalRediscovery() async throws {
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+        let head = cachedWorkspaceRow("head", in: workspace)
+        let retry = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        var first = true
+        client.workspacePageHandler = { _, _ in
+            if first {
+                first = false
+                return SessionsPage(sessions: [head, old], nextCursor: "resume", hasMore: true)
+            }
+            return SessionsPage(sessions: [], nextCursor: "resume", hasMore: true, listMeta: retry)
+        }
+        _ = try await store.workspaceRuntimeSessionsPage(
+            projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 20, restartFromFirst: true
+        )
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil, "resume"])
+        let before = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(before, [head.id, old.id])
+        settleGlobalRevocation(old.id, in: store)
+        store.commitOrDeferControlledGlobalSessions(
+            [SessionsPage(sessions: [old])], ids: [old.id], revokedSessionIDs: [],
+            settledControlledGlobalIDs: [old.id],
+            hostScope: store.appStore.activeHostScope, generation: store.appStore.connectionGeneration
+        )
+        XCTAssertNotNil(store.sessionsByID[old.id])
+        XCTAssertNil(store.workspaceForDirectoryScopedSession(old))
+        let globalOnly = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(globalOnly, [head.id])
+
+        // 服务端只结束续页，并未在目录中重新确认 old。保留其它种子和原游标。
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        let page = try await store.workspaceRuntimeSessionsPage(
+            projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 20
+        )
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil, "resume", "resume"])
+        XCTAssertEqual(page.sessions.map(\.id), [head.id])
+        XCTAssertNil(store.workspaceForDirectoryScopedSession(old))
+        let after = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(after, [head.id])
+    }
+
+    func testFirstPageStartedAfterCooldownCanConfirmRevokedRowAgain() async throws {
+        try await assertReauthorizationAfterCooldown(excluding: [])
+    }
+
+    func testDirectFirstPageStartedAfterCooldownCanConfirmRevokedRowAgain() async throws {
+        try await assertReauthorizationAfterCooldown(excluding: ["head"])
+    }
+
+    private func assertReauthorizationAfterCooldown(excluding excluded: Set<SessionID>) async throws {
+        var duringCooldown: (() -> Void)?
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture { duringCooldown?() }
+        let key = store.sessionListBudgetKey(for: workspace)
+        store.sessionListCooldownUntilByBudgetKey[key] = store.sessionListNow().addingTimeInterval(1)
+        var waited = 0
+        duringCooldown = { [weak store] in
+            guard let store else { return }
+            waited += 1
+            XCTAssertEqual(client.requestedWorkspaceCursors, [nil])
+            self.settleGlobalRevocation(old.id, in: store)
+            XCTAssertNil(store.sessionsByID[old.id])
+        }
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [old]) }
+        let result = try await store.workspaceRuntimeSessionsPage(
+            projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 20,
+            excludingListableSessionIDs: excluded
+        )
+        XCTAssertEqual(waited, 1)
+        XCTAssertEqual(result.sessions.map(\.id), [old.id])
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil])
+        let saved = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertTrue(saved.contains(old.id))
+    }
+
+    func testCooldownBetweenSubpagesCannotRenewAlreadyFetchedRows() async throws {
+        for excludeHead in [false, true] {
+            var duringCooldown: (() -> Void)?
+            let (store, client, workspace, old) = try await makeGlobalRevocationFixture { duringCooldown?() }
+            var waited = 0
+            duringCooldown = { [weak store] in
+                guard let store else { return }
+                waited += 1
+                self.settleGlobalRevocation(old.id, in: store)
+            }
+            var first = true
+            client.workspacePageHandler = { [weak store] _, _ in
+                guard let store, first else { return SessionsPage(sessions: []) }
+                first = false
+                let key = store.sessionListBudgetKey(for: workspace)
+                store.sessionListCooldownUntilByBudgetKey[key] = store.sessionListNow().addingTimeInterval(1)
+                return SessionsPage(sessions: [old], nextCursor: "later", hasMore: true)
+            }
+            do {
+                _ = try await store.workspaceRuntimeSessionsPage(
+                    projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 20,
+                    excludingListableSessionIDs: excludeHead ? ["head"] : []
+                )
+                XCTFail("续页等待结束不能让撤权前已拿到的记录重新生效")
+            } catch is CancellationError {}
+            XCTAssertEqual(waited, 1)
+            XCTAssertNil(store.sessionsByID[old.id])
+            let after = try await persistedWorkspaceSessionIDs(store)
+            XCTAssertEqual(after, ["head"])
+        }
+    }
+
+    func testDirectPageQueuedBeforeRevocationCanConfirmRowOnceItStarts() async throws {
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+        let gate = PreparedConnectionGate()
+        client.workspacePageHandler = { _, _ in
+            await gate.wait()
+            return SessionsPage(sessions: [old])
+        }
+        func firstPage() async throws -> SessionsPage {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 20,
+                excludingListableSessionIDs: ["head"]
+            )
+        }
+        let previous = Task { try await firstPage() }
+        await gate.waitUntilStarted()
+        var entered = false
+        let fresh = Task { @MainActor in
+            entered = true
+            return try await firstPage()
+        }
+        for _ in 0..<100 where !entered { await Task.yield() }
+        XCTAssertTrue(entered)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil])
+        settleGlobalRevocation(old.id, in: store)
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [old]) }
+        await gate.release()
+        do {
+            _ = try await previous.value
+            XCTFail("撤权前发出的请求不能恢复旧行")
+        } catch is CancellationError {}
+        let result = try await fresh.value
+        XCTAssertEqual(result.sessions.map(\.id), [old.id])
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, nil, nil])
+        let saved = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertTrue(saved.contains(old.id))
+    }
+
+    func testGlobalRevocationRejectsLateFirstPageForOwnerAndBothWaiterSizes() async throws {
+        let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+        let gate = PreparedConnectionGate()
+        client.workspacePageHandler = { _, _ in
+            await gate.wait()
+            return SessionsPage(sessions: [old])
+        }
+        func firstPage(_ limit: Int) async throws -> SessionsPage {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: limit
+            )
+        }
+        let owner = Task { try await firstPage(20) }
+        await gate.waitUntilStarted()
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: [old]) }
+        var started = Set<Int>()
+        let waiters = [20, 8].map { limit in
+            Task { @MainActor in
+                started.insert(limit)
+                return try await firstPage(limit)
+            }
+        }
+        for _ in 0..<100 where started.count < waiters.count { await Task.yield() }
+        XCTAssertEqual(started.count, waiters.count)
+        settleGlobalRevocation(old.id, in: store)
+        XCTAssertEqual(client.requestedWorkspaceLimits, [20, 20])
+        await gate.release()
+        for request in [owner] + waiters {
+            do {
+                let page = try await request.value
+                XCTAssertFalse(page.sessions.contains { $0.id == old.id })
+            } catch is CancellationError {}
+        }
+        XCTAssertNil(store.sessionsByID[old.id])
+        let before = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertEqual(before, ["head"])
+
+        // 固定时钟，旧页若被写入短缓存，下次查询会少发一次请求。
+        let fresh = try await firstPage(8)
+        XCTAssertEqual(client.requestedWorkspaceLimits, [20, 20, 8])
+        XCTAssertEqual(fresh.sessions.map(\.id), [old.id])
+        let after = try await persistedWorkspaceSessionIDs(store)
+        XCTAssertTrue(after.contains(old.id))
+    }
+
+    func testPostRevocationFirstPageBypassesBlockedEmptyOrUnrelatedResponse() async throws {
+        let scenarios = [(20, 20, true), (20, 20, false), (20, 8, true), (20, 8, false), (8, 20, true)]
+        for (inFlightLimit, limit, empty) in scenarios {
+            let (store, client, workspace, old) = try await makeGlobalRevocationFixture()
+            let gate = PreparedConnectionGate()
+            let prior = empty ? [] : [cachedWorkspaceRow("kept", in: workspace)]
+            client.workspacePageHandler = { _, _ in
+                await gate.wait()
+                return SessionsPage(sessions: prior)
+            }
+            let owner = Task {
+                try await store.workspaceRuntimeSessionsPage(
+                    projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: inFlightLimit
+                )
+            }
+            await gate.waitUntilStarted()
+            settleGlobalRevocation(old.id, in: store)
+            XCTAssertNil(store.sessionsByID[old.id])
+            client.workspacePageHandler = { _, _ in SessionsPage(sessions: [old]) }
+
+            // 旧 RPC 尚未结束，新请求应先等它排空，再实发一次，不能命中旧结果或短缓存。
+            var started = false
+            let incoming = Task { @MainActor in
+                started = true
+                return try await store.workspaceRuntimeSessionsPage(
+                    projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: limit
+                )
+            }
+            for _ in 0..<100 where !started { await Task.yield() }
+            XCTAssertTrue(started)
+            for _ in 0..<30 where client.requestedWorkspaceLimits.count == 2 { await Task.yield() }
+            XCTAssertEqual(client.requestedWorkspaceLimits, [20, inFlightLimit])
+            await gate.release()
+            let previous = await owner.result
+            let fresh = try await incoming.value
+            XCTAssertEqual(try previous.get().sessions.map(\.id), prior.map(\.id))
+            XCTAssertEqual(fresh.sessions.map(\.id), [old.id])
+            XCTAssertEqual(client.requestedWorkspaceLimits, [20, inFlightLimit, limit])
+            let saved = try await persistedWorkspaceSessionIDs(store)
+            XCTAssertTrue(saved.contains(old.id))
+        }
     }
 }

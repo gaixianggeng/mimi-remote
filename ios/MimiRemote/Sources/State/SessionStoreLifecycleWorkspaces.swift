@@ -68,7 +68,10 @@ extension SessionStore {
                 source: .restore
             )
             let page = result.page
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else { return nil }
+            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+                  let lineage = result.requestLineage,
+                  isCurrentSessionListRequestLineage(lineage, workspace: workspace, runtimeProvider: result.runtimeProvider, page: page)
+            else { return nil }
             mergeFastIndexedSessionPagePreservingAuthoritativeFields(
                 sessions(page, in: workspace),
                 workspace: workspace,

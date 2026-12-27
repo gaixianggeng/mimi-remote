@@ -302,15 +302,30 @@ extension SessionStore {
         }
     }
 
+    // 横滑期间列表仍显示旧行。快照只排除已明确撤权的 ID，保留本轮目录仍确认的会话。
+    func deferredGlobalRevocations(for host: HostScope) -> Set<SessionID> {
+        var revoked = Set<SessionID>()
+        for case let .controlledGlobal(_, _, ids, _, scope, _) in deferredSessionLibraryCommits where scope == host {
+            revoked.formUnion(ids)
+        }
+        return revoked
+    }
+
     /// 切机或进入后台前立刻落盘已有联机索引，避免在防抖窗口内杀进程丢失最新快照。
     func flushPendingSessionIndexDiskCachePersist(for hostScope: HostScope? = nil) {
+        let host = hostScope ?? appStore.activeHostScope
         let hadPendingTask = sessionIndexDiskCachePersistTask != nil
         cancelPendingSessionIndexDiskCachePersist()
         guard hadPendingTask || hasObservedLiveSessionIndexForActiveScope,
               canPersistSessionIndexToDisk() else {
+            // 暖切回后还没有新页，不能重写整份索引，但旧快照也不能再回放撤权行。
+            let revoked = deferredGlobalRevocations(for: host)
+            if !revoked.isEmpty {
+                sessionIndexDiskCache.removeSessions(ids: revoked, profileID: host.profileID, now: sessionListNow())
+            }
             return
         }
-        let payload = makeDiskCachePersistPayload(for: hostScope ?? appStore.activeHostScope)
+        let payload = makeDiskCachePersistPayload(for: host)
         if payload.records.isEmpty {
             sessionIndexDiskCache.remove(profileID: payload.profileID)
         } else {
@@ -361,6 +376,7 @@ extension SessionStore {
     }
 
     func removeWorkspaceFromSessionIndexDiskCache(projectID: String) {
+        invalidateSessionListRequests(for: projectID)
         let profileID = appStore.activeHostScope.profileID
         sessionIndexDiskCache.removeWorkspace(
             projectID: projectID,
@@ -382,6 +398,7 @@ extension SessionStore {
     }
 
     func handleWorkspaceMarkedUnavailableForSessionIndexCache(projectID: String) {
+        invalidateSessionListRequests(for: projectID)
         let profileID = appStore.activeHostScope.profileID
         sessionIndexDiskCache.removeWorkspace(
             projectID: projectID,
@@ -488,8 +505,10 @@ extension SessionStore {
         let preferences = committedSessionListPreferences(profileID: profileID)
         let now = sessionListNow()
         // 先按活动时间裁剪，再生成预算内的磁盘记录。
+        let revoked = deferredGlobalRevocations(for: hostScope)
         let eligible = sessions.compactMap { session -> AgentSession? in
-            guard let confirmedAt = sessionIndexConfirmedAtByID[session.id],
+            guard !revoked.contains(session.id),
+                  let confirmedAt = sessionIndexConfirmedAtByID[session.id],
                   now.timeIntervalSince(confirmedAt) <= sessionIndexDiskCache.configuration.ttl,
                   !preferences.archivedSessionIDs.contains(session.id),
                   !unavailableWorkspaceIDs.contains(session.projectID),

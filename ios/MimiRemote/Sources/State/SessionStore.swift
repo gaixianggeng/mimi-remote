@@ -664,6 +664,8 @@ final class SessionStore: ObservableObject {
     let workspaceRuntimePageRequests = WorkspaceRuntimePageRequests()
     var sessionListFirstPageCacheByKey: [SessionListFirstPageRequestKey: SessionListFirstPageCacheEntry] = [:]
     var sessionListRequestLineageByWorkspaceKey: [WorkspaceSessionFirstPageKey: UUID] = [:]
+    // 只弱持有在途和待提交的请求，不为历史会话长期保存撤销记录。
+    let pendingSessionListReads = NSHashTable<SessionListRead>(options: [.weakMemory, .objectPointerPersonality])
     @Published var workspaceSessionFirstPageCompletionByKey: [WorkspaceSessionFirstPageKey: WorkspaceSessionFirstPageCompletion] = [:]
     /// 仅观测：各工作区首屏 cursor 链最近一次已提交成功结果累计推进的远端页数；
     /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。

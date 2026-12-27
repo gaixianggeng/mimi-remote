@@ -26,7 +26,7 @@ private final class PendingSessionLibraryPages {
         for (index, entry) in directory.enumerated() where entry.runtimeProvider == "codex" {
             guard let position = row(in: entry.page), store.isCurrentWorkspaceIdentity(entry.workspace) else { continue }
             if let lineage = entry.requestLineage,
-               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace) { continue }
+               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, page: entry.page) { continue }
             append((index, position, value))
             return
         }
@@ -1165,6 +1165,9 @@ extension SessionStore {
         do {
             let runtimeProvider = try await primarySessionRuntimeProvider(client: lease.client)
             requestToken = beginSessionPageRequest(projectID: projectID)
+            let continuationRead = beginIndependentSessionListRequest(
+                for: workspace, hostScope: lease.scope, runtimeProvider: runtimeProvider
+            )
             defer {
                 if isProjectsGitHostCurrent(lease) {
                     finishSessionPageRequest(projectID: projectID, token: requestToken ?? 0)
@@ -1183,11 +1186,13 @@ extension SessionStore {
                 excludingListableSessionIDs: Set(sessions(forProjectID: projectID).map(\.id)),
                 // 新的刷新/分页 token 取代旧请求后，旧 cursor 链必须在下一页前停止。
                 isRequestCurrent: { [weak self] in
-                    guard let self, let requestToken else { return false }
+                    guard let self, let requestToken, continuationRead.workspaceIsValid else {
+                        return false
+                    }
                     return self.isCurrentSessionPageRequest(projectID: projectID, token: requestToken)
                 }
             )
-            guard canApplyProjectsGitResult(lease),
+            guard canApplyProjectsGitResult(lease), continuationRead.accepts(page),
                   isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return
             }

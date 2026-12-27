@@ -969,12 +969,12 @@ extension SessionStore {
     }
 
     private func makeHostWarmSnapshot(for host: HostScope) -> HostWarmSnapshot {
-        let liveSessions = cachedPreviewSessionIDs.isEmpty
-            ? sessions
-            : sessions.filter { !cachedPreviewSessionIDs.contains($0.id) }
-        var firstPageSessions = Array(liveSessions.prefix(Self.initialSessionPageLimit))
-        if let selectedSessionID,
-           !cachedPreviewSessionIDs.contains(selectedSessionID),
+        let excluded = cachedPreviewSessionIDs.union(deferredGlobalRevocations(for: host))
+        var firstPageSessions = excluded.isEmpty
+            ? Array(sessions.prefix(Self.initialSessionPageLimit))
+            : Array(sessions.lazy.filter { !excluded.contains($0.id) }.prefix(Self.initialSessionPageLimit))
+        let selection = selectedSessionID.flatMap { excluded.contains($0) ? nil : $0 }
+        if let selectedSessionID = selection,
            !firstPageSessions.contains(where: { $0.id == selectedSessionID }),
            let selectedSession = sessionsByID[selectedSessionID] {
             if firstPageSessions.count == Self.initialSessionPageLimit {
@@ -1011,7 +1011,7 @@ extension SessionStore {
             globalOnlySessionIDs: Set(globalOnly),
             offlineAliasSessionIDs: offlineAliases,
             selectedProjectID: selectedProjectID,
-            selectedSessionID: selectedSessionID,
+            selectedSessionID: selection,
             selectedProjectCursor: selectedProjectID.flatMap { sessionPageCursorByProjectID[$0] },
             selectedProjectHasMore: selectedProjectID.flatMap { sessionHasMoreByProjectID[$0] } ?? false,
             blockingTaskCount: blockingTaskCount,

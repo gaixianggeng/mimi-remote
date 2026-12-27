@@ -86,7 +86,7 @@ struct SessionLibraryDirectoryBatchEntry {
     let runtimeProvider: String
     let page: SessionsPage
     let requestedCursor: String?
-    let requestLineage: UUID?
+    let requestLineage: SessionListRead?
 }
 
 enum SessionLibraryDirectorySettlement: Equatable {
@@ -1133,7 +1133,7 @@ extension SessionStore {
         guard isCurrentWorkspaceIdentity(entry.workspace) else { return false }
         let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
         if let lineage = entry.requestLineage,
-           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime) {
+           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime, page: entry.page) {
             return false
         }
         return entry.page.sessions.contains { session in
@@ -1223,7 +1223,8 @@ extension SessionStore {
                !isCurrentSessionListRequestLineage(
                    requestLineage,
                    workspace: entry.workspace,
-                   runtimeProvider: normalizedRuntime
+                   runtimeProvider: normalizedRuntime,
+                   page: entry.page
                ) {
                 continue
             }
@@ -1355,6 +1356,10 @@ extension SessionStore {
            removesGlobalAccess(revoked: revokedSessionIDs, settled: settledControlledGlobalIDs) {
             flushDeferredSessionLibraryCommits()
         } else if shouldDeferLibraryCommit(allowDuringListScroll: authoritative || sessions.isEmpty) {
+            if !revokedSessionIDs.isEmpty {
+                // 切机时新首屏异步编码，快速切回也不能命中上次留下的旧首屏。
+                hostWarmSnapshotCache.remove(profileID: hostScope.profileID)
+            }
             let commit = DeferredSessionLibraryCommit.controlledGlobal(
                 discovered: discovered,
                 ids: ids,
@@ -1404,6 +1409,7 @@ extension SessionStore {
             controlledGlobalSessionIDs = targetControlledIDs
         }
         if !revokedSessionIDs.isEmpty {
+            invalidateSessionListRequests(revoking: revokedSessionIDs)
             removeWorkspaceDirectorySessionIDs(revokedSessionIDs)
             // 远端搜索是独立于 canonical sessions 的增强缓存。若不同时清理，
             // 激活搜索后会把已撤权的外部 Worktree Thread 再投影回完整列表。
@@ -1465,6 +1471,11 @@ extension SessionStore {
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let directoryKey = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
         let resetID = sessionLibraryDirectoryResets[directoryKey]?.id
+        let continuationRead = cursor.map { _ in
+            beginIndependentSessionListRequest(
+                for: workspace, hostScope: lease.scope, runtimeProvider: normalizedRuntime
+            )
+        }
         let requestedLimit = max(1, limit)
         let baseContext = WorkspaceSwipeSignpost.rpcContext
         let resolvedMode = baseContext?.mode ?? .single
@@ -1490,6 +1501,7 @@ extension SessionStore {
         }
         let page: SessionsPage
         var canonicalFirstPageResult: SessionListFirstPageResult?
+        var directFirstPageLineage: SessionListRead?
         do {
             if normalizedRuntime == "codex",
                cursor == nil,
@@ -1515,6 +1527,10 @@ extension SessionStore {
                 canonicalFirstPageResult = result
                 page = result.page
             } else {
+                let queuedFirstPage = cursor == nil ? currentSessionListRequestLineage(
+                    workspace: workspace, hostScope: lease.scope, runtimeProvider: normalizedRuntime
+                ) : nil
+                directFirstPageLineage = queuedFirstPage
                 page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(propagatedContext) {
                     let requestKey = WorkspaceRuntimePageRequests.Key(
                         hostScope: lease.scope,
@@ -1522,8 +1538,12 @@ extension SessionStore {
                         runtimeProvider: normalizedRuntime
                     )
                     return try await workspaceRuntimePageRequests.run(key: requestKey, while: {
-                        self.isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope)
-                            && isRequestCurrent?() != false
+                        guard self.isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope),
+                              isRequestCurrent?() != false else { return false }
+                        guard let queuedFirstPage else { return continuationRead?.workspaceIsValid == true }
+                        return self.isCurrentSessionListRequestLineage(
+                            queuedFirstPage, workspace: workspace, hostScope: lease.scope, runtimeProvider: normalizedRuntime
+                        )
                     }) { canContinue in
                         try await self.sessionListPageFillingPresentationWindow(
                             client: lease.client,
@@ -1536,6 +1556,7 @@ extension SessionStore {
                             expectedHostScope: lease.scope,
                             excludingListableSessionIDs: excludingListableSessionIDs,
                             fillsPresentationWindow: fillsPresentationWindow,
+                            firstPageRead: queuedFirstPage,
                             isRequestCurrent: canContinue
                         )
                     }
@@ -1543,18 +1564,18 @@ extension SessionStore {
             }
             try requireCurrentProjectsGitHost(lease)
             // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
-            guard isRequestCurrent?() != false,
+            guard isRequestCurrent?() != false, continuationRead?.accepts(page) != false,
                   cursor == nil || sessionLibraryDirectoryResets[directoryKey]?.id == resetID,
                   isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
                 throw CancellationError()
             }
-            if let canonicalFirstPageResult,
-               let requestLineage = canonicalFirstPageResult.requestLineage,
+            if let requestLineage = canonicalFirstPageResult?.requestLineage ?? directFirstPageLineage,
                !isCurrentSessionListRequestLineage(
                    requestLineage,
                    workspace: workspace,
                    hostScope: lease.scope,
-                   runtimeProvider: normalizedRuntime
+                   runtimeProvider: normalizedRuntime,
+                   page: page
                ) {
                 // 旧首屏即使稍后在 apply 阶段会被拒绝，也不能先覆盖目录成员集合。
                 throw CancellationError()
