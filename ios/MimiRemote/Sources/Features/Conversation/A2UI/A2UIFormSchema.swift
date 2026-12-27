@@ -866,21 +866,11 @@ private extension A2UIFormValidator {
             }
         }
 
-        let coverTint: UInt32? = {
-            guard let first = rootNode.children(for: "children").first,
-                  let image = illustrations[first.id],
-                  let ringID = image.child else {
-                return nil
-            }
-            return rings[ringID]?.tint
-        }()
-
         let visuals = A2UIVisualDocumentData(
             illustrations: illustrations,
             rings: rings,
             presets: presetsByID,
-            conditionals: conditionals,
-            coverTint: coverTint
+            conditionals: conditionals
         )
 
         return TreeInspection(
