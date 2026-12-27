@@ -5,7 +5,7 @@ extension SessionStore {
     func markEmptyHistoryLoaded(for session: AgentSession) {
         conversationStore.replaceHistorySnapshot([], sessionID: session.id)
         historyLoadedSignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
-        historyLoadedReplyIDBySessionID[session.id] = nil
+        historyReadEvidenceBySessionID[session.id] = nil
         historyLoadedQualityBySessionID[session.id] = .full
         freshEmptyHistorySignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
         historySavingsNoticesBySessionID.removeValue(forKey: session.id)
@@ -343,6 +343,24 @@ extension SessionStore {
         }
     }
 
+    // 空首屏或尚未补齐的最新一轮可能只留下旧气泡。回执只能对应本次实际返回的最新回复。
+    func recordHistoryReadEvidence(
+        _ messages: [CodexHistoryMessage], sessionID: SessionID, latestTurn: HistoryTurnState?
+    ) {
+        let last = messages.last { message in
+            (latestTurn == nil || message.turnID == latestTurn?.id)
+                && (message.role == "user" || (message.role == "assistant" && message.kind == .message))
+        }
+        let replyID = last.flatMap { message -> MessageID? in
+            guard latestTurn == nil || latestTurn?.lifecycle == .completed,
+                  message.role == "assistant", message.turnLifecycle == .completed,
+                  (message.sendStatus ?? .confirmed) == .confirmed, !message.content.isEmpty else { return nil }
+            return conversationStore.historyStableID(for: message)
+        }
+        historyReadEvidenceBySessionID[sessionID] = (latestTurn, replyID)
+        if deferredNotificationRead?.lease.sessionID == sessionID { deferredNotificationRead?.replyID = replyID }
+    }
+
     func finishHistoryLoadJob(
         _ job: HistoryLoadJob,
         result: HistoryFirstPageResult,
@@ -390,17 +408,9 @@ extension SessionStore {
         if !current.invalidatedA2UIReuse {
             historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         }
-        let awaitingNotification = deferredNotificationRead?.lease.sessionID == sessionID
-        if awaitingNotification || sessionsByID[sessionID]?.codexStateConnection != nil {
-            // 空首屏会保留屏幕上的旧气泡。只有本次首屏实际返回的最新回复才能佐证本机已读。
-            let last = result.page.messages.last { $0.role == "user" || ($0.role == "assistant" && $0.kind == .message) }
-            let replyID = last.flatMap { message -> MessageID? in
-                guard message.role == "assistant", message.turnLifecycle == .completed,
-                      (message.sendStatus ?? .confirmed) == .confirmed, !message.content.isEmpty else { return nil }
-                return conversationStore.historyStableID(for: message)
-            }
-            historyLoadedReplyIDBySessionID[sessionID] = current.invalidatedA2UIReuse ? nil : replyID
-            if awaitingNotification { deferredNotificationRead?.replyID = replyID }
+        if deferredNotificationRead?.lease.sessionID == sessionID || sessionsByID[sessionID]?.codexStateConnection != nil {
+            recordHistoryReadEvidence(result.page.messages, sessionID: sessionID, latestTurn: result.page.turnStates.last)
+            if current.invalidatedA2UIReuse { historyReadEvidenceBySessionID[sessionID] = nil }
         }
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
         // thread/items/list。这时快照不完整，既不能标 .full 也不能清掉提示。

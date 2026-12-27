@@ -261,9 +261,9 @@ extension SessionStore {
     func sessionPreservingObservedCompletion(_ incoming: AgentSession, requestedAt: Date?) -> AgentSession {
         // 即使没有回执，也能用取页时间识别晚于同连接运行探测才提交的旧占用结论。
         if incoming.writerHeldElsewhere == false, let connection = incoming.codexStateConnection,
-           let requestedAt, let checkedAt = codexSessionSync.lastSuccess[incoming.id], requestedAt < checkedAt,
-           let current = sessionsByID[incoming.id], current.codexStateConnection == connection,
-           current.writerHeldElsewhere == true, case .running = current.desktopTurn {
+           let requestedAt, let current = sessionsByID[incoming.id], current.codexStateConnection == connection,
+           let checkedAt = codexSessionSync.confirmedRun(for: current)?.checkedAt ?? codexSessionSync.lastSuccess[incoming.id],
+           requestedAt < checkedAt, current.writerHeldElsewhere == true {
             var row = incoming
             row.writerHeldElsewhere = true
             return row
@@ -951,7 +951,7 @@ extension SessionStore {
         }
         historyLoadJobTokenBySessionID = historyLoadJobTokenBySessionID.filter { validSessionIDs.contains($0.key) }
         historyLoadedSignatureBySessionID = historyLoadedSignatureBySessionID.filter { validSessionIDs.contains($0.key) }
-        historyLoadedReplyIDBySessionID = historyLoadedReplyIDBySessionID.filter { validSessionIDs.contains($0.key) }
+        historyReadEvidenceBySessionID = historyReadEvidenceBySessionID.filter { validSessionIDs.contains($0.key) }
         historyLoadedQualityBySessionID = historyLoadedQualityBySessionID.filter { validSessionIDs.contains($0.key) }
         let staleItemEnrichmentIDs = historyItemEnrichmentBySessionID.keys.filter { !validSessionIDs.contains($0) }
         for sessionID in staleItemEnrichmentIDs {

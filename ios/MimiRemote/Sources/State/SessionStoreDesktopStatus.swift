@@ -235,6 +235,17 @@ extension SessionStore {
         return turnID
     }
 
+    /// 只比较同一连接上服务端提供的秒值。缺时间仍走回合身份判断，同秒可能完成多轮。
+    private func acceptDesktopEndTime(_ result: CodexAppServerJSONValue, for probe: Probe) -> Bool {
+        guard let end = result["data"]?.arrayValue?.first?["completedAt"]?.intValue, end > 0 else { return true }
+        if let run = codexSessionSync.confirmedRunning[probe.id], run.connection == probe.connection,
+           let start = run.startedAt, end < start { return false }
+        if let prior = codexSessionSync.lastDesktopEnd[probe.id], prior.connection == probe.connection,
+           end < prior.completedAt { return false }
+        codexSessionSync.lastDesktopEnd[probe.id] = (probe.connection, end)
+        return true
+    }
+
     func applyDesktopProbe(_ probe: Probe, result: CodexAppServerJSONValue?) {
         guard let current = sessionsByID[probe.id], current.writerHeldElsewhere == true,
               current.codexStateConnection == probe.connection, !current.isRunning,
@@ -245,7 +256,8 @@ extension SessionStore {
         guard let held = result["writerHeldElsewhere"]?.boolValue else { return }
         guard held else {
             guard !revisionChanged else { return }
-            if let turnID = confirmedDesktopEndAtRelease(probe, session: current, result: result) {
+            if let turnID = confirmedDesktopEndAtRelease(probe, session: current, result: result),
+               acceptDesktopEndTime(result, for: probe) {
                 synchronizeHistoryReadStates(releasedDesktopEnd: (probe.id, turnID))
             }
             codexSessionSync.unconfirmed[probe.id] = nil
@@ -287,12 +299,16 @@ extension SessionStore {
                 break
             }
         }
+        if case .ended = next, !acceptDesktopEndTime(result, for: probe) { return }
         codexSessionSync.unconfirmed[probe.id] = next == .unknown ? sample : nil
         switch next {
         case .running(let turnID):
+            let priorStart = confirmedTurnID == turnID ? codexSessionSync.confirmedRunning[probe.id]?.startedAt : nil
+            let start = result["data"]?.arrayValue?.first?["startedAt"]?.intValue
             codexSessionSync.lastSuccess[probe.id] = now
             codexSessionSync.confirmedRunning[probe.id] = CodexConfirmedDesktopTurn(
-                connection: probe.connection, turnID: turnID, observed: DispatchTime.now().uptimeNanoseconds
+                connection: probe.connection, turnID: turnID, observed: DispatchTime.now().uptimeNanoseconds,
+                checkedAt: now, startedAt: priorStart ?? start.flatMap { $0 > 0 ? $0 : nil }
             )
         case .ended:
             codexSessionSync.lastSuccess[probe.id] = nil
@@ -326,7 +342,8 @@ extension SessionStore {
         for id in stale {
             codexSessionSync.lastSuccess[id] = nil
             if let session = sessionsByID[id], session.isExternallyRunningOnComputer {
-                if case let .running(turnID) = session.desktopTurn,
+                if codexSessionSync.confirmedRun(for: session) == nil,
+                   case let .running(turnID) = session.desktopTurn,
                    let connection = session.codexStateConnection {
                     codexSessionSync.confirmedRunning[id] = CodexConfirmedDesktopTurn(
                         connection: connection, turnID: turnID

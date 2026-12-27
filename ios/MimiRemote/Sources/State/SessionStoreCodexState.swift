@@ -3,8 +3,10 @@ import Foundation
 struct CodexConfirmedDesktopTurn: Equatable {
     let connection: UUID
     let turnID: String
-    /// 仅与本连接请求的本地单调时间比较，不使用远端回合时间。
+    /// 请求顺序使用本机的单调时间或取页时间，回合先后只比较同连接的服务端时间。
     var observed: UInt64?
+    var checkedAt: Date?
+    var startedAt: Int?
 }
 
 enum CodexReceiptSource {
@@ -79,6 +81,14 @@ struct CodexSessionSync {
     /// 单独保存已在当前连接核实的运行回合身份，过期撤下展示态时不丢失，
     /// 以便超过 5 分钟的静默长任务在回前台复查后恢复「进行中」。
     var confirmedRunning: [SessionID: CodexConfirmedDesktopTurn] = [:]
+    var lastDesktopEnd: [SessionID: (connection: UUID, completedAt: Int)] = [:]
+
+    func confirmedRun(for row: AgentSession) -> CodexConfirmedDesktopTurn? {
+        guard let run = confirmedRunning[row.id], run.connection == row.codexStateConnection,
+              row.writerHeldElsewhere == true,
+              row.desktopTurn == .running(run.turnID) || row.desktopTurn == .unknown else { return nil }
+        return run
+    }
 
     mutating func prune(_ valid: Set<SessionID>) {
         receiptOrder = receiptOrder.filter { valid.contains($0.key) }
@@ -88,6 +98,7 @@ struct CodexSessionSync {
         unconfirmed = unconfirmed.filter { valid.contains($0.key) }
         lastSuccess = lastSuccess.filter { valid.contains($0.key) }
         confirmedRunning = confirmedRunning.filter { valid.contains($0.key) }
+        lastDesktopEnd = lastDesktopEnd.filter { valid.contains($0.key) }
     }
 }
 
@@ -152,15 +163,13 @@ extension SessionStore {
                 return
             }
         }
-        if previous?.codexStateConnection == connection, previous?.writerHeldElsewhere == true,
-           codexSessionSync.lastSuccess[id] != nil {
-            // 稀疏列表可能没有占用结论。带回执的快照还可能在最近一次运行探测前就已发出。
-            if session.writerHeldElsewhere == nil {
+        if let previous, previous.codexStateConnection == connection, previous.writerHeldElsewhere == true {
+            // 过期只撤下运行提示。旧请求不能趁等待复核时解除占用，提前展示这一轮的未读。
+            let run = codexSessionSync.confirmedRun(for: previous)
+            if session.writerHeldElsewhere == nil, run != nil || codexSessionSync.lastSuccess[id] != nil {
                 session.writerHeldElsewhere = true
             } else if let receipt = session.codexReceipt, receipt.connectionID == connection,
-                      let confirmed = codexSessionSync.confirmedRunning[id], confirmed.connection == connection,
-                      let observed = confirmed.observed, receipt.observed < observed,
-                      previous?.desktopTurn == .running(confirmed.turnID) {
+                      let observed = run?.observed, receipt.observed < observed {
                 session.writerHeldElsewhere = true
             }
         }
@@ -208,7 +217,9 @@ extension SessionStore {
                 session.codexReceipt = prior
             } else if value.position != .manual {
                 codexSessionSync.manualUnread[id] = nil
-            } else if selectedSessionID == id, prior != nil || source == .notification {
+            } else if selectedSessionID == id, prior != nil || value.observed >= sessionVisitStartedAt {
+                // 第一次收到的手动未读可能先由列表返回，随后推送仅是同版本回声。
+                // 打开前发出的首次请求不属于本次停留，仍可在真正看到回复后正常确认。
                 codexSessionSync.manualUnread[id] = currentSelectionLease()
             }
         } else {
@@ -323,7 +334,7 @@ extension SessionStore {
                 if let turn = local.completion.turnID { return turn == target.turnID ? session : nil }
                 if canReuseLoadedHistory(for: session, loadMode: .full) {
                     let loaded = target.connectionID == nil
-                        ? deferredNotificationRead?.replyID : historyLoadedReplyIDBySessionID[id]
+                        ? deferredNotificationRead?.replyID : historyReadEvidenceBySessionID[id]?.replyID
                     return loaded == local.replyID ? session : nil
                 }
                 // 列表可能只是晚于正文更新。只补查一次；正文变化须等新行实际可见后重新计时。

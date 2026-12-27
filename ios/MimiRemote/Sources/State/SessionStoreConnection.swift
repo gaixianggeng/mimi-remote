@@ -2728,6 +2728,8 @@ extension SessionStore {
         }
         if selectedSessionID != sessionID {
             selectedSessionID = sessionID
+        } else {
+            sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
         }
         let committedLease = currentSelectionLease()
         deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? (committedLease, nil) : nil
@@ -3005,7 +3007,7 @@ extension SessionStore {
         historyLoadJobsBySessionID = [:]
         historyLoadJobTokenBySessionID = [:]
         historyLoadedSignatureBySessionID = [:]
-        historyLoadedReplyIDBySessionID = [:]
+        historyReadEvidenceBySessionID = [:]
         historyLoadedQualityBySessionID = [:]
         cancelAllHistoryItemEnrichment()
         deferredFullHistorySessionIDs = []
