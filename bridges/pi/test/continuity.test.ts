@@ -332,6 +332,49 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     }
     const recovered = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
     expect(recovered.data).toHaveLength(3);
+
+    desktop = spawn(pi, args, { cwd, env });
+    await once(desktop.stdout!, "data");
+    const previous = (await request("thread/resume", { threadId: original, cwd })).thread;
+    const pending = () => request("turn/start", {
+      threadId: original, cwd, piBranchId: previous.piBranchId,
+      input: [{ type: "text", text: "wait for crash" }], clientUserMessageId: "pending",
+    });
+    inbox.length = 0;
+    const work = await pending();
+    expect(work.turn.status).toBe("inProgress");
+    const killedDuringReply = once(desktop, "close");
+    desktop.kill("SIGKILL");
+    await killedDuringReply;
+    const terminalStatus = (await receive("turn/completed")).params.turn;
+    expect(terminalStatus).toMatchObject({ id: work.turn.id, status: "failed" });
+    const interrupted = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
+    expect(interrupted.data.at(-1)).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
+    expect((await pending()).turn).toMatchObject({ id: work.turn.id, status: "failed", error: terminalStatus.error });
+    expect((await request("thread/turns/list", { threadId: original })).data).toHaveLength(4);
+
+    // A tool handoff is not a terminal assistant response. Later work must
+    // preserve the incomplete turn, without contaminating the next one.
+    const transcript = `${cwd}/native.jsonl`;
+    const last = JSON.parse(readFileSync(transcript, "utf8").trimEnd().split("\n").at(-1)!);
+    let parentId = last.id;
+    let timestamp = last.message.timestamp;
+    function appendStep(id: string, message: Record<string, unknown>) {
+      appendFileSync(transcript, JSON.stringify({
+        type: "message", id, parentId, message: { ...message, timestamp: ++timestamp },
+      }) + "\n");
+      parentId = id;
+    }
+    appendStep("call", { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "t" }] });
+    expect((await pending()).turn.status).toBe("failed");
+    appendStep("result", { role: "toolResult", toolCallId: "t", toolName: "demo", content: "done" });
+    expect((await pending()).turn.status).toBe("failed");
+    appendStep("next", { role: "user", content: "continue" });
+    appendStep("next-call", { role: "assistant", stopReason: "toolUse", content: [] });
+    appendStep("next-reply", { role: "assistant", stopReason: "stop", content: "finished" });
+    const finalPage = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
+    expect(finalPage.data.slice(-2).map((t: { status: string }) => t.status)).toEqual(["failed", "completed"]);
+    expect(finalPage.data.at(-1).error).toBeNull();
   } finally {
     socket?.destroy();
     desktop?.kill();

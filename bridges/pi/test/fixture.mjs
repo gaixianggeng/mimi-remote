@@ -57,6 +57,7 @@ function prompt(text, images) {
     entries.push(entry);
     appendFileSync(file, JSON.stringify(entry) + "\n");
     emit("message_end", { message });
+    if (role === "user" && text === "wait for crash") return;
   }
   if (text !== "wait for steer") emit("agent_settled", { aborted: text === "interrupted turn" });
 }

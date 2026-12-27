@@ -6,7 +6,7 @@ import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import type { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import { base, promptStartTimeoutMs } from "./registration.ts";
 import { Driver } from "./driver.ts";
-import { finish, history, inputSignature, lookup, messageItem, modelInfo, newTurn, receipts, textOf, toolItem, updateReceipt, type Receipt, type Wire } from "./history.ts";
+import { finish, history, inputSignature, lookup, messageItem, modelInfo, newTurn, receipts, textOf, toolItem, unconfirmedReply, updateReceipt, type Receipt, type Wire } from "./history.ts";
 
 export class LiveSession {
   readonly subscribers = new Set<Session>();
@@ -59,7 +59,7 @@ export class LiveSession {
         this.emit("_mimi/pi/branchChanged", {});
       }
       this.onStart?.();
-      if (this.turn) this.settle("failed");
+      if (this.turn) this.settle("failed", unconfirmedReply);
       else this.status();
     });
     if (!link) return;
@@ -203,9 +203,9 @@ export class LiveSession {
     }
   }
 
-  private settle(status: Turn["status"]) {
+  private settle(status: Turn["status"], failure?: string) {
     if (!this.turn) return;
-    finish(this.turn, status, Date.now());
+    finish(this.turn, status, Date.now(), failure);
     this.emit("turn/completed", { turn: { ...this.turn, items: [] } });
     this.turn = undefined;
     this.assistantId = undefined;

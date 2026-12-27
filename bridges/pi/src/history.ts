@@ -89,12 +89,14 @@ export function newTurn(timestamp: number): Turn {
     error: null, startedAt: Math.floor(timestamp / 1000), completedAt: null, durationMs: null };
 }
 
-export function finish(turn: Turn, status: Turn["status"], end: number) {
+export const unconfirmedReply = "Pi 未确认本轮最终回复，请先在电脑上核对历史和工具执行结果";
+
+export function finish(turn: Turn, status: Turn["status"], end: number, failure?: string) {
   turn.status = status;
   turn.completedAt = Math.floor(end / 1000);
   turn.durationMs = Math.max(0, end - Number(turn.id));
   if (status === "failed") {
-    turn.error = { message: "Pi 执行失败，请在电脑上检查模型和登录状态", codexErrorInfo: null,
+    turn.error = { message: failure ?? "Pi 执行失败，请在电脑上检查模型和登录状态", codexErrorInfo: null,
       additionalDetails: null, misalignment: null };
   }
 }
@@ -163,20 +165,42 @@ export async function history(record: Registration, leaf?: string | null) {
     id = entry.parentId;
   }
   const submitted = new Map(receipts(record.id).map((receipt) => [receipt.timestamp, receipt]));
+  // Native files are appended before the agent settles. A user message or a
+  // tool result alone says nothing about successful completion. readThread
+  // replaces an active turn with the live state, including after reconnect.
+  let terminal: Turn["status"] | undefined;
+  let lastStep = 0;
+  function closeTurn() {
+    const turn = turns.at(-1);
+    if (turn) finish(turn, terminal ?? "failed", lastStep, terminal ? undefined : unconfirmedReply);
+  }
   for (const msg of branch.reverse()) {
     if (!Number.isFinite(msg.timestamp)) continue;
     updated = Math.max(updated, msg.timestamp);
     const client = msg.role === "user" ? submitted.get(msg.timestamp) : undefined;
     if (msg.role === "user") {
       preview ||= textOf(msg).slice(0, 240);
-      if (!client || client.turn !== turns.at(-1)?.id) turns.push(newTurn(msg.timestamp));
+      if (!client || client.turn !== turns.at(-1)?.id) {
+        closeTurn();
+        turns.push(newTurn(msg.timestamp));
+      }
     }
     const turn = turns.at(-1);
     if (!turn) continue;
     if ((msg.role === "user" || msg.role === "assistant") && textOf(msg)) turn.items.push(messageItem(msg, client?.id));
     if (msg.role === "toolResult") turn.items.push(toolItem(msg.toolCallId, msg.toolName, msg, msg.isError));
-    const status = msg.stopReason === "aborted" ? "interrupted" : msg.stopReason === "error" ? "failed" : "completed";
-    finish(turn, status, msg.timestamp);
+    if (msg.role === "user" || msg.role === "toolResult") {
+      terminal = undefined;
+    } else if (msg.role === "assistant") {
+      if (msg.stopReason === "aborted") terminal = "interrupted";
+      else if (msg.stopReason === "error") terminal = "failed";
+      else if (msg.stopReason === "toolUse" ||
+        (Array.isArray(msg.content) && msg.content.some((item: Wire) => item?.type === "toolCall"))) {
+        terminal = undefined;
+      } else terminal = "completed";
+    } else continue;
+    lastStep = msg.timestamp;
   }
+  closeTurn();
   return { turns, preview, name, updated, branch: selected, model };
 }
