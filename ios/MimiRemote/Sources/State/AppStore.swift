@@ -326,7 +326,7 @@ final class AppStore: ObservableObject {
         return HostProbeDescriptor(
             profileID: profile.id,
             profileRevision: profile.revision,
-            endpoints: profile.connectionCandidates,
+            endpoints: automaticProbeEndpoints(for: current),
             token: token,
             expectedInstallationID: profile.installationID
         )

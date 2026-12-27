@@ -302,6 +302,60 @@ final class ExternalPairingLinkTests: XCTestCase {
         }
     }
 
+    func testExternalPairingSkipsAutomaticProbeOfDisplacedInstallationAtSameAddress() async throws {
+        let (store, app, _) = makeIdentityStores()
+        var independent = try await saveProfile("c", in: app)
+        independent.endpoint = "https://independent.example.invalid"
+        app.replaceConnectionProfiles([independent])
+        let original = try await saveProfile("a", in: app)
+        await store.openPairingLink(try ticketLink(endpoint: original.endpoint))
+        let paired = try XCTUnwrap(app.activeConnectionProfile)
+        XCTAssertEqual(paired.installationID, "installation-b")
+        XCTAssertEqual(paired.endpoint, original.endpoint)
+        XCTAssertNotEqual(paired.id, original.id)
+        // 当前 B 已知平台，菜单探活只会考虑 A 和 C。C 是正对照，防止整轮跳过导致误绿。
+        app.rememberHostPlatform(.apple, profileID: paired.id, expectedRevision: paired.revision)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [InactiveHostProbeURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let status = HostStatusStore(session: session)
+        status.refreshIfNeeded(appStore: app, sessionStore: store)
+        await status.waitForRefreshForTesting()
+
+        XCTAssertEqual(status.status(for: independent).state, .available)
+        XCTAssertEqual(status.status(for: original).state, .identityMismatch)
+        await XCTAssertThrowsErrorAsync(
+            try await LockScreenApprovalRouting.maintenanceClient(profileID: original.id, appStore: app)
+        ) { error in
+            guard case LockScreenApprovalRoutingError.sourceCredentialUnavailable = error else {
+                return XCTFail("同址冲突时后台维护不能构造旧电脑的直连客户端")
+            }
+        }
+        XCTAssertEqual(app.activeConnectionProfileID, paired.id)
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
+        // 主动选择时即使地址一样，也不能把 B 的身份认成 A。
+        await XCTAssertThrowsErrorAsync(try await store.switchConnectionProfile(id: original.id)) { _ in }
+        XCTAssertEqual(app.activeConnectionProfileID, paired.id)
+    }
+
+    func testInactiveProbePreservesIndependentAddressWhenOnlyDNSIsShared() async throws {
+        let (_, app, _) = makeIdentityStores()
+        var original = try await saveProfile("a", in: app)
+        var paired = try await saveProfile("b", in: app)
+        original.endpoint = "https://independent.example.invalid"
+        original.tailscaleDNSName = "shared.example.ts.net"
+        paired.endpoint = "https://SHARED.example.ts.net:443/"
+        app.replaceConnectionProfiles([original, paired])
+        XCTAssertEqual(original.connectionCandidates.count, 2)
+        let descriptor = try await app.hostProbeDescriptor(profileID: original.id)
+        XCTAssertEqual(descriptor.endpoints, [original.endpoint])
+        let client = try await LockScreenApprovalRouting.maintenanceClient(profileID: original.id, appStore: app)
+        XCTAssertEqual(client.endpoint, original.endpoint)
+        let active = try await app.hostProbeDescriptor(profileID: paired.id)
+        XCTAssertFalse(active.endpoints.isEmpty)
+    }
+
     // #1263：系统相机打开的配对链接没有指定要修复哪台电脑。名字和地址都不能替代安装身份。
     func testExternalTicketAddsDistinctInstallationAtSameNameAndAddress() async throws {
         let (store, app, keychain) = makeIdentityStores()
@@ -2313,6 +2367,37 @@ private final class ExternalPairingClaimStubURLProtocol: URLProtocol {
         client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(stub.body.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// 只拦截菜单探活。请求内容不进日志，独立地址正常响应，其余地址禁止发送认证信息。
+private final class InactiveHostProbeURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "independent.example.invalid" else {
+            if request.value(forHTTPHeaderField: "Authorization") != nil {
+                XCTFail("自动探活把非当前电脑的凭据发到了刚验证为另一安装的地址")
+            }
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        do {
+            let body = try JSONEncoder().encode(VersionResponse(
+                name: "agentd", version: "test", installationID: "installation-c"
+            ))
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]
+            ))
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     override func stopLoading() {}

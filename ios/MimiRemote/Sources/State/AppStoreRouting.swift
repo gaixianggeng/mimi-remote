@@ -124,6 +124,39 @@ extension AppStore {
         return connectionProfiles.first { $0.id == activeConnectionProfileID }
     }
 
+    /// 菜单探活和后台维护使用已存凭据。不能先把旧凭据发到另一安装，再用响应核对身份。
+    /// 用户主动切换或重新配对仍走带身份验证的独立流程。
+    func automaticProbeEndpoints(for profile: ConnectionProfile) -> [String] {
+        if profile.id == activeConnectionProfileID {
+            if isTailcatExperimentModeEnabled { return tailcatExperimentEndpoint.map { [$0] } ?? [] }
+            return profile.connectionCandidates
+        }
+        // 非当前电脑没有可用的独立隧道，签名用回环地址不能替代它。
+        guard !profile.connectionRoute.usesTailcat else { return [] }
+        let expected = Self.normalizedInstallationID(profile.installationID)
+        var reserved = Set<String>()
+        for other in connectionProfiles where other.id != profile.id {
+            guard !other.connectionRoute.usesTailcat,
+                  let installation = Self.normalizedInstallationID(other.installationID),
+                  installation != expected else { continue }
+            for endpoint in other.connectionCandidates {
+                reserved.insert(Self.probeAddressKey(endpoint))
+            }
+        }
+        // DNS 可能被新电脑接管，保留仍然独立的 IP 或另一端口。
+        return profile.connectionCandidates.filter { !reserved.contains(Self.probeAddressKey($0)) }
+    }
+
+    private static func probeAddressKey(_ endpoint: String) -> String {
+        let normalized = AgentAPIClient.normalizedEndpoint(endpoint)
+        guard var url = URLComponents(string: normalized), let host = url.host else { return normalized }
+        url.host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if (url.scheme == "https" && url.port == 443) || (url.scheme == "http" && url.port == 80) {
+            url.port = nil
+        }
+        return url.string ?? normalized
+    }
+
     /// `endpoint` 始终保留档案里的规范地址；真实请求可临时改走同机或 Tailcat 路由。
     var connectionEndpoint: String {
         if isTailcatExperimentModeEnabled {
