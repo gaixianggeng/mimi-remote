@@ -1280,13 +1280,17 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         try await exercisePadRoundTrip(reading: true, separateRows: true, fitsPortrait: true)
     }
 
+    func testLateKeyboardInsetsRestoreReadingWithoutAnotherLayoutPass() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true, delayedKeyboard: true)
+    }
+
     func testExplicitReturnToTailCancelsReadingAfterPortraitFit() async throws {
         try await exercisePadRoundTrip(reading: true, fitsPortrait: true, returnInPortrait: true)
     }
 
     private func exercisePadRoundTrip(
         reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false,
-        fitsPortrait: Bool = false, returnInPortrait: Bool = false
+        fitsPortrait: Bool = false, returnInPortrait: Bool = false, delayedKeyboard: Bool = false
     ) async throws {
         let suite = "WorkbenchReading.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1301,7 +1305,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             source: "codex", runtimeProvider: "codex", resumeID: "reading"
         )
         let suffix = wrapping ? String(repeating: "隔着窗看街上的人行道，雨点敲着玻璃。", count: 4) : ""
-        let shortCount = separateRows ? 12 : 16
+        let shortCount = delayedKeyboard ? 10 : (separateRows ? 12 : 16)
         let paragraphCount = fitsPortrait ? shortCount : (wrapping ? 42 : 100)
         let paragraphs = (1...paragraphCount).map { "第 \($0) 段，在此阅读一条跨屏回复。" + suffix }
         let markerIndex = fitsPortrait ? shortCount / 2 + 1 : 23
@@ -1344,7 +1348,7 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         let window = UIWindow(windowScene: scene)
         // 长草稿加软键盘只给横向时间线留下小块可用高度。竖屏能一次展示整段时，
         // 列表会被系统夹到顶部。两边仍为双栏，保留原生列表实例。
-        let wide = fitsPortrait ? CGSize(width: 1_376, height: 436) : CGSize(width: 1_158, height: 756)
+        let wide = fitsPortrait ? CGSize(width: 1_376, height: delayedKeyboard ? 1_032 : 436) : CGSize(width: 1_158, height: 756)
         let narrow = fitsPortrait ? CGSize(width: 1_032, height: 1_376) : CGSize(width: wide.height, height: wide.width)
         window.frame = CGRect(origin: .zero, size: wide)
         let controllers = NSHashTable<ConversationTimelineScrollController>.weakObjects()
@@ -1451,6 +1455,39 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
 
         let list = try await settled(wide, "初次横屏")
         checkTail(list, "初次横屏")
+        if delayedKeyboard {
+            // M5 全屏中，列表已经横置，底部的键盘与 858 字草稿才先后结算。
+            // 内容未变，不会再有一轮消息更新替本轮恢复位置。
+            let view = try XCTUnwrap(list.delegate as? ConversationTimelineCollectionViewController)
+            let controller = try XCTUnwrap(observed)
+            func coverBottom(_ points: CGFloat) {
+                var next = list.contentInset
+                next.bottom = points
+                view.applyContentInsetsIfNeeded(next, scrollController: controller)
+            }
+            coverBottom(814)
+            let readingOffset: CGFloat = 102
+            view.scrollViewWillBeginDragging(list)
+            list.setContentOffset(CGPoint(x: 0, y: readingOffset - list.adjustedContentInset.top), animated: false)
+            view.scrollViewDidScroll(list)
+            view.scrollViewDidEndDragging(list, willDecelerate: false)
+            XCTAssertEqual(controller.mode, .readingHistory)
+            for round in 1...2 {
+                let portrait = try await settled(narrow, "竖屏")
+                XCTAssertTrue(portrait === list)
+                XCTAssertLessThanOrEqual(list.contentSize.height, list.bounds.inset(by: list.adjustedContentInset).height)
+                let landscape = try await settled(wide, "转回横屏")
+                XCTAssertTrue(landscape === list)
+                coverBottom(427)
+                XCTAssertEqual(list.bounds.inset(by: list.adjustedContentInset).minY, 0, accuracy: 1)
+                coverBottom(814)
+                let viewport = list.bounds.inset(by: list.adjustedContentInset)
+                XCTAssertGreaterThan(list.contentSize.height - viewport.height, readingOffset)
+                XCTAssertEqual(viewport.minY, readingOffset, accuracy: 1, "第 \(round) 次转回后，不能等下次转屏才恢复读点")
+                XCTAssertEqual(controller.mode, .readingHistory)
+            }
+            return
+        }
         var originalLineY: CGFloat?
         if reading {
             let viewport = list.bounds.inset(by: list.adjustedContentInset)

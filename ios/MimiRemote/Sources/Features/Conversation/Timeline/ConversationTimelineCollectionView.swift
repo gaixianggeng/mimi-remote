@@ -732,25 +732,24 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: clamped), animated: animated)
     }
 
+    private var scrollRange: ClosedRange<CGFloat> {
+        let insets = collectionView.adjustedContentInset
+        let minY = -insets.top
+        let bottom = layout.collectionViewContentSize.height - collectionView.bounds.height + insets.bottom
+        return minY...max(minY, bottom)
+    }
+
     private func snapToBottomIfNeeded(animated: Bool) {
         guard collectionView.bounds.height > 0, layout.collectionViewContentSize.height > 0 else { return }
-        let minY = -collectionView.adjustedContentInset.top
-        let maxY = max(
-            minY,
-            layout.collectionViewContentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-        )
+        let maxY = scrollRange.upperBound
         if abs(collectionView.contentOffset.y - maxY) >= 0.5 {
             collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: maxY), animated: animated)
         }
     }
 
     private func clampedOffsetY(_ proposed: CGFloat) -> CGFloat {
-        let minY = -collectionView.adjustedContentInset.top
-        let maxY = max(
-            minY,
-            layout.collectionViewContentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-        )
-        return min(maxY, max(minY, proposed))
+        let range = scrollRange
+        return min(range.upperBound, max(range.lowerBound, proposed))
     }
 
     private func resolvedContentInsets() -> UIEdgeInsets {
@@ -765,7 +764,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         return insets
     }
 
-    private func applyContentInsetsIfNeeded(
+    func applyContentInsetsIfNeeded(
         _ nextInsets: UIEdgeInsets,
         scrollController: ConversationTimelineScrollController
     ) {
@@ -780,8 +779,15 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         if !scrollController.isInteracting, !isUserScrollingNow, collectionView.bounds.height > 0 {
             if scrollController.mode == .initialPositioning || scrollController.mode == .followingTail {
                 snapToBottomIfNeeded(animated: false)
-            } else if wasAtTop {
-                collectionView.contentOffset = CGPoint(x: collectionView.contentOffset.x, y: -nextInsets.top)
+            } else {
+                if wasAtTop {
+                    collectionView.contentOffset = CGPoint(x: collectionView.contentOffset.x, y: -nextInsets.top)
+                }
+                // 宽度先到、键盘和长草稿的最终遮挡后到时，消息行和列表大小都不再变化。
+                // 直接使用本次 inset 结算后的范围，不能等下一次 layout 或滚动事件。
+                if readingBeforeResize != nil {
+                    restoreReadingAfterFit(controller: scrollController, range: scrollRange)
+                }
             }
         }
     }
@@ -822,9 +828,11 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     }
 
     private func restoreReadingAfterFit(
-        controller: ConversationTimelineScrollController, minY: CGFloat, maxY: CGFloat
+        controller: ConversationTimelineScrollController, range: ClosedRange<CGFloat>
     ) {
         guard let reading = readingBeforeResize else { return }
+        let minY = range.lowerBound
+        let maxY = range.upperBound
         guard controller.mode == .readingHistory, !controller.isInteracting else {
             readingBeforeResize = nil
             return
@@ -851,9 +859,10 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private func reportGeometryAndTailVisibility() {
         guard let controller = scrollController, currentEpoch >= 0 else { return }
         let contentHeight = layout.collectionViewContentSize.height
-        let minY = -collectionView.adjustedContentInset.top
-        let maxY = max(minY, contentHeight - collectionView.bounds.height + collectionView.adjustedContentInset.bottom)
-        restoreReadingAfterFit(controller: controller, minY: minY, maxY: maxY)
+        let range = scrollRange
+        let minY = range.lowerBound
+        let maxY = range.upperBound
+        restoreReadingAfterFit(controller: controller, range: range)
         let offsetY = collectionView.contentOffset.y
         let metrics = ConversationTimelineScrollMetrics(
             isNearBottom: maxY - offsetY <= 120,
