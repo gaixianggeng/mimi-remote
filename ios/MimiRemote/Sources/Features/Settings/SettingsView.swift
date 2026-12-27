@@ -100,12 +100,15 @@ extension View {
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @EnvironmentObject private var themeStore: ThemeStore
     /// 只在托管入口可见时读取；测试与快照不注入它，入口也不会显示。
     @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
@@ -114,11 +117,14 @@ struct SettingsView: View {
     var showsDoneButton = true
     var embedsNavigationStack = true
     var showsDeviceEntry = true
+    var usesTranslucentSheetPresentation = false
     var onOpenDevices: (() -> Void)?
 
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
     @AppStorage(VoiceInputProvider.storageKey) private var voiceInputProviderRawValue = VoiceInputProvider.resolved(rawValue: nil).rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey) private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
+    @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey) private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @AppStorage(ComposerPermissionMode.defaultStorageKey) private var defaultPermissionModeID = ComposerPermissionMode.defaultMode.rawValue
     @AppStorage(RunningTurnDelivery.defaultStorageKey) private var defaultRunningTurnDeliveryID = RunningTurnDelivery.fallbackDefault.rawValue
     @StateObject private var qrScannerPresentation: ConnectionQRCodeScannerPresentation
@@ -130,6 +136,7 @@ struct SettingsView: View {
         showsDoneButton: Bool = true,
         embedsNavigationStack: Bool = true,
         showsDeviceEntry: Bool = true,
+        usesTranslucentSheetPresentation: Bool = false,
         onOpenDevices: (() -> Void)? = nil,
         navigation: SettingsNavigationState? = nil,
         qrScannerPresentation: ConnectionQRCodeScannerPresentation? = nil,
@@ -139,6 +146,7 @@ struct SettingsView: View {
         self.showsDoneButton = showsDoneButton
         self.embedsNavigationStack = embedsNavigationStack
         self.showsDeviceEntry = showsDeviceEntry
+        self.usesTranslucentSheetPresentation = usesTranslucentSheetPresentation
         self.onOpenDevices = onOpenDevices
         let resolvedNavigation = navigation ?? SettingsNavigationState()
         if opensConnectionForRepair {
@@ -167,6 +175,7 @@ struct SettingsView: View {
             }
         }
         .environment(\.settingsUsesWorkbenchCanvas, !showsDoneButton)
+        .environment(\.settingsUsesTranslucentSheet, usesTranslucentSheetPresentation)
         .environment(\.settingsSheetDismiss, (!isInitialSetup && showsDoneButton) ? { dismiss() } : nil)
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)
     }
@@ -177,8 +186,14 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func settingsContent(tokens: ThemeTokens, resolvedColorScheme: ColorScheme) -> some View {
-        // 顶层“我的”与会话、工作区共用画布；独立设置 sheet 继续保留主题背景。
-        let canvasBackground = showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground
+        // 顶层“我的”与会话、工作区共用画布；半高毛玻璃弹窗在未开启“降低透明度/提高对比度”时透明透出系统玻璃；
+        // 否则回退到不透明主题底色，与 SettingsCanvasBackgroundModifier 保持一致。
+        let usesEffectiveTranslucentSheet = usesTranslucentSheetPresentation
+            && !reduceTransparency
+            && colorSchemeContrast != .increased
+        let canvasBackground = usesEffectiveTranslucentSheet
+            ? Color.clear
+            : (showsDoneButton ? tokens.background : tokens.workbenchCanvasBackground)
 
         Group {
             if isInitialSetup {
@@ -188,10 +203,9 @@ struct SettingsView: View {
                     .frame(maxWidth: 920)
                     .frame(maxWidth: .infinity)
                     .background(canvasBackground.ignoresSafeArea())
-                    // 与「设备」页同一种居中小标题：Tab 标签虽已写着「我的」，页面顶部空着时
-                    // 两个相邻 Tab 一个有标题一个没有，读起来不是一套写法（#575）。
-                    // 独立设置 sheet 带「完成」按钮，标题写「设置」。
-                    .navigationTitle(L10n.text(showsDoneButton ? "ui.settings" : "ui.me"))
+                    .modifier(SettingsTranslucentNavigationContainerModifier(isEnabled: usesEffectiveTranslucentSheet))
+                    // 根页与二级页全程使用同一个原生 inline 导航栏，彻底消除推入二级页的 44pt 往下顿挫。
+                    .navigationTitle(L10n.text((usesTranslucentSheetPresentation || !showsDoneButton) ? "ui.me" : "ui.settings"))
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
@@ -202,12 +216,20 @@ struct SettingsView: View {
         }
         .toolbar {
             if !isInitialSetup && showsDoneButton {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.text("ui.complete")) {
-                        dismiss()
+                if usesTranslucentSheetPresentation {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        SettingsSheetCloseButton {
+                            dismiss()
+                        }
                     }
-                    .accessibilityLabel(L10n.text("ui.close_settings"))
-                    .accessibilityIdentifier("settings.close")
+                } else {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("ui.complete")) {
+                            dismiss()
+                        }
+                        .accessibilityLabel(L10n.text("ui.close_settings"))
+                        .accessibilityIdentifier("settings.close")
+                    }
                 }
             }
         }
@@ -250,132 +272,137 @@ struct SettingsView: View {
                     && sessionStore.isRefreshingUsage(runtimeProvider: "agy")
             )
 
+        let hasCommunityContact = CommunityContact.bundled != nil
+        let orderedSections = usesTranslucentSheetPresentation
+            ? SettingsMeSection.orderedSections.filter { $0 != .remainingQuota }
+            : SettingsMeSection.orderedSections
+
         return Form {
-            Section {
-                AccountTokenUsageCard(
-                    codexDisplay: codexUsage,
-                    claudeDisplay: claudeUsage,
-                    includesCodex: includesCodex,
-                    includesClaude: sessionStore.hasClaudeRuntimeChannel,
-                    agyDisplay: agyUsage,
-                    includesAgy: sessionStore.hasAgyRuntimeChannel,
-                    isRefreshing: isRefreshingQuota,
-                    onRefresh: refreshAccountUsage
-                )
-                // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
-                .listRowInsets(EdgeInsets())
-                .accessibilityIdentifier("settings.tokenUsage")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.token_usage"), showsDivider: false) {
-                    AccountUsageRefreshButton(
-                        isRefreshing: isRefreshingQuota,
-                        onRefresh: refreshAccountUsage
-                    )
-                }
-            }
-            .settingsGroupRowStyle()
-
-            Section {
-                NavigationLink(value: SettingsDestination.appearance) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.personalization"),
-                        value: themeStore.mode.title,
-                        systemImage: "circle.lefthalf.filled",
-                        symbolPointSize: 16
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.appearance")
-
-                NavigationLink(value: SettingsDestination.language) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.language"),
-                        value: languageSettingsSummary,
-                        systemImage: "globe"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.language")
-
-                // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
-                NavigationLink(value: SettingsDestination.defaultPermissions) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.default_permissions"),
-                        value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
-                        systemImage: "lock.shield"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.defaultPermissions")
-
-                // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
-                // 就地切换比推一整页合适，和「优先使用」那行同一套写法。
-                // 选中项的说明不上屏：带着说明，胶囊在 iPhone 上排不进标题那一行，
-                // 整行变成标题、说明、胶囊三行（#538）。说明交给旁白读。
-                SettingsChoiceRow(
-                    title: L10n.text("ui.default_send_method"),
-                    systemImage: "paperplane",
-                    options: RunningTurnDelivery.allCases,
-                    selection: Binding(
-                        get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
-                        set: { defaultRunningTurnDeliveryID = $0.rawValue }
-                    )
-                )
-                .settingsRow()
-                .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
-                .accessibilityIdentifier("settings.defaultSendMethod")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.my_preferences"))
-            }
-            .settingsGroupRowStyle()
-
-            if CommunityContact.bundled != nil {
+            if usesTranslucentSheetPresentation {
                 Section {
-                    NavigationLink(value: SettingsDestination.community) {
-                        SettingsValueLabel(
-                            title: L10n.text("ui.join_user_group"),
-                            systemImage: "person.2"
-                        )
-                    }
-                    .settingsStandardListRow()
-                    .accessibilityIdentifier("settings.community")
+                    CompactMeHeroCard(
+                        isUnpaired: appStore.hasNoConfiguredHost,
+                        deviceName: settingsDeviceCardName,
+                        statusSummary: compactHeroStatusSummary,
+                        statusTint: devicePresentation.dotColor(tokens: tokens),
+                        hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile),
+                        codexDisplay: codexUsage,
+                        claudeDisplay: claudeUsage,
+                        includesCodex: includesCodex,
+                        includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                        agyDisplay: agyUsage,
+                        includesAgy: sessionStore.hasAgyRuntimeChannel,
+                        isRefreshingQuota: isRefreshingQuota,
+                        onOpenDevices: openDevices,
+                        onRefreshQuota: refreshAccountUsage,
+                        showsHostSwitcher: appStore.activeConnectionProfile != nil && appStore.connectionProfiles.count > 1,
+                        switchingToName: appStore.connectionProfiles.first {
+                            $0.id == sessionStore.connectionSwitchTargetProfileID
+                        }?.displayName
+                    )
+                    .listRowInsets(
+                        appStore.hasNoConfiguredHost
+                            ? EdgeInsets(
+                                top: 0,
+                                leading: SettingsLayoutMetrics.rowHorizontalInset,
+                                bottom: 0,
+                                trailing: SettingsLayoutMetrics.rowHorizontalInset
+                            )
+                            : EdgeInsets()
+                    )
                 } header: {
-                    SettingsGroupHeader(title: L10n.text("ui.feedback_and_community"))
+                    SettingsGroupHeader(title: nil, showsDivider: false)
+                }
+                .settingsGroupRowStyle()
+            } else if showsDeviceEntry {
+                Section {
+                    if appStore.hasNoConfiguredHost {
+                        NavigationLink(value: SettingsDestination.connection) {
+                            SettingsValueLabel(
+                                title: L10n.text("ui.connect_computer"),
+                                value: L10n.text("ui.not_connected"),
+                                systemImage: "desktopcomputer",
+                                iconTint: tokens.warning
+                            )
+                        }
+                        .settingsStandardListRow()
+                        .accessibilityIdentifier("settings.deviceCard.unpaired")
+                    } else {
+                        Button {
+                            openDevices()
+                        } label: {
+                            SettingsConnectionCard(
+                                deviceName: settingsDeviceCardName,
+                                status: compactConnectionStatusText,
+                                savedDeviceCount: max(appStore.connectionProfiles.count, 1),
+                                statusTint: devicePresentation.dotColor(tokens: tokens),
+                                warningText: connectionWarningText,
+                                hostPlatform: HostSwitcherMenu.iconKind(for: appStore.activeConnectionProfile)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.deviceCard")
+                    }
+                } header: {
+                    SettingsGroupHeader(title: L10n.text("ui.devices"), showsDivider: false)
                 }
                 .settingsGroupRowStyle()
             }
 
-            Section {
-                NavigationLink(value: SettingsDestination.diagnostics) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.diagnostics")
+            ForEach(orderedSections, id: \.self) { section in
+                switch section {
+                case .remainingQuota:
+                    Section {
+                        AccountTokenUsageCard(
+                            codexDisplay: codexUsage,
+                            claudeDisplay: claudeUsage,
+                            includesCodex: includesCodex,
+                            includesClaude: sessionStore.hasClaudeRuntimeChannel,
+                            agyDisplay: agyUsage,
+                            includesAgy: sessionStore.hasAgyRuntimeChannel,
+                            isRefreshing: isRefreshingQuota,
+                            onRefresh: refreshAccountUsage
+                        )
+                        // 卡片底由分组给出（settingsGroupRowStyle），与其它设置卡同一底色和圆角。
+                        .listRowInsets(EdgeInsets())
+                        .accessibilityIdentifier("settings.tokenUsage")
+                    } header: {
+                        AccountUsageHeader(
+                            title: L10n.text(section.titleKey),
+                            computerName: quotaComputerDisplayName,
+                            showsDivider: showsDeviceEntry,
+                            isRefreshing: isRefreshingQuota,
+                            onRefresh: refreshAccountUsage
+                        )
+                    }
+                    .settingsGroupRowStyle()
 
-                NavigationLink(value: SettingsDestination.advanced) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.advanced_and_development"),
-                        systemImage: "hammer"
-                    )
-                }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.advancedDevelopment")
+                case .sessionPreferences:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    } footer: {
+                        Text(L10n.text("ui.session_preferences_footer"))
+                            .settingsSectionFooterStyle()
+                            .accessibilityIdentifier("settings.sessionPreferences.footer")
+                    }
+                    .settingsGroupRowStyle()
 
-                NavigationLink(value: SettingsDestination.about) {
-                    SettingsValueLabel(
-                        title: L10n.text("ui.about_and_legal"),
-                        systemImage: "info.circle"
-                    )
+                case .appPreferences, .more:
+                    Section {
+                        ForEach(SettingsMeSection.items(in: section, hasCommunityContact: hasCommunityContact), id: \.self) { item in
+                            meItemRow(item)
+                        }
+                    } header: {
+                        SettingsGroupHeader(title: L10n.text(section.titleKey))
+                    }
+                    .settingsGroupRowStyle()
                 }
-                .settingsStandardListRow()
-                .accessibilityIdentifier("settings.aboutLegal")
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.more"))
             }
-            .settingsGroupRowStyle()
         }
         // 与 themedSettingsForm 同一套：画布自绘、标题不转大写；每个分组接
         // settingsGroupRowStyle()，和「设备」及各设置详情页一样每组一张卡片。
@@ -384,40 +411,199 @@ struct SettingsView: View {
         .textCase(nil)
         .scrollContentBackground(.hidden)
         .background(canvasBackground.ignoresSafeArea())
-        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方。
         .contentMargins(
-            .bottom,
-            hasCompactTabBar ? bottomChromeClearance : WorkbenchPageLayout.regularPadding,
+            .top,
+            usesTranslucentSheetPresentation ? 2 : nil,
             for: .scrollContent
         )
-        .task(id: "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)") {
-            // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
-            guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
-                return
+        // 紧凑 Tab 下允许内容经过玻璃栏，但最后一组必须能完整滚到栏上方；半高弹窗无底栏，保留常规边距。
+        .contentMargins(
+            .bottom,
+            (hasCompactTabBar && !usesTranslucentSheetPresentation)
+                ? bottomChromeClearance
+                : WorkbenchPageLayout.regularPadding,
+            for: .scrollContent
+        )
+        .task(id: settingsRefreshTaskID) {
+            await refreshSettingsOnAppear()
+        }
+    }
+
+    private var devicePresentation: DeviceConnectionPresentation {
+        DeviceConnectionPresentation(
+            appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase,
+            lanRouteProbe: navigation.connectionDraft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+        )
+    }
+
+    private var compactHeroStatusSummary: CompactMeHeroStatusSummary {
+        CompactMeHeroStatusSummary.resolve(
+            sessionStore: sessionStore, presentation: devicePresentation,
+            probeDetail: activeProfileSucceededProbeDetail
+        )
+    }
+
+    private var activeProfileSucceededProbeDetail: String? {
+        let draft = navigation.connectionDraft
+        if DeviceLANRouteProbeTarget(appStore) != nil {
+            guard let sample = draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore),
+                  sample.succeeded else { return nil }
+            return ConnectionRouteFormatting.inlineProbeDetail(sample)
+        }
+        guard draft.routeProbeProfileID != nil, draft.routeProbeProfileID == appStore.activeConnectionProfileID,
+              draft.measuredRouteGeneration == appStore.connectionGeneration else {
+            return nil
+        }
+        if appStore.isTailcatExperimentModeEnabled {
+            guard let probe = navigation.connectionDraft.tailcatRouteProbe,
+                  probe.succeeded,
+                  probe.requestSucceeded != false else {
+                return nil
             }
-            let preflightSucceeded = await appStore.preflightConnection()
-            let hasConnectedStatus: Bool
-            if case .connected = appStore.connectionStatus {
-                hasConnectedStatus = true
-            } else {
-                hasConnectedStatus = false
+            return ConnectionRouteFormatting.inlineProbeDetail(probe)
+        }
+        guard let probe = navigation.connectionDraft.fallbackRouteProbe,
+              probe.succeeded else {
+            return nil
+        }
+        return ConnectionRouteFormatting.inlineProbeDetail(probe)
+    }
+
+    private var settingsRefreshTaskID: String {
+        "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)"
+    }
+
+    private func refreshSettingsOnAppear() async {
+#if DEBUG
+        // 截图档案只有本地样例。不要向演示地址发起账号请求，或让离线错误遮住额度栏。
+        guard !appStore.debugLaunchConfiguration.seedsStoreScreenshotUI else { return }
+#endif
+        // 设置页也作为失败后的自然重试入口；成功态会直接复用，不产生重复请求。
+        guard !appStore.requiresRePairing, !appStore.hasNoConfiguredHost else {
+            return
+        }
+        let scope = appStore.activeHostScope
+        let preflightSucceeded = await appStore.preflightConnection()
+        guard !Task.isCancelled, scope == appStore.activeHostScope,
+              preflightSucceeded || appStore.connectionStatus.isConnected, appStore.isConfigured else {
+            return
+        }
+        // 完整连接测速可能持续数秒。账号概览与它并行刷新，Token 活动才能及时命中
+        // agentd 的最近快照，不再长时间停留在“刷新后显示”的 idle 状态。
+        async let connectionTest: Bool = appStore.testConnectionOnFirstSettingsAppearanceIfNeeded()
+        async let accountOverview: Void = sessionStore.refreshSettingsAccountOverview()
+        _ = await (connectionTest, accountOverview)
+        // 切换入口已经负责新电脑的首屏恢复。旧弹窗任务不能补刷另一台电脑。
+        guard !Task.isCancelled, scope == appStore.activeHostScope,
+              !sessionStore.isConnectionSwitchInProgress, !sessionStore.isLoading else { return }
+        let hasNotLoadedInitialData = sessionStore.projects.isEmpty
+            && sessionStore.statusMessage == nil
+        guard sessionStore.errorMessage != nil || hasNotLoadedInitialData else {
+            return
+        }
+        // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
+        // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
+        _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
+    }
+
+    @ViewBuilder
+    private func meItemRow(_ item: SettingsMeItem) -> some View {
+        switch item {
+        case .quota:
+            EmptyView()
+        case .defaultModels:
+            NavigationLink(value: SettingsDestination.defaultModels) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.assistants_and_default_models"),
+                    value: preferredRuntimeSummary,
+                    systemImage: "cpu"
+                )
             }
-            guard (preflightSucceeded || hasConnectedStatus), appStore.isConfigured else {
-                return
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultModels")
+        case .defaultPermissions:
+            // 四个模式各自有 detail，而且是安全相关的选择：值得整页逐条读完再选。
+            NavigationLink(value: SettingsDestination.defaultPermissions) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.default_permissions"),
+                    value: ComposerPermissionMode.stored(defaultPermissionModeID).title,
+                    systemImage: "lock.shield"
+                )
             }
-            // 完整连接测速可能持续数秒。账号概览与它并行刷新，Token 活动才能及时命中
-            // agentd 的最近快照，不再长时间停留在“刷新后显示”的 idle 状态。
-            async let connectionTest: Bool = appStore.testConnectionOnFirstSettingsAppearanceIfNeeded()
-            async let accountOverview: Void = sessionStore.refreshSettingsAccountOverview()
-            _ = await (connectionTest, accountOverview)
-            let hasNotLoadedInitialData = sessionStore.projects.isEmpty
-                && sessionStore.statusMessage == nil
-            guard sessionStore.errorMessage != nil || hasNotLoadedInitialData else {
-                return
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.defaultPermissions")
+        case .defaultSendMethod:
+            // 只有排队和引导两个选项，而且是运行中每天都会碰的行为：
+            // 就地切换比推一整页合适；含义解释统一放到分组 footer，行内保持单行轻胶囊（#538）。
+            SettingsChoiceRow(
+                title: L10n.text("ui.send_while_running"),
+                systemImage: "paperplane",
+                options: RunningTurnDelivery.allCases,
+                selection: Binding(
+                    get: { RunningTurnDelivery.stored(defaultRunningTurnDeliveryID) },
+                    set: { defaultRunningTurnDeliveryID = $0.rawValue }
+                )
+            )
+            .settingsRow()
+            .accessibilityHint(RunningTurnDelivery.stored(defaultRunningTurnDeliveryID).detail)
+            .accessibilityIdentifier("settings.defaultSendMethod")
+        case .appearance:
+            NavigationLink(value: SettingsDestination.appearance) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.personalization"),
+                    value: themeStore.mode.title,
+                    systemImage: "circle.lefthalf.filled",
+                    symbolPointSize: 16
+                )
             }
-            // 45 秒首配超时后凭据已经安全落盘；用户打开设置即用健康连接做一次短恢复，
-            // 不要求重新扫码，也不在已有首屏数据的正常连接上额外刷新。
-            _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.appearance")
+        case .language:
+            NavigationLink(value: SettingsDestination.language) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.language_and_voice"),
+                    value: languageSettingsSummary,
+                    systemImage: "globe"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.language")
+        case .diagnostics:
+            NavigationLink(value: SettingsDestination.diagnostics) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.diagnosis_and_support"),
+                    systemImage: "stethoscope"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.diagnostics")
+        case .advanced:
+            NavigationLink(value: SettingsDestination.advanced) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.advanced_and_development"),
+                    systemImage: "hammer"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.advancedDevelopment")
+        case .about:
+            NavigationLink(value: SettingsDestination.about) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.about_and_legal"),
+                    systemImage: "info.circle"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.aboutLegal")
+        case .community:
+            NavigationLink(value: SettingsDestination.community) {
+                SettingsValueLabel(
+                    title: L10n.text("ui.join_user_group"),
+                    systemImage: "person.2"
+                )
+            }
+            .settingsStandardListRow()
+            .accessibilityIdentifier("settings.community")
         }
     }
 
@@ -434,48 +620,66 @@ struct SettingsView: View {
         _ = await (codexQuota, claudeQuota, agyQuota)
     }
 
+    private var settingsDeviceCardName: String {
+        let trimmed = appStore.activeConnectionProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? L10n.text("ui.current_mac") : trimmed
+    }
+
     private var compactConnectionStatusText: String {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.title
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.network_is_unavailable")
         }
-        if case .connected = appStore.connectionStatus {
+        switch devicePresentation.status {
+        case .connected:
             return L10n.text("ui.connected")
+        case .failed:
+            return L10n.text("ui.connection_interrupted")
+        case .testing:
+            return L10n.text("ui.connecting")
+        case .idle:
+            return devicePresentation.title
         }
-        return appStore.connectionStatus.title
     }
 
     private var connectionWarningText: String? {
-        if let termination = appStore.connectionTermination {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             return termination.message
         }
         if sessionStore.isNetworkUnavailable {
             return L10n.text("ui.the_network_is_unavailable_and_synchronization_has_been")
         }
+        if case .failed(let message) = devicePresentation.status {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L10n.text("ui.connection_failed") : trimmed
+        }
         return nil
     }
 
-    private func connectionStatusTone(tokens: ThemeTokens) -> Color {
-        if appStore.connectionTermination != nil || sessionStore.isNetworkUnavailable {
-            return tokens.warning
-        }
-        switch appStore.connectionStatus {
-        case .connected:
-            return tokens.success
-        case .testing:
-            return tokens.accent
-        case .failed:
-            return tokens.warning
-        case .idle:
-            return tokens.secondaryText
-        }
+    /// 「剩余额度」分组仅在已配置且有当前电脑名时外显电脑名称，避免未配置时出现占位词。
+    static func quotaHeaderComputerName(
+        isConfigured: Bool,
+        currentProfileDisplayName: String?
+    ) -> String? {
+        guard isConfigured else { return nil }
+        let trimmed = currentProfileDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var currentMacDisplayName: String {
-        appStore.connectionProfileSettingsModel.current?.profile.displayName
-            ?? L10n.text("ui.current_mac")
+    private var quotaComputerDisplayName: String? {
+        Self.quotaHeaderComputerName(
+            isConfigured: appStore.isConfigured,
+            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.profile.displayName
+        )
+    }
+
+    private var preferredRuntimeSummary: String {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredRuntimeRawValue,
+            enabledRawValue: enabledRuntimesRawValue
+        ).choiceTitle
     }
 
     private var appLanguageSelection: Binding<AppLanguage> {
@@ -506,10 +710,68 @@ struct SettingsView: View {
         if let onOpenDevices {
             onOpenDevices()
         } else {
-            navigation.mePath.append(.connection)
+            navigation.push(.connection, usesDevicePath: false)
         }
     }
 
+}
+
+/// 「我的」页分组与条目归属单一事实源：视图渲染与单元测试共用，避免信息架构重构后发生漂移。
+enum SettingsMeItem: Hashable {
+    case quota
+    case defaultModels
+    case defaultPermissions
+    case defaultSendMethod
+    case appearance
+    case language
+    case diagnostics
+    case advanced
+    case about
+    case community
+}
+
+enum SettingsMeSection: Hashable {
+    case remainingQuota
+    case sessionPreferences
+    case appPreferences
+    case more
+
+    static let orderedSections: [Self] = [
+        .remainingQuota,
+        .sessionPreferences,
+        .appPreferences,
+        .more,
+    ]
+
+    var titleKey: String {
+        switch self {
+        case .remainingQuota:
+            return "ui.remaining_quota"
+        case .sessionPreferences:
+            return "ui.session_preferences"
+        case .appPreferences:
+            return "ui.app_preferences"
+        case .more:
+            return "ui.more"
+        }
+    }
+
+    static func items(in section: Self, hasCommunityContact: Bool) -> [SettingsMeItem] {
+        switch section {
+        case .remainingQuota:
+            return [.quota]
+        case .sessionPreferences:
+            return [.defaultModels, .defaultPermissions, .defaultSendMethod]
+        case .appPreferences:
+            return [.appearance, .language]
+        case .more:
+            var result: [SettingsMeItem] = [.diagnostics, .advanced, .about]
+            if hasCommunityContact {
+                result.append(.community)
+            }
+            return result
+        }
+    }
 }
 
 /// 设置行：图标、标题，行尾可带一个值。
@@ -524,6 +786,8 @@ struct SettingsValueLabel: View {
     let title: String
     var value: String? = nil
     let systemImage: String
+    /// 用途说明始终跟在标题下方，避免宽屏把它误排成右对齐的当前值。
+    var valueBelowTitle = false
     var valueTint: Color? = nil
     /// 动作行（点了就执行，不导航）用强调色标题区分于导航行，与列表里的按钮惯例一致。
     var titleTint: Color? = nil
@@ -534,7 +798,10 @@ struct SettingsValueLabel: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
+        HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             Image(systemName: systemImage)
                 .font(.system(size: symbolPointSize, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
@@ -546,26 +813,29 @@ struct SettingsValueLabel: View {
                 .accessibilityHidden(true)
 
             if let value {
-                ViewThatFits(in: .horizontal) {
-                    if !dynamicTypeSize.isAccessibilitySize {
+                let stacked = VStack(alignment: .leading, spacing: 4) {
+                    titleText(tokens: tokens)
+                    valueText(value, tokens: tokens)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if valueBelowTitle || dynamicTypeSize.isAccessibilitySize {
+                    stacked
+                } else {
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
                             titleText(tokens: tokens).fixedSize()
                             Spacer(minLength: 12)
                             valueText(value, tokens: tokens).fixedSize()
                         }
+                        stacked
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        titleText(tokens: tokens)
-                        valueText(value, tokens: tokens)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 10)
                 }
             } else {
                 titleText(tokens: tokens)
             }
         }
-        // 标准行只规定下限。翻译变长或字体变大时必须能增加高度。
+        // 单行仍由最小行高控制，多行标题和副标题都与分隔线保持间距。
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
         .contentShape(Rectangle())
         // 卡片内的分隔线从标题文字起画，图标列不被线切开。
@@ -587,7 +857,7 @@ struct SettingsValueLabel: View {
         Text(value)
             .settingsDetailFont()
             .monospacedDigit()
-            .foregroundStyle(valueTint ?? tokens.secondaryText)
+            .foregroundStyle(valueTint ?? (valueBelowTitle ? tokens.settingsIconTint : tokens.secondaryText))
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -595,6 +865,19 @@ struct SettingsValueLabel: View {
         dynamicTypeSize.isAccessibilitySize
             ? SettingsLayoutMetrics.accessibilityRowHeight
             : SettingsLayoutMetrics.standardRowHeight
+    }
+}
+
+private struct SettingsTranslucentNavigationContainerModifier: ViewModifier {
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.containerBackground(.clear, for: .navigation)
+        } else {
+            content
+        }
     }
 }
 
@@ -629,231 +912,193 @@ struct AccountTokenUsageCard: View {
             .accessibilityElement(children: .contain)
     }
 
-    /// 卡片内只保留多运行时配额环与图例；外层分组标题已标明「Token 使用量」，
-    /// 图形本身自解释，文字标签由 accessibilityLabel 承担。
     private func quotaPanel(tokens: ThemeTokens, ringDiameter: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let onlyItem = singleUsageItem {
-                singleWindowBar(item: onlyItem, tokens: tokens)
-            } else if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 14) {
-                    usageRings(tokens: tokens, diameter: 92)
-                    usageLegend(tokens: tokens)
-                }
+        let items = usageItems
+        return VStack(alignment: .leading) {
+            if items.count == 1, let item = items.first {
+                singleWindowBar(item: item, tokens: tokens)
             } else {
-                HStack(alignment: .center, spacing: 16) {
-                    usageRings(tokens: tokens, diameter: ringDiameter)
-                    usageLegend(tokens: tokens)
+                let layout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+                    : AnyLayout(HStackLayout(alignment: .center, spacing: 20))
+                layout {
+                    // 各环对应独立额度。环心留空，百分比与各自的窗口一起显示和朗读。
+                    CombinedUsageRingsGraphic(
+                        items: items,
+                        expectedRingCount: Self.ringCount(forItemCount: items.count),
+                        diameter: dynamicTypeSize.isAccessibilitySize ? 92 : ringDiameter,
+                        lineWidth: 6,
+                        ringSpacing: 6
+                    )
+                    usageLegend(items: items, tokens: tokens)
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.tokenUsage.quota")
     }
 
-    /// 只接了一个 runtime（例如没有 Claude 通道）时，三环退化成一条进度条。
-    private var singleUsageItem: CombinedUsageItem? {
-        let items = usageItems
-        return items.count == 1 ? items[0] : nil
-    }
-
-    /// 只有 2 个有效窗口时（例如仅启用 Gemini 或仅启用 Claude），画 2 环而非 3 环，
-    /// 避免最内侧永远留一条空灰轨；空态占位或 3 窗口时保持 3 环。
     static func ringCount(forItemCount itemCount: Int) -> Int {
         itemCount == 2 ? 2 : 3
     }
 
-    private func usageRings(tokens: ThemeTokens, diameter: CGFloat) -> some View {
-        let ringCount = Self.ringCount(forItemCount: usageItems.count)
-        return VStack(spacing: 6) {
-            ZStack {
-                CombinedUsageRingsGraphic(
-                    items: usageItems,
-                    expectedRingCount: ringCount,
-                    diameter: diameter,
-                    lineWidth: Self.ringLineWidth,
-                    ringSpacing: Self.ringSpacing
-                )
-
-                // 三个百分比平权并列时，用户看不出哪个窗口先耗尽。环心只放最紧张的那个，
-                // 明细仍由右侧图例给出。无障碍字号下环心装不下，改由图例独自承担。
-                //
-                // 环心不再重复写出窗口名：最短的那条弧本身就指明了是哪个窗口，
-                // 再写一遍 provider · window 会让同一条信息在卡片上出现第三次。
-                // 数字用正文色而不是该窗口的 tint——tint 是为环形轨道挑的，
-                // 放到浅色底上做文字达不到需要的对比度。
-                if !dynamicTypeSize.isAccessibilitySize, let tightestItem {
-                    Text(tightestItem.window.remainingPercentText ?? "—")
-                        .font(themeStore.uiFont(.footnote, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .frame(width: Self.ringInnerHoleDiameter(for: diameter, ringCount: ringCount))
-                }
-            }
-            .frame(width: diameter, height: diameter)
-        }
-        // 环形和环心数字是同一条信息，拆成两个元素读会让 VoiceOver 念出无意义的裸数字。
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
-    }
-
-    private static let ringLineWidth: CGFloat = 6
-    // 环间距直接决定环心可用宽度：8pt 时 84 直径只剩 22pt，放不下「17%」会被截成「1...」。
-    private static let ringSpacing: CGFloat = 6
-
-    /// N 环由外到内每层缩小 (lineWidth + ringSpacing) * 2；环心可用宽度是最内环再去掉一个线宽。
-    private static func ringInnerHoleDiameter(for diameter: CGFloat, ringCount: Int = 3) -> CGFloat {
-        let step = (ringLineWidth + ringSpacing) * 2
-        let innerIndex = max(ringCount - 1, 0)
-        return max(diameter - step * CGFloat(innerIndex) - ringLineWidth, 24)
-    }
-
-    /// 剩余比例最低的窗口，也就是最先耗尽的那个。没有可用进度时不猜。
-    private var tightestItem: CombinedUsageItem? {
-        usageItems
-            .filter { $0.window.remainingProgress != nil }
-            .min { ($0.window.remainingProgress ?? 1) < ($1.window.remainingProgress ?? 1) }
-    }
-
-    private var ringsAccessibilityValue: String {
-        let items = usageItems
-        guard !items.isEmpty else {
-            return L10n.text("ui.token_activity_waiting")
-        }
-        return items
-            .map { "\($0.providerName) \($0.window.label) \($0.window.remainingPercentText ?? "—")" }
-            .joined(separator: ", ")
+    /// 即使本地化时间恰巧显示为同一分钟，也不能把不同时刻的重置合并。
+    private func sharedResetText(for items: [CombinedUsageItem]) -> String? {
+        guard let first = items.first?.window, !first.resetText.isEmpty,
+              items.dropFirst().allSatisfy({
+                  $0.window.resetDate == first.resetDate && $0.window.resetText == first.resetText
+              }) else { return nil }
+        return first.resetText
     }
 
     @ViewBuilder
-    private func usageLegend(tokens: ThemeTokens) -> some View {
-        let items = usageItems
-
+    private func usageLegend(items: [CombinedUsageItem], tokens: ThemeTokens) -> some View {
         if items.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
-                if includesCodex {
-                    Text(codexDisplay.creditText)
-                }
-                if includesClaude {
-                    Text(claudeDisplay.creditText)
-                }
-                if includesAgy {
-                    Text(agyDisplay.creditText)
+            VStack(alignment: .leading, spacing: 6) {
+                if includesCodex { Text(codexDisplay.creditText) }
+                if includesClaude { Text(claudeDisplay.creditText) }
+                if includesAgy { Text(agyDisplay.creditText) }
+                if !includesCodex && !includesClaude && !includesAgy {
+                    Text(L10n.text("ui.account_usage_has_not_been_obtained_yet"))
                 }
             }
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(tokens.secondaryText)
+            .settingsCaptionStyle()
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            // 一行还是两行必须整组一起决定。让每项各自 ViewThatFits 会出现
-            // 「第一项一行、第二项两行、第三项又一行」的锯齿，看着就是乱换行。
-            ViewThatFits(in: .horizontal) {
-                if !dynamicTypeSize.isAccessibilitySize {
-                    legendStack(items: items, tokens: tokens, usesSingleLine: true)
+            let sharedReset = sharedResetText(for: items)
+            VStack(alignment: .leading, spacing: 10) {
+                legendHeader(reset: sharedReset)
+                ViewThatFits(in: .horizontal) {
+                    if horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize {
+                        // 宽屏把窗口和值放在同一列，避免跨过整个详情栏找对应数字。
+                        HStack(alignment: .top, spacing: 18) {
+                            ForEach(items) { item in
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: sharedReset == nil ? 10 : 7) {
+                        ForEach(items) { item in
+                            ViewThatFits(in: .horizontal) {
+                                legendItem(item, tokens: tokens, column: false, showsReset: sharedReset == nil)
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                            }
+                        }
+                    }
                 }
-                legendStack(items: items, tokens: tokens, usesSingleLine: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func legendStack(
-        items: [CombinedUsageItem],
-        tokens: ThemeTokens,
-        usesSingleLine: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: usesSingleLine ? 7 : 10) {
-            ForEach(items) { item in
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(item.tint)
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-
-                    legendItemContent(
-                        item: item,
-                        tokens: tokens,
-                        usesSingleLine: usesSingleLine
-                    )
+    private func legendHeader(reset: String?) -> some View {
+        let heading = Text(L10n.text("ui.current_remaining"))
+            .settingsSectionHeaderStyle()
+        return ViewThatFits(in: .horizontal) {
+            if let reset {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    heading
+                    Spacer(minLength: 0)
+                    resetLabel(reset)
                 }
-                .accessibilityElement(children: .combine)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                heading
+                if let reset { resetLabel(reset) }
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
-    /// 窄列(iPhone 环形右侧只有约 240pt)放不下三段，就把重置时间落到第二行；
-    /// iPad 的图例列宽得多，一行就能同时给出窗口、重置时间和剩余比例。
-    /// 固定成两行会让 iPad 显得拥挤，固定成一行则会在 iPhone 上被压扁。
-    @ViewBuilder
-    private func legendItemContent(
-        item: CombinedUsageItem,
+    private func legendItem(
+        _ item: CombinedUsageItem,
         tokens: ThemeTokens,
-        usesSingleLine: Bool
+        column: Bool,
+        showsReset: Bool
     ) -> some View {
-        let name = Text("\(item.providerName) · \(item.window.label)")
-            .font(themeStore.uiFont(.caption, weight: .medium))
+        let layout = column
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(item.tint)
+                .frame(width: 7, height: 7)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                layout {
+                    windowName(item, tokens: tokens)
+                    if !column { Spacer(minLength: 0) }
+                    Text(item.window.remainingPercentText ?? "—")
+                        .settingsTitleFont(weight: .semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                if showsReset { resetLabel(item.window.resetText) }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
+    }
+
+    private func windowName(_ item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
+        Text("\(item.providerName) · \(item.window.label)")
+            .settingsDetailFont(weight: .medium)
             .foregroundStyle(tokens.primaryText)
-
-        // 只有「还剩多少」而没有「什么时候回血」，用户没法判断要不要现在省着用。
-        let reset = Text(item.window.resetText)
-            .font(themeStore.uiFont(.caption2))
-            .foregroundStyle(tokens.tertiaryText)
-
-        let percent = Text(item.window.remainingPercentText ?? "—")
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .monospacedDigit()
-            .foregroundStyle(
-                item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText
-            )
-
-        if usesSingleLine {
-            HStack(spacing: 8) {
-                name.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                reset.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                percent
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    name
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    percent
-                }
-                reset.lineLimit(1).minimumScaleFactor(0.8)
-            }
-        }
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 只有一个窗口时三环里两条是空轨道，大半个圆是无意义的留白。
-    /// 单窗口改用一条占满宽度的进度条，同样的信息密度换来更少的空白。
+    private func resetLabel(_ text: String) -> some View {
+        Text(text)
+            .settingsCaptionStyle()
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func usageDescription(_ item: CombinedUsageItem) -> String {
+        L10n.format("ui.usage_window_accessibility_value", item.window.remainingText, item.window.resetText)
+    }
+
     private func singleWindowBar(item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // 窗口、重置时间和剩余比例挤在一行，配额区就只占两行；
-            // 原先标题、进度条、重置各占一行，把整张卡压得头重脚轻。
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(item.providerName) · \(item.window.label)")
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+        let name = windowName(item, tokens: tokens)
+        let reset = resetLabel(item.window.resetText)
+        let remaining = Text(item.window.remainingText)
+            .settingsTitleFont(weight: .semibold)
+            .monospacedDigit()
+            .foregroundStyle(tokens.primaryText)
+            .fixedSize(horizontal: false, vertical: true)
 
-                Text(item.window.resetText)
-                    .font(themeStore.uiFont(.caption))
-                    .foregroundStyle(tokens.tokenActivityAxisText)
-                    .lineLimit(1)
+        return VStack(alignment: .leading, spacing: 9) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    name
+                    reset
+                    Spacer(minLength: 0)
+                    remaining
+                }
 
-                Spacer(minLength: 8)
-
-                Text(item.window.remainingPercentText ?? "—")
-                    // 单窗口时这是卡片里唯一的数字，但不该大到压过下方点格图。
-                    .font(themeStore.uiFont(.callout, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(tokens.primaryText)
+                VStack(alignment: .leading, spacing: 4) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            name
+                            Spacer(minLength: 0)
+                            remaining
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            name
+                            remaining
+                        }
+                    }
+                    reset
+                }
             }
 
             GeometryReader { proxy in
@@ -874,8 +1119,8 @@ struct AccountTokenUsageCard: View {
             .frame(height: 6)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
     }
 
     /// 服务端的 primary/secondary 槽位并不稳定，因此按真实时长选择而不是写死槽位。
@@ -892,30 +1137,74 @@ struct AccountTokenUsageCard: View {
     }
 }
 
-private struct AccountUsageRefreshButton: View {
+struct AccountUsageHeader: View {
+    let title: String
+    let computerName: String?
+    let showsDivider: Bool
     let isRefreshing: Bool
     let onRefresh: () async -> Void
 
     var body: some View {
+        // 先给刷新控件留足实际宽度。文字放不下时改为上下两行，长名称本身也可换行。
+        HStack(spacing: SettingsLayoutMetrics.groupTitleAccessorySpacing) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    heading
+                    Spacer(minLength: SettingsLayoutMetrics.groupTitleAccessorySpacing)
+                    computerLabel
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    heading
+                    computerLabel
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, SettingsLayoutMetrics.groupTitleBottomSpacing)
+
+            refreshButton.fixedSize()
+        }
+        .padding(
+            .top,
+            showsDivider ? SettingsLayoutMetrics.groupTitleSeparation - SettingsLayoutMetrics.groupTitleBottomSpacing : 0
+        )
+        .settingsStandardListRow()
+    }
+
+    private var heading: some View {
+        Text(title)
+            .settingsSectionHeaderStyle()
+            .lineLimit(nil)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("settings.tokenUsage.title")
+    }
+
+    @ViewBuilder private var computerLabel: some View {
+        if let computerName {
+            Text(computerName)
+                .settingsCaptionStyle()
+                .lineLimit(nil)
+                .accessibilityIdentifier("settings.tokenUsage.computerName")
+        }
+    }
+
+    private var refreshButton: some View {
         Button {
             Task { await onRefresh() }
         } label: {
-            // 与设备页线路行的刷新标记同一个样子：不单独画一枚带底色和描边的圆钮。
-            // 标记贴右，与下方各行的箭头落在同一列；44pt 命中区向左延伸（#563）。
-            SettingsTrailingAccessory(
-                systemImage: "arrow.clockwise",
-                isBusy: isRefreshing,
-                isDecorative: false
-            )
-            .frame(width: 44, height: 44, alignment: .trailing)
-            .contentShape(Rectangle())
+            // 标记仍与下方箭头靠右对齐（#563），辅助字号下允许图标超过最小热区。
+            // 进度圈叠在原图标的位置，刷新时保留辅助字号下更高的按钮热区。
+            SettingsTrailingAccessory(systemImage: "arrow.clockwise", isDecorative: false)
+                .opacity(isRefreshing ? 0 : 1)
+                .overlay {
+                    if isRefreshing {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // 布局只占标记本身的宽度，多出的命中区向左压在标题行的空白上。
-        // 高度同理不撑高标题行，「Token 使用量」才与设备页「当前电脑」落在同一高度，
-        // 切 Tab 时第一组标题不上下跳。
-        .padding(.leading, SettingsLayoutMetrics.trailingAccessoryWidth - 44)
-        .padding(.vertical, -14)
         .disabled(isRefreshing)
         .accessibilityLabel(
             isRefreshing
@@ -940,6 +1229,7 @@ struct SettingsConnectionCard: View {
     let savedDeviceCount: Int
     let statusTint: Color
     let warningText: String?
+    var hostPlatform: HostPlatformIconKind? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -947,12 +1237,21 @@ struct SettingsConnectionCard: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 20, weight: .regular))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
-                    .frame(width: SettingsLayoutMetrics.iconSlot)
-                    .accessibilityHidden(true)
+                if let hostPlatform {
+                    HostPlatformGlyph(kind: hostPlatform, size: 22)
+                        .frame(
+                            width: SettingsLayoutMetrics.iconSlot,
+                            height: SettingsLayoutMetrics.iconSlot
+                        )
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 20, weight: .regular))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(hasWarning ? tokens.warning : tokens.settingsIconTint)
+                        .frame(width: SettingsLayoutMetrics.iconSlot)
+                        .accessibilityHidden(true)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(deviceName)
@@ -1019,7 +1318,9 @@ struct DiagnosticsAndSupportSettingsView: View {
                 NavigationLink(value: SettingsDestination.appDiagnostics) {
                     SettingsValueLabel(
                         title: L10n.text("ui.app_diagnostics"),
-                        systemImage: "waveform.badge.magnifyingglass"
+                        value: L10n.text("ui.app_diagnostics_summary"),
+                        systemImage: "waveform.badge.magnifyingglass",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
@@ -1027,13 +1328,20 @@ struct DiagnosticsAndSupportSettingsView: View {
 
                 NavigationLink(value: SettingsDestination.doctor) {
                     SettingsValueLabel(
-                        title: L10n.text("ui.diagnosis_and_support"),
-                        systemImage: "stethoscope"
+                        title: L10n.text("ui.computer_diagnostics"),
+                        value: L10n.text("ui.computer_diagnostics_summary"),
+                        systemImage: "stethoscope",
+                        valueBelowTitle: true
                     )
                 }
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.doctor")
+            } header: {
+                SettingsGroupHeader(showsDivider: false)
+            }
+            .settingsGroupRowStyle()
 
+            Section {
                 NavigationLink(value: SettingsDestination.support) {
                     SettingsValueLabel(
                         title: L10n.text("ui.support_and_contact"),
@@ -1043,7 +1351,7 @@ struct DiagnosticsAndSupportSettingsView: View {
                 .settingsStandardListRow()
                 .accessibilityIdentifier("settings.support")
             } header: {
-                SettingsGroupHeader(showsDivider: false)
+                SettingsGroupHeader()
             }
             .settingsGroupRowStyle()
         }

@@ -299,6 +299,101 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(unchanged.revision, switched.revision)
     }
 
+    func testAdjacentMessageTimestampsUseOneCaptionPerMinute() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let messages: [ConversationTimelineItem] = [
+            .message(ConversationMessage(role: .user, content: "提问", createdAt: time)),
+            .message(ConversationMessage(role: .assistant, content: "回复", createdAt: time.addingTimeInterval(2))),
+            .message(ConversationMessage(role: .user, content: "追问", createdAt: time.addingTimeInterval(3))),
+            .message(ConversationMessage(role: .assistant, content: "第二条", createdAt: time.addingTimeInterval(60)))
+        ]
+        func repeats(_ index: Int, hasSeparator: Bool = false) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: index, in: messages, hasSeparator: hasSeparator, calendar: Calendar(identifier: .gregorian)
+            )
+        }
+        XCTAssertFalse(repeats(0))
+        XCTAssertTrue(repeats(1))
+        XCTAssertTrue(repeats(2))
+        XCTAssertFalse(repeats(3))
+        XCTAssertTrue(repeats(3, hasSeparator: true))
+    }
+
+    func testLatestReplyKeepsTimeWhenOtherCaptionsRepeat() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(role: .user, content: "提问", createdAt: date)
+        var reply = ConversationMessage(role: .assistant, content: "回复", createdAt: date, sendStatus: .sending)
+        let next = ConversationMessage(role: .assistant, content: "补充", createdAt: date)
+        let rows: [ConversationTimelineItem] = [.message(user), .message(reply)]
+        XCTAssertEqual(placements(rows), [.inline, .inline])
+        reply.sendStatus = .confirmed
+        XCTAssertEqual(placements([.message(user), .message(reply)], separator: 1), [.inline, .inline])
+        XCTAssertEqual(placements([.message(user), .message(reply), .message(next)]), [.inline, .repeated, .inline])
+        XCTAssertTrue(ConversationTimestampPlacement.repeated.showsInline(voiceOver: true))
+    }
+
+    func testLastReplyTimeMovesToAdjacentFilesButNeverUsesToolTime() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(turnID: "t", role: .user, content: "提问", createdAt: date)
+        let edit = ConversationMessage(
+            turnID: "t", role: .system, kind: .fileChangeSummary, content: "修改", createdAt: date
+        )
+        var reply = ConversationMessage(
+            turnID: "t", role: .assistant, content: "完成", createdAt: date, updatedAt: date.addingTimeInterval(3)
+        )
+        func checkReply(_ answer: ConversationMessage) {
+            let rows = ConversationTimelineItemBuilder.items(from: [user, edit, answer]) + [.progress("t")]
+            XCTAssertEqual(placements(rows), [
+                .inline, .inline, .movedToFiles,
+                .fileCaption(text: answer.displayTimestampText, isFallback: answer.isTimestampFallback,
+                             details: answer.timestampCaptionText),
+                .inline
+            ])
+        }
+        checkReply(reply)
+        reply.updatedAt = date.addingTimeInterval(122)
+        reply.isTimestampFallback = true
+        checkReply(reply)
+        XCTAssertFalse(ConversationTimestampPlacement.movedToFiles.showsInline(voiceOver: true))
+        let interrupted = ConversationTimelineItemBuilder.items(from: [user, edit])
+        XCTAssertEqual(placements(interrupted), [.inline, .inline, .inline])
+        XCTAssertEqual(placements([.message(reply)] + interrupted).last, .inline)
+    }
+
+    private func placements(
+        _ rows: [ConversationTimelineItem], separator: Int? = nil
+    ) -> [ConversationTimestampPlacement] {
+        let latest = ConversationTimestampSeparatorPolicy.lastReplyIndex(in: rows)
+        return rows.indices.map { index in
+            ConversationTimestampSeparatorPolicy.placement(
+                at: index, in: rows, lastReplyIndex: latest, hasSeparator: index == separator, calendar: .current
+            )
+        }
+    }
+
+    func testShortStreamingReplyKeepsTheSameTimestampLayoutAtCompletion() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(role: .user, content: "问题", createdAt: time)
+        var reply = ConversationMessage(
+            role: .assistant, content: "回答", createdAt: time.addingTimeInterval(1), sendStatus: .sending
+        )
+        func repeats(_ message: ConversationMessage) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: 1, in: [.message(user), .message(message)], hasSeparator: false, calendar: .current
+            )
+        }
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .confirmed
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .sending
+        reply.updatedAt = time.addingTimeInterval(61)
+        XCTAssertFalse(repeats(reply))
+        reply.updatedAt = nil
+        reply.isTimestampFallback = true
+        XCTAssertFalse(repeats(reply))
+        XCTAssertFalse(repeats(ConversationMessage(role: .user, content: "追加", createdAt: time, sendStatus: .sending)))
+    }
+
     func testTimestampSeparatorAppearsAcrossDayAndLongGapOnly() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
@@ -435,6 +530,96 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(pad.symbolName, "arrow.down")
     }
 
+    private func activeInput(_ source: ConversationTimelineSourceSnapshot) -> ConversationTimelinePresentationInput {
+        ConversationTimelinePresentationInput(
+            scope: source.scope,
+            revision: source.revision,
+            provider: .codex,
+            showsDetailedTranscript: false,
+            expandedProcessMessageIDs: [],
+            collapsedProcessMessageIDs: [],
+            activeTurn: nil,
+            timestampFormattingGeneration: 0,
+            localeIdentifier: "zh_Hans_CN",
+            hourCycle: .zeroToTwentyThree,
+            calendarIdentifier: .gregorian,
+            timeZoneIdentifier: "Asia/Shanghai"
+        )
+    }
+
+    func testPhoneGestureOnlyReplaysDeferredInputAndReleasesLibraryOnExit() async throws {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let source = ConversationStore()
+        source.activate(profileID: "profile")
+        source.appendUser("原文", sessionID: "thread")
+        let controller = ConversationTimelineScrollController()
+        let cache = ConversationTimelineItemCache()
+        let first = source.timelineSource(for: "thread")
+        XCTAssertTrue(controller.prepare(cache.snapshot(from: first)))
+        var rendered: [UInt64] = []
+        func content(_ input: ConversationTimelineSourceSnapshot, active: Bool = true) -> some View {
+            let identity: ConversationTimelineSnapshotIdentity = active ? .active(activeInput(input)) : .suspended
+            return Color.clear.background {
+                ConversationTimelineInteraction(
+                    controller: controller, store: store, input: identity, isPhone: true
+                ) {
+                    if !controller.isInteracting { rendered.append(input.revision) }
+                }
+            }
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: content(first))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func settle() async throws {
+            for _ in 0..<3 {
+                host.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        try await settle()
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        controller.phaseChanged(.idle)
+        try await settle()
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        XCTAssertEqual(rendered, [first.revision], "空手势不应重放相同快照")
+
+        controller.phaseChanged(.tracking)
+        try await settle()
+        source.appendUser("新内容", sessionID: "thread")
+        let next = source.timelineSource(for: "thread")
+        host.rootView = content(next)
+        controller.phaseChanged(.decelerating)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision])
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        controller.phaseChanged(.idle)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision, next.revision])
+
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        host.rootView = content(next, active: false)
+        try await settle()
+        XCTAssertFalse(controller.isInteracting)
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        host.rootView = content(next)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision, next.revision, next.revision])
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        window.rootViewController = nil
+        try await settle()
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+    }
+
     func testBackgroundTabGateFreezesProjectionAndFlushesLatestSnapshotOnForegroundReturn() throws {
         let store = ConversationStore()
         store.activate(profileID: "profile")
@@ -451,24 +636,6 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         )
 
         let initialSource = store.timelineSource(for: sessionID)
-        let activeInput = { (source: ConversationTimelineSourceSnapshot) -> ConversationTimelinePresentationInput in
-            ConversationTimelinePresentationInput(
-                scope: source.scope,
-                revision: source.revision,
-                isInteracting: false,
-                provider: .codex,
-                showsDetailedTranscript: false,
-                expandedProcessMessageIDs: [],
-                collapsedProcessMessageIDs: [],
-                activeTurn: nil,
-                timestampFormattingGeneration: 0,
-                localeIdentifier: "zh_Hans_CN",
-                hourCycle: .zeroToTwentyThree,
-                calendarIdentifier: .gregorian,
-                timeZoneIdentifier: "Asia/Shanghai"
-            )
-        }
-
         XCTAssertTrue(ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: true))
         let initialIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
             isActive: true,
@@ -586,6 +753,214 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
                 "integrated=\(testCase.integrated) active=\(testCase.active) 应透传 phoneConversationDetailIsActive"
             )
             window.isHidden = true
+        }
+    }
+
+    func testUserMessageFooterPresentationUnifiesDeliveryStatusAndTimestamp() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func makeMessage(
+            sendStatus: MessageSendStatus,
+            userDelivery: UserMessageDelivery? = nil,
+            isFallback: Bool = false
+        ) -> ConversationMessage {
+            ConversationMessage(
+                role: .user,
+                content: "测试消息",
+                createdAt: time,
+                sendStatus: sendStatus,
+                userDelivery: userDelivery,
+                isTimestampFallback: isFallback
+            )
+        }
+
+        // 无投递标识的历史只保留时间；估算时间仍保留无障碍估算语义。
+        let confirmedFallback = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .confirmed, isFallback: true),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: true
+        )
+        XCTAssertNil(confirmedFallback.statusText)
+        XCTAssertFalse(confirmedFallback.isFailure)
+        XCTAssertNotNil(confirmedFallback.timestampText)
+        XCTAssertTrue(confirmedFallback.isTimestampFallback)
+        XCTAssertEqual(
+            confirmedFallback.timestampAccessibilityLabel,
+            L10n.format("ui.message_time_full_estimate_value", confirmedFallback.timestampText ?? "")
+        )
+
+        // 同分钟折叠且无状态时不渲染空脚标。
+        let hidden = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .confirmed),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: false
+        )
+        XCTAssertTrue(hidden.isEmpty)
+
+        // 送达图标仍保留完整的无障碍状态词，电脑排队继续显示明确的提示。
+        let activeSent = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: true
+        )
+        XCTAssertEqual(activeSent.statusText, L10n.text("ui.message_status_sent"))
+        XCTAssertEqual(activeSent.status, .delivered)
+        XCTAssertNotNil(activeSent.timestampText)
+
+        let inactiveSent = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent),
+            showsActiveDeliveryStatus: false,
+            showsTimestamp: true
+        )
+        XCTAssertNil(inactiveSent.statusText)
+
+        let desktopQueued = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .sent, userDelivery: .desktopQueued),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: false
+        )
+        XCTAssertEqual(desktopQueued.statusText, L10n.text("ui.message_status_desktop_queued"))
+        XCTAssertNotEqual(desktopQueued.status, .delivered)
+        XCTAssertNil(desktopQueued.timestampText)
+
+        // 发送中和排队的状态文案也用于 VoiceOver。
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.sending")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending, userDelivery: .desktopQueued),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.sending")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .sending, userDelivery: .guided),
+                showsActiveDeliveryStatus: true,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_steering")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .local, userDelivery: .queued),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_queued")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .local),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.to_be_sent")
+        )
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .confirmed, userDelivery: .injected),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_steered")
+        )
+
+        // 待确认在普通模式显示简短状态，在桌面排队模式交由输入区处理；失败态标红。
+        XCTAssertEqual(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .uncertain),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText,
+            L10n.text("ui.message_status_unconfirmed")
+        )
+        XCTAssertNil(
+            UserMessageFooterPresentation.make(
+                for: makeMessage(sendStatus: .uncertain, userDelivery: .desktopQueued),
+                showsActiveDeliveryStatus: false,
+                showsTimestamp: true
+            ).statusText
+        )
+        let failed = UserMessageFooterPresentation.make(
+            for: makeMessage(sendStatus: .failed),
+            showsActiveDeliveryStatus: true,
+            showsTimestamp: true
+        )
+        XCTAssertEqual(failed.statusText, L10n.text("ui.sending_failed"))
+        XCTAssertTrue(failed.isFailure)
+    }
+
+    func testDeliveryMarkSurvivesReplyAndEchoInEitherAcknowledgementOrder() throws {
+        for echoFirst in [false, true] {
+            let store = ConversationStore()
+            let session = "thread"
+            let client = "local-input"
+            store.appendLocalUser("继续", sessionID: session, clientMessageID: client)
+            func footer() throws -> UserMessageFooterPresentation {
+                let inputs = store.messages(for: session).filter { $0.role == .user }
+                XCTAssertEqual(inputs.count, 1)
+                return .make(
+                    for: try XCTUnwrap(inputs.first),
+                    showsActiveDeliveryStatus: false, showsTimestamp: false
+                )
+            }
+            XCTAssertEqual(try footer().status, .sending)
+            XCTAssertEqual(try footer().accessibilityLabel, L10n.text("ui.sending"))
+            let echo = AgentMessage(
+                id: "echo", sessionID: session, clientMessageID: client, turnID: "turn",
+                itemID: "prompt", role: .user, content: "继续"
+            )
+            if echoFirst {
+                store.completeMessage(echo, metadata: .empty, fallbackSessionID: session)
+                XCTAssertEqual(try footer().status, .delivered)
+            }
+            store.updateSendStatus(clientMessageID: client, sessionID: session, status: .sent)
+            XCTAssertEqual(try footer().status, .delivered)
+            store.completeMessage(
+                AgentMessage(id: "answer", sessionID: session, turnID: "turn", role: .assistant, content: "好的"),
+                metadata: .empty, fallbackSessionID: session
+            )
+            XCTAssertEqual(try footer().status, .delivered)
+            if !echoFirst {
+                store.completeMessage(echo, metadata: .empty, fallbackSessionID: session)
+            }
+            let confirmed = try footer()
+            XCTAssertEqual(confirmed.status, .delivered)
+            XCTAssertEqual(confirmed.accessibilityLabel, L10n.text("ui.message_status_sent"))
+            XCTAssertFalse(confirmed.isEmpty, "同分钟隐藏时间时，单勾仍需可见")
+        }
+    }
+
+    func testDeliveryMarkExcludesNonDeliveryAndSpecialMessages() {
+        func status(_ send: MessageSendStatus, _ delivery: UserMessageDelivery? = nil,
+                    kind: MessageKind = .message) -> UserMessageFooterPresentation.Status? {
+            UserMessageFooterPresentation.make(
+                for: ConversationMessage(
+                    clientMessageID: "input", role: .user, kind: kind, content: "测试",
+                    sendStatus: send, userDelivery: delivery
+                ),
+                showsActiveDeliveryStatus: true, showsTimestamp: true
+            ).status
+        }
+        XCTAssertEqual(status(.sending, .queued), .sending)
+        XCTAssertEqual(status(.sent, .queued), .delivered)
+        XCTAssertEqual(status(.local, .queued), .queued)
+        XCTAssertEqual(status(.uncertain), .unconfirmed)
+        XCTAssertEqual(status(.failed), .failed)
+        XCTAssertNil(status(.uncertain, .desktopQueued))
+        for state in [MessageSendStatus.sent, .confirmed] {
+            XCTAssertNotEqual(status(state, .desktopQueued), .delivered)
+            XCTAssertNotEqual(status(state, .guided), .delivered)
+            XCTAssertNotEqual(status(state, .injected), .delivered)
+            XCTAssertNotEqual(status(state, kind: .questionReply), .delivered)
         }
     }
 

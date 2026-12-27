@@ -15,6 +15,7 @@ struct ManagedConnectionDevicesView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @State private var isChangingRoute = false
+    @State private var freeRouteTarget: HostScope?
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -48,7 +49,13 @@ struct ManagedConnectionDevicesView: View {
 
             if showsMimiSection {
                 Section {
-                    mimiRow(tokens: tokens)
+                    if entitlementStore.purchaseWait == nil && !entitlementStore.isRedemptionEntitlement {
+                        mimiRow(tokens: tokens)
+                    }
+                    if mimiRowState == .readyToEnable || mimiRowState == .activating
+                        || entitlementStore.purchaseWait != nil || entitlementStore.isRedemptionEntitlement {
+                        accountLink
+                    }
                     if canSwitchToFree {
                         switchToFreeRow(tokens: tokens)
                     }
@@ -76,6 +83,10 @@ struct ManagedConnectionDevicesView: View {
                     }
                 }
                 .settingsGroupRowStyle()
+            } else {
+                // 局域网、Tailscale 和 HTTPS 不提供一键换线，仍应能管理或恢复订阅。
+                Section { accountLink } header: { SettingsGroupHeader() }
+                    .settingsGroupRowStyle()
             }
         }
         .themedSettingsForm(tokens: tokens)
@@ -99,7 +110,24 @@ struct ManagedConnectionDevicesView: View {
         .refreshable {
             await sessionStore.refreshMimiRelay(entitlementStore)
         }
+        .confirmationDialog(
+            L10n.text("ui.relay_switch_confirm"),
+            isPresented: Binding(get: { freeRouteTarget != nil }, set: { if !$0 { freeRouteTarget = nil } }),
+            titleVisibility: .visible, presenting: freeRouteTarget
+        ) { target in
+            Button(L10n.text("ui.relay_switch_to_free")) { switchToFree(on: target) }
+            Button(L10n.text("ui.cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L10n.text("ui.relay_switch_requires_subscription"))
+        }
         .accessibilityIdentifier("settings.managedConnectionDevices.detail")
+    }
+
+    private func switchToFree(on target: HostScope) {
+        Task {
+            guard target == appStore.activeHostScope else { return }
+            await sessionStore.switchToFreeRelay()
+        }
     }
 
     @ViewBuilder
@@ -116,7 +144,11 @@ struct ManagedConnectionDevicesView: View {
             .accessibilityElement(children: .combine)
         } else {
             Button {
-                Task { await sessionStore.switchToFreeRelay() }
+                if entitlementStore.canPairNewDevice {
+                    switchToFree(on: appStore.activeHostScope)
+                } else {
+                    freeRouteTarget = appStore.activeHostScope
+                }
             } label: {
                 ConnectionRowLabel(
                     title: L10n.text("ui.relay_switch_to_free"), value: L10n.text("ui.relay_tap_to_switch"),
@@ -159,6 +191,14 @@ struct ManagedConnectionDevicesView: View {
             .accessibilityAddTraits(state == .enabled ? .isSelected : [])
             .accessibilityIdentifier("settings.relay.mimi")
         }
+    }
+
+    private var accountLink: some View {
+        NavigationLink(value: SettingsDestination.managedConnection) {
+            MimiRelayAccountRow()
+        }
+        .settingsStandardListRow()
+        .accessibilityIdentifier("settings.relay.account")
     }
 
     private func mimiRowLabel(_ state: MimiRowState, tokens: ThemeTokens) -> some View {
@@ -205,11 +245,12 @@ struct ManagedConnectionDevicesView: View {
         profileRoute: ConnectionProfileRoute?, currentRoute: ConnectionProfileRoute?,
         connected: Bool, entitled: Bool, activating: Bool
     ) -> MimiRowState {
-        if profileRoute?.isManaged == true {
-            return currentRoute?.isManaged == true ? .enabled : .temporarilyFree
-        }
         if activating { return .activating }
         guard entitled else { return .notActivated }
+        if profileRoute?.isManaged == true {
+            guard connected else { return .entitledWaitingForConnection }
+            return currentRoute?.isManaged == true ? .enabled : .temporarilyFree
+        }
         return connected && currentRoute?.usesTailcat == true ? .readyToEnable : .entitledWaitingForConnection
     }
 
@@ -262,7 +303,11 @@ struct ManagedConnectionDevicesView: View {
     }
 
     private var isEntitled: Bool {
-        Self.hasEntitlementForUpgrade(status: entitlementStore.status, grant: entitlementStore.currentGrant, now: Date())
+        // 已绑定的内测电脑仍可显示当前线路，但不能据此开通另一台电脑。
+        if appStore.activeConnectionProfile?.connectionRoute.isManaged == true {
+            return entitlementStore.hasActiveEntitlement
+        }
+        return entitlementStore.canPairNewDevice
     }
 
     private var computerSelectedMimiButNotActivated: Bool {
@@ -279,7 +324,8 @@ struct ManagedConnectionDevicesView: View {
         Self.mimiRowState(
             profileRoute: appStore.activeConnectionProfile?.connectionRoute,
             currentRoute: currentRoute,
-            connected: appStore.connectionStatus.isConnected,
+            connected: appStore.connectionStatus.isConnected && (currentRoute?.isManaged != true ||
+                MimiRelayConnectionCheck.isManagedRouteActive(store: appStore, controller: tailcatController)),
             entitled: isEntitled,
             activating: sessionStore.isActivatingMimiRelay
         )
@@ -289,7 +335,7 @@ struct ManagedConnectionDevicesView: View {
         Self.visibleRelayNotice(sessionStore.mimiRelayNotice, isActivating: sessionStore.isActivatingMimiRelay)
     }
 
-    /// 没有电脑时也要能走到开通：先拿到邀请码、再连电脑是合法顺序，这一页不能是死路。
+    /// 没有电脑时也要能走到开通：先恢复订阅、再连电脑是合法顺序，这一页不能是死路。
     private var showsMimiSection: Bool {
         return currentRoute?.usesTailcat ?? true
     }
@@ -428,4 +474,28 @@ struct ManagedConnectionDevicesView: View {
         }
     }
 
+}
+
+struct MimiRelayAccountRow: View {
+    @EnvironmentObject private var store: ManagedConnectionEntitlementStore
+
+    var body: some View {
+        ConnectionRowLabel(
+            title: L10n.text("ui.managed_subscription_title"),
+            value: summary,
+            systemImage: "creditcard"
+        )
+    }
+
+    private var summary: String? {
+        switch store.purchaseWait {
+        case .sync: return L10n.text("ui.relay_sync_retry")
+        case .pending: return L10n.text("ui.managed_subscription_short_pending")
+        case nil: break
+        }
+        if store.isRedemptionEntitlement { return L10n.text("ui.relay_ticket_legacy") }
+        return ManagedConnectionSubscriptionView.statusSummary(
+            ManagedConnectionSubscriptionView.displayStatus(store.status, grant: store.currentGrant, now: Date())
+        )
+    }
 }

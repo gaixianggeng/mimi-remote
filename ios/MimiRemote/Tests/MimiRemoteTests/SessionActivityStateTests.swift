@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -29,11 +30,17 @@ final class SessionActivityStateTests: XCTestCase {
         XCTAssertFalse(held.isRunning)
         XCTAssertTrue(held.isHeldOnComputer, "空闲持有仍是只读，但不是进行中")
 
+        let status = held.displayStatus(foregroundActivity: nil)
+        XCTAssertEqual(status.systemImage, "desktopcomputer")
+        XCTAssertTrue(status.staysVisibleInList)
+        XCTAssertFalse(status.showsSpinner)
+
         // 没有 canAcceptDirectInput=false 的 owner 摘要不算持有（旧协议 / 残留字段）。
         held.canAcceptDirectInput = true
         held.claudeOwner = busyOwner
         XCTAssertEqual(held.activityState, .idle)
         XCTAssertFalse(held.isRunningOnComputer)
+        XCTAssertFalse(held.displayStatus(foregroundActivity: nil).staysVisibleInList)
     }
 
     func testActivityStatePriorityMatchesTheDisplayStatusPriority() {
@@ -100,6 +107,46 @@ final class SessionActivityStateTests: XCTestCase {
             .unread,
             "空闲持有的会话可以标未读"
         )
+    }
+
+    @MainActor
+    func testOnlyIdleComputerStatusFitsBesideLongTitleOnNarrowRows() throws {
+        let suite = "SessionActivityStateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        var session = makeSession(
+            id: "held", projectID: "p", title: "检查窄屏会话列表长标题和电脑状态的对齐",
+            status: "history", source: "codex"
+        )
+        session.writerHeldElsewhere = true
+
+        func height(_ activity: ExternalSessionActivity, slot: SessionIndexRowLeadingSlot) throws -> CGFloat {
+            session.externalSyncState = ExternalSessionSyncState(activity: activity)
+            let row = SessionIndexRow(
+                session: session,
+                foregroundActivity: nil,
+                isSelected: false,
+                isPinned: false,
+                isArchived: false,
+                reminder: nil,
+                isObserving: false,
+                isUnread: activity == .idle,
+                density: .compact,
+                leadingSlot: slot
+            )
+            .environmentObject(theme)
+            .environment(\.dynamicTypeSize, .xxxLarge)
+            .frame(width: 300)
+            return try XCTUnwrap(ImageRenderer(content: row).uiImage).size.height
+        }
+
+        for slot in [SessionIndexRowLeadingSlot.runtimeIcon, .none] {
+            let idle = try height(.idle, slot: slot)
+            XCTAssertEqual(idle, SessionIndexRow.libraryRowMinimumHeight, accuracy: 0.5)
+            XCTAssertGreaterThan(try height(.busy, slot: slot), idle)
+            XCTAssertGreaterThan(try height(.waiting, slot: slot), idle)
+        }
     }
 
     func testComputerWaitingShowsReasonWithoutAnActionableRequestOnEverySurface() throws {
@@ -191,6 +238,102 @@ final class SessionActivityStateTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectedAgyAcceptsFreshExternalReleaseButProtectsLiveTurnsAndRequests() {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        var busy = makeSession(
+            id: "agy-external", projectID: "p", title: "External", status: "running",
+            source: "agy", runtimeProvider: "agy", updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        busy.canAcceptDirectInput = false
+        busy.claudeOwner = busyOwner
+        store.upsert(busy)
+        store.setSelectedSessionID(busy.id)
+        store.connectedSessionID = busy.id
+        store.webSocket = MockWebSocketClient()
+        store.webSocketStatus = .connected
+
+        var released = busy
+        released.status = "history"
+        released.canAcceptDirectInput = true
+        released.claudeOwner = nil
+        var stale = released
+        stale.updatedAt = Date(timeIntervalSince1970: 999)
+        var unknown = released
+        unknown.canAcceptDirectInput = nil
+        for snapshot in [stale, unknown] {
+            store.upsert(snapshot)
+            XCTAssertEqual(store.selectedSession?.activityState, busy.activityState)
+            XCTAssertEqual(store.selectedSession?.canAcceptDirectInput, false)
+            XCTAssertEqual(store.selectedSession?.updatedAt, busy.updatedAt)
+        }
+        for status in ["running", "waiting_for_approval", "waiting_for_input"] {
+            var local = released
+            local.status = status
+            XCTAssertTrue(store.shouldPreserveConnectedRunningSessionAgainstHistorySnapshot(incoming: released, existing: local))
+        }
+        var active = busy
+        active.activeTurnID = "live"
+        XCTAssertTrue(store.shouldPreserveConnectedRunningSessionAgainstHistorySnapshot(incoming: released, existing: active))
+
+        // 恢复订阅可能只回放 session 快照，没有额外的 sessionStatus 事件。
+        store.upsert(released)
+        XCTAssertEqual(store.selectedSession?.activityState, .idle)
+        XCTAssertEqual(store.selectedSession?.canAcceptDirectInput, true)
+    }
+
+    @MainActor
+    func testDeferredAgyDirectoryAndGlobalPagesCannotUndoLiveRelease() async {
+        let project = makeProject(id: "agy-directory")
+        let workspace = AgentWorkspace(project: project)
+        let app = makeIsolatedAppStore()
+        var busy = makeSession(
+            id: "held", projectID: project.id, title: "held", status: "running",
+            source: "agy", runtimeProvider: "agy"
+        )
+        busy.canAcceptDirectInput = false
+        busy.claudeOwner = busyOwner
+        let page = SessionsPage(sessions: [busy])
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [], runtimeChannelAvailability: ["agy": true],
+            controlledGlobalSessionsByRuntimeHandler: { runtime, _, _ in
+                runtime == "agy" ? page : SessionsPage(sessions: [])
+            }
+        )
+        client.workspacePageHandler = { _, runtime in
+            runtime == "agy" ? page : SessionsPage(sessions: [])
+        }
+        var now = Date(timeIntervalSince1970: 1_000)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListNow: { now }
+        )
+        store.recentWorkspaces = [workspace]
+        store.upsert(busy)
+        store.setWorkspaceHorizontalScrollActive(true)
+        await store.refreshSessionLibraryIndex()
+        XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty)
+        now.addTimeInterval(1)
+        var released = busy
+        released.status = "history"
+        released.canAcceptDirectInput = true
+        released.claudeOwner = nil
+        store.applyLiveSessionIndexUpdate(released)
+        XCTAssertEqual(store.sessionsByID[busy.id]?.activityState, .idle)
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(busy.id))
+        XCTAssertEqual(store.openedWorkspaceSessionLibrarySessions.map(\.id), [busy.id])
+        XCTAssertEqual(store.sessionsByID[busy.id]?.activityState, .idle)
+        XCTAssertEqual(store.sessionsByID[busy.id]?.canAcceptDirectInput, true)
+
+        // 结束后重新请求仍应接受真实占用，即使同一秒内 updatedAt 没变。
+        now.addTimeInterval(1)
+        await store.refreshSessionLibraryIndex()
+        XCTAssertEqual(store.sessionsByID[busy.id]?.activityState, busy.activityState)
+    }
+
+    @MainActor
     func testLiveIndexUpdateMovesAComputerRunIntoRunningAndBackToUnread() {
         let project = makeProject(id: "proj_live_index")
         let appStore = makeIsolatedAppStore()
@@ -212,7 +355,11 @@ final class SessionActivityStateTests: XCTestCase {
         var running = held
         running.status = SessionStatus.running.rawValue
         running.claudeOwner = busyOwner
+        let syncCount = store.historyReadSyncCountForTesting
         store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1)
+        store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1, "相同运行快照不能重复全表同步")
         let live = store.sessions.first { $0.id == held.id }
         XCTAssertEqual(live?.activityState, .running(.computer(busyOwner)))
         XCTAssertEqual(live?.canAcceptDirectInput, false)

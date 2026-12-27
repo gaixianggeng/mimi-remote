@@ -6,8 +6,27 @@ import Foundation
 // 不碰标题、摘要和分页成员。
 extension SessionStore {
     func installSessionIndexObserver() {
+        contextStore.onHarnessRevocation = { [weak self] owner, members in
+            guard let self, let owner, owner.host == self.appStore.activeHostScope,
+                  let bundle = self.appStore.activeRuntimeBundle, owner.bundle == ObjectIdentifier(bundle) else { return }
+            bundle.harness?.revokeHostInteractions(for: members)
+            self.refreshHarnessAttention()
+        }
+        contextStore.onHarnessMembers = { [weak self] roster in
+            guard let self else { return }
+            self.appStore.memberIndex.replaceHarness(
+                roster,
+                requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
+            )
+        }
+        appStore.codexReceiptObserver = { [weak self] id, receipt in
+            self?.acceptReceipt(receipt, for: id, source: .notification)
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
+        }
+        appStore.a2uiArtifactObserver = { [weak self] event in
+            self?.applyA2UIArtifactEvent(event)
         }
     }
 
@@ -16,6 +35,10 @@ extension SessionStore {
     func applyLiveSessionIndexUpdate(_ incoming: AgentSession) {
         guard let existing = sessionsByID[incoming.id], connectedSessionID != incoming.id else {
             return
+        }
+        if incoming.runtimeProvider != nil, existing.runtimeProvider != nil {
+            guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
+                  SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
         }
         let previousSession = existing
         let wasRunning = existing.isRunning
@@ -42,6 +65,11 @@ extension SessionStore {
             } else if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
                 item.externalSyncState = nil
             }
+            if item.writerHeldElsewhere != true {
+                item.desktopTurn = nil
+            } else if item.codexStateConnection != nil && item.desktopTurn == nil {
+                item.desktopTurn = .unknown
+            }
             item.cwdMissing = incoming.cwdMissing
             // 待处理的审批 / 补充输入也以快照为准：别的客户端答复后会话转为运行或空闲，
             // 这里不清掉旧请求，列表就会一直把它归在「待你处理」。仍在等待但快照没带载荷
@@ -61,12 +89,37 @@ extension SessionStore {
             || incoming.externalSyncState?.lastSyncReason == .released
             || (incoming.externalSyncState?.transcriptRevision != nil
                 && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
+        if existing.codexStateConnection != nil {
+            prepareCodexSyncScope()
+            if sessionsByID[incoming.id]?.writerHeldElsewhere == true {
+                if hasExternalSyncSignal || existing.writerHeldElsewhere != true {
+                    codexSessionSync.changed.insert(incoming.id)
+                }
+            } else {
+                codexSessionSync.lastSuccess[incoming.id] = nil
+                codexSessionSync.unconfirmed[incoming.id] = nil
+                codexSessionSync.confirmedRunning[incoming.id] = nil
+                codexSessionSync.changed.remove(incoming.id)
+            }
+        }
         guard didChange || hasExternalSyncSignal else {
             return
         }
         if didChange {
             if clearedApproval {
                 clearPendingApprovalDecisions(sessionID: incoming.id)
+                if let parentID = incoming.parentThreadID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parentID.isEmpty {
+                    contextStore.setSubagentPendingApproval(
+                        parentSessionID: parentID,
+                        childSessionID: incoming.id,
+                        approval: nil,
+                        nickname: incoming.agentNickname,
+                        role: incoming.agentRole,
+                        resolvedApprovalID: previousSession.pendingApproval?.id
+                    )
+                }
             }
             if clearedUserInput {
                 clearPendingUserInputResponses(sessionID: incoming.id)
@@ -84,8 +137,7 @@ extension SessionStore {
                 clearRuntimeActivity(sessionID: incoming.id)
             }
             contextStore.updateStatus(sessionID: incoming.id, status: incoming.status)
-            // 运行 → 空闲在这里被观察到，才会按既有规则产生未读与"刚完成"。
-            synchronizeHistoryReadStates()
+            // sessions 提交时 rebuildSessionIndexes 已同步完成与未读，批内也由最终提交统一处理。
             if wasRunning, sessionsByID[incoming.id]?.isRunning == false {
                 // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
                 scheduleSessionListReconciliation(projectID: existing.projectID)
@@ -99,5 +151,66 @@ extension SessionStore {
                 syncState: incoming.externalSyncState
             )
         }
+    }
+}
+
+extension AppStore {
+    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
+    func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
+        let runtime = bundle.codex
+        let receive: @Sendable (SessionID, CodexReadReceipt) -> Void = { [weak self, weak runtime] id, receipt in
+            Task { @MainActor in
+                guard let self, let runtime, self.activeRuntimeBundle?.codex === runtime,
+                      runtime.isCurrentReceiptConnection(receipt.connectionID) else { return }
+                self.codexReceiptObserver?(id, receipt)
+            }
+        }
+        Task { await runtime.setReceiptObserver(receive) }
+        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.sessionIndexObserver?(session)
+            }
+        }
+    }
+
+    func installMemberIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setMemberIndexObserver { [weak self, weak bundle] update in
+            // Preserve delivery order from each runtime across reset/reconnect.
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.memberIndex.receive(update)
+            }
+        }
+    }
+
+    /// 仅转发当前活跃 bundle 的 A2UI 授权与吊销事件，按 FIFO 串行主队列保序投递，
+    /// 避免旧连接迟到的 `.granted` 越过 `.cleared` 污染新连接状态。
+    func installA2UIArtifactObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setA2UIArtifactObserver { [weak self, weak bundle] event in
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.a2uiArtifactObserver?(event)
+            }
+        }
+    }
+
+    /// 网关意外断线（如 `agentd` 重启）后标记能力待补查，并在下一次建连前先刷新 `/api/version`。
+    func installCapabilityLifecycleHooks(on bundle: AppServerRuntimeBundle) {
+        bundle.setUnexpectedDisconnectObserver { [weak self, weak bundle] in
+            Task { @MainActor in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.needsCapabilityRefreshAfterDisconnect = true
+            }
+        }
+        bundle.setBeforeConnectCapabilitySync { [weak self, weak bundle] in
+            guard let self, let bundle else { return }
+            await self.refreshCapabilitiesBeforeConnect(for: bundle)
+        }
+    }
+
+    private func refreshCapabilitiesBeforeConnect(for bundle: AppServerRuntimeBundle) async {
+        guard activeRuntimeBundle === bundle else { return }
+        await refreshCapabilitiesIfNeededBeforeConnect()
     }
 }

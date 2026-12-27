@@ -1,6 +1,40 @@
 import Foundation
 import Network
 import os
+import Security
+
+struct ForegroundCredentialRestoreScope {
+    enum FailureDisposition: Equatable {
+        case cancelled
+        case deferred
+        case failed
+    }
+
+    let credentialLifecycleGeneration: UInt64
+    private let host: HostScope
+    private let profileID: String?
+
+    @MainActor init(_ store: AppStore, expectedLifecycleGeneration: UInt64? = nil) {
+        credentialLifecycleGeneration = expectedLifecycleGeneration ?? store.credentialLifecycleGeneration
+        host = store.activeHostScope
+        profileID = store.activeConnectionProfileID
+    }
+
+    @MainActor func isCurrent(_ store: AppStore) -> Bool {
+        credentialLifecycleGeneration == store.credentialLifecycleGeneration
+            && host == store.activeHostScope
+            && profileID == store.activeConnectionProfileID
+    }
+
+    @MainActor func failureDisposition(_ error: Error, for store: AppStore) -> FailureDisposition {
+        guard isCurrent(store), !isCancellationError(error) else { return .cancelled }
+        if case TokenStoreError.loadFailed(errSecUserCanceled) = error {
+            return Task.isCancelled ? .cancelled : .deferred
+        }
+        // 同一恢复周期内已经收到的真实读取失败仍需反馈，不用任务的取消标记推断错误类型。
+        return .failed
+    }
+}
 
 enum PairingLinkError: LocalizedError, Equatable {
     case unsupportedURL
@@ -369,6 +403,19 @@ typealias ConnectionRouteVersionProbe = (_ endpoint: String, _ token: String, _ 
 typealias LocalAgentProbe = (_ endpoint: String, _ timeout: TimeInterval) async throws -> Void
 typealias LocalAgentPairingClaim = (_ endpoint: String, _ timeout: TimeInterval) async throws -> String
 
+/// 显式添加、修复和切换遵守指定目标。系统外链与首次连接页的中断恢复先认证再选定档案。
+/// 选定后下游只接受 PreparedConnectionProfileTarget，提交阶段不再重新选择。
+enum ConnectionProfileSelection {
+    case specified(PreparedConnectionProfileTarget)
+    case externalPairing(expectedInstallationID: String?)
+    case recoverPending(expectedInstallationID: String?)
+
+    var requiresVerifiedTarget: Bool {
+        if case .specified = self { return false }
+        return true
+    }
+}
+
 extension AppStore {
     static func normalizedInstallationID(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -388,6 +435,103 @@ extension AppStore {
     ) async throws -> VersionResponse {
         try await AgentAPIClient(endpoint: endpoint, token: token, session: session)
             .version(timeout: min(timeout, 2))
+    }
+
+    func inAppPairingSelection(for link: TailcatPairingLink? = nil) -> ConnectionProfileSelection {
+        guard activeConnectionProfileID == nil,
+              connectionProfiles.contains(where: { needsCredentialRepair(for: $0.id) }) else {
+            return .specified(.currentOrNew(displayName: nil))
+        }
+        return .recoverPending(expectedInstallationID: link?.managedMacInstallationID)
+    }
+
+    func resolveProfileTarget(
+        _ selection: ConnectionProfileSelection, version: VersionResponse
+    ) throws -> (target: PreparedConnectionProfileTarget, installationID: String) {
+        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
+            throw ConnectionProfileError.installationIdentityRequired
+        }
+        let target: PreparedConnectionProfileTarget
+        switch selection {
+        case .specified(let requested):
+            target = requested
+        case .externalPairing(let expected), .recoverPending(let expected):
+            if case .recoverPending = selection, activeConnectionProfileID != nil {
+                throw CancellationError()
+            }
+            // unbound 是本地尚未绑定的缓存标识，不能认作远端的安装身份。
+            guard !installationID.hasPrefix("unbound:") else {
+                throw ConnectionProfileError.installationIdentityRequired
+            }
+            // 托管二维码里的身份只能额外收紧绑定，不能替代认证后的 version。
+            if let expected, Self.normalizedInstallationID(expected) != installationID {
+                throw PairingLinkError.unsupportedURL
+            }
+            if let saved = connectionProfiles.first(where: {
+                Self.normalizedInstallationID($0.installationID) == installationID
+            }) {
+                // 首次连接页只有遇到上次写入中断的同一台电脑才能复用。普通重复仍拒绝。
+                if case .recoverPending = selection, !needsCredentialRepair(for: saved.id) {
+                    throw ConnectionProfileError.duplicateInstallation(profileName: saved.displayName)
+                }
+                target = .existingProfile(id: saved.id)
+            } else {
+                // 未绑定身份的旧档案留给用户显式修复，重名或同址都不能认领。
+                target = .newProfile(id: UUID().uuidString, displayName: "")
+            }
+        }
+        try validateCandidateInstallationIdentity(installationID, target: target)
+        return (target, installationID)
+    }
+
+    private func validateCandidateInstallationIdentity(
+        _ installationID: String,
+        target: PreparedConnectionProfileTarget
+    ) throws {
+        switch target {
+        case .existingProfile(let id):
+            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
+                throw ConnectionProfileError.notFound
+            }
+            try Self.validateInstallationIdentity(
+                actual: installationID,
+                expected: profile.installationID,
+                profileName: profile.displayName
+            )
+            try rejectDuplicateInstallation(
+                installationID,
+                excludingProfileID: profile.id
+            )
+        case .newProfile(let id, _):
+            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
+        case .currentOrNew:
+            if let activeConnectionProfile {
+                try Self.validateInstallationIdentity(
+                    actual: installationID,
+                    expected: activeConnectionProfile.installationID,
+                    profileName: activeConnectionProfile.displayName
+                )
+                try rejectDuplicateInstallation(
+                    installationID,
+                    excludingProfileID: activeConnectionProfile.id
+                )
+            } else {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
+            }
+        }
+    }
+
+    func rejectDuplicateInstallation(
+        _ installationID: String?,
+        excludingProfileID: String?
+    ) throws {
+        guard let installationID,
+              let duplicate = connectionProfiles.first(where: {
+                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
+              }) else {
+            return
+        }
+        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
@@ -444,6 +588,30 @@ enum HostCredentialWriteReceipt: Sendable {
     case unchanged
     case inserted
     case replaced(previousToken: String)
+    case repairing
+}
+
+enum HostCredentialRecoveryRequired: LocalizedError, Equatable {
+    case blockedRead
+    case rollbackFailed
+
+    var errorDescription: String? { L10n.text("ui.need_to_re_pair") }
+}
+
+/// 只记录档案是否存在未完成的凭据写入，不在偏好设置中保存任何凭据。
+/// 进程意外退出或回滚被拒绝时，旧档案不能搭配候选凭据使用。
+struct PendingHostCredential {
+    private let key: String
+    private let defaults: UserDefaults
+
+    init(_ profileID: String, in defaults: UserDefaults) {
+        self.key = "hostCredential.pending.v1." + profileID
+        self.defaults = defaults
+    }
+
+    var isPending: Bool { defaults.object(forKey: key) != nil }
+    func begin() { defaults.set(NSNumber(value: true), forKey: key) }
+    func finish() { defaults.removeObject(forKey: key) }
 }
 
 enum HostConnectionEndpointPolicy {
@@ -491,13 +659,18 @@ enum HostConnectionEndpointPolicy {
 /// Keychain 访问串行化到独立 actor。主线程只提交/接收短字符串，不直接参与非当前主机探活的读取。
 actor HostCredentialVault {
     private let tokenStore: TokenStore
+    private let defaults: UserDefaults
     private var memoryTokens: [String: String] = [:]
 
-    init(tokenStore: TokenStore) {
+    init(tokenStore: TokenStore, defaults: UserDefaults) {
         self.tokenStore = tokenStore
+        self.defaults = defaults
     }
 
     func token(for profileID: String) throws -> String {
+        guard !PendingHostCredential(profileID, in: defaults).isPending else {
+            throw HostCredentialRecoveryRequired.blockedRead
+        }
         if let cached = memoryTokens[profileID] {
             return cached
         }
@@ -517,6 +690,13 @@ actor HostCredentialVault {
         for profileID: String,
         forcePersistence: Bool = false
     ) throws -> HostCredentialWriteReceipt {
+        let pending = PendingHostCredential(profileID, in: defaults)
+        if pending.isPending {
+            // 已隔离的值不能作为旧凭据恢复。只有重新验证且元数据提交后才恢复读取。
+            try tokenStore.save(token, profileID: profileID)
+            memoryTokens[profileID] = token
+            return .repairing
+        }
         if !forcePersistence, memoryTokens[profileID] == token {
             // 快速切换读取过目标 Profile 的 Token；未变化时无需再次触发 Keychain I/O。
             return .unchanged
@@ -533,7 +713,13 @@ actor HostCredentialVault {
             memoryTokens[profileID] = token
             return .unchanged
         }
-        try tokenStore.save(token, profileID: profileID)
+        pending.begin()
+        do {
+            try tokenStore.save(token, profileID: profileID)
+        } catch {
+            pending.finish()
+            throw error
+        }
         memoryTokens[profileID] = token
         return previousToken.isEmpty ? .inserted : .replaced(previousToken: previousToken)
     }
@@ -551,7 +737,7 @@ actor HostCredentialVault {
         switch receipt {
         case .unchanged:
             return
-        case .inserted:
+        case .inserted, .repairing:
             memoryTokens.removeValue(forKey: profileID)
         case .replaced(let previousToken):
             memoryTokens[profileID] = previousToken
@@ -566,18 +752,24 @@ actor HostCredentialVault {
         switch receipt {
         case .unchanged:
             return
-        case .inserted:
-            try tokenStore.delete(profileID: profileID, allowMissing: true)
+        case .repairing:
             memoryTokens.removeValue(forKey: profileID)
+            return
+        case .inserted:
+            memoryTokens.removeValue(forKey: profileID)
+            try tokenStore.delete(profileID: profileID, allowMissing: true)
         case .replaced(let previousToken):
+            memoryTokens.removeValue(forKey: profileID)
             try tokenStore.save(previousToken, profileID: profileID)
             memoryTokens[profileID] = previousToken
         }
+        PendingHostCredential(profileID, in: defaults).finish()
     }
 
     func delete(profileID: String, allowMissing: Bool = true) throws {
         try tokenStore.delete(profileID: profileID, allowMissing: allowMissing)
         memoryTokens.removeValue(forKey: profileID)
+        PendingHostCredential(profileID, in: defaults).finish()
     }
 
     func deleteLegacy(allowMissing: Bool = true) throws {

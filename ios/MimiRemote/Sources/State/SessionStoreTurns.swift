@@ -147,16 +147,18 @@ extension SessionStore {
         force: Bool = false,
         expectedHostScope: HostScope? = nil,
         channelCapabilityCooldown: TimeInterval = 0,
+        refreshRuntimeCapabilities: Bool = true,
         now: Date = Date()
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, !isAppInBackground, !appStore.isCredentialMemorySuspended,
+        guard !Task.isCancelled, canCheckRuntimeAvailability,
               appStore.activeHostScope == hostScope else { return }
 
         let capabilityCache = RuntimeChannelCapabilityRefreshCache.cache(for: self)
-        let shouldSkipCapabilityProbe = !force
-            && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
-            && hasFreshNativeHarnessAvailability(for: hostScope, at: now)
+        let shouldSkipCapabilityProbe = !refreshRuntimeCapabilities || (
+            !force && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
+                && hasFreshNativeHarnessAvailability(for: hostScope, at: now)
+        )
         if shouldSkipCapabilityProbe {
             restoreNativeHarnessHostEvents(now: now)
             if let appServerModelOptionsLastRefresh, now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
@@ -222,7 +224,6 @@ extension SessionStore {
         } catch {
             guard ownsAppServerModelRefresh(lease) else { return }
             if !didRefreshRuntimeAvailability {
-                availableRuntimeProviders = ["codex"]
                 threadGoalRuntimeProviders = ["codex"]
                 preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
                 turnSteerRuntimeProviders = ["codex", "claude"]
@@ -238,7 +239,8 @@ extension SessionStore {
     }
 
     private func ownsAppServerModelRefresh(_ lease: AppServerModelRefreshLease) -> Bool {
-        !Task.isCancelled && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
+        !Task.isCancelled && canCheckRuntimeAvailability
+            && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
     }
 
     /// 发送解析与 Composer 共用：目录里还没有该 Runtime 时按 Runtime 定向补拉一次。
@@ -353,6 +355,7 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
                 resolved.options.model = nil
                 resolved.options.modelProvider = nil
+                resolved.options.pendingModelOptionID = nil
             } else if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
@@ -374,32 +377,33 @@ extension SessionStore {
         let targetRuntimeProvider = lockedRuntimeProvider
             ?? Self.explicitRuntimeProvider(resolved.options.runtimeProvider)
             ?? (isLocalDraft ? "codex" : nil)
-        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
-            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         if appServerModelOptions.isEmpty || targetRuntimeProvider != nil {
             await prepareTurnModelOptions(
                 runtimeProvider: targetRuntimeProvider ?? "codex",
                 hostScope: submissionContext?.hostScope ?? appStore.activeHostScope
             )
         }
-        let allOptions = appServerModelOptions.isEmpty ? CodexAppServerModelOption.builtInFallback : appServerModelOptions
-        let options = targetRuntimeProvider.map { runtimeProvider in
-            allOptions.filter { Self.normalizedRuntimeProvider($0.runtimeProvider) == runtimeProvider }
-        } ?? allOptions
+        DefaultModelPreferences.resolvePendingModelPin(in: &resolved.options, allOptions: appServerModelOptions)
+        let unavailableHarnessPin = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            && resolved.options.pendingModelOptionID != nil
+        resolved.options.pendingModelOptionID = nil
+        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         let candidateOptions: [CodexAppServerModelOption]
-        if options.isEmpty, targetRuntimeProvider == "claude" {
-            candidateOptions = CodexAppServerModelOption.builtInClaudeFallback
-        } else if options.isEmpty, targetRuntimeProvider == "codex" {
-            candidateOptions = CodexAppServerModelOption.builtInFallback
-        } else if let targetRuntimeProvider, targetRuntimeProvider != "codex", targetRuntimeProvider != "claude" {
-            // 第三方目录不可用时不能拿 GPT 作为兜底，也不能继续发送旧的跨通道模型。
-            candidateOptions = options
-            if options.isEmpty {
-                resolved.options.model = nil
-                resolved.options.modelProvider = requestedHarnessProvider
-            }
+        if let targetRuntimeProvider {
+            candidateOptions = DefaultModelPreferences.options(for: targetRuntimeProvider, allOptions: appServerModelOptions)
         } else {
-            candidateOptions = options.isEmpty ? allOptions : options
+            // 没有关联会话且未指定助手的入口，沿用聚合目录给出的默认助手。
+            let visible = appServerModelOptions.filter { !$0.hidden }
+            candidateOptions = visible.isEmpty ? CodexAppServerModelOption.builtInFallback : visible
+        }
+        if candidateOptions.isEmpty || unavailableHarnessPin {
+            // 无目录或固定供应商失效时交给提交校验，不能转到其他助手或同名路由。
+            resolved.options.model = nil
+            resolved.options.modelProvider = requestedHarnessProvider
+            resolved.options.reasoningEffort = nil
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
         }
 
         if let requestedModel = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -414,13 +418,13 @@ extension SessionStore {
             // 把不可识别 UUID/alias 直接送进 turn/start。
             resolved.options.model = matched.model
             resolved.options.modelProvider = matched.provider
-            resolveHarnessReasoningEffort(&resolved.options, model: matched)
+            validateReasoningEffort(&resolved.options, model: matched)
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
 
         guard requestedHarnessProvider == nil,
-              let selected = candidateOptions.first(where: \.isDefault) ?? candidateOptions.first else {
+              let selected = CodexAppServerModelOption.catalogDefault(in: candidateOptions) else {
             // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
             if requestedHarnessProvider != nil { resolved.options.model = nil }
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
@@ -434,21 +438,23 @@ extension SessionStore {
         }
         resolved.options.model = selected.model
         resolved.options.modelProvider = selected.provider
-        resolveHarnessReasoningEffort(&resolved.options, model: selected)
+        validateReasoningEffort(&resolved.options, model: selected)
         resolved.options = resolved.options.sanitizedForRuntimePolicy()
         return resolved
     }
 
-    private func resolveHarnessReasoningEffort(
+    private func validateReasoningEffort(
         _ options: inout CodexAppServerTurnOptions,
         model: CodexAppServerModelOption
     ) {
-        guard RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider) else { return }
-        // 跨模型切换不继承目录未声明的档位，避免把 Codex 的默认档位送到 Harness。
-        if let effort = options.reasoningEffort,
-           model.supportedReasoningEfforts.contains(effort.rawValue) { return }
-        options.reasoningEffort = model.defaultReasoningEffort
-            .flatMap(CodexAppServerReasoningEffort.init(rawValue:))
+        // 只在最终型号不支持当前档位时回落，保留合法的高级选择。
+        if let effort = options.reasoningEffort, ModelReasoningGridCatalog.supports(effort, option: model) { return }
+        let runtime = Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider)
+        if runtime == "codex", options.reasoningEffort == nil { return }
+        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: runtime, options: [model])
+        options.reasoningEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
+            runtimeProvider: runtime, option: model, layout: layout
+        )
     }
 
     func updateSelectedThreadPermissionsForNextTurn(_ options: CodexAppServerTurnOptions) {
@@ -529,19 +535,21 @@ extension SessionStore {
         }
         do {
             let client = try clientFactory()
-            let page = try await client.messagesPage(
-                sessionID: session.id,
-                before: cursor,
-                limit: historyLoadedQualityBySessionID[session.id] == .summary ? economyHistoryPageLimit : fullHistoryPageLimit,
-                loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full
+            let mode = historyPagingMode(sessionID: session.id)
+            let page = try await readHistoryWindow(
+                client: client, sessionID: session.id, before: cursor,
+                limit: mode == .full ? fullHistoryPageLimit : economyHistoryPageLimit,
+                mode: mode, isCurrent: isCurrentContext
             )
             guard !Task.isCancelled, isCurrentContext() else { return }
-            ingestHistoryContext(page.context, fallbackSessionID: session.id)
+            earlierHistoryFailures.remove(sessionID)
+            ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
             conversationStore.setHistory(
                 page.messages,
                 sessionID: session.id,
                 authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
-                timelineMutationKind: .prepend
+                timelineMutationKind: .prepend,
+                pageAnchors: historyPageAnchors(page, sessionID: sessionID, firstPage: false)
             )
             conversationStore.reconcileUncertainGuidedMessages(
                 sessionID: session.id,
@@ -559,13 +567,16 @@ extension SessionStore {
             setErrorMessage(nil, sessionID: session.id)
         } catch {
             guard !Task.isCancelled, isCurrentContext() else { return }
+            if let failure = historyPolicyFailure(from: error) {
+                recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds)
+            }
             if case HarnessTransportError.continuityLost = error {
                 // 首屏刷新失败也可能已经换了原生读取基线；只重建一次首屏 cursor，
                 // 保留已显示正文，下一次用户翻页再沿新上下文继续，避免递归重试。
                 _ = await loadHistory(
                     for: session,
                     quiet: selectedSessionID != session.id,
-                    loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full,
+                    loadMode: historyPagingMode(sessionID: session.id),
                     force: true,
                     reason: .authoritativeReopen,
                     allowPolicyRetry: false
@@ -576,6 +587,10 @@ extension SessionStore {
                 // 无效分页响应无法安全重试。保留已加载内容，但关闭入口，避免同一 cursor
                 // 被用户或自动流程反复请求。
                 closeHistoryPagination(sessionID: session.id)
+            } else if error is HistoryChunkFailure || historyPolicyFailure(from: error) != nil
+                || HistoryReadRetry.delay(error, attempt: 0) != nil {
+                earlierHistoryFailures.insert(sessionID)
+                return
             }
             setErrorMessage(for: error, sessionID: session.id)
         }
@@ -590,6 +605,7 @@ extension SessionStore {
             && webSocket == nil
             && webSocketStatus == .disconnected
             && pendingApprovalDecisionIDsBySessionID.isEmpty
+            && pendingSubagentDecisions.isEmpty
             && pendingUserInputResponseIDsBySessionID.isEmpty
             && pendingUserInputRequestsBySessionID.isEmpty
         // 返回列表即使是状态上的 no-op，也必须提交失效事件，使所有迟到的恢复/创建任务失去 lease。
@@ -600,6 +616,9 @@ extension SessionStore {
         )
         if let previousSession {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
+        }
+        if writerConflictRetryLease != nil {
+            writerConflictRetryLease = nil
         }
         if let previousSession, previousSession.isLocalDraft {
             discardLocalDraft(previousSession)
@@ -614,8 +633,7 @@ extension SessionStore {
         }
     }
 
-    /// 打开本地通知对应会话。安全边界：只允许当前 profile，最多做一次有界刷新
-    /// （thread/read 直读 + 首屏列表兜底），绝不自动切 Mac。
+    /// 只打开当前 profile 的会话。连接预热期间的瞬时失败可在恢复后补查一次，不自动切 Mac。
     /// 除“用户已明确去往别处”（.superseded）外，打不开都必须给出提示，并在每个决策点留下阶段诊断。
     func openSessionFromNotification(
         _ route: SessionNotificationRoute,
@@ -651,8 +669,7 @@ extension SessionStore {
         guard ownsResolution() else {
             return finish(.superseded, reason: "notification_replaced")
         }
-        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路；
-        // 代次被自动推进时重新预留即可。nil 视为“现在预留”。
+        // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路。
         if let expectedLease,
            !isSelectionLeaseCurrent(expectedLease),
            notificationIntentSuperseded(since: expectedLease, target: route.sessionID) {
@@ -661,7 +678,9 @@ extension SessionStore {
         guard route.profileID == appStore.notificationRoutingProfileID else {
             return finish(notificationProfileSwitchOutcome(for: route), reason: "profile_mismatch")
         }
-        var intent = reserveSelectionIntent()
+        // 预热时提前推进代次，会让首屏误以为用户已离开，吞掉连接错误并停止重试。
+        // 解析期间由 navigationIntent 排他，真正提交选择时再推进代次。
+        var intent = isConnectionWarmUpActive ? currentSelectionLease() : reserveSelectionIntent()
 
         let targetSession: AgentSession
         let resolution: String
@@ -673,7 +692,9 @@ extension SessionStore {
             resolution = "local"
         } else {
             do {
-                let refreshed = try await refreshSessionForNotification(route)
+                let refreshed = try await resolveUncachedNotificationSession(route) {
+                    ownsResolution() && !notificationIntentSuperseded(since: intent, target: route.sessionID)
+                }
                 guard ownsResolution() else {
                     return finish(.superseded, reason: "notification_replaced_during_resolution")
                 }
@@ -825,18 +846,18 @@ extension SessionStore {
         let session = sessionForExplicitSelection(candidate)
         let isNotificationOpen = reason == .notification
         let wasNoOpSelection = !isNotificationOpen && isNoOpHistorySelection(session)
+        let projectID = session.isLocalDraft && session.projectID == Self.unassignedDraftProjectID
+            ? nil : session.projectID
         guard let selectionLease = commitSelection(
-            projectID: session.projectID,
+            projectID: projectID,
             sessionID: session.id,
             reason: reason,
             ifCurrent: expectedLease
         ) else {
             return false
         }
-        // 选择提交意味着详情已经成为当前可见目标；历史加载即使随后失败，也不能让列表
-        // 继续把用户刚打开过的完成结果标成未读。
         HostSwitchSignpost.event("conversation_open")
-        markHistorySessionRead(session.id)
+        if readsHistoryOnSelection(session) { markHistorySessionRead(session.id) }
         if let previousSession, previousSession.id != session.id {
             pauseHistoryItemEnrichment(sessionID: previousSession.id)
         }
@@ -852,7 +873,10 @@ extension SessionStore {
             discardLocalDraft(previousSession)
         }
         stopQueuedSessionMonitoring(sessionID: session.id)
-        revealProjectInSidebar(session.projectID)
+        if let previousSession, previousSession.id != session.id {
+            writerConflictRetryLease = nil
+        }
+        if let projectID { revealProjectInSidebar(projectID) }
         setErrorMessage(nil)
         if connectedSessionID != nil, connectedSessionID != session.id {
             // 历史加载可能很慢；选择一提交就释放旧前台连接，避免“当前是 A、Socket 仍属于 B”。
@@ -874,6 +898,14 @@ extension SessionStore {
         }
 #endif
 
+        let releasedConflictLease = beginWriterConflictReconnectIfReleased(for: session)
+        var startedReleasedConflictReconnect = false
+        defer {
+            if let releasedConflictLease, !startedReleasedConflictReconnect,
+               writerConflictRetryLease == releasedConflictLease {
+                writerConflictRetryLease = nil
+            }
+        }
         if isNotificationOpen {
             // 推送与实时事件走不同链路。通知到达时本地签名可能还停在上一轮，
             // 必须为通知目标重新取首屏，不能依赖挂起前所选会话的前台恢复。
@@ -890,10 +922,17 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
+            if let reading = notificationNavigation.reading,
+               reading.threadID == session.id || reading.threadID == session.resumeID,
+               notificationNavigation.hasCommitted(reading.delivery.navigationIntent) {
+                notificationNavigation.reading?.historyLoaded = didRefreshHistory
+            }
+            if isConnectingForCodexTakeover(refreshed) { return true }
             if refreshed.cwdMissing == true
                 || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
-            } else {
+            } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: refreshed) {
+                startedReleasedConflictReconnect = true
                 connectWebSocket(
                     refreshed,
                     replayBufferedEvents: !didRefreshHistory,
@@ -905,6 +944,9 @@ extension SessionStore {
             _ = await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             disconnectWebSocket()
+        } else if reason == .userOpen, session.isRunning, canControlSession(session),
+                  connectedSessionID == nil, hasCachedRunningTurn(session) {
+            resumeCachedTurn(session, selection: selectionLease)
         } else if session.isRunning && canControlSession(session) {
             // 运行中的会话优先恢复实时订阅，不能让历史首屏网络耗时挡住 turn 状态和新输出。
             // 先带 replay 接入保证历史加载期间产生的事件不会丢；随后权威历史快照负责去重/
@@ -921,12 +963,15 @@ extension SessionStore {
         } else if session.isRunning {
             // 其他客户端正在运行：先加载历史。AGY / Claude 电脑端持有会话建立只读订阅以接收
             // `transcript_growth` / `released` 推送（输入框仍由 allowsDirectInput 锁定）；其他只读观察保持断链。
+            let generation = webSocketConnectionGeneration
             await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
+            let attachedDuringLoad = generation != webSocketConnectionGeneration && connectedSessionID == session.id
+                && (canControlSession(latestSession) || isConnectingForCodexTakeover(latestSession))
             if latestSession.isHeldOnComputer {
                 connectWebSocket(latestSession, replayBufferedEvents: false, allowNonRunning: true)
-            } else {
+            } else if !attachedDuringLoad {
                 disconnectWebSocket()
             }
         } else {
@@ -934,6 +979,11 @@ extension SessionStore {
             // 已有缓存时先展示缓存、后台补一次最新页；失败和 savings notice 仍保持静默，
             // 同时仍恢复页面连接。这里保持持久化历史只读；直到首次发送才由 gateway
             // 按当前 owner 取得 writer，不要求手动刷新历史。
+            if shouldEnterDesktopHeldModeWithoutWriterAttach(session) {
+                // 已知电脑端占用的本机 Codex 会话首帧即切入桌面队列态，避免先闪普通输入框、
+                // 再等历史与被拒的 thread/resume 串行结束后才出现队列输入（#1600）。
+                activateDesktopHeldModeOnOpen(for: session)
+            }
             let didRefreshHistory: Bool
             let hasUnreconciledForegroundActivity: Bool
             switch foregroundActivityBySessionID[session.id] {
@@ -973,10 +1023,12 @@ extension SessionStore {
             }
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
+            if isConnectingForCodexTakeover(latestSession) { return true }
             if latestSession.cwdMissing == true
                 || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()
-            } else {
+            } else if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latestSession) {
+                startedReleasedConflictReconnect = true
                 connectWebSocket(latestSession, replayBufferedEvents: !didRefreshHistory, allowNonRunning: true)
             }
         }
@@ -1034,21 +1086,26 @@ extension SessionStore {
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         let targetSession = submissionContext.session
         guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            threadGoalErrorsBySessionID[targetSession?.id] = blockerError
+            setErrorMessage(blockerError)
+            return false
+        }
         if let session = targetSession,
            isProtocolReadOnlySession(session) {
-            threadGoalErrorMessage = L10n.text("ui.read_only")
+            threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
             return false
         }
         let normalizedObjective = objective.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedObjective.isEmpty else {
-            threadGoalErrorMessage = L10n.text("ui.target_content_cannot_be_empty")
+            threadGoalErrorsBySessionID[targetSession?.id] = L10n.text("ui.target_content_cannot_be_empty")
             return false
         }
         if let tokenBudget, tokenBudget <= 0 {
-            threadGoalErrorMessage = L10n.text("ui.token_budget_must_be_greater_than_0")
+            threadGoalErrorsBySessionID[targetSession?.id] = L10n.text("ui.token_budget_must_be_greater_than_0")
             return false
         }
-        threadGoalErrorMessage = nil
+        threadGoalErrorsBySessionID[targetSession?.id] = nil
         if let notice = CodexQuotaNotice.make(rateLimit: targetSession?.rateLimit, errorMessage: errorMessage),
            notice.blocksSending {
             setErrorMessage(notice.message)
@@ -1109,8 +1166,9 @@ extension SessionStore {
 
         let localDraft = targetSession?.isLocalDraft == true ? targetSession : nil
         let resume = localDraft == nil ? targetSession : nil
-        let projectID = localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID
-        guard let projectID else {
+        let projectID = (localDraft?.projectID ?? resume?.projectID ?? submissionContext.projectID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let projectID, !projectID.isEmpty else {
             setErrorMessage(L10n.text("ui.please_select_the_project_first"))
             return false
         }
@@ -1146,6 +1204,7 @@ extension SessionStore {
         runningDelivery: RunningTurnDelivery = .queued,
         queuedIntent: QueuedTurnIntent? = nil,
         permissionSelection: ComposerPermissionSelectionSnapshot? = nil,
+        retryClientMessageID: ClientMessageID? = nil,
         submissionContext suppliedSubmissionContext: TurnSubmissionContext? = nil
     ) async -> Bool {
         let submissionContext = suppliedSubmissionContext ?? captureTurnSubmissionContext()
@@ -1153,6 +1212,10 @@ extension SessionStore {
         let targetSession = submissionContext.session
         guard !isAwaitingSessionCreation(targetSession) else { return false }
         guard !payload.isEmpty else {
+            return false
+        }
+        if let blockerError = submissionBlockerErrorMessage(for: targetSession) {
+            setErrorMessage(blockerError)
             return false
         }
         let diagnosticCorrelation = targetSession.map {
@@ -1186,6 +1249,22 @@ extension SessionStore {
                 isLoading = false
             }
         }
+        // 重试复用失败行，普通发送（包括内容相同的两次发送）仍各自生成新 ID。
+        let clientMessageID = retryClientMessageID ?? UUID().uuidString
+        // 普通首发与目标首发共用 createSession 的草稿锁和模型解析，避免在加锁前等待目录。
+        if let localDraft = targetSession, localDraft.isLocalDraft {
+            return await createSession(
+                projectID: localDraft.projectID,
+                payload: payload,
+                resume: nil,
+                clientMessageID: clientMessageID,
+                permissionSelection: permissionSelection,
+                replacingLocalDraft: localDraft,
+                submissionContext: submissionContext,
+                ifCurrent: submissionContext.selectionLease
+            )
+        }
+
         let payload = runningDelivery == .queued
             ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
             : payload
@@ -1196,19 +1275,6 @@ extension SessionStore {
             return false
         }
         let prompt = payload.previewText
-
-        if let localDraft = targetSession, localDraft.isLocalDraft {
-            return await createSession(
-                projectID: localDraft.projectID,
-                payload: payload,
-                resume: nil,
-                clientMessageID: UUID().uuidString,
-                permissionSelection: permissionSelection,
-                replacingLocalDraft: localDraft,
-                submissionContext: submissionContext,
-                ifCurrent: submissionContext.selectionLease
-            )
-        }
 
         let selectedSessionHasQueuedTurns = targetSession.map {
             queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
@@ -1228,8 +1294,11 @@ extension SessionStore {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            let clientMessageID = UUID().uuidString
             if runningDelivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
+                if let retryClientMessageID,
+                   queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == retryClientMessageID }) {
+                    return false
+                }
                 let queueCount = queuedRunningTurnsBySessionID[session.id]?.count ?? 0
                 guard queueCount < Self.queuedTurnLimitPerSession else {
                     setErrorMessage(L10n.format("ui.each_session_retains_a_maximum_of_value_messages", Self.queuedTurnLimitPerSession))
@@ -1261,6 +1330,8 @@ extension SessionStore {
                 }) else {
                     return false
                 }
+                // 解析模型期间也可能出现新队列，此时重试行同样要切到排队态。
+                if retryClientMessageID != nil { showQueuedRetry(item) }
                 // 已经可靠落盘的队列消息就是一次用户活动；无需等待稍后的 WebSocket 派发才更新最近顺序。
                 setSessionRecentActivityProjection(sessionID: session.id, clientMessageID: clientMessageID)
                 // 运行中即使暂时缺 turn ID 也要等当前回复结束（#751），提示不能说「正在准备发送」。
@@ -1340,7 +1411,7 @@ extension SessionStore {
             projectID: projectID,
             payload: payload,
             resume: resume,
-            clientMessageID: UUID().uuidString,
+            clientMessageID: clientMessageID,
             permissionSelection: permissionSelection,
             submissionContext: submissionContext,
             ifCurrent: submissionContext.selectionLease
@@ -1374,63 +1445,14 @@ extension SessionStore {
         setStatusMessage(L10n.text("ui.stopping_current_reply"))
     }
 
-    func decideApproval(_ approval: ApprovalSummary, accept: Bool) {
-        decideApproval(approval, decision: accept ? "accept" : "decline")
-    }
-
-    func decideApproval(_ approval: ApprovalSummary, decision: String) {
-        guard let session = selectedSession, session.isRunning else {
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        guard canControlSession(session) else {
-            setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_d0b49af6"))
-            return
-        }
-        guard let socket = readyWebSocket(for: session) else {
-            AppDiagnostics.record(stage: .approval, result: .failed, reason: .notConnected)
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        guard !isApprovalDecisionPending(approval, sessionID: session.id) else {
-            setStatusMessage(L10n.text("ui.approval_decision_is_being_sent"))
-            return
-        }
-        let normalizedDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isAccepting = normalizedDecision.lowercased().hasPrefix("accept")
-        markApprovalDecisionPending(approval.id, sessionID: session.id)
-        guard socket.sendApprovalDecision(approvalID: approval.id, decision: normalizedDecision, message: nil) else {
-            AppDiagnostics.record(stage: .approval, result: .failed, reason: .transport)
-            clearPendingApprovalDecision(sessionID: session.id, approvalID: approval.id)
-            setErrorMessage(L10n.text("ui.approval_sending_failed_websocket_not_connected"))
-            return
-        }
-        AppDiagnostics.record(
-            stage: .approval,
-            result: .started,
-            correlation: diagnosticCorrelation(sessionID: session.id)
-        )
-        if isAccepting { noteAppReviewApprovalAccepted(session: session) }
-        if normalizedDecision.caseInsensitiveCompare("acceptWithPermissionUpdate") == .orderedSame {
-            setStatusMessage(L10n.text("ui.sent_decision_to_approve_and_remember_rules_awaiting"))
-        } else {
-            setStatusMessage(isAccepting ? L10n.text("ui.the_approval_decision_has_been_sent_waiting_for") : L10n.text("ui.the_rejection_decision_has_been_sent_and_is"))
-        }
-    }
-
-    func isApprovalDecisionPending(_ approval: ApprovalSummary) -> Bool {
-        guard let sessionID = selectedSession?.id else {
-            return false
-        }
-        return isApprovalDecisionPending(approval, sessionID: sessionID)
-    }
-
     @discardableResult
     func respondToUserInput(_ request: AgentUserInputRequest, answers: [String: [String]]) -> Bool {
         guard let session = selectedSession, session.isRunning else {
             setErrorMessage(L10n.text("ui.supplemental_information_sending_failed_websocket_not_connected"))
             return false
         }
+        // A sheet can still be dismissing when a second member reuses the item.
+        guard request.threadID == session.id, session.pendingUserInput == request else { return false }
         guard canControlSession(session) else {
             setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_aacfc6a6"))
             return false
@@ -1462,22 +1484,28 @@ extension SessionStore {
     }
 
     @discardableResult
-    func retryFailedUserMessage(_ message: ConversationMessage) async -> Bool {
-        guard message.role == .user, message.sendStatus == .failed else {
-            return false
-        }
+    func retryFailedUserMessage(_ snapshot: ConversationMessage) async -> Bool {
+        // 旧按钮的回调可能在首次重试已入队、已发送甚至已切换会话后才执行。
+        guard snapshot.role == .user, snapshot.sendStatus == .failed,
+              let session = selectedSession,
+              let message = conversationStore.failedUserMessage(id: snapshot.id, sessionID: session.id),
+              message.updatedAt == snapshot.updatedAt,
+              retryingUserMessageIDs.insert(message.id).inserted else { return false }
+        defer { retryingUserMessageIDs.remove(message.id) }
+
         let prompt = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else {
-            return false
-        }
+        guard !prompt.isEmpty else { return false }
         if let notice = selectedQuotaNotice, notice.blocksSending {
             setErrorMessage(notice.message)
             return false
         }
+        let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
+        let context = captureTurnSubmissionContext()
+        guard let clientMessageID = message.clientMessageID else {
+            return await retryLegacyUserMessage(message.id, sessionID: session.id, payload: payload, context: context)
+        }
 
-        if let session = selectedSession,
-           let clientMessageID = message.clientMessageID,
-           session.isRunning
+        if session.isRunning
             || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
             || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
             || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
@@ -1485,8 +1513,10 @@ extension SessionStore {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
-            let resolvedPayload = await payloadResolvingRequiredModel(payload)
+            let resolvedPayload = await payloadResolvingRequiredModel(payload, submissionContext: context)
+            guard isSubmissionHostCurrent(context),
+                  !queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == clientMessageID }),
+                  conversationStore.failedUserMessage(id: message.id, sessionID: session.id) != nil else { return false }
             if let error = RuntimeFeatureSupport.submissionError(for: resolvedPayload, session: session) {
                 setErrorMessage(error)
                 return false
@@ -1565,14 +1595,7 @@ extension SessionStore {
                 }) else {
                     return false
                 }
-                conversationStore.appendLocalUser(
-                    item.previewText,
-                    sessionID: session.id,
-                    clientMessageID: clientMessageID,
-                    sendStatus: .local,
-                    turnPayload: resolvedPayload,
-                    userDelivery: .queued
-                )
+                showQueuedRetry(item)
                 setSessionListProjection(
                     sessionID: session.id,
                     preview: prompt,
@@ -1604,8 +1627,10 @@ extension SessionStore {
                     return false
                 }
             }
-            // 失败消息有 client_message_id 时直接复用原 row 重发，避免 timeline 里出现重复用户气泡。
-            conversationStore.updateSendStatus(clientMessageID: clientMessageID, sessionID: session.id, status: .sending)
+            // 与续聊、排队重试一样，复用原气泡并解除上一轮的绑定。
+            conversationStore.appendLocalUser(
+                message.content, sessionID: session.id, clientMessageID: clientMessageID, turnPayload: resolvedPayload
+            )
             setSessionListProjection(sessionID: session.id, preview: prompt, source: .localUser, clientMessageID: clientMessageID)
             setForegroundActivity(.waitingForAssistant, sessionID: session.id)
             guard socket.sendTurn(resolvedPayload, clientMessageID: clientMessageID) else {
@@ -1630,22 +1655,13 @@ extension SessionStore {
             return true
         }
 
-        // 会话已经结束或失败时，普通发送会生成新 ID。权限重试必须先把旧要求原子迁移成
-        // 这次请求的 pending boundary，并继续复用原 client_message_id 等精确 started。
-        guard let clientMessageID = message.clientMessageID else {
-            return await sendTurn(message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt))
-        }
+        // 权限重试必须先把旧要求原子迁移成这次请求的 pending boundary，等精确 started。
         let persistedRetryRequirement = permissionTurnRetryRequirementsByClientMessageID[clientMessageID]
         let originalPendingLocation = pendingPermissionTurnBoundaryLocation(clientMessageID: clientMessageID)
         guard let retryRequirement = persistedRetryRequirement ?? originalPendingLocation?.boundary else {
-            return await sendTurn(message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt))
+            return await sendTurn(payload, retryClientMessageID: clientMessageID, submissionContext: context)
         }
-        let resume = selectedSession
-        guard let projectID = resume?.projectID ?? selectedProjectID else {
-            setErrorMessage(L10n.text("ui.please_select_the_project_first"))
-            return false
-        }
-        let targetSessionID = resume?.id ?? retryRequirement.sessionID
+        let targetSessionID = session.id
         let reboundBoundary = PendingPermissionTurnBoundary(
             sessionID: targetSessionID,
             clientMessageID: clientMessageID,
@@ -1665,14 +1681,15 @@ extension SessionStore {
         }
 
         let didSend = await createSession(
-            projectID: projectID,
-            payload: message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt),
-            resume: resume,
+            projectID: session.projectID,
+            payload: payload,
+            resume: session,
             clientMessageID: clientMessageID
         )
         guard !didSend else {
             return true
         }
+        guard isSubmissionHostCurrent(context) else { return false }
         _ = mutateAndPersistQueuedTurns {
             if let currentLocation = pendingPermissionTurnBoundaryLocation(clientMessageID: clientMessageID) {
                 _ = removePendingPermissionTurnBoundary(
@@ -1738,8 +1755,10 @@ extension SessionStore {
 #endif
         invalidatePreparedConnectionChange()
         cancelAllTurnCompletionReconciliations()
+        clearResumingTurnWait()
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
+        clearAllA2UIArtifacts()
         isAppInBackground = true
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
@@ -1754,6 +1773,7 @@ extension SessionStore {
 
         let reconnectSessionID = connectedSessionID
             ?? (webSocketReconnectTask == nil ? nil : selectedSessionID)
+            ?? resumingTurnSessionID
             ?? networkSuspendedSessionID
         if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
             if isNetworkUnavailable {
@@ -1789,7 +1809,9 @@ extension SessionStore {
 
     func resumeFromForeground(
         failedTailcatPathGeneration: Int? = nil,
-        preparesForegroundRuntime: Bool = false
+        preparesForegroundRuntime: Bool = false,
+        resumesRemoteWork: Bool = true,
+        onConnectionReady: @MainActor () async -> Void = {}
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1799,22 +1821,19 @@ extension SessionStore {
         guard !Task.isCancelled else { return }
         isAppInBackground = false
         notifyForegroundResumed()
+        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
+        reloadSessionReminders()
+        guard resumesRemoteWork else { return }
         defer {
             resumeMissingAssistantReplyBackfillIfNeeded()
             reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
-        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
-        reloadSessionReminders()
-        guard appStore.isConfigured else {
-            return
-        }
-        guard connectionTermination == nil, !appStore.requiresRePairing else {
-            return
-        }
+        guard appStore.isConfigured, connectionTermination == nil, !appStore.requiresRePairing else { return }
 
         let foregroundSelectionLease = currentSelectionLease()
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
+        markResumingTurnWaitStarted(for: reconnectSessionID)
         let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
         guard !isNetworkUnavailable, !waitingForTailcat else {
             // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
@@ -1832,8 +1851,16 @@ extension SessionStore {
             return
         }
         resumeNativeHarnessHostEvents()
+        let capabilityRefreshTask = await beginForegroundCapabilityRefreshIfNeeded()
+        defer { capabilityRefreshTask?.cancel() }
+        guard !Task.isCancelled, !isAppInBackground,
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
+        // 凭据、线路和主机能力已经就绪。旧会话历史和列表仍由本代恢复任务负责。
+        await onConnectionReady()
+        guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == foregroundSelectionLease.hostScope,
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
         var recoveryHistory: Task<Bool, Never>?
-        if let reconnectSessionID, selectedSessionID == reconnectSessionID {
+        if let reconnectSessionID, selectedSessionID == reconnectSessionID, isSelectionLeaseCurrent(foregroundSelectionLease) {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量
             // 最新 Turn 对账，与前台刷新并行；精确终态会保护后续陈旧 running 列表。
             resumeTurnCompletionReconciliationIfNeeded(
@@ -1843,7 +1870,8 @@ extension SessionStore {
             // 完整历史走会话所属 Runtime 的通道（路由跨 bundle 沿用），不依赖工作区列表结果。
             // 与列表刷新并行发出，别的 Runtime 列表慢或失败时不再拖住它（#790）。
             recoveryHistory = Task {
-                guard !Task.isCancelled else { return false }
+                // 排队期间通知可能重新选中同一会话，旧恢复不能取消通知刚发出的历史读取。
+                guard !Task.isCancelled, isSelectionLeaseCurrent(foregroundSelectionLease) else { return false }
                 return await reconcileHistoryForRecovery(
                     sessionID: reconnectSessionID,
                     generation: recoveryGeneration,
@@ -1852,8 +1880,10 @@ extension SessionStore {
             }
         }
         // 回前台同样可能赶上 gateway 还没恢复；做几秒的高频重试，避免单次失败后又卡到下次切换。
-        // 正常情况下首次 refreshAll 就成功（errorMessage 为 nil），立即返回，不会有额外开销。
-        await refreshUntilLoaded(maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime)
+        await refreshUntilLoaded(
+            maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime,
+            recoverySelection: foregroundSelectionLease
+        )
         guard !Task.isCancelled, !isAppInBackground else {
             // 并行的恢复历史不继承本任务的取消。撤掉本代 job，迟到响应才不会在后台落地。
             recoveryHistory?.cancel()
@@ -1869,14 +1899,16 @@ extension SessionStore {
            !Task.isCancelled,
            !isAppInBackground,
            recoveryGeneration == recoveryHistoryGeneration,
+           isSelectionLeaseCurrent(foregroundSelectionLease),
            let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
            let session = sessionsByID[reconnectSessionID],
            !session.isLocalDraft {
             // 状态点读必须在列表落地之后：列表请求发出更早，晚到的快照不能盖掉点读结果。
-            await reconcileSessionStateAfterHistoryRefresh(session)
+            await reconcileSessionStateAfterHistoryRefresh(session, selection: foregroundSelectionLease)
         }
         guard !Task.isCancelled, !isAppInBackground else { return }
+        await capabilityRefreshTask?.value
         ensureAllQueuedSessionMonitoring()
 
         guard recoveryGeneration == recoveryHistoryGeneration,
@@ -1890,12 +1922,14 @@ extension SessionStore {
         }
         // 首屏已对账时合并旧状态，Item 明细继续按需补齐；读取失败仍需 full replay，不能静默
         // 丢掉 detached 期间的 assistant/process 内容。
-        connectWebSocket(
-            session,
-            isReconnectAttempt: true,
-            replayBufferedEvents: !didReconcileHistorySnapshot,
-            allowNonRunning: true
-        )
+        if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: session, refreshInBackground: true) {
+            connectWebSocket(
+                session,
+                isReconnectAttempt: true,
+                replayBufferedEvents: !didReconcileHistorySnapshot,
+                allowNonRunning: true
+            )
+        }
     }
 
     func stopSelectedSession() async {
@@ -1941,32 +1975,5 @@ extension SessionStore {
         if didCancelQueue {
             setStatusMessage(L10n.text("ui.session_stopped"))
         }
-    }
-}
-
-/// 按 `SessionStore` 实例弱引用隔离的通道能力刷新 TTL 缓存（避免切回工作区 Tab 重复探测 config.channels）。
-@MainActor
-private final class RuntimeChannelCapabilityRefreshCache {
-    private static let table = NSMapTable<SessionStore, RuntimeChannelCapabilityRefreshCache>.weakToStrongObjects()
-
-    private var lastSuccessHostScope: HostScope?
-    private var lastSuccessDate: Date?
-
-    static func cache(for store: SessionStore) -> RuntimeChannelCapabilityRefreshCache {
-        if let existing = table.object(forKey: store) { return existing }
-        let created = RuntimeChannelCapabilityRefreshCache()
-        table.setObject(created, forKey: store)
-        return created
-    }
-
-    func isFresh(for hostScope: HostScope, ttl: TimeInterval, now: Date) -> Bool {
-        guard ttl > 0, lastSuccessHostScope == hostScope, let lastSuccessDate else { return false }
-        let elapsed = now.timeIntervalSince(lastSuccessDate)
-        return elapsed >= 0 && elapsed < ttl
-    }
-
-    func recordSuccess(hostScope: HostScope, at now: Date) {
-        lastSuccessHostScope = hostScope
-        lastSuccessDate = now
     }
 }

@@ -221,15 +221,17 @@ extension SessionHierarchy {
     }
 }
 
-/// 会话页三类分段的家族视图：进行中、置顶、按日期分段的历史。
+/// 会话页四类分段的家族视图：待你处理、进行中、置顶、按日期分段的历史。
 struct SessionListFamilyPartition: Equatable {
+    let attention: [SessionFamily]
     let active: [SessionFamily]
     let pinned: [SessionFamily]
     let historyGroups: [SessionHistoryFamilyGroup]
 
     init(_ partition: SessionListPartition, now: Date, calendar: Calendar) {
-        enum Section { case active, pinned, history }
+        enum Section { case attention, active, pinned, history }
         let sectioned = SessionHierarchy.sectionedFamilies([
+            (key: Section.attention, sessions: partition.attention),
             (key: Section.active, sessions: partition.active),
             (key: Section.pinned, sessions: partition.pinned),
             (key: Section.history, sessions: partition.history)
@@ -237,6 +239,7 @@ struct SessionListFamilyPartition: Equatable {
         func families(_ section: Section) -> [SessionFamily] {
             sectioned.first { $0.key == section }?.families ?? []
         }
+        attention = families(.attention)
         active = families(.active)
         pinned = families(.pinned)
         historyGroups = SessionHierarchy.historyFamilyGroups(families: families(.history), now: now, calendar: calendar)
@@ -244,6 +247,6 @@ struct SessionListFamilyPartition: Equatable {
 
     /// 屏幕上的家族顺序，供方向键导航使用。
     var orderedFamilies: [SessionFamily] {
-        active + pinned + historyGroups.flatMap(\.families)
+        attention + active + pinned + historyGroups.flatMap(\.families)
     }
 }

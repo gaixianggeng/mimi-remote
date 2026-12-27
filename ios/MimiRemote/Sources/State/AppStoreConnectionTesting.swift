@@ -1,5 +1,17 @@
 import Foundation
 
+enum ConnectionTestOutcome {
+    case finished(ConnectionTestReport?)
+    case cancelled
+}
+
+enum ConnectionTestStatusPolicy {
+    case update
+    case reportOnly
+    /// 已验证的连接只接受明确的身份或凭据拒绝，不让后台测速覆盖其可用状态。
+    case automatic
+}
+
 extension AppStore {
     var hasVerifiedActiveTailcatRoute: Bool {
         guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
@@ -29,7 +41,9 @@ extension AppStore {
             token: token,
             timeout: timeout,
             config: config,
-            transportFactory: transportFactory
+            transportFactory: transportFactory,
+            // 预检只握手，不提交业务请求。保留明确取消，避免把它误报为请求结果未知。
+            preservesInitializeCancellation: true
         )
     }
 
@@ -39,7 +53,8 @@ extension AppStore {
         timeout: TimeInterval,
         config: CodexAppServerConfigResponse,
         transportFactory: @escaping () -> CodexAppServerTransport,
-        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
+        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory,
+        preservesInitializeCancellation: Bool = false
     ) async throws {
         guard let runtimeProvider = AppServerRuntimeBundle.preferredAvailableRuntimeProvider(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
@@ -63,7 +78,7 @@ extension AppStore {
             configProvider: { config }
         )
         // 连通性检查只建立无名短连接，不登记 thread，也不复用正式 RuntimeBundle。
-        try await runtime.validateDirectGateway()
+        try await runtime.validateDirectGateway(preservesInitializeCancellation: preservesInitializeCancellation)
     }
 
     static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
@@ -90,6 +105,41 @@ extension AppStore {
         return false
     }
 
+    /// 探测被取消时只保留已收到的鉴权或安装身份错误。新的连接结论始终优先。
+    func retainedConfiguredPreflightFailure(
+        current: Error?, previous: Error?, snapshot: ConnectionProbeSnapshot
+    ) -> Error? {
+        guard connectionStatusRevision == snapshot.revision &+ 1 else { return nil }
+        return [current, previous].compactMap { $0 }.first { isDefinitiveConnectionRejection($0) }
+    }
+
+    private func isDefinitiveConnectionRejection(_ error: Error) -> Bool {
+        if acceptsCredentialInvalidation(error) { return true }
+        switch error as? ConnectionProfileError {
+        case .installationIdentityRequired?, .installationIdentityMismatch?:
+            return true
+        default:
+            return false
+        }
+    }
+
+    func finishConnectionPreflight(with error: Error, usesTailcatExperiment: Bool) -> Bool {
+        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(error) {
+            return true
+        }
+        if !usesTailcatExperiment { resetConnectionRoute() }
+        if !usesTailcatExperiment, acceptsCredentialInvalidation(error) {
+            markCredentialsInvalid()
+            return false
+        }
+        if usesTailcatExperiment {
+            onTailcatPreflightFailure?(error)
+        }
+        connectionStatus = .failed(error.localizedDescription)
+        lastError = error.localizedDescription
+        return false
+    }
+
     static func isTransientGatewayProbeFailure(_ error: Error) -> Bool {
         if case let AgentAPIError.server(status, _) = error {
             return [502, 503, 504].contains(status)
@@ -106,11 +156,11 @@ extension AppStore {
         timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
         scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
-    ) async throws {
+    ) async throws -> HostCapabilityNegotiation? {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
             ? versionProbe : nil
-        try await StartupConnectionRecovery.attempt(retryWhen: { error in
+        return try await StartupConnectionRecovery.attempt(retryWhen: { error in
             guard retryTransient, scope.canVerify(self),
                   connectionStatusRevision == snapshot.revision &+ 1,
                   (error as? URLError)?.code != .notConnectedToInternet else { return false }
@@ -125,43 +175,63 @@ extension AppStore {
             guard scope.canVerify(self) else { throw CancellationError() }
             if let version, let profile {
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
+                return version.capabilityNegotiation
             }
+            // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
+            if identityProbe == nil,
+               let versionProbe,
+               let bestEffortVersion = try? await versionProbe(endpoint, token, min(identityTimeout, 2)),
+               (try? bestEffortVersion.requireCompatible()) != nil,
+               scope.canVerify(self) {
+                return bestEffortVersion.capabilityNegotiation
+            }
+            return nil
         }
     }
 
+    @discardableResult
     func testConnection(
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
-        affectsConnectionStatus: Bool = true
-    ) async {
+        statusPolicy: ConnectionTestStatusPolicy = .update
+    ) async -> ConnectionTestOutcome {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(
-            status: &connectionStatus,
-            lastError: &lastError
-        ) {
-            return
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) {
+            return .finished(nil)
         }
 #endif
         let probeSnapshot = captureConnectionProbeSnapshot()
+        let scope = ConnectionProbeScope(self)
+        let affectsConnectionStatus = statusPolicy == .update
+            || (statusPolicy == .automatic && !probeSnapshot.status.isConnected)
+        var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
                 endpoint: endpoint,
                 token: token,
                 route: route,
-                affectsConnectionStatus: affectsConnectionStatus
+                affectsConnectionStatus: affectsConnectionStatus,
+                onReport: { report = $0 }
             )
         } catch {
-            guard affectsConnectionStatus else { return }
-            // 页面切走导致的取消不是连接失败：把探测前的状态放回去，
-            // 不能让设备页显示「连接失败」外加一条「已取消」。
-            if Self.isConnectionProbeCancellation(error) {
-                restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
-                return
+            guard scope.canVerify(self) else { return .cancelled }
+            if CodexAppServerConnection.isExplicitCancellation(error) {
+                if affectsConnectionStatus {
+                    restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                }
+                return .cancelled
             }
-            connectionStatus = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            let ownsTestingStatus = affectsConnectionStatus && connectionStatusRevision == probeSnapshot.revision &+ 1
+            let confirmedRejection = statusPolicy == .automatic
+                && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
+            if ownsTestingStatus || confirmedRejection {
+                connectionStatus = .failed(error.localizedDescription)
+                lastError = error.localizedDescription
+            }
         }
+        guard scope.canVerify(self) else { return .cancelled }
+        return .finished(report)
     }
 
     /// 会话 WebSocket 真正连上时调用。这是比探测更强的「已连接」证据，用来覆盖冷启动首个

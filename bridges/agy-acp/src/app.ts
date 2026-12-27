@@ -76,6 +76,7 @@ export interface AppOptions {
   env?: () => NodeJS.ProcessEnv;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   externalActivityPollMs?: number;
   transcriptGrowthThrottleMs?: number;
   transcriptWatchDebounceMs?: number;
@@ -166,11 +167,14 @@ export function createApp(options: AppOptions): App {
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
+    swarmRoster: (sessionId, appDataDirName) => backend.swarmRoster?.(sessionId, originFor(appDataDirName))
+      ?? Promise.resolve({ availability: "missing", members: [] }),
     acquireClient: (appDataDirName, replaySessionId) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true, replaySessionId }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+    ...(options.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: options.steerHandoffTimeoutMs } : {}),
     ...(options.externalActivityPollMs !== undefined ? { externalActivityPollMs: options.externalActivityPollMs } : {}),
     ...(options.transcriptGrowthThrottleMs !== undefined ? { transcriptGrowthThrottleMs: options.transcriptGrowthThrottleMs } : {}),
     ...(options.transcriptWatchDebounceMs !== undefined ? { transcriptWatchDebounceMs: options.transcriptWatchDebounceMs } : {}),
@@ -194,6 +198,9 @@ export function createApp(options: AppOptions): App {
       });
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
+    projectReplay: (threadId, nativeTurns) => history.projectHistory(threadId, nativeTurns),
+    historyForResume: (threadId, cwd, appDataDirName, roster, previous) =>
+      history.historyForResume(threadId, cwd, originFor(appDataDirName), roster, previous),
     existingTurnCount: (threadId, cwd, appDataDirName) =>
       historyRef?.persistedTurnCount(threadId, cwd, originFor(appDataDirName)) ?? Promise.resolve(0),
     existingTurnInfo: (threadId, cwd, appDataDirName) =>
@@ -212,7 +219,7 @@ export function createApp(options: AppOptions): App {
     inMemorySessions: () => manager.inMemorySessionSnapshots(),
   });
   catalogRef = catalog;
-  const history = new AgyHistoryStore(
+  const history: AgyHistoryStore = new AgyHistoryStore(
     catalog,
     backend,
     (sessionId) => manager.liveTurns(sessionId),
@@ -306,6 +313,7 @@ export function createApp(options: AppOptions): App {
     ["thread/start", (params, context) => turns.threadStart(params, context)],
     ["thread/resume", (params, context) => turns.threadResume(params, context)],
     ["turn/start", (params, context) => turns.turnStart(params, context)],
+    ["turn/steer", (params, context) => turns.turnSteer(params, context)],
     ["turn/interrupt", (params) => turns.turnInterrupt(params)],
     ["thread/name/set", (params) => turns.threadSetName(params)],
     ["model/list", () => account.modelList()],

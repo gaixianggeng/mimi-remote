@@ -20,12 +20,12 @@ func runDiagnostics(args []string) error {
 
 func runDiagnosticsWithWriter(args []string, output io.Writer) error {
 	if len(args) < 2 {
-		return errors.New("用法：agentd diagnostics status|start|stop|clear|export --json")
+		return errors.New("用法：agentd diagnostics status|start|stop|clear|export|clients --json")
 	}
 	action := args[1]
 	method := http.MethodPost
 	switch action {
-	case "status", "export":
+	case "status", "export", "clients":
 		method = http.MethodGet
 	case "start", "stop", "clear":
 	default:

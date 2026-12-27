@@ -27,9 +27,10 @@ extension UnifiedWorkbenchShell {
     func floatingLayoutBox(
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
+        top: CGFloat,
         bottomSafeAreaInset: CGFloat
     ) -> AnyView {
-        AnyView(floatingLayout(layout: layout, tokens: tokens, bottomSafeAreaInset: bottomSafeAreaInset))
+        AnyView(floatingLayout(layout: layout, tokens: tokens, top: top, bottomSafeAreaInset: bottomSafeAreaInset))
     }
 
     @inline(never)
@@ -60,5 +61,109 @@ extension UnifiedWorkbenchShell {
                 shouldHideTabBar: shouldHideTabBar
             )
         )
+    }
+
+    /// 只复用详情的展示组件，不让未提交的通知冒充当前选择。上一台电脑的侧栏也要等核验后才可见。
+    @inline(never)
+    func notificationDetailBox(
+        _ detail: NotificationDetailPresentation,
+        layout: WorkbenchLayout,
+        tokens: ThemeTokens
+    ) -> AnyView {
+        let session = detail.reading.flatMap { sessionStore.localSessionForNotification(threadID: $0.threadID) }
+        let goBack = {
+            guard sessionStore.notificationNavigation.isCurrent(detail.intent) else { return }
+            let committed = sessionStore.notificationNavigation.hasCommitted(detail.intent)
+            detail.close()
+            guard committed else { return }
+            if layout.usesCompactNavigation {
+                returnFromCompactSession(layout: layout)
+            } else {
+                let project = sessionStore.sidebarProjects.first { $0.id == session?.projectID }
+                selectWideWorkspace(id: project?.id ?? "all", layout: layout)
+            }
+        }
+        let content = NotificationSessionReadingView(detail: detail, isPhone: layout.isPhone)
+            .accessibilityAction(.escape, goBack)
+        if PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: layout) {
+            return AnyView(content.safeAreaInset(edge: .top, spacing: 0) {
+                phoneSessionDetailFloatingCapsuleHeader(
+                    session: session, canPresentSessionDetail: false, layout: layout, tokens: tokens,
+                    onBack: goBack, moreMenuContent: { EmptyView() }
+                )
+                .keyboardShortcut(.cancelAction)
+            })
+        }
+        let sidebarWidth = FloatingSidebarProjection.clampedLayoutProgress(floatingSidebarProgress(for: layout))
+            * WorkbenchSidebarSurfaceMetrics.overlayWidth
+        let back = wideSessionDetailBackBreadcrumb(session: session, tokens: tokens, layout: layout, onBack: goBack)
+            .keyboardShortcut(.cancelAction)
+        return AnyView(
+            NavigationStack {
+                content
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if #available(iOS 26.0, *) {
+                            ToolbarItem(placement: .navigation) { back }.sharedBackgroundVisibility(.hidden)
+                        } else {
+                            ToolbarItem(placement: .navigation) { back }
+                        }
+                        ToolbarItem(placement: .principal) {
+                            if let session {
+                                sessionDetailNavigationTitle(session: session, usesSelectedSessionState: false,
+                                                             layout: layout, tokens: tokens, now: Date())
+                            } else {
+                                Text(L10n.text("ui.session")).font(.headline)
+                            }
+                        }
+                    }
+                    .modifier(SessionNavigationMaterialModifier(
+                        usesCompactNavigation: false, tokens: tokens,
+                        colorScheme: themeStore.resolvedColorScheme(for: colorScheme), reduceTransparency: reduceTransparency
+                    ))
+            }
+            .padding(.leading, sidebarWidth)
+            .background(alignment: .leading) {
+                if detail.reading == nil || !sessionStore.notificationNavigation.hasCommitted(detail.intent) {
+                    tokens.workbenchCanvasBackground.ignoresSafeArea()
+                    if sidebarWidth > 0 {
+                        RoundedRectangle(cornerRadius: WorkbenchSidebarSurfaceMetrics.cornerRadius, style: .continuous)
+                            .fill(tokens.sidebarSurfaceBackground)
+                            .padding(WorkbenchSidebarSurfaceMetrics.outerInset)
+                            .frame(width: sidebarWidth)
+                            .accessibilityHidden(true)
+                    }
+                }
+            }
+        )
+    }
+
+    // MARK: 工作台 Sheet
+    // Sheet 宿主挂在 GeometryReader 内；擦除类型避免新增「我的 / 设备」Sheet 撑大壳层元数据预算。
+
+    @inline(never)
+    func workbenchSheetBox(
+        presentation: WorkbenchSheetPresentation,
+        layout: WorkbenchLayout
+    ) -> AnyView {
+        AnyView(
+            workbenchSheetContent(
+                presentation: presentation,
+                layout: layout
+            )
+        )
+    }
+}
+
+// 转屏时系统可能只避开快捷栏，也可能把可用高度压到零。
+// 仅约束侧栏。详情列需要独立测量导航栈底边，以免时间线重复扣除键盘高度。
+struct FloatingSidebarKeyboardHeight: ViewModifier {
+    @Environment(\.padComposerKeyboard) private var keyboard
+    let top: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .frame(height: keyboard?.visibleHeight(from: top))
+            .frame(maxHeight: .infinity, alignment: .top)
     }
 }

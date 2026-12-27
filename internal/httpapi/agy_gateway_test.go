@@ -932,8 +932,7 @@ while [ $# -gt 0 ]; do
     models)
       shift
       if [ $# -gt 0 ]; then echo "Usage: agy models [flags]" >&2; exit 2; fi
-      /bin/sleep 2
-      exit 0
+      exec /bin/sleep 2
       ;;
     *) echo "flags provided but not defined: $1" >&2; exit 2 ;;
   esac

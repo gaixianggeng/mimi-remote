@@ -172,15 +172,36 @@ func codexGatewayBrokerKey(req *http.Request) string {
 	if req == nil {
 		return ""
 	}
-	return sanitizedClaudeSessionKey(strings.TrimSpace(req.URL.Query().Get("session")))
+	session := strings.TrimSpace(req.URL.Query().Get("session"))
+	if strings.HasSuffix(session, "-probe") {
+		return ""
+	}
+	return sanitizedClaudeSessionKey(session)
 }
 
 func (r *Router) codexGatewayBrokerEnabled() bool {
-	return r != nil && r.cfg.AppServer.ApprovalBroker
+	if r == nil {
+		return false
+	}
+	if enabled := r.cfg.AppServer.ApprovalBroker; enabled != nil {
+		return *enabled
+	}
+	// 设备可能在握手后才登记。直到离开页面或断线才判断是否要保留订阅。
+	return r.pushEnabled()
+}
+
+func (b *codexGatewayBroker) canObserveOffline() bool {
+	if b.router == nil {
+		return true
+	}
+	if enabled := b.router.cfg.AppServer.ApprovalBroker; enabled != nil {
+		return *enabled
+	}
+	return b.router.pushEnabled() && len(b.router.push.Devices().Active()) > 0
 }
 
 // registerCodexGatewayBroker 把新建的上游连接交给 broker 管理。达到上限时回收
-// 最久未使用的已离线 broker；全部在线则拒绝托管，调用方退回一对一代理。
+// 最久未使用的空闲 broker。占满时新连接退回一对一代理，保留在途任务的连接。
 func (r *Router) registerCodexGatewayBroker(
 	ctx context.Context,
 	key string,
@@ -284,8 +305,17 @@ func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
 	}
 }
 
-func (b *codexGatewayBroker) evictableLocked() bool {
+func (b *codexGatewayBroker) detachedLocked() bool {
 	return !b.closed && b.sink == nil && b.attachSeq == b.sinkSeq
+}
+
+func (b *codexGatewayBroker) hasWorkLocked() bool {
+	b.removeCompletedLocked()
+	return len(b.startingTurns) > 0 || len(b.queuedTurns) > 0 || len(b.activeTurns) > 0 || len(b.pendingOrder) > 0
+}
+
+func (b *codexGatewayBroker) evictableLocked() bool {
+	return b.detachedLocked() && !b.hasWorkLocked()
 }
 
 func oldestDetachedCodexBroker(brokers map[string]*codexGatewayBroker) *codexGatewayBroker {
@@ -449,33 +479,33 @@ func (b *codexGatewayBroker) interceptClientFrame(payload []byte) (bool, []byte)
 
 // rewriteInitializeResponse 捕获首次 initialize 结果，并在重连发生于响应飞行期间时
 // 把响应 id 改成最新 sink 使用的 id。结果内容保持上游原样。
-func (b *codexGatewayBroker) rewriteInitializeResponse(payload []byte) []byte {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || len(frame.Result) == 0 {
-		return payload
+func (b *codexGatewayBroker) rewriteInitializeResponse(inbound decodedGatewayFrame) decodedGatewayFrame {
+	frame := inbound.rpc
+	if frame == nil || frame.ID == nil || len(frame.Result) == 0 {
+		return inbound
 	}
 	key := gatewayRequestIDKey(frame.ID)
 	b.mu.Lock()
 	if key == "" || key != b.initializeRequestID || len(b.initializeResult) > 0 {
 		b.mu.Unlock()
-		return payload
+		return inbound
 	}
 	b.initializeResult = append(json.RawMessage(nil), frame.Result...)
 	responseID := b.initializeResponseID
 	b.mu.Unlock()
 	if responseID == "" || responseID == key {
-		return payload
+		return inbound
 	}
 	var object map[string]json.RawMessage
-	if json.Unmarshal(payload, &object) != nil {
-		return payload
+	if json.Unmarshal(inbound.payload, &object) != nil {
+		return inbound
 	}
 	object["id"] = json.RawMessage(responseID)
 	rewritten, err := json.Marshal(object)
 	if err != nil {
-		return payload
+		return inbound
 	}
-	return rewritten
+	return decodeGatewayFrame(rewritten)
 }
 
 // replayFramesLocked 只重放 policy 仍认为待处理的请求。policy 已经实现了
@@ -517,7 +547,11 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		b.activeSinkGen.CompareAndSwap(sink.gen, 0)
 	}
 	b.detachedAt = time.Now()
-	keepAlive := len(b.startingTurns) > 0 || len(b.queuedTurns) > 0 || len(b.activeTurns) > 0 || len(b.pendingOrder) > 0
+	keepAlive := b.hasWorkLocked() && b.canObserveOffline()
+	if keepAlive && b.router != nil && b.router.codexNotifications != nil {
+		// 可能先有运行回合，随后才登记接收端。离开时补一份可恢复的快照。
+		b.router.codexNotifications.requestSnapshot()
+	}
 	if !keepAlive {
 		const reason = "broker_idle_detached"
 		sinkToClose := b.beginCloseLocked(reason)
@@ -530,7 +564,7 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		b.policy.clearCodexExternalWatches()
 	}
 
-	log.Printf("codex gateway broker detached session=%s pending=%d", sanitizeGatewayDiagnostic(b.key), b.pendingCount())
+	log.Printf("codex gateway broker detached pending=%d", b.pendingCount())
 	// 审批「到达时用户在看」不等于「用户一直会看」。带着未应答的审批走开是这个
 	// 需求要解决的核心场景，所以客户端离开时必须为仍然挂着的审批补一条提醒。
 	// NotifyPending 按请求去重，已经提醒过的不会重复打扰。
@@ -678,9 +712,6 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 			b.close(gatewayCloseReason("upstream_read", err))
 			return
 		}
-		if b.consumeSubscriptionReleaseResponse(payload) {
-			continue
-		}
 		if b.handleUpstreamFrame(messageType, payload) {
 			return
 		}
@@ -688,16 +719,25 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 }
 
 func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte) bool {
+	decodeStart := time.Now()
+	inbound := decodeGatewayUpstreamFrame(payload)
+	decodeDuration := time.Since(decodeStart)
+	if b.consumeSubscriptionReleaseResponse(inbound.rpc) {
+		return false
+	}
 	// 回执可能超过客户端等待时间。先处理上游回执，再由 policy 决定是否下发。
-	queueRejected := b.observeQueuedResponse(messageType, payload)
-	turnSettled := b.observeTurnResponse(messageType, payload)
+	queueRejected := b.observeQueuedReply(messageType, inbound.rpc)
+	turnSettled := b.observeTurnReply(messageType, inbound.rpc)
 	policyStart := time.Now()
-	decision := b.policy.observeUpstreamFrameDecision(messageType, payload)
+	decision := b.policy.observeDecodedUpstreamFrame(messageType, inbound)
 	if queueRejected || turnSettled {
 		// 即使客户端已离开或回执被下行策略丢弃，也要重新核对退订。
 		go b.releaseIdleThreadSubscriptions()
 	}
 	policyDuration := time.Since(policyStart)
+	if messageType == websocket.TextMessage {
+		policyDuration += decodeDuration
+	}
 	pinGrace := time.Duration(0)
 	defer func() {
 		if decision.releasePins != nil {
@@ -707,6 +747,10 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 
 	if decision.policyErr != nil {
 		policyErr := decision.policyErr
+		if policyErr.resetConnection {
+			b.close("ambiguous_server_request")
+			return true
+		}
 		targetGen := decision.targetSinkGen
 		if targetGen == 0 {
 			targetGen = policyErr.targetSinkGen
@@ -744,9 +788,10 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 		sink.monitorOrNil().recordDropped("upstream_to_client", len(payload), policyDuration)
 		return false
 	}
-	forwardPayload := b.rewriteInitializeResponse(decision.forwardPayload)
-	b.observeLifecycle(messageType, forwardPayload)
-	pendingKey := serverRequestFrameKey(forwardPayload)
+	forwarded := b.rewriteInitializeResponse(inbound.forPayload(decision.forwardPayload))
+	b.observeLifecycleFrame(messageType, forwarded)
+	b.closeIfFinished()
+	pendingKey := serverRequestFrameKey(forwarded.rpc)
 	// 接管途中（旧 sink 已断开、新 sink 未发布）读到的帧会写给旧 sink 并失败，与离线
 	// 期间一样丢弃：新连接的请求要等接管完成才会发出，会话内容由重连后的权威历史
 	// 补齐，待审批帧则由 attach 重放。这里不能等接管落定：旧 handler 可能握着
@@ -770,14 +815,21 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 	b.mu.Unlock()
 	// 不持有 b.mu 写客户端。切网后旧连接收不到 FIN，大帧写入最长要等 75 秒；
 	// 持锁写会让同名会话的新连接卡在 attach 上，连 initialize 都得不到应答。
+	forwardPayload, finishArtifacts := b.policy.prepareHTMLDelivery(sink.conn, sink.gen, forwarded.payload, decision.artifactHistory)
 	writeStart := time.Now()
 	if err := writeWebSocketFrame(sink.conn, sink.writeMu, messageType, forwardPayload); err != nil {
+		if finishArtifacts != nil {
+			finishArtifacts(false)
+		}
 		// 客户端写失败只摘掉 sink：上游 turn 仍在跑，broker 必须活着接住后续审批。
 		sink.finish(gatewayCloseReason("client_write", err))
 		return false
 	}
+	if finishArtifacts != nil {
+		finishArtifacts(b.activeSinkGen.Load() == sink.gen)
+	}
 	pinGrace = appServerHistoryMediaReadGrace
-	sink.monitor.recordForward("upstream_to_client", len(payload), len(forwardPayload), policyDuration, time.Since(writeStart), forwardPayload)
+	sink.monitor.recordUpstreamForward(len(payload), forwarded, forwardPayload, policyDuration, time.Since(writeStart))
 	return false
 }
 
@@ -797,6 +849,22 @@ func (b *codexGatewayBroker) pingUpstream(ctx context.Context) {
 	}
 }
 
+// 终态归并在 policy 内完成，之后才能释放已离线的最后一条订阅。
+func (b *codexGatewayBroker) closeIfFinished() {
+	if b.router == nil || b.router.cfg.AppServer.ApprovalBroker != nil {
+		return
+	}
+	b.mu.Lock()
+	if !b.evictableLocked() {
+		b.mu.Unlock()
+		return
+	}
+	const reason = "broker_task_finished"
+	sink := b.beginCloseLocked(reason)
+	b.mu.Unlock()
+	b.finishClose(sink, reason)
+}
+
 // sweep 是有界性的兜底：客户端可能永远不再回来，被系统挂起的会话不能无限期
 // 占住上游连接。
 func (b *codexGatewayBroker) sweep(ctx context.Context) {
@@ -807,6 +875,7 @@ func (b *codexGatewayBroker) sweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			b.releaseIdleThreadSubscriptions()
 			b.mu.Lock()
 			reason := b.sweepCloseReasonLocked(now)
 			if reason != "" {
@@ -821,49 +890,47 @@ func (b *codexGatewayBroker) sweep(ctx context.Context) {
 }
 
 func (b *codexGatewayBroker) sweepCloseReasonLocked(now time.Time) string {
-	if !b.evictableLocked() {
+	if !b.detachedLocked() {
 		return ""
 	}
 	if !b.detachedAt.IsZero() && now.Sub(b.detachedAt) > codexGatewayBrokerDetachTTL {
 		return "broker_detach_ttl"
 	}
 	b.prunePendingLocked()
-	if len(b.startingTurns) == 0 && len(b.queuedTurns) == 0 && len(b.activeTurns) == 0 && len(b.pendingOrder) == 0 {
+	if !b.hasWorkLocked() {
 		return "broker_idle_expired"
+	}
+	if !b.canObserveOffline() {
+		return "broker_no_recipients"
 	}
 	return ""
 }
 
-// observeLifecycle 记录重放所需的最小状态：待审批请求原帧与活跃 turn。
-func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
-	if messageType != websocket.TextMessage {
-		return
-	}
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
+// observeLifecycleFrame 记录重放所需的最小状态：待审批请求原帧与活跃 turn。
+func (b *codexGatewayBroker) observeLifecycleFrame(messageType int, forwarded decodedGatewayFrame) {
+	frame := forwarded.rpc
+	if messageType != websocket.TextMessage || frame == nil {
 		return
 	}
 	method := strings.TrimSpace(frame.Method)
-	b.observeQueuedTurn(&frame)
+	b.observeQueuedTurn(frame)
 	// 收尾独立于上游 reader。新页面等待退订 ACK 时，reader 仍须能消费该 ACK。
 	if method == "turn/completed" || method == "thread/closed" || method == "error" || method == "serverRequest/resolved" {
 		defer func() { go b.releaseIdleThreadSubscriptions() }()
 	}
 	if method != "" && frame.ID != nil {
-		created := b.rememberServerRequestFrame(frame.ID, payload)
+		created := b.rememberServerRequestFrame(frame.ID, forwarded.payload)
 		if created {
 			// 只在客户端确实离线时提醒。App 在前台时审批卡片本来就会实时出现，
 			// 再推一条只是重复打扰。
-			b.notifyPendingApprovalIfDetached(frame)
+			b.notifyPendingApprovalIfDetached(*frame)
 		}
 		return
 	}
-	if method == "" {
-		return
-	}
-	threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
+	// 增量通知不改变活跃回合，避免为了无用的 scope 解码整段正文。
 	switch method {
 	case "turn/started":
+		threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
 		if threadID != "" {
 			b.mu.Lock()
 			if !b.closed {
@@ -873,9 +940,10 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 			b.mu.Unlock()
 		}
 	case "turn/completed", "thread/closed", "error":
-		if gatewayErrorWillRetry(&frame) {
+		if gatewayErrorWillRetry(frame) || (method == "error" && b.router != nil && b.router.codexNotifications != nil) {
 			return
 		}
+		threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
 		b.mu.Lock()
 		if b.closed {
 			b.mu.Unlock()
@@ -888,7 +956,7 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 		b.retireActiveTurnsLocked(threadID, turnID)
 		pruned := b.prunePendingLocked()
 		// 单一回合结束后，新回合的审批仍可能在等待。
-		if b.threadHasActiveTurnLocked(threadID) {
+		if b.threadHasActiveTurnLocked(threadID) || b.hasPendingForThreadLocked(threadID) {
 			for _, requestID := range pruned {
 				b.router.resolveApprovalNotifications("codex", b.key, requestID)
 			}
@@ -946,7 +1014,7 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 			b.mu.Unlock()
 		}, nil
 	}
-	if method == "turn/start" || method == "thread/resume" {
+	if method == "turn/start" || method == "thread/resume" || method == "thread/queue/start" {
 		return b.trackTurnRequest(&frame, method)
 	}
 	return nil, nil
@@ -1008,9 +1076,8 @@ func (b *codexGatewayBroker) removePendingLocked(key string) {
 	delete(b.pendingDelivered, key)
 }
 
-func serverRequestFrameKey(payload []byte) string {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || strings.TrimSpace(frame.Method) == "" {
+func serverRequestFrameKey(frame *appServerGatewayFrame) string {
+	if frame == nil || frame.ID == nil || strings.TrimSpace(frame.Method) == "" {
 		return ""
 	}
 	return gatewayRequestIDKey(frame.ID)
@@ -1060,7 +1127,8 @@ func (r *Router) serveAttachedCodexGatewayBroker(req *http.Request, client *webs
 		return false
 	}
 	configureGatewayReadConn(client)
-	log.Printf("codex gateway broker reattached session=%s pending=%d", sanitizeGatewayDiagnostic(key), broker.pendingCount())
+	defer r.trackConnectedClient(req, appServerRuntimeCodexID)()
+	log.Printf("codex gateway broker reattached pending=%d", broker.pendingCount())
 	r.runCodexGatewayBrokerClient(req.Context(), broker, client, &clientWriteMu, sink, monitor)
 	return true
 }
@@ -1081,6 +1149,7 @@ func (r *Router) serveNewCodexGatewayBroker(
 	configureGatewayReadConn(upstream)
 	broker := r.registerCodexGatewayBroker(req.Context(), key, upstream, policy, sink)
 	if broker == nil {
+		r.codexNotifications.note("broker_capacity")
 		policy.close()
 		return false
 	}
@@ -1122,30 +1191,18 @@ func (r *Router) runCodexGatewayBrokerClient(
 	monitor.finish(reason)
 }
 
-// resolvedServerRequestIDs 取出 serverRequest/resolved 指向的请求 id。
-// 上游在不同版本里用过几种字段名，这里全部接受但只保留能解析出的那些。
+// Explicit RPC identity wins over the display alias used by legacy notifications.
 func resolvedServerRequestIDs(params json.RawMessage) []string {
+	if keys := gatewayResolutionRequestKeys(params); len(keys) > 0 {
+		return keys
+	}
 	var body struct {
-		RequestID  json.RawMessage `json:"requestId"`
-		RequestID2 json.RawMessage `json:"request_id"`
-		ID         json.RawMessage `json:"id"`
 		ApprovalID json.RawMessage `json:"approvalId"`
 	}
-	if json.Unmarshal(params, &body) != nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	ids := []string{}
-	for _, raw := range []json.RawMessage{body.RequestID, body.RequestID2, body.ID, body.ApprovalID} {
-		key := gatewayRequestIDKey(rawMessagePointer(raw))
-		if key == "" {
-			continue
+	if json.Unmarshal(params, &body) == nil {
+		if key := gatewayRequestIDKey(rawMessagePointer(body.ApprovalID)); key != "" {
+			return []string{key}
 		}
-		if _, duplicate := seen[key]; duplicate {
-			continue
-		}
-		seen[key] = struct{}{}
-		ids = append(ids, key)
 	}
-	return ids
+	return nil
 }

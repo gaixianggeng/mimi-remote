@@ -19,25 +19,43 @@ interface PositionCursor extends Record<string, unknown> {
   id: string;
   /** 游标用请求方向中的下标，同一个 ID 出现多次时仍能定位到具体条目。 */
   pos?: number;
+  /** 适配器在重排后仍可识别的来源。旧游标只按公开 ID 匹配。 */
+  origin?: string;
   incl?: boolean;
 }
 
+type OriginOf<T> = (entry: T, previous?: string) => string;
+
+interface PageSource<T> {
+  readonly length: number;
+  at(index: number): T | undefined;
+  slice(start: number, end: number): T[];
+  findIndex(matches: (entry: T) => boolean): number;
+  findLastIndex(matches: (entry: T) => boolean): number;
+}
+
 function startAfter<T>(
-  entries: readonly T[],
+  entries: PageSource<T>,
   idOf: (entry: T) => string,
   direction: Direction,
   cursor: PositionCursor | undefined,
+  originOf?: OriginOf<T>,
 ): number {
   if (!cursor) return 0;
+  if (typeof cursor.id !== "string" || (cursor.origin !== undefined && typeof cursor.origin !== "string")) {
+    throw RpcError.invalidParams("分页游标已失效");
+  }
+  const matches = (entry: T) => cursor.origin === undefined
+    ? idOf(entry) === cursor.id
+    : originOf?.(entry, cursor.origin) === cursor.origin;
   const position = cursor.pos;
   const ascending = direction === "asc";
   if (typeof position === "number" && Number.isInteger(position) && position >= 0 && position < entries.length) {
     const index = ascending ? position : entries.length - 1 - position;
-    if (idOf(entries[index]!) === cursor.id) return cursor.incl ? position : position + 1;
+    if (matches(entries.at(index)!)) return cursor.incl ? position : position + 1;
   }
 
   // 位置过期或客户端只提供 ID 时，沿当前翻页方向查找第一个匹配项。
-  const matches = (entry: T) => idOf(entry) === cursor.id;
   const index = ascending ? entries.findIndex(matches) : entries.findLastIndex(matches);
   if (index < 0) throw RpcError.invalidParams("分页游标已失效");
   const orderedPosition = ascending ? index : entries.length - 1 - index;
@@ -45,13 +63,15 @@ function startAfter<T>(
 }
 
 function paginate<T>(
-  entries: readonly T[],
+  entries: PageSource<T>,
   idOf: (entry: T) => string,
   direction: Direction,
   limit: number,
   cursor: PositionCursor | undefined,
+  originOf?: OriginOf<T>,
 ): { data: T[]; nextCursor: string | null; backwardsCursor: string | null } {
-  const start = startAfter(entries, idOf, direction, cursor);
+  const start = startAfter(entries, idOf, direction, cursor, originOf);
+  const anchor = (entry: T) => ({ id: idOf(entry), origin: originOf?.(entry) });
   const end = Math.min(start + limit, entries.length);
   // 倒序请求只反转当前页的副本。
   const data = direction === "asc"
@@ -60,8 +80,8 @@ function paginate<T>(
   if (data.length === 0) return { data, nextCursor: null, backwardsCursor: null };
   return {
     data,
-    nextCursor: end < entries.length ? encodeCursor({ id: idOf(data[data.length - 1]!), pos: end - 1 }) : null,
-    backwardsCursor: encodeCursor({ id: idOf(data[0]!), pos: entries.length - 1 - start, incl: true }),
+    nextCursor: end < entries.length ? encodeCursor({ ...anchor(data[data.length - 1]!), pos: end - 1 }) : null,
+    backwardsCursor: encodeCursor({ ...anchor(data[0]!), pos: entries.length - 1 - start, incl: true }),
   };
 }
 
@@ -69,12 +89,49 @@ function itemEntry(turnId: string, item: ThreadItem): ThreadItemEntry {
   return { turnId, item, startedAtMs: null, completedAtMs: null };
 }
 
+// 跨回合分页只按每个回合的长度跳过整段，避免每页都展开全部消息。
+// 只有旧位置已失效或只有 ID 的游标需要逐项查找。
+function itemsAcrossTurns(turns: readonly Turn[]): PageSource<ThreadItemEntry> {
+  const length = turns.reduce((total, turn) => total + turn.items.length, 0);
+  function* range(start: number, end: number, reverse = false): Generator<ThreadItemEntry, undefined> {
+    let offset = 0;
+    for (let i = 0; i < turns.length && offset < end; i++) {
+      const turn = turns[reverse ? turns.length - 1 - i : i]!;
+      const count = turn.items.length;
+      const stop = Math.min(count, end - offset);
+      for (let j = Math.max(0, start - offset); j < stop; j++) {
+        yield itemEntry(turn.id, turn.items[reverse ? count - 1 - j : j]!);
+      }
+      offset += count;
+    }
+  }
+  function find(matches: (entry: ThreadItemEntry) => boolean, reverse: boolean): number {
+    let i = 0;
+    for (const entry of range(0, length, reverse)) {
+      if (matches(entry)) return reverse ? length - 1 - i : i;
+      i++;
+    }
+    return -1;
+  }
+  return {
+    length,
+    at: (index) => range(index, index + 1).next().value,
+    slice: (start, end) => Array.from(range(start, end)),
+    findIndex: (matches) => find(matches, false),
+    findLastIndex: (matches) => find(matches, true),
+  };
+}
+
 export function createHistoryHandlers(
-  history: { turns(threadId: string, running: boolean, holderActive: boolean): Promise<readonly Turn[]> },
+  history: {
+    turns(threadId: string, running: boolean, holderActive: boolean): Promise<readonly Turn[]>;
+    cursorOrigin?(turns: readonly Turn[], turnId: string, itemId?: string, previous?: string): string;
+  },
   summarizeTurn: (turn: Turn) => Turn,
   isRunning: (threadId: string) => boolean = () => false,
   isHolderActive: (threadId: string) => Promise<boolean> = async () => false,
 ) {
+  const origin = history.cursorOrigin;
   const turnsOf = async (threadId: string) => {
     const running = isRunning(threadId);
     return history.turns(threadId, running, !running && (await isHolderActive(threadId)));
@@ -91,7 +148,10 @@ export function createHistoryHandlers(
       const limit = readLimit(params.limit, 10, 100);
       const direction = readDirection(params.sortDirection, "desc");
       const cursor = decodeCursor<PositionCursor>(params.cursor, "thread/turns/list.cursor");
-      const page = paginate(await turnsOf(threadId), (turn) => turn.id, direction, limit, cursor);
+      const turns = await turnsOf(threadId);
+      const page = paginate(turns, (turn) => turn.id, direction, limit, cursor, origin
+        ? (turn, previous) => origin(turns, turn.id, undefined, previous)
+        : undefined);
       return { ...page, data: page.data.map((turn) => viewOf(turn, params.itemsView)) };
     },
 
@@ -116,12 +176,16 @@ export function createHistoryHandlers(
       }
 
       if (turnId && turns.length === 1) {
-        const page = paginate(turns[0]!.items, (item) => item.id, direction, limit, cursor);
+        const page = paginate(turns[0]!.items, (item) => item.id, direction, limit, cursor, origin
+          ? (item, previous) => origin(all, turnId, item.id, previous)
+          : undefined);
         return { ...page, data: page.data.map((item) => itemEntry(turnId, item)) };
       }
 
-      const entries = turns.flatMap((turn) => turn.items.map((item) => itemEntry(turn.id, item)));
-      return paginate(entries, (entry) => entry.item.id, direction, limit, cursor);
+      const entries = itemsAcrossTurns(turns);
+      return paginate(entries, (entry) => entry.item.id, direction, limit, cursor, origin
+        ? (entry, previous) => origin(all, entry.turnId, entry.item.id, previous)
+        : undefined);
     },
   };
 }

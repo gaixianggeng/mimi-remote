@@ -19,7 +19,10 @@ import (
 
 // 使用独立目录和显式提供的旧 CLI 复现符号链接升级；活动任务只连接本地模拟模型。
 func TestFrontDoorRealRuntimeUpgrade(t *testing.T) {
-	for _, mode := range []string{"idle", "confirmed connection", "confirmed active task"} {
+	for _, mode := range []string{
+		"idle", "confirmed connection", "confirmed active task",
+		"confirmed removed executable", "idle removed executable",
+	} {
 		t.Run(mode, func(t *testing.T) { testRealRuntimeUpgrade(t, mode) })
 	}
 }
@@ -62,6 +65,19 @@ func testRealRuntimeUpgrade(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	link := filepath.Join(installDir, "codex")
+	removedExecutable := mode == "confirmed removed executable" || mode == "idle removed executable"
+	if removedExecutable {
+		// 只移除本用例的独立副本，模拟软件更新器替换运行中的 CLI。
+		copyDir := filepath.Join(home, "previous")
+		if err := os.Mkdir(copyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		copiedBin := filepath.Join(copyDir, "codex")
+		if err := exec.Command("/bin/cp", oldBin, copiedBin).Run(); err != nil {
+			t.Fatal(err)
+		}
+		oldBin = copiedBin
+	}
 	if err := os.Symlink(oldBin, link); err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +128,11 @@ func testRealRuntimeUpgrade(t *testing.T, mode string) {
 	}
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
+	}
+	if removedExecutable {
+		if err := os.Remove(filepath.Join(home, "previous", "codex")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Symlink(newBin, link); err != nil {
 		t.Fatal(err)
@@ -166,7 +187,7 @@ func testRealRuntimeUpgrade(t *testing.T, mode string) {
 		}
 	}
 	var after CodexRuntimeVersions
-	if mode == "idle" {
+	if mode == "idle" || mode == "idle removed executable" {
 		_ = busy.Close()
 		after, err = door.UpdateRuntime(ctx, nil)
 	} else {

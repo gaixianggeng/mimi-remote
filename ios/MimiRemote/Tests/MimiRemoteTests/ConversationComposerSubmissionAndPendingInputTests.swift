@@ -137,7 +137,16 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .narrow, availableWidth: 386), 88)
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 600), 160)
         // 中档靠近 480 时按剩余宽度收窄，运行中平铺投递方式再让出 50pt，工具栏不会撑出卡片（#841 评审）。
+        XCTAssertEqual(
+            ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 696, fontScale: 1.1), 176
+        )
         let fixed = ConversationLayout.mediumComposerFixedToolbarWidth
+        XCTAssertEqual(
+            ConversationLayout.composerModelTitleMaxWidth(
+                tier: .medium, availableWidth: 480, showsInlineDelivery: true, fontScale: 1.35
+            ),
+            480 - fixed - ConversationLayout.mediumComposerInlineDeliveryWidth
+        )
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 480), min(160, 480 - fixed))
         XCTAssertEqual(
             ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 480, showsInlineDelivery: true),
@@ -155,10 +164,26 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(ConversationLayout.composerShowsInlineDeliveryControl(tier: .medium, canChooseDelivery: true))
         XCTAssertTrue(ConversationLayout.composerShowsInlineDeliveryControl(tier: .wide, canChooseDelivery: true))
         XCTAssertFalse(ConversationLayout.composerShowsInlineDeliveryControl(tier: .wide, canChooseDelivery: false))
-        // 上下文圆环：窄档不足 360 收进「选项」。
+        // 上下文圆环：窄档不足 350 收进「选项」。
         XCTAssertFalse(ConversationLayout.composerShowsContextRing(tier: .narrow, availableWidth: 349))
         XCTAssertTrue(ConversationLayout.composerShowsContextRing(tier: .narrow, availableWidth: 359), "iPhone SE 竖屏")
         XCTAssertTrue(ConversationLayout.composerShowsContextRing(tier: .medium, availableWidth: nil))
+        // iPhone 集成展开栏外露纯图标权限入口：标准宽度外露，极窄屏、iPad 窄分屏与只读态收进「选项」或隐藏。
+        XCTAssertTrue(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 374, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 349, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: false, availableWidth: 375, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .medium, usesIntegratedPhoneComposer: false, availableWidth: 550, allowsTurnSettingsEditing: true
+        ))
+        XCTAssertFalse(ConversationLayout.composerShowsInlineNarrowPermissionControl(
+            tier: .narrow, usesIntegratedPhoneComposer: true, availableWidth: 374, allowsTurnSettingsEditing: false
+        ))
         XCTAssertFalse(
             ConversationLayout.compactComposerShowsFastModeIndicator(
                 usesCompactMetrics: true,
@@ -184,11 +209,7 @@ extension ConversationDataFlowTests {
     }
 
     func testPhoneComposerTextStartsAtOneLineAndGrowsToBoundedHeight() {
-        let minimum = ComposerTextLayoutPolicy.minimumHeight(
-            isPhone: true,
-            usesCompactMetrics: true,
-            fontLineHeight: 20
-        )
+        let minimum = ComposerTextLayoutPolicy.minimumHeight(isPhone: true, fontLineHeight: 20)
         let maximum = ComposerTextLayoutPolicy.maximumHeight(
             isPhone: true,
             usesCompactMetrics: true,
@@ -198,13 +219,298 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(minimum, 36)
         XCTAssertGreaterThan(maximum, minimum)
         XCTAssertLessThanOrEqual(maximum, 180)
+    }
+
+    func testIPadComposerStartsAtDisclosureHeightAndKeepsRoomForLargerText() {
+        for lineHeight: CGFloat in [20, 22] {
+            XCTAssertEqual(
+                ComposerTextLayoutPolicy.minimumHeight(isPhone: false, fontLineHeight: lineHeight),
+                ConversationMetrics.hitTarget
+            )
+        }
+        XCTAssertEqual(ComposerTextLayoutPolicy.minimumHeight(isPhone: false, fontLineHeight: 70.5), 79)
+        for compact in [true, false] {
+            let limit = ComposerTextLayoutPolicy.maximumHeight(
+                isPhone: false, usesCompactMetrics: compact, fontLineHeight: 22
+            )
+            XCTAssertEqual(limit, compact ? 220 : 300)
+        }
+    }
+
+    func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 48)
+        XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 48)
         XCTAssertEqual(
-            ComposerTextLayoutPolicy.minimumHeight(
-                isPhone: false,
-                usesCompactMetrics: true,
-                fontLineHeight: 20
-            ),
-            72
+            PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48),
+            48 + CompactBottomDockMetrics.interItemSpacing
+        )
+        XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
+            keyboardVisible: false, isEditing: false, isComposing: false,
+            draft: ComposerState(), requiresAttention: true
+        ))
+        // 非阻断额度接近上限提示不触发 requiresAttention，空闲会话保持单行收起；
+        // 仅观察、需要用户处理的电脑持有提示、目标告警或目标错误仍撑开输入卡。
+        XCTAssertFalse(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: true,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: true,
+            hasWarningGoal: false,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: true,
+            hasGoalError: false
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: false,
+            hasOwnershipNotice: false,
+            hasWarningGoal: false,
+            hasGoalError: true
+        ))
+
+        // 电脑端运行中（如 AGY / Claude 桌面端执行中且无接管/等待/报错）不强制撑开单行输入卡。
+        let busyDesktopNotice = SessionOwnershipNotice(
+            sessionID: "s-agy-busy",
+            owner: ClaudeSessionOwner(entrypoint: "agy", kind: "desktop", status: "busy", pid: 42),
+            canTakeOver: false
+        )
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(nil))
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(busyDesktopNotice))
+        XCTAssertFalse(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-desktop-idle",
+                owner: ClaudeSessionOwner(entrypoint: "agy", kind: "desktop", status: "idle", pid: 42),
+                canTakeOver: false
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-claude-takeover",
+                owner: ClaudeSessionOwner(entrypoint: "cli", kind: "terminal", status: "idle", pid: 42),
+                canTakeOver: true
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-desktop-waiting",
+                owner: ClaudeSessionOwner(
+                    entrypoint: "agy", kind: "desktop", status: "waiting", pid: 42, waitingKind: .permission
+                ),
+                canTakeOver: false
+            )
+        ))
+        XCTAssertTrue(PhoneComposerPresentation.ownershipNoticeRequiresAttention(
+            SessionOwnershipNotice(
+                sessionID: "s-takeover-failed",
+                owner: ClaudeSessionOwner(entrypoint: "cli", kind: "terminal", status: "idle", pid: 42),
+                canTakeOver: false,
+                failureMessage: "takeover failed"
+            )
+        ))
+    }
+
+    func testPhoneComposerAlignsWithSearchBarUntilKeyboardAppears() {
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), CompactBottomDockMetrics.controlSize)
+        for (inset, margin): (CGFloat, CGFloat) in [(0, 8), (20, 28), (34, 38), (44, 44), (65, 73)] {
+            let padding = PhoneComposerPresentation.dockBottomPadding(
+                bottomSafeAreaInset: inset, isKeyboardVisible: false
+            )
+            XCTAssertGreaterThanOrEqual(padding, 0)
+            XCTAssertEqual(inset + padding, margin)
+        }
+        // 会话详情输入栏与列表悬浮底栏底边距解耦：34pt 安全区下输入栏保持 38pt，列表底栏回落至 28pt。
+        XCTAssertEqual(
+            34 + CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
+            28
+        )
+        XCTAssertEqual(
+            PhoneComposerPresentation.dockBottomPadding(bottomSafeAreaInset: 320, isKeyboardVisible: true),
+            6
+        )
+    }
+
+    func testPhoneConversationComposerBottomMarginAndBackdropCoverSafeArea() async throws {
+        let suite = "PhoneComposerBottomMargin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("dark", forKey: "appearance.theme.mode")
+        let theme = ThemeStore(defaults: defaults)
+        let appStore = makeIsolatedAppStore()
+        let conversationStore = ConversationStore()
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore()
+        )
+        let project = AgentProject(id: "p-margin", name: "MarginProject", path: "/tmp/margin")
+        let session = AgentSession(
+            id: "s-margin",
+            projectID: project.id,
+            project: project.name,
+            dir: project.path,
+            title: "Margin Check",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "s-margin",
+            createdAt: Date(timeIntervalSince1970: 1_785_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_785_000_000),
+            canAcceptDirectInput: true
+        )
+        sessionStore.projects = [project]
+        sessionStore.sidebarProjects = [project]
+        sessionStore.sessions = [session]
+        sessionStore.selectedProjectID = project.id
+        sessionStore.selectedSessionID = session.id
+
+        for idx in 1...10 {
+            conversationStore.appendUser("用户消息 \(idx)：检查底部安全区留白与底衬遮盖效果。", sessionID: session.id)
+            conversationStore.applyAssistantDelta(
+                AgentDelta(
+                    text: "回复 \(idx)：这是一段较长的正文内容，用来确保列表充满屏幕并滚到输入栏后方，验证输入栏下方安全区不会透出未淡出的亮色文字。",
+                    role: .assistant,
+                    kind: .message
+                ),
+                metadata: AgentEventMetadata(
+                    seq: Int64(idx),
+                    sessionID: session.id,
+                    turnID: "turn-\(idx)",
+                    itemID: "reply-\(idx)",
+                    messageID: nil,
+                    clientMessageID: nil,
+                    revision: 1,
+                    createdAt: Date(timeIntervalSince1970: 1_785_000_000 + Double(idx * 60))
+                ),
+                fallbackSessionID: session.id
+            )
+        }
+
+        let root = ConversationView()
+            .environmentObject(sessionStore)
+            .environmentObject(conversationStore)
+            .environmentObject(theme)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .environment(\.phoneConversationDetailIsActive, true)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.colorScheme, .dark)
+            .defaultAppStorage(defaults)
+
+        let host = UIHostingController(rootView: root)
+        host.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.overrideUserInterfaceStyle = .dark
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(250))
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findEditor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let found = findEditor(in: child) { return found }
+            }
+            return nil
+        }
+
+        let input = try XCTUnwrap(findEditor(in: host.view))
+        let inputFrameInWindow = input.convert(input.bounds, to: window)
+        // 单行输入胶囊垂直内边距 2pt：底边距屏底应落在 38pt（34pt 安全区 + 4pt 留白），而非旧的 21pt。
+        let composerBottomEdge = inputFrameInWindow.maxY + PhoneComposerPresentation.verticalInset
+        let distanceFromScreenBottom = window.bounds.maxY - composerBottomEdge
+        XCTAssertEqual(distanceFromScreenBottom, 38, accuracy: 2.5)
+        // 单行输入态下「+」作为独立 48pt 圆形按钮悬浮在输入胶囊左侧，输入框左沿为独立圆钮 + 间距 + 胶囊左内距让位。
+        XCTAssertGreaterThan(
+            inputFrameInWindow.minX,
+            8 + PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48) + 8
+        )
+
+        // 把列表略微向上滚一点，让正文滑入输入栏与底部安全区后方，验证底部安全区采用轻透衰减而不是纯色遮挡。
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView, !(scroll is UITextView), scroll.contentSize.height > scroll.bounds.height {
+                return scroll
+            }
+            for child in view.subviews {
+                if let found = findScrollView(in: child) { return found }
+            }
+            return nil
+        }
+        let scrollView = try XCTUnwrap(findScrollView(in: host.view))
+        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+        scrollView.contentOffset.y = max(0, maxOffsetY - 120)
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+
+        // 轻透渐变底衬最底部不透明度低于 1.0，输入栏中段保持通透，下方安全区空隙不再用纯色完全挡住正文。
+        let maxBackdropOpacity = try XCTUnwrap(ConversationView.translucentComposerBackdropStops.last?.opacity)
+        XCTAssertLessThan(maxBackdropOpacity, 0.90)
+        XCTAssertGreaterThan(maxBackdropOpacity, 0.50)
+
+        let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let scale = image.scale
+        let width = cgImage.width
+        let height = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // 采样底部安全区（距离底边 4pt..30pt）内所有像素：正文应经过柔和衰减但仍保持可见（高于纯深底色 19、低于刺眼原亮度）。
+        let yStart = Int((window.bounds.maxY - 30) * scale)
+        let yEnd = Int((window.bounds.maxY - 4) * scale)
+        var maxLuminance = 0
+        for y in max(0, yStart)..<min(height, yEnd) {
+            for x in Int(24 * scale)..<Int((window.bounds.width - 24) * scale) {
+                let offset = (y * width + x) * 4
+                let lum = (Int(rgba[offset]) + Int(rgba[offset + 1]) + Int(rgba[offset + 2])) / 3
+                if lum > maxLuminance { maxLuminance = lum }
+            }
+        }
+        guard ConversationView.systemProvidesSoftScrollEdge, !UIAccessibility.isReduceTransparencyEnabled else {
+            XCTAssertLessThan(maxLuminance, 45, "旧系统或降低透明度时安全区应为实色")
+            return
+        }
+        XCTAssertGreaterThan(
+            maxLuminance,
+            40,
+            "底部安全区空隙应保持轻透渐变并柔和透出滚动正文（实测最大亮度 \(maxLuminance)）"
+        )
+        XCTAssertLessThan(
+            maxLuminance,
+            145,
+            "底部安全区空隙应经过柔和衰减，避免原始全亮正文在底边突兀露出（实测最大亮度 \(maxLuminance)）"
         )
     }
 
@@ -398,6 +704,183 @@ extension ConversationDataFlowTests {
             ),
             .collapsedToSheetSummary
         )
+    }
+
+    func testPhoneComposerKeepsEditorDraftAndSelectionWhileChangingScaleAndKeyboard() throws {
+        let suite = "PhoneComposerScale.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let session = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+
+        func root(keyboard: Bool) -> some View {
+            ComposerView(availableWidth: 374)
+                .environmentObject(session)
+                .environmentObject(theme)
+                .environment(\.phoneConversationKeyboardVisible, keyboard)
+                .environment(\.horizontalSizeClass, .compact)
+                .defaultAppStorage(defaults)
+                .frame(width: 374, height: 360)
+        }
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let input = editor(in: child) { return input }
+            }
+            return nil
+        }
+
+        theme.setFontScale(1)
+        let host = UIHostingController(rootView: root(keyboard: false))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 374, height: 360)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        let input = try XCTUnwrap(editor(in: host.view))
+        XCTAssertEqual(try XCTUnwrap(input.font).pointSize, 16, accuracy: 0.01)
+        host.rootView = root(keyboard: true)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(editor(in: host.view) === input)
+
+        let draft = "继续🧩修复中文草稿"
+        let selection = (draft as NSString).range(of: "修复中文")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        input.selectedRange = selection
+        for (scale, keyboard) in [(1.35, true), (1.0, false)] {
+            theme.setFontScale(scale)
+            host.rootView = root(keyboard: keyboard)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let current = try XCTUnwrap(editor(in: host.view))
+            XCTAssertTrue(current === input)
+            XCTAssertEqual(try XCTUnwrap(current.font).pointSize, 16 * CGFloat(scale), accuracy: 0.01)
+            XCTAssertEqual(current.text, draft)
+            XCTAssertEqual(current.selectedRange, selection)
+        }
+    }
+
+    func testTabletComposerRetainsEditorAcrossSplitAndContentSizeChanges() throws {
+        let suite = "TabletComposerSplit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        var session = makeSession(
+            id: "split", projectID: "draft", title: "中文草稿", status: "completed", source: "codex"
+        )
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+
+        func root(width: CGFloat, type: DynamicTypeSize) -> some View {
+            ComposerView(availableWidth: width)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.dynamicTypeSize, type)
+                .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular)
+                .defaultAppStorage(defaults)
+                .frame(width: width, height: 400)
+        }
+
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let input = editor(in: child) { return input }
+            }
+            return nil
+        }
+
+        let host = UIHostingController(rootView: root(width: 712, type: .large))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 712, height: 400)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        let input = try XCTUnwrap(editor(in: host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let draft = "继续🧩修复中文草稿"
+        let selection = (draft as NSString).range(of: "修复中文")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        input.selectedRange = selection
+
+        let cases: [(CGFloat, DynamicTypeSize)] = [
+            (534, .large), (534, .accessibility2), (359, .large), (712, .large)
+        ]
+        for (width, type) in cases {
+            session.status = width < 600 ? "running" : "completed"
+            session.activeTurnID = width < 600 ? "turn" : nil
+            store.sessionsByID[session.id] = session
+            theme.setFontScale(width < 600 ? 1.35 : 1)
+            window.frame.size.width = width
+            host.rootView = root(width: width, type: type)
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let current = try XCTUnwrap(editor(in: host.view))
+            XCTAssertTrue(current === input)
+            XCTAssertTrue(current.isFirstResponder)
+            let size = try XCTUnwrap(current.font).pointSize
+            let appSize = CGFloat(theme.fontScale) * ConversationMetrics.bodySize
+            if type.isAccessibilitySize {
+                XCTAssertGreaterThan(size, appSize)
+            } else {
+                XCTAssertEqual(size, appSize, accuracy: 0.01)
+            }
+            XCTAssertEqual(current.text, draft)
+            XCTAssertEqual(current.selectedRange, selection)
+        }
+
+        input.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(input.markedTextRange)
+        host.rootView = root(width: 359, type: .large)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(editor(in: host.view) === input)
+        XCTAssertNotNil(input.markedTextRange)
+        input.unmarkText()
+        input.resignFirstResponder()
+    }
+
+    func testComposerCancelsStaleHeightAfterImmediateResize() async {
+        var heights: [CGFloat] = []
+        let parent = makeComposerTextView(
+            text: .constant("中文"), focusRequestID: .constant(nil),
+            onContentHeightChange: { heights.append($0) }
+        )
+        let coordinator = parent.makeCoordinator()
+        let input = CommandSubmitTextView()
+        func report(_ height: CGFloat) {
+            input.contentSize = CGSize(width: 360, height: height)
+            coordinator.reportContentHeight(for: input)
+        }
+        func flushMainQueue() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        report(85)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85])
+        report(140)
+        report(85)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85], "窗口迅速恢复原宽度时不应回写临时高度")
+        report(112)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85, 112])
     }
 
     func testCompactComposerToolbarRendersWithoutGenericMetadataStackOverflow() throws {
@@ -618,6 +1101,49 @@ extension ConversationDataFlowTests {
         XCTAssertGreaterThan(expandedHeight, collapsedHeight)
         XCTAssertGreaterThanOrEqual(collapsedHeight, 60, "收起态必须保留 44pt 触控行和卡片内边距")
         XCTAssertLessThanOrEqual(collapsedHeight, 72, "收起态加上 Composer 既有固定间距后仍只能占一行")
+    }
+
+    func testRecreatedComposerRejectsDelayedDraftDuringRapidInput() {
+        let editor = CommandSubmitTextView()
+        let bridge = ComposerTextSubmitBridge()
+        let initial = String(repeating: "0123456789 ", count: 88)
+        var state = ComposerState()
+        state.draft = initial
+        func render() -> ComposerTextView {
+            let draft = state.draft
+            let binding = Binding(get: { draft }, set: { text in
+                state.draft = text
+                bridge.latestInputRevision = state.contentRevision
+            })
+            var view = makeComposerTextView(text: binding, focusRequestID: .constant(nil), submitBridge: bridge)
+            view.contentRevision = state.contentRevision
+            return view
+        }
+
+        var draft = initial
+        let coordinator = render().makeCoordinator()
+        render().synchronize(editor, coordinator: coordinator)
+        for (offset, digit) in "82935".enumerated() {
+            // 窗口重建后第一次快速续写，前一轮界面更新还没有交给编辑器。
+            let stale = render()
+            let position = 139 + offset
+            draft.insert(digit, at: draft.index(draft.startIndex, offsetBy: position))
+            editor.text = draft
+            let range = NSRange(location: position + 1, length: 0)
+            editor.selectedRange = range
+            coordinator.textViewDidChange(editor)
+            stale.synchronize(editor, coordinator: coordinator)
+            XCTAssertEqual(editor.text, draft)
+            XCTAssertEqual(editor.selectedRange, range)
+            XCTAssertEqual(state.draft, draft)
+        }
+
+        // 新修订可以清空或替换正文，包括主动恢复到以前出现过的内容。
+        for replacement in ["", initial] {
+            state.draft = replacement
+            render().synchronize(editor, coordinator: coordinator)
+            XCTAssertEqual(editor.text, replacement)
+        }
     }
 
     func testComposerRetiredTextViewDropsLateInputMethodCallbacks() {
@@ -1112,11 +1638,13 @@ extension ConversationDataFlowTests {
     private func makeComposerTextView(
         text: Binding<String>,
         focusRequestID: Binding<UUID?>,
+        submitBridge: ComposerTextSubmitBridge = ComposerTextSubmitBridge(),
+        onContentHeightChange: @escaping (CGFloat) -> Void = { _ in },
         onSkillQueryChange: @escaping (ComposerSkillQuery?) -> Void = { _ in }
     ) -> ComposerTextView {
         ComposerTextView(
             text: text,
-            submitBridge: ComposerTextSubmitBridge(),
+            submitBridge: submitBridge,
             font: .preferredFont(forTextStyle: .body),
             textColor: .label,
             tintColor: .systemBlue,
@@ -1125,7 +1653,7 @@ extension ConversationDataFlowTests {
             minHeight: 72,
             maxHeight: 220,
             onSubmit: { true },
-            onContentHeightChange: { _ in },
+            onContentHeightChange: onContentHeightChange,
             onCompositionStateChange: { _ in },
             onVoiceShortcutPressChanged: { _ in },
             skillAutocompleteActive: false,
@@ -1206,13 +1734,13 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertFalse(ComposerStatusTrayPlacement.embedded.usesIndependentSurface)
         XCTAssertTrue(ComposerStatusTrayPlacement.embedded.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.expandedContentPadding, 2)
-        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 0)
+        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 10)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.visualHeight, 36)
 
         XCTAssertTrue(ComposerStatusTrayPlacement.standalone.usesIndependentSurface)
         XCTAssertFalse(ComposerStatusTrayPlacement.standalone.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.expandedContentPadding, 10)
-        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 10)
+        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 16)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.visualHeight, 44)
     }
 
@@ -1416,68 +1944,131 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         )
     }
 
-    /// iPhone 收起态「正在电脑上运行」与模型锁小组件合并为单排；展开或缺失目录横幅时回落到下方。
-    func testEmbeddedStatusTrayMergesInlineAccessoryOnlyInCollapsedChipRow() {
-        let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
-        let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                Image(systemName: "lock.fill")
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 28)
+    func testPhoneStatusSummaryKeepsReadOnlyQuotaAndBlockedGoalVisible() {
+        let usage = CodexUsageDisplaySummary(
+            title: "Daily", primaryText: "90%", secondaryText: "Soon",
+            progress: 0.9, resetDate: nil, isNearLimit: true, isExhausted: false
         )
-
-        let collapsedMerged = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertTrue(collapsedMerged.mergesInlineAccessoryInCollapsedRow)
-
-        let expanded = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: true
-        )
-        XCTAssertFalse(expanded.mergesInlineAccessoryInCollapsedRow)
-
-        let missingDirOnly = makeTray(
-            missingDirectoryNotice: "原工作目录已移动或删除，当前会话仅可查看历史记录。",
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(missingDirOnly.mergesInlineAccessoryInCollapsedRow)
-
-        let withoutAccessory = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: nil,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(withoutAccessory.mergesInlineAccessoryInCollapsedRow)
+        let goal = ThreadGoal(threadID: "summary", objective: "Check input", status: .blocked)
+        for expanded in [false, true] {
+            let tray = makeTray(
+                sessionControlNotice: L10n.text("ui.read_only"),
+                usage: usage,
+                goal: goal,
+                usesPhoneLayout: true,
+                isGoalExpanded: expanded
+            )
+            XCTAssertEqual(
+                tray.phoneSummaryTitle,
+                [L10n.text("ui.read_only"), L10n.text("ui.quota"), L10n.text("ui.blocked")].joined(separator: " · ")
+            )
+            XCTAssertTrue(tray.hasExpandableDetail)
+        }
     }
 
-    /// 实测内嵌状态条合并模型锁药丸后的单排高度，避免退回两排堆叠拉高输入框。
-    func testEmbeddedStatusTrayWithInlineAccessoryStaysSingleRowHeightWhenCollapsed() {
+    func testPhoneStatusMissingDirectoryKeepsItsOwnBannerBesideOtherNotices() {
+        let notice = "原工作目录已移动或删除，当前会话仅可查看历史记录。"
+        let directory = makeTray(missingDirectoryNotice: notice, usesPhoneLayout: true)
+        XCTAssertTrue(directory.phoneSummaryTitle.isEmpty)
+        XCTAssertFalse(directory.hasExpandableDetail)
+
+        let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
+        let ownership = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
+        let combined = makeTray(missingDirectoryNotice: notice, ownershipNotice: ownership, usesPhoneLayout: true)
+        XCTAssertEqual(combined.phoneSummaryTitle, ownership.title)
+        XCTAssertTrue(combined.hasExpandableDetail)
+        let size = UIHostingController(rootView: combined.environmentObject(ThemeStore()))
+            .sizeThatFits(in: CGSize(width: 320, height: 240))
+        XCTAssertGreaterThanOrEqual(size.height, ConversationMetrics.hitTarget + ConversationMetrics.pillHeight)
+        XCTAssertLessThanOrEqual(size.width, 320)
+    }
+
+    func testNarrowPhoneSummaryFitsOneRowWithUsageAndGoal() {
+        let tray = makeTray(
+            sessionControlNotice: L10n.text("ui.read_only"),
+            usage: CodexUsageDisplaySummary(
+                title: "Daily", primaryText: "Used 85%", secondaryText: "Soon",
+                progress: 0.85, resetDate: nil, isNearLimit: true, isExhausted: false
+            ),
+            goal: ThreadGoal(threadID: "summary", objective: "Check input", status: .active),
+            usesPhoneLayout: true,
+            allowsTakeOver: true
+        )
+        .environmentObject(ThemeStore())
+        .environment(\.locale, Locale(identifier: "en"))
+        let size = UIHostingController(rootView: tray).sizeThatFits(in: CGSize(width: 292, height: 200))
+        XCTAssertLessThanOrEqual(size.width, 292)
+        XCTAssertEqual(size.height, ConversationMetrics.hitTarget, accuracy: 0.5)
+    }
+
+    func testExpandedPhoneStatusFitsItsContentUntilSpaceRunsOut() throws {
+        let owner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: nil)
+        let suite = "PhoneStatusHeight.\(UUID().uuidString)"
+        let theme = ThemeStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        func height(limit: CGFloat) -> CGFloat {
+            var tray = makeTray(
+                ownershipNotice: SessionOwnershipNotice(sessionID: "held", owner: owner),
+                usage: CodexUsageDisplaySummary.make(
+                    rateLimit: RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 90)
+                ),
+                usesPhoneLayout: true,
+                isGoalExpanded: true
+            )
+            tray.phoneDetailHeightLimit = limit
+            return UIHostingController(rootView: tray.environmentObject(theme))
+                .sizeThatFits(in: CGSize(width: 358, height: 700)).height
+        }
+
+        let short = height(limit: 220)
+        XCTAssertGreaterThanOrEqual(short, 2 * ConversationMetrics.hitTarget)
+        XCTAssertLessThan(short, 220)
+        XCTAssertEqual(height(limit: 300), short, accuracy: 0.5, "屏幕变高不应给短详情增加留白")
+        XCTAssertEqual(height(limit: 72), 72, accuracy: 0.5, "展开后不再叠简述行，键盘上方空间紧张时直接按限高收敛")
+    }
+
+    func testExpandedPhoneUsageReplacesSummaryRowWithoutDuplicatingUsageLine() throws {
+        let suite = "PhoneExpandedUsage.\(UUID().uuidString)"
+        let theme = ThemeStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        let usage = CodexUsageDisplaySummary.make(
+            rateLimit: RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 88)
+        )
+        let collapsed = makeTray(
+            usage: usage,
+            usesPhoneLayout: true,
+            isGoalExpanded: false
+        )
+        .environmentObject(theme)
+        .environment(\.locale, Locale(identifier: "zh-Hans"))
+
+        let expanded = makeTray(
+            usage: usage,
+            usesPhoneLayout: true,
+            isGoalExpanded: true
+        )
+        .environmentObject(theme)
+        .environment(\.locale, Locale(identifier: "zh-Hans"))
+
+        let collapsedHeight = UIHostingController(rootView: collapsed)
+            .sizeThatFits(in: CGSize(width: 358, height: 300)).height
+        let expandedHeight = UIHostingController(rootView: expanded)
+            .sizeThatFits(in: CGSize(width: 358, height: 300)).height
+
+        XCTAssertEqual(collapsedHeight, ConversationMetrics.hitTarget, accuracy: 0.5)
+        // 若仍叠放简述行，展开总高度会超过 96pt；隐藏简述后仅保留单块详情（约 48~76pt）。
+        XCTAssertLessThan(expandedHeight, collapsedHeight + 44, "展开态应隐藏简述行，不再重复展示额度摘要")
+    }
+
+    func testPhoneStatusRowLeavesTheModelInTheToolbar() {
         let themeStore = ThemeStore()
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
         let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: 28)
-        )
-
         let collapsedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: false
         )
         .environmentObject(themeStore)
@@ -1489,14 +2080,14 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
 
         XCTAssertEqual(
             collapsedSize.height,
-            ComposerStatusTrayPlacement.embedded.visualHeight,
-            accuracy: 4,
-            "「正在电脑上运行」与模型锁同排展示后，收起态应保持单排高度"
+            ConversationMetrics.hitTarget,
+            accuracy: 0.5,
+            "收起态应保持单排高度"
         )
 
         let expandedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: true
         )
         .environmentObject(themeStore)
@@ -1508,8 +2099,13 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
 
         XCTAssertGreaterThan(
             expandedSize.height,
-            collapsedSize.height + 24,
-            "展开态应展示完整持有说明并将模型锁排在下方"
+            collapsedSize.height + 12,
+            "展开态应以完整持有说明取代单行简述并自然增高"
+        )
+        XCTAssertLessThan(
+            expandedSize.height,
+            collapsedSize.height + 44,
+            "展开态不应在完整持有说明上方重复叠放简述行"
         )
     }
 
@@ -1520,7 +2116,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         quotaNotice: CodexQuotaNotice? = nil,
         usage: CodexUsageDisplaySummary? = nil,
         goal: ThreadGoal? = nil,
-        inlineAccessory: AnyView? = nil,
+        usesPhoneLayout: Bool = false,
         isGoalExpanded: Bool = false,
         allowsTakeOver: Bool = false
     ) -> ComposerStatusTray {
@@ -1532,7 +2128,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             usage: usage,
             goal: goal,
             placement: .embedded,
-            inlineAccessory: inlineAccessory,
+            usesPhoneLayout: usesPhoneLayout,
             isGoalExpanded: isGoalExpanded,
             isGoalUpdating: false,
             goalErrorMessage: nil,
@@ -1545,6 +2141,57 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             onCompleteGoal: {},
             onClearGoal: {},
             onToggleGoalExpanded: {}
+        )
+    }
+}
+
+extension ConversationSnapshotTests {
+    func testExpandedPhoneComposerWithOwnershipAndUsageWithoutKeyboard() async throws {
+        // 固定英文以覆盖换行，并避免依赖模拟器是否已安装中文字体。
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        let suite = "PhoneStatus.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        theme.mode = .dark
+        // 只比较内容布局，避免不同系统的玻璃折射改变整张卡片的底色。
+        theme.interfaceStyle = .classic
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        var session = makeSession(
+            id: "held", projectID: "demo", title: "Demo", status: "running", source: "claude"
+        )
+        session.canAcceptDirectInput = false
+        session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: nil)
+        session.rateLimit = RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 90)
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+
+        // 电脑运行和用量提示本身不再撑开输入框。用未发送草稿覆盖收起键盘后的展开态。
+        store.saveComposerDraft(
+            ComposerDraftSnapshot(text: "Check the layout", attachments: [], voiceDraftNeedsReview: false),
+            for: .session(session.id)
+        )
+        let size = CGSize(width: 390, height: 500)
+        let view = ComposerView(availableWidth: 374, initialGoalStatusExpanded: true)
+            // 草稿在 onAppear 恢复，快照只比较展开完成的布局。
+            .transaction { $0.disablesAnimations = true }
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.themeInterfaceStyle, theme.interfaceStyle)
+            .environment(\.colorScheme, .dark)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .environment(\.phoneConversationAvailableHeight, 700)
+            .defaultAppStorage(defaults)
+            .padding(8)
+            .frame(width: size.width, height: size.height, alignment: .bottom)
+            .background(theme.tokens(for: .dark).background)
+        // 草稿使托盘保持展开。单独检查编辑行，不能让旧的空草稿占位符被上方留白抵消。
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: size, precision: 0.995, scheme: .dark,
+            checking: { _ in [CGRect(x: 20, y: 391, width: 220, height: 42)] }, warmUpRenderer: true
         )
     }
 }
@@ -1615,80 +2262,43 @@ extension ConversationDataFlowTests {
     /// 用户截图里的死循环就是这么来的：提交失败 → 卡片恢复 → 再点还是失败。
     /// 失效是终态，卡片收起、会话解除「待输入」，用户才能继续用这个会话。
     func testExpiredUserInputFailureRetiresCardInsteadOfRestoringIt() async throws {
-        let project = makeProject(id: "proj_expired_input")
-        let request = AgentUserInputRequest(
-            id: "input-expired",
-            threadID: "sess_expired_input",
-            turnID: "turn-1",
-            itemID: "input-expired",
-            questions: [
-                AgentUserInputQuestion(
-                    id: "scope",
-                    header: "范围",
-                    question: "先做哪一部分？",
-                    isOther: true,
-                    isSecret: false,
-                    options: [AgentUserInputOption(label: "后端", description: "先落 API")]
-                )
-            ]
-        )
-        let running = AgentSession(
-            id: request.threadID,
-            projectID: project.id,
-            project: project.name,
-            dir: project.path,
-            title: "等待补充信息",
-            status: "waiting_for_input",
-            source: "claude",
-            resumeID: nil,
-            createdAt: Date(timeIntervalSince1970: 1),
-            updatedAt: Date(timeIntervalSince1970: 2),
-            pendingUserInput: request
-        )
-        let client = MockSessionStoreClient(projects: [project], sessions: [running])
-        let appStore = makeIsolatedAppStore()
-        appStore.token = "test-token"
-        let conversationStore = ConversationStore()
-        conversationStore.activate(profileID: appStore.activeHostScope.profileID)
-        conversationStore.appendSystem("等待补充信息：\(request.title)", sessionID: running.id, kind: .userInput)
-        var sockets: [MockWebSocketClient] = []
-        let store = SessionStore(
-            appStore: appStore,
-            conversationStore: conversationStore,
-            logStore: LogStore(),
-            clientFactory: { client },
-            webSocketFactory: {
-                let socket = MockWebSocketClient()
-                sockets.append(socket)
-                return socket
-            }
-        )
+        // 旧历史没有 itemID，提交时必须补齐，否则失效回调无法定位这条记录。
+        let (store, socket, request) = try await makeExpiredUserInputFailureFixture(includesItemMetadata: false)
+        XCTAssertEqual(store.conversationStore.messages(for: request.threadID).last?.itemID, request.itemID)
 
-        await store.refreshAll(autoAttach: false)
-        store.takeOverSession(running)
-        await store.selectSession(running)
-        for _ in 0..<50 where sockets.isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        let socket = try XCTUnwrap(sockets.first)
-        socket.emitStatus(.connected)
-        try await waitForWebSocketStatus(.connected, store: store)
-
-        store.respondToUserInput(request, answers: ["scope": ["后端"]])
-        XCTAssertEqual(socket.sentUserInputResponses.count, 1)
-        XCTAssertEqual(conversationStore.messages(for: running.id).last?.itemID, request.itemID)
-
-        socket.onUserInputResponseFailure?("input-expired", "补充信息请求已失效：input-expired", true)
+        socket.onUserInputResponseFailure?(request.id, "补充信息请求已失效：\(request.id)", true)
         // 失败回调是异步派发的，而会话在乐观提交时就已经是 running；
         // 必须等它真正落地，否则断言只是在看提交那一刻的状态。
-        for _ in 0..<80 where conversationStore.messages(for: running.id).last?.content != "补充信息请求已失效，答案没有送达" {
+        for _ in 0..<80 where store.isUserInputResponsePending(request) {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
         XCTAssertEqual(store.selectedSession?.status, "running", "卡片撤掉后会话不能再卡在待输入")
         XCTAssertNil(store.selectedSession?.pendingUserInput, "失效的卡片不能再放回去")
         XCTAssertFalse(store.isUserInputResponsePending(request))
-        XCTAssertEqual(conversationStore.messages(for: running.id).last?.content, "补充信息请求已失效，答案没有送达")
+        XCTAssertEqual(store.conversationStore.messages(for: request.threadID).last?.content, "补充信息请求已失效，答案没有送达")
+    }
+
+    func testLateMemberFailureCannotReplaceOrExpireSameItemFromAnotherMember() async throws {
+        for expired in [false, true] {
+            let (store, socket, request) = try await makeExpiredUserInputFailureFixture()
+            let current = AgentUserInputRequest(id: "next", threadID: request.threadID, turnID: request.turnID,
+                itemID: request.itemID, questions: request.questions, sourceMemberID: "subagent-b")
+            socket.emitEvent(.userInputRequest(current, userInputFailureMetadata(current)))
+            try await waitForSelectedSessionStatus("waiting_for_input", store: store)
+            let before = store.conversationStore.messages(for: request.threadID)
+            socket.onUserInputResponseFailure?(request.id, "failed", expired)
+            for _ in 0..<80 where store.isUserInputResponsePending(request) {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertFalse(store.isUserInputResponsePending(request))
+            XCTAssertEqual(store.selectedSession?.pendingUserInput, current)
+            XCTAssertEqual(store.conversationStore.messages(for: request.threadID), before)
+            var stale = current
+            stale.sourceMemberID = "subagent-a"
+            XCTAssertFalse(store.respondToUserInput(stale, answers: ["scope": ["旧答案"]]))
+            XCTAssertEqual(socket.sentUserInputResponses.count, 1)
+        }
     }
 
     func testExpiredUserInputFailurePreservesNewerRequest() async throws {
@@ -1756,17 +2366,24 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.errorMessage, error)
     }
 
-    private func makeExpiredUserInputFailureFixture() async throws -> (SessionStore, MockWebSocketClient, AgentUserInputRequest) {
+    private func makeExpiredUserInputFailureFixture(
+        includesItemMetadata: Bool = true
+    ) async throws -> (SessionStore, MockWebSocketClient, AgentUserInputRequest) {
         let project = makeProject(id: "proj_input_failure")
         let request = userInputFailureRequest(id: "input-expired")
         var session = makeSession(id: request.threadID, projectID: project.id, title: "等待补充信息", status: "waiting_for_input", source: "claude")
         session.pendingUserInput = request
-        let client = MockSessionStoreClient(projects: [project], sessions: [session])
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session], runtimeChannelAvailability: ["claude": true]
+        )
         let appStore = makeIsolatedAppStore()
         appStore.token = "test-token"
         let conversationStore = ConversationStore()
         conversationStore.activate(profileID: appStore.activeHostScope.profileID)
-        conversationStore.appendSystem("等待补充信息：范围", sessionID: session.id, kind: .userInput, metadata: userInputFailureMetadata(request))
+        conversationStore.appendSystem(
+            "等待补充信息：\(request.title)", sessionID: session.id, kind: .userInput,
+            metadata: includesItemMetadata ? userInputFailureMetadata(request) : nil
+        )
         let socket = MockWebSocketClient()
         let store = SessionStore(
             appStore: appStore,
@@ -1775,15 +2392,22 @@ extension ConversationDataFlowTests {
             clientFactory: { client },
             webSocketFactory: { socket }
         )
-        await store.refreshAll(autoAttach: false)
+        // refreshAll 会后台回填固定的待输入列表，可能在失效回调后重新挂上旧卡片。
+        try await store.refreshWorkspaceCatalog()
         store.takeOverSession(session)
-        await store.selectSession(session)
+        let selected = await store.selectSession(session)
+        XCTAssertTrue(selected)
         for _ in 0..<50 where socket.connectedSessionIDs.isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
+        XCTAssertEqual(socket.connectedSessionIDs, [request.threadID])
         socket.emitStatus(.connected)
         try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertEqual(store.selectedSession?.pendingUserInput, request)
         XCTAssertTrue(store.respondToUserInput(request, answers: ["scope": ["后端"]]))
+        XCTAssertEqual(socket.sentUserInputResponses.map(\.requestID), [request.id])
+        XCTAssertEqual(socket.sentUserInputResponses.first?.answers, ["scope": ["后端"]])
+        XCTAssertTrue(store.isUserInputResponsePending(request))
         return (store, socket, request)
     }
 

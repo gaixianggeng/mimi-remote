@@ -17,6 +17,7 @@ struct DebugWorkspacePerfClientConfig: Equatable, Sendable {
     var rateLimitRetryAfterMilliseconds: Int = 40
     /// 是否将原生 Harness（`deepseek`）标记为可用运行时。
     var harnessEnabled: Bool = false
+    var runtimeProvidersOverride: Set<String>?
     /// 需要确定性返回失败的运行时集合（纯 `#if DEBUG` 单测注入，默认空）。
     var failingRuntimes: Set<String> = []
     /// 命中指定 cursor offset 时注入一次 `same_page_retry`（纯 `#if DEBUG` 单测注入，默认 nil）。
@@ -90,8 +91,10 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
     }
 
     var availableRuntimeProviders: Set<String> {
-        let harness = state.withLock { $0.config.harnessEnabled }
-        return harness ? ["codex", "claude", "deepseek"] : ["codex", "claude"]
+        state.withLock { state in
+            state.config.runtimeProvidersOverride
+                ?? (state.config.harnessEnabled ? ["codex", "claude", "deepseek"] : ["codex", "claude"])
+        }
     }
 
     func updateConfig(_ mutate: (inout DebugWorkspacePerfClientConfig) -> Void) {

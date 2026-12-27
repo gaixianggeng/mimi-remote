@@ -17,6 +17,28 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
 )
 
+// 独立按旧客户端的字符串格式解码响应，覆盖文件、历史图片和输出分块。
+type fileReadResponse struct {
+	Path              string `json:"path"`
+	Name              string `json:"name"`
+	ContentType       string `json:"content_type"`
+	Size              int64  `json:"size"`
+	ContentBase64     string `json:"content_base64"`
+	OriginalByteCount int64  `json:"original_byte_count,omitempty"`
+	ContentVersion    string `json:"contentVersion,omitempty"`
+}
+
+func TestFileReadContentWireFormat(t *testing.T) {
+	for _, data := range [][]byte{nil, {}, {0xfb}, {0xfb, 0xff}, {0xff, 0xfe, 0x00}, []byte("中文🙂")} {
+		rec := httptest.NewRecorder()
+		writeFileReadResult(rec, httptest.NewRequest(http.MethodPost, "/api/files/read", nil), "data.bin", "application/octet-stream", data)
+		body := decodeJSON(t, rec)
+		if rec.Code != http.StatusOK || body["content_base64"] != base64.StdEncoding.EncodeToString(data) || body["size"] != float64(len(data)) {
+			t.Fatalf("payload of %d bytes changed: %s", len(data), rec.Body.String())
+		}
+	}
+}
+
 func readPreviewFile(t *testing.T, handler http.Handler, path string) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
 
@@ -468,6 +490,42 @@ func TestFileReadRejectsLargeFile(t *testing.T) {
 	rec, _ := readPreviewFile(t, server.handler, filePath)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("超限文件应被拒绝，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFileReadHonorsRequestedMaxBytesLimit(t *testing.T) {
+	server := newTestServer(t)
+	projectDir := configuredProjectPath(t, server.handler)
+	filePath := filepath.Join(projectDir, "bounded.html")
+	if err := os.WriteFile(filePath, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	readWithQuery := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.handler.ServeHTTP(rec, authedRequest(t, http.MethodPost, "/api/files/read"+query, map[string]string{
+			"path": filePath,
+		}))
+		return rec
+	}
+
+	if rec := readWithQuery("?max_bytes=9"); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超过客户端 max_bytes 的文件应直接返回 413，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := readWithQuery("?max_bytes=10"); rec.Code != http.StatusOK {
+		t.Fatalf("恰好等于 max_bytes 的文件应允许读取，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, invalid := range []string{"?max_bytes=0", "?max_bytes=-5", "?max_bytes=abc"} {
+		if rec := readWithQuery(invalid); rec.Code != http.StatusBadRequest {
+			t.Fatalf("非法 max_bytes %q 应返回 400，got=%d body=%s", invalid, rec.Code, rec.Body.String())
+		}
+	}
+
+	previousLimit := filePreviewMaxBytes
+	filePreviewMaxBytes = 4
+	t.Cleanup(func() { filePreviewMaxBytes = previousLimit })
+	if rec := readWithQuery("?max_bytes=100"); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("客户端不能通过大 max_bytes 突破服务端上限，got=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/gaixianggeng/mimi-remote/internal/codexhistory"
 )
 
 // gatewayWriterHeldElsewhereField 是网关附加在 Codex 会话上的展示字段：共享 App Server 没有
 // 加载这条会话，但它的 writer 锁被电脑上另一个 Codex 进程（通常是普通 Desktop “This Mac”）
 // 持有。它只说明占用，不代表正在运行，也不参与授权；能否写入仍以 thread/resume 的结果为准。
 const gatewayWriterHeldElsewhereField = "writerHeldElsewhere"
+const gatewayDesktopSettingsField = "mimiLastDesktopSettings"
 
 type gatewayWriterLockInspector interface {
 	HeldThreads(threadIDs []string) (held map[string]struct{}, known bool)
@@ -33,14 +36,18 @@ func gatewayThreadStatusIsNotLoaded(raw json.RawMessage) bool {
 }
 
 type gatewayWriterHoldersSnapshot struct {
-	enabled bool
-	held    map[string]struct{}
-	known   bool
+	appServerOnly bool
+	enabled       bool
+	held          map[string]struct{}
+	known         bool
 }
 
 // probeWriterHolders 在阶段 A 锁外只读探测候选 notLoaded 会话的 writer 锁状态，
 // 避免阶段 B 持锁或提交后才读取磁盘目录并改变响应字节数。
-func (p *appServerGatewayPolicy) probeWriterHolders(notLoadedIDs []string) gatewayWriterHoldersSnapshot {
+func (p *appServerGatewayPolicy) probeWriterHolders(notLoadedIDs []string, appServerOnly bool) gatewayWriterHoldersSnapshot {
+	if appServerOnly {
+		return gatewayWriterHoldersSnapshot{appServerOnly: true}
+	}
 	if p == nil || p.router == nil || p.router.codexWriterLocks == nil || p.runtimeID != "codex" {
 		return gatewayWriterHoldersSnapshot{}
 	}
@@ -52,15 +59,24 @@ func (p *appServerGatewayPolicy) probeWriterHolders(notLoadedIDs []string) gatew
 	}
 }
 
-// applyWriterHolderAnnotationToMap 在纯内存中按预探测快照为单条响应对象写入 writerHeldElsewhere。
-func applyWriterHolderAnnotationToMap(item map[string]any, threadID string, statusRaw json.RawMessage, snapshot gatewayWriterHoldersSnapshot) {
-	if !snapshot.enabled {
-		return
-	}
+func clearGatewayDesktopAnnotations[T any](item map[string]T) {
 	delete(item, gatewayWriterHeldElsewhereField)
+	delete(item, gatewayDesktopSettingsField)
 	delete(item, gatewayExternalActivityField)
 	delete(item, gatewayTranscriptRevisionField)
 	delete(item, gatewayTranscriptUpdatedAtField)
+}
+
+// applyWriterHolderAnnotationToMap 在纯内存中按预探测快照为单条响应对象写入 writerHeldElsewhere。
+func applyWriterHolderAnnotationToMap(item map[string]any, threadID string, statusRaw json.RawMessage, snapshot gatewayWriterHoldersSnapshot) {
+	if snapshot.appServerOnly {
+		clearGatewayDesktopAnnotations(item)
+		return
+	}
+	if !snapshot.enabled {
+		return
+	}
+	clearGatewayDesktopAnnotations(item)
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" || !gatewayThreadStatusIsNotLoaded(statusRaw) {
 		item[gatewayWriterHeldElsewhereField] = false
@@ -180,10 +196,7 @@ func (p *appServerGatewayPolicy) observeCodexThreadReadWriterHolder(payload []by
 	}
 
 	// 清除任何不可信的上游同名字段，保证 Codex 外部占用字段只由本网关生成。
-	delete(thread, gatewayWriterHeldElsewhereField)
-	delete(thread, gatewayExternalActivityField)
-	delete(thread, gatewayTranscriptRevisionField)
-	delete(thread, gatewayTranscriptUpdatedAtField)
+	clearGatewayDesktopAnnotations(thread)
 
 	watcher := p.codexWatcher()
 	if !gatewayThreadStatusIsNotLoaded(thread["status"]) {
@@ -195,6 +208,18 @@ func (p *appServerGatewayPolicy) observeCodexThreadReadWriterHolder(payload []by
 		held, known := p.router.codexWriterLocks.HeldThreads([]string{threadID})
 		if _, isHeld := held[threadID]; isHeld {
 			thread[gatewayWriterHeldElsewhereField] = json.RawMessage("true")
+			// Only after the gateway has validated this thread/read and its project scope.
+			if source, ok := p.router.codexWriterLocks.(gatewayWriterLockInspectorWithHome); ok && threadID == fallbackThreadID {
+				var cwd string
+				if json.Unmarshal(thread["cwd"], &cwd) == nil {
+					saved := codexhistory.LookupDesktopSettings(source.CodexHome(), threadID, cwd)
+					if saved != (codexhistory.DesktopSettings{}) {
+						if data, err := json.Marshal(saved); err == nil {
+							thread[gatewayDesktopSettingsField] = data
+						}
+					}
+				}
+			}
 			var pathHint string
 			if rawPath, ok := thread["path"]; ok {
 				_ = json.Unmarshal(rawPath, &pathHint)

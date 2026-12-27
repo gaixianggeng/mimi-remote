@@ -21,7 +21,7 @@ import (
 func restartedDeepSeekHarness(t *testing.T) (*Router, *fakeDeepSeekHarness, string) {
 	t.Helper()
 	harness := newFakeDeepSeekHarness(t)
-	harness.handle(harnessclient.MethodSessionModelCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
+	harness.handle(harnessclient.MethodModelsCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
 		return json.RawMessage(`{"groups":[{"id":"fixture","models":[{"id":"model-a"}]}]}`), nil
 	})
 	server := harness.serve()

@@ -63,7 +63,17 @@ actor ReconnectDelayRecorder {
     }
 }
 
-final class MockWebSocketClient: SessionWebSocketClient {
+final class MockWebSocketClient: SessionWebSocketClient, SubagentApprovalSocket {
+    private(set) var childDecisions: [(SessionID, UUID, String, @MainActor (String) -> Void)] = []
+
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        childDecisions.append((parent, ticket.id, decision, onFailure))
+        return true
+    }
+
     var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -463,47 +473,10 @@ final class ThreadSearchResponseGate {
     }
 }
 
-final class SessionResponseGate {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<SessionResponse, Error>?
-    private var requestWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func response() async throws -> SessionResponse {
-        try await withCheckedThrowingContinuation { continuation in
-            let waiters = lock.withLock {
-                self.continuation = continuation
-                let waiters = requestWaiters
-                requestWaiters.removeAll()
-                return waiters
-            }
-            waiters.forEach { $0.resume() }
-        }
-    }
-
-    func waitUntilRequested() async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = lock.withLock {
-                guard self.continuation == nil else { return true }
-                requestWaiters.append(continuation)
-                return false
-            }
-            if shouldResume {
-                continuation.resume()
-            }
-        }
-    }
-
-    func resolve(_ response: SessionResponse) {
-        let continuation = lock.withLock {
-            let continuation = self.continuation
-            self.continuation = nil
-            return continuation
-        }
-        continuation?.resume(returning: response)
-    }
-}
-
 final class MockSessionStoreClient: SessionStoreAPIClient {
+    var desktopQueueClient: (any DesktopQueueClient)?
+    func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { desktopQueueClient }
+
     private let requestLogLock = NSLock()
     private var requestedProjectIDsStorage: [String?] = []
     private var requestedWorkspaceIDsStorage: [String] = []
@@ -518,6 +491,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let workspaceSessions: [String: [AgentSession]]
     let projectPages: [String: SessionsPage]
     let workspacePages: [String: SessionsPage]
+    var workspacePageHandler: ((AgentWorkspace, String?) async throws -> SessionsPage)?
     let cursorPages: [String: SessionsPage]
     let createSessionResponse: CreateSessionResponse?
     var createSessionResults: [Result<CreateSessionResponse, Error>]
@@ -529,6 +503,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let sessionArchiveHandler: ((String, Bool) async throws -> Void)?
     let sessionForkResults: [String: Result<AgentSession, Error>]
     let threadGoalSetResults: [String: Result<ThreadGoal, Error>]
+    var threadGoalSetHandler: ((String) async throws -> ThreadGoal)?
     var threadGoalHandler: ((String) async throws -> ThreadGoal?)?
     var clearThreadGoalHandler: ((String) async throws -> Void)?
     let sessionResponses: [String: SessionResponse]
@@ -563,6 +538,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let messagesError: Error?
     var modelOptionsResult: [CodexAppServerModelOption]
     var modelOptionsError: Error?
+    var runtimeConfigurationRefreshHandler: (() async throws -> Void)?
     var runtimeChannelAvailability: [String: Bool]
     /// 各 Runtime 通道是否声明 thread/goal/*；默认与真实 agentd 一致，只有 Codex 声明（#791）。
     var runtimeThreadGoalSupport: [String: Bool] = ["codex": true]
@@ -650,8 +626,18 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock { requestedDirectoryPathsStorage }
     }
     private var requestedDirectoryPathsStorage: [String] = []
-    var requestedFileReadPaths: [String] = []
-    var requestedHistoryMediaIDs: [String] = []
+    // 同屏图片会并发读取媒体和回退文件，路径与读取上限必须属于同一次请求。
+    private var fileReadRequests: [(path: String, maxBytes: Int?)] = []
+    var requestedFileReadPaths: [String] {
+        requestLogLock.withLock { fileReadRequests.map(\.path) }
+    }
+    var requestedFileReadMaxBytes: [Int?] {
+        requestLogLock.withLock { fileReadRequests.map(\.maxBytes) }
+    }
+    private var requestedHistoryMediaIDsStorage: [String] = []
+    var requestedHistoryMediaIDs: [String] {
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage }
+    }
     var requestedHistoryOutputIDs: [String] = []
     var requestedCommandActionPaths: [String] = []
     var requestedCommandActionRuns: [RequestedCommandActionRun] = []
@@ -674,9 +660,11 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
     private var requestedSessionArchivesStorage: [RequestedSessionArchive] = []
     var requestedSessionForks: [RequestedSessionFork] = []
+    var sessionForkHandler: (() async throws -> AgentSession)?
     var requestedThreadNames: [RequestedThreadName] = []
     /// 非 nil 时 `setThreadName` 在记录请求后抛出该错误，用于验证重命名失败的反馈。
     var setThreadNameError: Error?
+    var messagesPageHandler: ((SessionID) async -> HistoryMessagesPage)?
     var requestedThreadGoalSets: [RequestedThreadGoalSet] = []
     var requestedSessionReviews: [RequestedSessionReview] = []
     /// 历史请求会并发发出：回前台时当前会话的恢复历史与回合完成对账并行（#790），
@@ -861,6 +849,10 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         return try await modelOptions()
     }
 
+    func refreshRuntimeConfiguration() async throws {
+        try await runtimeConfigurationRefreshHandler?()
+    }
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         if runtimeChannelErrors.contains(runtimeProvider) {
             throw MockError.unimplemented
@@ -1033,8 +1025,17 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         }
     }
 
+    var fileReadHandler: ((String, Int?) async throws -> FileReadResponse)?
+
     func readFile(path: String) async throws -> FileReadResponse {
-        requestedFileReadPaths.append(path)
+        try await readFile(path: path, maxBytes: nil)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        requestLogLock.withLock { fileReadRequests.append((path, maxBytes)) }
+        if let fileReadHandler {
+            return try await fileReadHandler(path, maxBytes)
+        }
         switch fileReadResults[path] {
         case .success(let response):
             return response
@@ -1046,7 +1047,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
-        requestedHistoryMediaIDs.append(id)
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage.append(id) }
         switch historyMediaResults[id] {
         case .success(let response):
             return response
@@ -1182,12 +1183,21 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func sessionsPage(workspace: AgentWorkspace, cursor: String?, limit: Int?) async throws -> SessionsPage {
+        try await loadWorkspacePage(workspace: workspace, runtimeProvider: nil, cursor: cursor, limit: limit)
+    }
+
+    private func loadWorkspacePage(
+        workspace: AgentWorkspace, runtimeProvider: String?, cursor: String?, limit: Int?
+    ) async throws -> SessionsPage {
         // 最近会话会并发读取多个工作区；测试请求日志也必须保证线程安全，
         // 否则并发 append 会让 Array 内存损坏并掩盖真实业务结果。
         requestLogLock.withLock {
             requestedWorkspaceIDsStorage.append(workspace.id)
             requestedWorkspaceCursorsStorage.append(cursor)
             requestedWorkspaceLimitsStorage.append(limit)
+        }
+        if let workspacePageHandler {
+            return try await workspacePageHandler(workspace, runtimeProvider)
         }
         if let error = workspaceSessionsError[workspace.id] {
             throw error
@@ -1215,7 +1225,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock {
             requestedWorkspaceRuntimesStorage.append(runtimeProvider)
         }
-        return try await sessionsPage(workspace: workspace, cursor: cursor, limit: limit)
+        return try await loadWorkspacePage(
+            workspace: workspace, runtimeProvider: runtimeProvider, cursor: cursor, limit: limit
+        )
     }
 
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {
@@ -1316,6 +1328,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
             status: status,
             tokenBudget: tokenBudget
         ))
+        if let threadGoalSetHandler { return try await threadGoalSetHandler(threadID) }
         switch threadGoalSetResults[threadID] {
         case .success(let goal):
             return goal
@@ -1404,6 +1417,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
                 lastTurnID: lastTurnID
             )
         )
+        if let sessionForkHandler {
+            return try await sessionForkHandler()
+        }
         switch sessionForkResults[threadID] {
         case .success(let session):
             return session
@@ -1438,6 +1454,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
 
     func messagesPage(sessionID: String, before: String?, limit: Int?) async throws -> HistoryMessagesPage {
         recordMessageRequest(sessionID: sessionID, cursor: before, limit: limit)
+        if let messagesPageHandler {
+            return await messagesPageHandler(sessionID)
+        }
         if let before, let page = historyCursorPages[before] {
             return page
         }
@@ -1568,6 +1587,7 @@ final class MutableSessionPageClient: SessionStoreAPIClient {
     }
 }
 
+@MainActor
 final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
     let projectsResult: [AgentProject]
     let page: SessionsPage
@@ -1686,7 +1706,8 @@ final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
 final class SequencedSessionListClient: SessionStoreAPIClient {
     private let projectsResult: [AgentProject]
     private let results: [Result<SessionsPage, Error>]
-    private(set) var sessionsPageCallCount = 0
+    private(set) var pageCallTimes: [ContinuousClock.Instant] = []
+    var sessionsPageCallCount: Int { pageCallTimes.count }
 
     init(projects: [AgentProject], results: [Result<SessionsPage, Error>]) {
         self.projectsResult = projects
@@ -1703,7 +1724,7 @@ final class SequencedSessionListClient: SessionStoreAPIClient {
 
     func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
         let index = min(sessionsPageCallCount, max(0, results.count - 1))
-        sessionsPageCallCount += 1
+        pageCallTimes.append(ContinuousClock.now)
         guard !results.isEmpty else {
             return SessionsPage(sessions: [])
         }
@@ -2096,16 +2117,6 @@ final class OrderedHistoryPageClient: SessionStoreAPIClient {
         itemRequestCountWaiters = pending
         return ready
     }
-}
-
-func queryValue(_ name: String, in url: URL?) -> String? {
-    guard let url else {
-        return nil
-    }
-    return URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?
-        .first { $0.name == name }?
-        .value
 }
 
 func payloadContainsInlineImage(_ payload: CodexAppServerTurnPayload?) -> Bool {

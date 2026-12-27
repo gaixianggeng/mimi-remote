@@ -104,13 +104,12 @@ enum DashboardPresentation {
         else {
             return nil
         }
-        if let detail = lifecycle.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           detail == trimmed
-        {
-            return nil
-        }
         let message = DiagnosticLogSanitizer.serviceMessage(trimmed)
-        return remediation?.message == message ? nil : message
+        if let remediation {
+            return remediation.message == message ? nil : message
+        }
+        let headerDetail = lifecycle.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return headerDetail == trimmed ? nil : message
     }
 
     /// 仪表板「重新检查」先被动同步宿主服务归属与状态，再按最新生命周期刷新被动预检；
@@ -254,15 +253,7 @@ final class DashboardPreflightCoordinator {
         else { return }
         cancelInFlightPreflight()
         isExecutingAction = true
-        var completedObservation = false
-        defer {
-            isExecutingAction = false
-            if !completedObservation {
-                handledKey = nil
-            }
-        }
         await DashboardPresentation.performRecheck(store: store) {
-            completedObservation = true
             self.handledKey = Self.triggerKey(for: store)
             self.isExecutingAction = false
             await self.reloadPreflight(store: store)
@@ -273,15 +264,7 @@ final class DashboardPreflightCoordinator {
         guard !isExecutingAction, !store.isBusy else { return }
         cancelInFlightPreflight()
         isExecutingAction = true
-        var completedRepair = false
-        defer {
-            isExecutingAction = false
-            if !completedRepair {
-                handledKey = nil
-            }
-        }
         await store.repairAndStartService()
-        completedRepair = true
         handledKey = Self.triggerKey(for: store)
         isExecutingAction = false
         await reloadPreflight(store: store)
@@ -375,9 +358,8 @@ final class DashboardPreflightCoordinator {
 
 struct DashboardView: View {
     let store: HostStore
-    /// 首次启动时由系统直接弹出这个窗口；菜单栏 App 不会自动切到前台，窗口会落在别的 App 后面。
-    var activatesOnAppear = false
 
+    var compact = false
     @State private var preflight = DashboardPreflightCoordinator()
 
     var body: some View {
@@ -395,46 +377,43 @@ struct DashboardView: View {
             remediation: remediation
         )
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if !showsOnboardingWizard {
-                    HostStatusHeader(lifecycle: store.lifecycle, showsDetail: remediation == nil)
-                }
+        Group {
+            if store.lifecycle == .ready && !showsOnboardingWizard {
+                ReadyOverview(store: store, compact: compact, error: extraError)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if showsOnboardingWizard {
+                            OnboardingView(store: store)
+                        } else if store.lifecycle == .migrationRequired {
+                            HostStatusHeader(lifecycle: store.lifecycle)
+                            MigrationView(store: store)
+                        } else {
+                            ServiceOverviewView(
+                                store: store,
+                                remediation: remediation,
+                                repairAndStart: { await preflight.performRepairAndStart(store: store) },
+                                recheckRecovery: { await preflight.performRecheck(store: store) }
+                            )
+                        }
 
-                if showsOnboardingWizard {
-                    OnboardingView(store: store)
-                } else if store.lifecycle == .migrationRequired {
-                    MigrationView(store: store)
-                } else {
-                    ServiceOverviewView(
-                        store: store,
-                        remediation: remediation,
-                        repairAndStart: { await preflight.performRepairAndStart(store: store) },
-                        recheckRecovery: { await preflight.performRecheck(store: store) }
-                    )
-                }
+                        if !showsOnboardingWizard, let loginWarning = store.loginItemWarning {
+                            Label(loginWarning, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
 
-                if !showsOnboardingWizard, let loginWarning = store.loginItemWarning {
-                    Label(loginWarning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .textSelection(.enabled)
+                        if let extraError {
+                            Text(extraError)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
                 }
-
-                if let extraError {
-                    Text(extraError)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
-            }
-            .padding(24)
-        }
-        .navigationTitle("Mimi Remote Mac")
-        .onAppear {
-            guard activatesOnAppear else { return }
-            DispatchQueue.main.async {
-                NSApplication.shared.activate(ignoringOtherApps: true)
             }
         }
         .task(id: DashboardPreflightCoordinator.triggerKey(for: store)) {
@@ -452,74 +431,40 @@ private struct ServiceOverviewView: View {
     let remediation: DashboardRemediation?
     let repairAndStart: () async -> Void
     let recheckRecovery: () async -> Void
-    @Environment(\.openWindow) private var openWindow
-    @State private var confirmsRestore = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             if let remediation {
-                InfoCard(remediation.title) {
+                ContentUnavailableView {
+                    Label(remediation.title, systemImage: store.lifecycle.symbolName)
+                } description: {
                     Text(remediation.message)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-
-                    HStack(spacing: 10) {
-                        Button(remediation.primaryButtonTitle) {
-                            perform(remediation.primaryAction)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(store.isBusy)
-
-                        ForEach(remediation.secondaryActions) { action in
-                            Button(action.title) {
-                                perform(action)
-                            }
-                            .disabled(store.isBusy || (action == .recheck && store.isRefreshingStatus))
-                        }
+                } actions: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { actions(for: remediation) }
+                        VStack(spacing: 10) { actions(for: remediation) }
+                    }
+                    if case .online = store.workspace.presence.state, store.lifecycle != .stopped {
+                        OverviewClientLink(store: store).font(.callout)
                     }
                 }
+                .frame(maxWidth: .infinity, minHeight: 340)
+            } else {
+                OverviewHeader(store: store)
             }
-
-            if let ownerLabel = DashboardPresentation.connectionOwnerLabel(owner: store.owner),
-               let status = store.status {
-                InfoCard("连接") {
-                    KeyValueRow(key: "Endpoint", value: status.endpoint)
-                    KeyValueRow(key: "版本", value: status.version)
-                    KeyValueRow(key: "已授权项目", value: "\(status.projects)")
-                    KeyValueRow(key: "运行方式", value: ownerLabel)
-                }
-            }
-
-            HStack {
-                if remediation == nil {
-                    // 服务就绪时把配对二维码作为主按钮，不必回菜单栏找。
-                    Button("显示配对二维码") { openWindow(id: AppWindow.pairing.rawValue) }
-                        .buttonStyle(.borderedProminent)
-                    Button("刷新状态") { Task { await store.refresh() } }
-                } else {
-                    Button("配对设备…") { openWindow(id: AppWindow.pairing.rawValue) }
-                }
-                Button("重启服务") { Task { await store.restartService() } }
-                    .disabled(store.owner != .macApp || store.isBusy)
-                Spacer()
-                if store.canRestoreHomebrew {
-                    Button("恢复 Homebrew…", role: .destructive) {
-                        confirmsRestore = true
-                    }
-                }
-            }
-            CodexRuntimeUpdateNotice(store: store, showsCurrentVersion: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .alert("恢复 Homebrew 服务？", isPresented: $confirmsRestore) {
-            Button("取消", role: .cancel) {}
-            Button("停止 App 服务并恢复", role: .destructive) {
-                Task { await store.restoreHomebrew() }
-            }
-        } message: {
-            Text("切换期间移动设备会短暂断开；Homebrew 启动失败时会自动恢复 App 服务。")
+    }
+
+    @ViewBuilder private func actions(for remediation: DashboardRemediation) -> some View {
+        Button(remediation.primaryButtonTitle) { perform(remediation.primaryAction) }
+            .buttonStyle(.borderedProminent)
+            .disabled(store.isBusy)
+        ForEach(remediation.secondaryActions) { action in
+            Button(action.title) { perform(action) }
+                .buttonStyle(.bordered)
+                .disabled(store.isBusy || (action == .recheck && store.isRefreshingStatus))
         }
     }
 
@@ -529,7 +474,7 @@ private struct ServiceOverviewView: View {
             store.openLoginItemsSettings()
         case .openHostRecovery:
             store.requestedDiagnosticsFocus = .hostRecovery
-            openWindow(id: AppWindow.diagnostics.rawValue)
+            store.workspace.navigate(.diagnostics)
         case .openDesktopRelease:
             NSWorkspace.shared.open(OnboardingFixURL.desktop.url)
         case .repairAndStartService:
@@ -542,7 +487,7 @@ private struct ServiceOverviewView: View {
             }
         case .openDiagnostics:
             store.requestedDiagnosticsFocus = .overview
-            openWindow(id: AppWindow.diagnostics.rawValue)
+            store.workspace.navigate(.diagnostics)
         case .returnToOnboarding:
             store.beginOnboarding()
         }

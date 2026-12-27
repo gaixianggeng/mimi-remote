@@ -2,7 +2,7 @@
 // 内置命令（compact、clear 等）或 CLI 自带技能上时，执行的就不是用户选的那个。
 // 实测（Claude Code 2.1.294 / 2.1.301）：用户与项目技能会遮蔽同名的内置命令和自带技能；同名技能
 // 用户级优先、离 cwd 近的项目目录优先；目录名与 frontmatter 里的 name 都能调用。
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 type SkillInput = { name: string; path: string };
@@ -18,6 +18,37 @@ function real(target: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function isWithin(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function matchesSkillPath(skill: SkillInput): boolean {
+  return typeable(skill.name) && path.basename(skill.path) === "SKILL.md" && path.basename(path.dirname(skill.path)) === skill.name;
+}
+
+/**
+ * 执行身份不明确时，区分当前工作区或用户的 Claude 技能与外部技能。
+ * 与 skills/list 一样只认两个授权根下的真实文件，不扫描父目录，不读取附件正文。
+ */
+export function isCatalogSkillSource(skill: SkillInput, cwd: string, configDir: string): boolean {
+  if (!matchesSkillPath(skill) || !path.isAbsolute(skill.path)) return false;
+  for (const [base, directory] of [[cwd, ".claude/skills"], [configDir, "skills"]] as const) {
+    const owner = real(base);
+    const root = owner && real(path.join(owner, directory));
+    if (!owner || !root || !isWithin(owner, root)) continue;
+    if (path.join(root, skill.name, "SKILL.md") !== skill.path) continue;
+    const file = real(skill.path);
+    if (!file || !isWithin(root, file)) return false;
+    try {
+      return lstatSync(file).isFile();
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 /** 与 CLI 相同的项目目录：从 cwd 逐级向上直到 git 根（含 worktree 的 `.git` 文件），不在仓库里时到文件系统根。 */
@@ -68,7 +99,7 @@ export function frontmatterName(file: string): string | undefined {
  */
 export function runsAsClaudeCommand(skill: SkillInput, cwd: string, configDir: string): boolean {
   const { name } = skill;
-  if (!typeable(name) || path.basename(skill.path) !== "SKILL.md" || path.basename(path.dirname(skill.path)) !== name) return false;
+  if (!matchesSkillPath(skill)) return false;
   const selected = real(path.dirname(skill.path));
   if (!selected) return false;
   const projects = projectDirs(cwd);

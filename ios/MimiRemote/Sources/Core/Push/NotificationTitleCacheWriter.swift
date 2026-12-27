@@ -1,24 +1,122 @@
 import Combine
 import Foundation
+import UIKit
 
-/// 观察会话列表与连接档案，把「短标签 → 会话标题」缓存写进 App Group，供通知扩展改写锁屏通知。
-///
-/// 只有锁屏提醒开启时才维护缓存；关闭后文件即被删除，设备上不留下没有用途的会话标题副本。
-/// 会话列表在流式回复与轮询期间持续变化，因此写入按约 1 秒节流并取最新值：防抖会被持续变化
-/// 一再推迟、永远等不到落盘。摘要计算与文件 IO 都在后台队列完成，相同内容不重复写。
+/// 主 App 是两份缓存的唯一写入端。会话更新、切换来源和关闭提醒共用一条队列。
 @MainActor
 final class NotificationTitleCacheWriter: ObservableObject {
-    /// 只在 `queue` 上访问：记录上一次落盘的内容，相同内容不重复写文件，
-    /// 避免流式回复期间每次事件推进都改写缓存。状态由串行队列保护，
-    /// 因此标成 `@unchecked Sendable` 以便从主线程投递到队列。
+    private typealias Cache = NotificationTitleCache
+
+    /// 只给后台队列传必要的档案元数据，绝不读取非活动电脑的配对凭据。
+    private struct Source: Equatable {
+        let id: String
+        let installation: String
+        let name: String
+
+        init?(_ profile: ConnectionProfile) {
+            guard let installation = profile.installationID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !installation.isEmpty else { return nil }
+            id = profile.id
+            self.installation = installation
+            name = profile.displayName
+        }
+    }
+
+    private struct Row {
+        struct Identity: Equatable {
+            let id: String
+            let resumeID: String?
+            let runtime: String
+            let title: String
+            let project: String
+            let running: Bool
+        }
+        let identity: Identity
+        let updatedAt: Date
+
+        init?(_ session: AgentSession) {
+            // 首条消息发送中的乐观占位也没有远端身份，标题可能只是用户输入的前缀。
+            guard !session.isLocalDraft, session.source != "local" || session.resumeID != nil else { return nil }
+            let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(session.runtimeProvider)
+            guard LockScreenApprovalNotification.Runtime(rawValue: runtime) != nil else { return nil }
+            identity = Identity(
+                id: session.id,
+                resumeID: session.resumeID,
+                runtime: runtime,
+                title: session.title,
+                project: session.project,
+                running: session.isRunning
+            )
+            // 与 ISO 8601 持久化的秒级精度保持一致，避免同一时间反复重写。
+            let date = session.updatedAt ?? session.recencyAt ?? session.createdAt ?? .distantPast
+            updatedAt = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970))
+        }
+    }
+
+    private struct Snapshot {
+        let sources: [Source]
+        let activeID: String?
+        let rows: [Row]
+        let refresh: UInt64
+
+        /// 流式输出常常只更新了时间。首次取得远端标识、改名、终态与权限变化必须立即写。
+        func canThrottle(after previous: Snapshot) -> Bool {
+            refresh == previous.refresh && sources == previous.sources && activeID == previous.activeID
+                && rows.elementsEqual(previous.rows) { $0.identity == $1.identity }
+        }
+    }
+
+    private struct Changes {
+        var entries: [String: Cache.Entry] = [:]
+        var conflicts = Set<String>()
+        var running = Set<String>()
+
+        init(rows: [Row], profileTag: String, hostName: String) {
+            var seen = Set<String>()
+            for row in rows {
+                let item = row.identity
+                let entry = Cache.Entry(
+                    title: item.title,
+                    project: item.project,
+                    runtime: item.runtime,
+                    hostName: hostName,
+                    updatedAt: row.updatedAt
+                )
+                for tag in NotificationSessionTag.messageTags(id: item.id, resumeID: item.resumeID) {
+                    let key = NotificationSessionTag.cacheKey(
+                        profileTag: profileTag,
+                        runtime: item.runtime,
+                        sessionTag: tag
+                    )
+                    guard seen.insert(key).inserted else {
+                        conflicts.insert(key)
+                        entries.removeValue(forKey: key)
+                        continue
+                    }
+                    if !entry.title.isEmpty { entries[key] = entry }
+                    if item.running { running.insert(key) }
+                }
+            }
+        }
+    }
+
+    /// 只从 queue 访问。输入在队列内精简为 Row，节流期间不持有完整会话。
     private final class Worker: @unchecked Sendable {
-        private var lastWritten: (profileCount: Int, entries: [String: NotificationTitleCache.Entry])?
-        /// 只在 `queue` 上访问：上一次写进诊断的结论。结论不变不重复记录，避免每秒一条。
+        let queue: DispatchQueue
+        private let fileURL: URL?
+        private var previous: Snapshot?
+        private var pending: Snapshot?
+        private var lastWritten: Cache?
+        private var prioritized = Set<String>()
         private var lastRecorded: String?
 
-        /// 结论只含枚举式短语与条目数、错误码，不含标题、路径或会话标识。
-        func record(_ outcome: String, reason: String?) {
-            let key = outcome + "|" + (reason ?? "")
+        init(fileURL: URL?, queue: DispatchQueue) {
+            self.fileURL = fileURL
+            self.queue = queue
+        }
+
+        private func record(_ outcome: String, reason: String) {
+            let key = outcome + "|" + reason
             guard key != lastRecorded else { return }
             lastRecorded = key
             NotificationRouteDiagnostics.record(
@@ -28,53 +126,108 @@ final class NotificationTitleCacheWriter: ObservableObject {
             )
         }
 
-        func clear(fileURL: URL, reason: String) {
+        func clear() {
+            pending = nil
+            previous = nil
+            prioritized = []
             lastWritten = nil
-            NotificationTitleCache.clear(fileURL: fileURL)
-            record("cleared", reason: reason)
+            Cache.clear(fileURL: fileURL)
+            record("cleared", reason: "disabled_or_unregistered")
         }
 
-        func synchronize(
-            sessions: [AgentSession],
-            installationID: String,
-            hostName: String,
-            profileCount: Int,
-            fileURL: URL
-        ) {
-            let profileTag = NotificationSessionTag.profileTag(installationID: installationID)
-            let fresh = NotificationTitleCacheWriter.entries(sessions: sessions, profileTag: profileTag, hostName: hostName)
-            let existing = NotificationTitleCache.load(fileURL: fileURL).entries
-            let merged = NotificationTitleCacheWriter.merge(existing: existing, fresh: fresh, profileTag: profileTag)
-            if let lastWritten, lastWritten.profileCount == profileCount, lastWritten.entries == merged {
+        func receive(_ input: Snapshot, interval: TimeInterval) {
+            if interval > 0, let previous, input.canThrottle(after: previous) {
+                if pending == nil {
+                    queue.asyncAfter(deadline: .now() + interval) { [weak self] in self?.flushPending() }
+                }
+                pending = input
                 return
             }
+            pending = nil
+            synchronize(input)
+        }
+
+        func flushPending() {
+            guard let pending else { return }
+            self.pending = nil
+            synchronize(pending)
+        }
+
+        private func synchronize(_ input: Snapshot) {
+            guard let fileURL else {
+                record("unavailable", reason: "no_app_group_container")
+                return
+            }
+            previous = input
+            let groups = Dictionary(grouping: input.sources) {
+                NotificationSessionTag.profileTag(installationID: $0.installation)
+            }
+            let unique = groups.compactMapValues { $0.count == 1 ? $0.first : nil }
+            let sources = Cache.Sources(names: unique.mapValues(\.name))
+            let sourceSnapshot = Cache.Sources.load(fileURL: fileURL)
+            let disk = (try? Data(contentsOf: fileURL)).flatMap(Cache.decode)
+            var merged = disk?.entries ?? lastWritten?.entries ?? Cache.legacyEntries(fileURL: fileURL, sources: sources)
+            merged = merged.filter {
+                guard let tag = $0.key.split(separator: ":").first else { return false }
+                return unique[String(tag)] != nil
+            }
+            if let (tag, host) = unique.first(where: { $0.value.id == input.activeID }) {
+                let fresh = Changes(rows: input.rows, profileTag: tag, hostName: host.name)
+                for key in fresh.conflicts { merged.removeValue(forKey: key) }
+                // 本次可能只有一页或刚切换后尚未加载，不以列表缺席作为删除依据。
+                merged.merge(fresh.entries) { _, new in new }
+                prioritized.subtract(fresh.entries.keys)
+                prioritized.formUnion(fresh.running)
+            }
+            let entries = Cache.capped(merged, prioritized: prioritized)
+            prioritized.formIntersection(entries.keys)
+            let next = Cache(profileCount: sources.names.count, entries: entries)
             do {
-                try NotificationTitleCache.write(entries: merged, profileCount: profileCount, fileURL: fileURL)
-                lastWritten = (profileCount, merged)
-                record("written", reason: "entries=\(merged.count)")
+                // 先发布可见来源集合。被移除的来源即使还在旧标题文件中也不会命中。
+                if sources != sourceSnapshot { try sources.write(fileURL: fileURL) }
+                if next != disk {
+                    try Cache.write(entries: entries, profileCount: next.profileCount, fileURL: fileURL)
+                }
+                lastWritten = next
+                let legacy = fileURL.deletingLastPathComponent().appendingPathComponent(Cache.legacyFileName)
+                if FileManager.default.fileExists(atPath: legacy.path) {
+                    try FileManager.default.removeItem(at: legacy)
+                }
+                record("written", reason: "sources=\(sources.names.count),entries=\(entries.count)")
             } catch {
-                // 写失败只影响这一次；下一次会话变化会再试，通知则回退到通用文案。
-                lastWritten = nil
-                let nsError = error as NSError
-                record("failed", reason: "\(nsError.domain)#\(nsError.code)")
+                previous = nil
+                record("failed", reason: "io_\((error as NSError).code)")
             }
         }
     }
 
-    private let fileURL: URL?
-    private let debounceInterval: TimeInterval
-    private let queue: DispatchQueue
-    private let worker = Worker()
+    nonisolated private static let shared = Worker(
+        fileURL: Cache.defaultFileURL,
+        queue: DispatchQueue(label: "com.gaixianggeng.mimi.notification-title-cache", qos: .utility)
+    )
+    private let worker: Worker
+    private let interval: TimeInterval
     private var cancellable: AnyCancellable?
+    private var knownSources: [String: Source] = [:]
+    private var cleared = false
+
+    init() {
+        worker = Self.shared
+        interval = 1
+    }
 
     init(
-        fileURL: URL? = NotificationTitleCache.defaultFileURL,
+        fileURL: URL?,
         debounceInterval: TimeInterval = 1,
         queue: DispatchQueue = DispatchQueue(label: "com.gaixianggeng.mimi.notification-title-cache", qos: .utility)
     ) {
-        self.fileURL = fileURL
-        self.debounceInterval = debounceInterval
-        self.queue = queue
+        worker = Worker(fileURL: fileURL, queue: queue)
+        interval = debounceInterval
+    }
+
+    nonisolated static func clear() {
+        let worker = shared
+        worker.queue.async { worker.clear() }
     }
 
     func attach(
@@ -82,152 +235,93 @@ final class NotificationTitleCacheWriter: ObservableObject {
         appStore: AppStore,
         lockScreenApprovalStore: LockScreenApprovalStore
     ) {
-        // `@Published` 在 willSet 发布，所以只用管道里带过来的值，不回头读 Store 属性。
-        // 开关状态通过 `status` 触发重算，具体是否启用在节流结束后再问一次 defaults。
-        //
-        // 切换 Mac 时 AppStore 先发布新档案，中间经过 await，SessionStore 才清掉旧会话；
-        // 这段时间里的组合是「旧会话 + 新档案」。给每次会话发布编号，档案切换后只接受更新
-        // 编号的会话，避免把上一台 Mac 的标题写到新档案名下。
+        // @Published 在 willSet 发布，只使用管道内的值。新档案先于新会话发布时仅更新来源。
         let coherence = NotificationTitleCacheCoherenceBox()
-        cancellable = Publishers.CombineLatest4(
-            sessionStore.$sessions.map { sessions -> ([AgentSession], UInt64) in
-                (sessions, coherence.sessionsDidPublish())
-            },
-            appStore.$connectionProfiles,
-            appStore.$activeConnectionProfileID.map { profileID -> (String?, UInt64) in
-                (profileID, coherence.profileDidPublish(profileID))
-            },
-			lockScreenApprovalStore.$status.combineLatest(lockScreenApprovalStore.$notificationsEnabled)
-        )
-        .throttle(for: .seconds(debounceInterval), scheduler: DispatchQueue.main, latest: true)
-        .sink { [weak self, weak lockScreenApprovalStore] sessionsState, profiles, profileState, _ in
-            guard let self else { return }
-            guard NotificationTitleCacheCoherence.isCoherent(
-                sessionsGeneration: sessionsState.1,
-                requiredGeneration: profileState.1
-            ) else {
-                // 档案刚切换、会话列表还属于上一台 Mac：跳过，等新会话列表发布后再写。
-                self.recordSkip("awaiting_sessions_after_switch")
-                return
+        let context = appStore.$connectionProfiles.combineLatest(appStore.$activeConnectionProfileID)
+            .map { profiles, activeID in
+                let installation = profiles.first { $0.id == activeID }?.installationID
+                return (profiles, activeID, coherence.profileDidPublish(installation))
             }
-            let isEnabled = (lockScreenApprovalStore?.isEnabled ?? false)
-				&& (lockScreenApprovalStore?.notificationsEnabled ?? false)
-            self.synchronize(
-                sessions: sessionsState.0,
-                profiles: profiles,
-                activeProfileID: profileState.0,
-                isEnabled: isEnabled
+        let authorization = lockScreenApprovalStore.$notificationsEnabled
+            .combineLatest(lockScreenApprovalStore.$notificationProfileIDs)
+        let refresh = sessionStore.$selectedSessionID.removeDuplicates().map { _ in () }
+            .merge(
+                with: NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification).map { _ in () },
+                NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).map { _ in () }
+            )
+            .scan(UInt64(0)) { revision, _ in revision &+ 1 }
+        cancellable = Publishers.CombineLatest4(
+            sessionStore.$sessions.map { sessions in (sessions, coherence.sessionsDidPublish()) },
+            context,
+            authorization,
+            refresh
+        )
+        .sink { [weak self] sessionsState, profileState, authorization, refresh in
+            let current = NotificationTitleCacheCoherence.isCoherent(
+                sessionsGeneration: sessionsState.1,
+                requiredGeneration: profileState.2
+            )
+            self?.synchronize(
+                sessions: current ? sessionsState.0 : [],
+                profiles: profileState.0,
+                activeProfileID: current ? profileState.1 : nil,
+                isEnabled: authorization.0,
+                registeredIDs: authorization.1,
+                refresh: refresh
             )
         }
-    }
-
-    private func recordSkip(_ reason: String) {
-        let worker = worker
-        queue.async { worker.record("skipped", reason: reason) }
     }
 
     func synchronize(
         sessions: [AgentSession],
         profiles: [ConnectionProfile],
         activeProfileID: String?,
-        isEnabled: Bool
+        isEnabled: Bool,
+        registeredIDs: Set<String>? = nil,
+        refresh: UInt64 = 0
     ) {
         let worker = worker
-        guard let fileURL else {
-            // App Group 容器不可用（entitlement 缺失）时读写都会静默降级，这里至少留下诊断。
-            queue.async { worker.record("unavailable", reason: "no_app_group_container") }
+        let interval = interval
+        let registered = registeredIDs ?? Set(profiles.compactMap(Source.init).map(\.id))
+        guard isEnabled, !registered.isEmpty else {
+            knownSources.removeAll()
+            guard !cleared else { return }
+            cleared = true
+            worker.queue.async { worker.clear() }
             return
         }
-        let profile = profiles.first(where: { $0.id == activeProfileID })
-        let installationID = profile?.installationID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let skipReason: String? = !isEnabled ? "disabled"
-            : profile == nil ? "no_active_profile"
-            : installationID.isEmpty ? "no_installation_id"
-            : nil
-        guard skipReason == nil, let profile else {
-            // 未开启、没有当前档案或档案尚未配对（无 installationID）时，本机没有
-            // 任何推送能命中缓存，直接清掉。
-            let reason = skipReason ?? "no_active_profile"
-            queue.async { worker.clear(fileURL: fileURL, reason: reason) }
-            return
-        }
-        let hostName = profile.displayName
-        let profileCount = profiles.count
-        // 会话结构体拷贝到后台串行队列，SHA256 与文件 IO 都不占用主线程。
-        queue.async {
-            worker.synchronize(
-                sessions: sessions,
-                installationID: installationID,
-                hostName: hostName,
-                profileCount: profileCount,
-                fileURL: fileURL
+        cleared = false
+        // 列表恢复期间可能暂缺档案。只根据登记状态移除来源，缺席时保留上次已核实的名称，
+        // 不把未知归属的会话写进去。
+        knownSources = knownSources.filter { registered.contains($0.key) }
+        let available = profiles.filter { registered.contains($0.id) }.compactMap(Source.init)
+        for source in available { knownSources[source.id] = source }
+        guard !knownSources.isEmpty else { return }
+        let sources = knownSources.values.sorted { $0.id < $1.id }
+        let active = available.contains { $0.id == activeProfileID }
+        worker.queue.async {
+            worker.receive(
+                Snapshot(
+                    sources: sources,
+                    activeID: activeProfileID,
+                    rows: active ? sessions.compactMap(Row.init) : [],
+                    refresh: refresh
+                ),
+                interval: interval
             )
         }
     }
 
-    /// 测试用：等待队列上已排队的写入完成。
     func waitForPendingWrites() {
-        queue.sync {}
+        worker.queue.sync { worker.flushPending() }
     }
 
-    /// 把当前档案的会话映射成缓存条目。本地草稿没有远端 thread，不会有推送；
-    /// 没有标题的会话改写后也无从辨认，同样跳过。`id` 与 `resumeID` 不同时两者都登记，
-    /// 因为 agentd 发推送时用的 thread id 可能是任一个。
     nonisolated static func entries(
         sessions: [AgentSession],
         profileTag: String,
         hostName: String
     ) -> [String: NotificationTitleCache.Entry] {
-        var result: [String: NotificationTitleCache.Entry] = [:]
-        for session in sessions where !session.isLocalDraft {
-            let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !title.isEmpty else { continue }
-            let entry = NotificationTitleCache.Entry(
-                title: title,
-                project: session.project,
-                runtime: Self.cacheRuntime(session.runtimeProvider),
-                hostName: hostName,
-                updatedAt: session.updatedAt ?? session.recencyAt ?? session.createdAt ?? .distantPast
-            )
-            var threadIDs = [session.id]
-            if let resumeID = session.resumeID?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !resumeID.isEmpty, resumeID != session.id {
-                threadIDs.append(resumeID)
-            }
-            for threadID in threadIDs {
-                let key = NotificationSessionTag.cacheKey(
-                    profileTag: profileTag,
-                    sessionTag: NotificationSessionTag.messageTag(threadID: threadID)
-                )
-                result[key] = entry
-            }
-        }
-        return result
-    }
-
-    /// 缓存只记三种运行时；认不出的值按 Codex 兜底，与旧版只区分 Claude 的行为一致。
-    nonisolated static func cacheRuntime(_ provider: String?) -> String {
-        switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider) {
-        case "claude": return "claude"
-        case "deepseek": return "deepseek"
-        default: return "codex"
-        }
-    }
-
-    /// 当前档案的条目整体替换（消失的会话随之移除），其它 Mac 的条目原样保留，
-    /// 这样切换主机后另一台的推送仍能显示标题；超限部分交给 `capped` 按时间淘汰。
-    nonisolated static func merge(
-        existing: [String: NotificationTitleCache.Entry],
-        fresh: [String: NotificationTitleCache.Entry],
-        profileTag: String
-    ) -> [String: NotificationTitleCache.Entry] {
-        let prefix = profileTag.lowercased() + ":"
-        // 空列表几乎总是「还没加载」：冷启动或切换 Mac 后刚清空。不能拿它抹掉这台 Mac 已有的标题，
-        // 否则加载完成前到达的推送只能显示通用文案。
-        guard !fresh.isEmpty else { return NotificationTitleCache.capped(existing) }
-        var merged = existing.filter { !$0.key.hasPrefix(prefix) }
-        merged.merge(fresh) { _, new in new }
-        return NotificationTitleCache.capped(merged)
+        Changes(rows: sessions.compactMap(Row.init), profileTag: profileTag, hostName: hostName).entries
     }
 }
 

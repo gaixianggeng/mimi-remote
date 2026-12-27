@@ -14,6 +14,14 @@ struct PushStatusResponse: Decodable, Equatable {
     let devices: [PushDeviceSummary]?
     /// 支持 `/api/push/live-activities` 的 agentd 才回报 true（#830）；旧版缺字段。
     let liveActivity: Bool?
+    let supportsTerminalOnly: Bool?
+    let supportsRegistrationV2: Bool?
+    let codexObservation: CodexObservation?
+
+    struct CodexObservation: Decodable, Equatable {
+        let mode: String
+        let reason: String?
+    }
     /// 这台 Mac 的 4 位匿名标签，与 Live Activity 的 attributes.hostTag 一致。
     let hostTag: String?
 
@@ -25,6 +33,9 @@ struct PushStatusResponse: Decodable, Equatable {
         case profileID = "profile_id"
         case actionableKinds = "actionable_kinds"
         case devices
+        case supportsRegistrationV2 = "supports_registration_v2"
+        case codexObservation = "codex_observation"
+        case supportsTerminalOnly = "supports_terminal_only"
         case liveActivity = "live_activity"
         case hostTag = "host_tag"
     }
@@ -35,8 +46,12 @@ struct PushDeviceSummary: Decodable, Equatable {
     let platform: String?
     let expiresAt: String?
     let needsRefresh: Bool?
-    let supportsHolderWaiting: Bool?
+    let terminalOnly: Bool?
     let supportsDeepSeekMessages: Bool?
+    let status: String?
+    let reason: String?
+    let registrationVersion: Int64?
+    let operationID: String?
     let liveActivityStart: Bool?
     let liveActivityUpdate: Bool?
 
@@ -45,8 +60,11 @@ struct PushDeviceSummary: Decodable, Equatable {
         case platform
         case expiresAt = "expires_at"
         case needsRefresh = "needs_refresh"
-        case supportsHolderWaiting = "supports_holder_waiting"
+        case terminalOnly = "terminal_only"
         case supportsDeepSeekMessages = "supports_deepseek_messages"
+        case status, reason
+        case registrationVersion = "registration_version"
+        case operationID = "operation_id"
         case liveActivityStart = "live_activity_start"
         case liveActivityUpdate = "live_activity_update"
     }
@@ -82,14 +100,14 @@ struct PushDeviceRegistrationResponse: Decodable, Equatable {
     let deviceID: String
     let expiresAt: String
     let needsRefresh: Bool
-    let supportsHolderWaiting: Bool?
+    let terminalOnly: Bool?
     let supportsDeepSeekMessages: Bool?
 
     enum CodingKeys: String, CodingKey {
         case deviceID = "device_id"
         case expiresAt = "expires_at"
         case needsRefresh = "needs_refresh"
-        case supportsHolderWaiting = "supports_holder_waiting"
+        case terminalOnly = "terminal_only"
         case supportsDeepSeekMessages = "supports_deepseek_messages"
     }
 }
@@ -102,6 +120,30 @@ struct PushDecisionResponse: Decodable, Equatable {
     let decision: String?
     let runtime: String?
     let reason: String?
+}
+
+/// 只有轮次也有意义：电脑已确认本次可读，手机可以据此区分本轮与上次的回复。
+struct NotificationResultPreview: Codable, Equatable, Sendable {
+    let turnID: String
+    let itemID: String?
+    let text: String?
+
+    enum CodingKeys: String, CodingKey {
+        case turnID = "turn_id"
+        case itemID = "item_id"
+        case text
+    }
+
+    var isValid: Bool {
+        guard Self.validID(turnID) else { return false }
+        if itemID == nil && text == nil { return true }
+        guard let itemID, Self.validID(itemID), let text, text.utf8.count <= 32 * 1024 else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 512 && id == id.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 /// agentd 的通知定位响应。它只用于打开会话，不携带也不恢复任何审批执行资格。
@@ -120,6 +162,22 @@ struct PushActionRouteResponse: Decodable, Equatable {
 	let state: String?
 	/// agentd 是否已为当前 runtime 重新登记该线程的网关授权，允许随后直接 thread/read。
 	let threadAuthorized: Bool?
+	let resultPreview: NotificationResultPreview?
+
+	init(from decoder: Decoder) throws {
+		let values = try decoder.container(keyedBy: CodingKeys.self)
+		self.init(
+			runtime: try values.decode(String.self, forKey: .runtime),
+			threadID: try values.decode(String.self, forKey: .threadID),
+			projectID: try values.decode(String.self, forKey: .projectID),
+			scopeID: try values.decodeIfPresent(String.self, forKey: .scopeID),
+			cwd: try values.decodeIfPresent(String.self, forKey: .cwd),
+			kind: try values.decodeIfPresent(String.self, forKey: .kind),
+			state: try values.decodeIfPresent(String.self, forKey: .state),
+			threadAuthorized: try values.decodeIfPresent(Bool.self, forKey: .threadAuthorized),
+			resultPreview: try? values.decode(NotificationResultPreview.self, forKey: .resultPreview)
+		)
+	}
 
 	init(
 		runtime: String,
@@ -129,7 +187,8 @@ struct PushActionRouteResponse: Decodable, Equatable {
 		cwd: String? = nil,
 		kind: String? = nil,
 		state: String? = nil,
-		threadAuthorized: Bool? = nil
+		threadAuthorized: Bool? = nil,
+		resultPreview: NotificationResultPreview? = nil
 	) {
 		self.runtime = runtime
 		self.threadID = threadID
@@ -139,6 +198,8 @@ struct PushActionRouteResponse: Decodable, Equatable {
 		self.kind = kind
 		self.state = state
 		self.threadAuthorized = threadAuthorized
+		self.resultPreview = threadAuthorized == true && kind == "message" && resultPreview?.isValid == true
+			? resultPreview : nil
 	}
 
 	enum CodingKeys: String, CodingKey {
@@ -150,5 +211,18 @@ struct PushActionRouteResponse: Decodable, Equatable {
 		case kind
 		case state
 		case threadAuthorized = "thread_authorized"
+		case resultPreview = "result_preview"
 	}
+}
+
+extension PushActionRouteResponse {
+    func matches(_ notification: LockScreenApprovalNotification, requireAuthorization: Bool) -> Bool {
+        let message = notification.event.isMessage
+        guard runtime == notification.runtime.rawValue, !threadID.isEmpty,
+              kind == (message ? "message" : "approval") || (!requireAuthorization && kind == nil),
+              threadAuthorized == true || (!requireAuthorization && threadAuthorized == nil) else { return false }
+        let tag = message ? NotificationSessionTag.messageTag(threadID: threadID)
+            : NotificationSessionTag.approvalTag(threadID: threadID)
+        return tag == notification.sessionTag
+    }
 }

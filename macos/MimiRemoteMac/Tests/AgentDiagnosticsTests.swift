@@ -200,6 +200,9 @@ final class AgentDiagnosticsTests: XCTestCase {
             XCTAssertEqual(store.clickablePrimaryFix(for: configRow), .openSettings(.hostRecovery), code)
             let recovery = try XCTUnwrap(store.recoveryDiagnostic, code)
             XCTAssertEqual(recovery.code, code)
+            let presentation = DiagnosticCheckGroups(store, lifecycle: .ready)
+            XCTAssertEqual(presentation.title, "需要检查配置")
+            XCTAssertFalse((presentation.visible + presentation.optional + presentation.passed).contains { $0.id == .configStore })
             XCTAssertEqual(recovery.configPath, "…/config.json")
             XCTAssertEqual(recovery.recoveryPath, "…/config.previous.json")
             XCTAssertFalse(recovery.configPath?.contains("private-user") ?? false)
@@ -207,6 +210,61 @@ final class AgentDiagnosticsTests: XCTestCase {
             await store.performCheckPrimaryAction(for: configRow)
             XCTAssertEqual(doctorFixCalls.current, 0, "host_recovery must be strictly read-only for \(code)")
         }
+    }
+
+    @MainActor
+    func testCheckGroupsKeepOptionalItemsDistinctFromSuccessAndIncompleteResults() async {
+        let report = Self.makeMacPairReport(configCheck: nil)
+        let store = DiagnosticsStore(dependencies: Self.makeDiagnosticsDependencies(report: report))
+        XCTAssertEqual(DiagnosticCheckGroups(store, lifecycle: .ready).title, "检查未完成")
+        await store.runPreflight()
+
+        let presentation = DiagnosticCheckGroups(store, lifecycle: .ready)
+        XCTAssertNotEqual(presentation.title, "环境检查全部通过")
+        XCTAssertTrue(presentation.optional.contains { $0.id == .assistantAgy })
+        XCTAssertTrue(presentation.passed.contains { $0.id == .configStore })
+        XCTAssertTrue(presentation.passed.allSatisfy { $0.state == .ok && !$0.blocking })
+        let grouped = presentation.visible + presentation.optional + presentation.passed
+        let stopped = DiagnosticCheckGroups(store, lifecycle: .stopped)
+        XCTAssertEqual(stopped.title, HostLifecycleState.stopped.title)
+        XCTAssertEqual(stopped.symbol, HostLifecycleState.stopped.symbolName)
+        XCTAssertEqual(stopped.passed, presentation.passed)
+        XCTAssertEqual(grouped.count, store.checks.count)
+        XCTAssertEqual(Set(grouped.map(\.id)), Set(store.checks.map(\.id)))
+    }
+
+    @MainActor
+    func testIncompletePreflightDoesNotOfferFixesRequiringAValidatedConfiguration() async {
+        for action in [OnboardingFix.runFix(.doctorFix), .runFix(.restartService), .openSettings(.loginItems)] {
+            let diagnostic = OnboardingResolvedDiagnostic(
+                code: "config_permissions_unsafe", step: .configStore, message: "预检失败。",
+                primaryAction: action, secondaryAction: nil, secondaryLabel: nil,
+                configPath: nil, recoveryPath: nil, isTrusted: true, isLegacyHost: false
+            )
+            var deps = Self.makeDiagnosticsDependencies(report: Self.makeMacPairReport(configCheck: nil))
+            deps.preflight = { _, _ in throw AgentClientError.onboarding(diagnostic) }
+            let store = DiagnosticsStore(dependencies: deps, verifiedCapability: OnboardingSchema.doctorFixCapability)
+            await store.runPreflight()
+            XCTAssertNil(store.report)
+            XCTAssertEqual(store.availablePreflightAction, action == .openSettings(.loginItems) ? action : nil)
+        }
+    }
+
+    @MainActor
+    func testSkippingAnOptionalCheckDoesNotHideSubsequentAuthorization() async throws {
+        var access = PhotosAccessState.notDetermined
+        var deps = Self.makeDiagnosticsDependencies(report: Self.makeMacPairReport(configCheck: nil))
+        deps.photosAccessState = { access }
+        let store = DiagnosticsStore(dependencies: deps)
+        await store.runPreflight()
+        let row = try XCTUnwrap(store.check(for: .permissionPhotos))
+        await store.performCheckPrimaryAction(for: row)
+        XCTAssertTrue(store.skippedCheckIDs.contains(.permissionPhotos))
+        access = .authorized
+        await store.runPreflight()
+        XCTAssertFalse(store.skippedCheckIDs.contains(.permissionPhotos))
+        let groups = DiagnosticCheckGroups(store, lifecycle: .ready)
+        XCTAssertTrue(groups.passed.contains { $0.id == .permissionPhotos })
     }
 
     @MainActor
@@ -293,6 +351,7 @@ final class AgentDiagnosticsTests: XCTestCase {
         await be3Store.runPreflight()
         let row = try XCTUnwrap(be3Store.check(for: .configStore))
         XCTAssertTrue(be3Store.canClickDoctorFix(for: row))
+        XCTAssertEqual(DiagnosticCheckGroups(be3Store, lifecycle: .ready).visible.first?.id, .configStore)
         XCTAssertEqual(be3Store.clickablePrimaryFix(for: row), .runFix(.doctorFix))
 
         await be3Store.performCheckPrimaryAction(for: row)

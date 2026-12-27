@@ -123,6 +123,12 @@ func (r *Router) harnessNativeRPCHandler(w http.ResponseWriter, req *http.Reques
 	}
 
 	ctx := req.Context()
+	if parsed.Member != nil {
+		// One budget includes authentication, credential renewal and both proofs.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, memberReadTimeout)
+		defer cancel()
+	}
 	upstream, err := r.harnessNativeUpstreamFor(ctx)
 	if err != nil {
 		writeHarnessNativeFailure(w, err)
@@ -163,6 +169,15 @@ func (r *Router) harnessNativeRPCHandler(w http.ResponseWriter, req *http.Reques
 		writeHarnessNativeResult(w, rpcID, raw)
 
 	case harnessNativeMethodSessionPage:
+		if parsed.Member != nil {
+			page, err := r.memberPage(ctx, upstream, parsed, scope)
+			if err != nil {
+				writeHarnessNativeFailure(w, err)
+				return
+			}
+			writeHarnessNativeResult(w, rpcID, page)
+			return
+		}
 		// 授权检查必须先于转发：目标会话的归属只能由上游摘要证明，
 		// 调用方自报的 cwd 不构成证据。
 		if authErr := r.harnessNativeAuthorizeSession(ctx, upstream, parsed.SessionID, scope); authErr != nil {
@@ -179,7 +194,12 @@ func (r *Router) harnessNativeRPCHandler(w http.ResponseWriter, req *http.Reques
 		writeHarnessNativeResult(w, rpcID, raw)
 
 	case harnessNativeMethodSessionModelCatalog:
-		raw, catalogErr := upstream.CallRaw(ctx, harnessclient.MethodSessionModelCatalog, parsed.Forward)
+		// 移动端的动作名保持 session/modelCatalog 不变，但 DSH 0.3 的上游方法
+		// 已改名为 models/catalog；只在明确的 404 下回退旧名字，兼容旧版 Harness。
+		raw, catalogErr := upstream.CallRaw(ctx, harnessclient.MethodModelsCatalog, parsed.Forward)
+		if errors.Is(catalogErr, harnessclient.ErrMethodNotFound) {
+			raw, catalogErr = upstream.CallRaw(ctx, harnessclient.MethodSessionModelCatalog, parsed.Forward)
+		}
 		if catalogErr != nil {
 			writeHarnessNativeUpstreamFailure(w, rpcID, catalogErr)
 			return

@@ -118,11 +118,15 @@ final class SessionStore: ObservableObject {
     @Published var sessionWorkspaceIDs: Set<String>? = nil
     @Published var sessionRemindersByID: [SessionID: SessionReminder] = [:]
     @Published var selectedProjectID: String?
+    // 与回执的本机请求时间同一时钟。预留导航意图不会结束当前停留。
+    var sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
     @Published var selectedSessionID: String? {
         didSet {
             if selectedSessionID != oldValue {
+                sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
+                if let oldValue { clearResumingTurnWait(for: oldValue) }
                 invalidateNativePromptSuggestion()
             }
         }
@@ -141,6 +145,7 @@ final class SessionStore: ObservableObject {
     @Published var expandedProjectIDs: Set<String> = []
     @Published var showingAllSessionProjectIDs: Set<String> = []
     @Published var isLoading = false
+    var connectionFirstLoadLoadingID: UUID?
     // 加载完成只属于当前主机代次，切换主机后不能沿用旧目录的空态判断。
     @Published var loadedWorkspaceCatalogScope: HostScope?
     @Published var webSocketStatus: WebSocketStatus = .disconnected {
@@ -173,9 +178,9 @@ final class SessionStore: ObservableObject {
     /// 用户主动操作的失败任何时候都要照常展示。
     @Published var errorMessageOrigin: SessionErrorOrigin = .userAction
     @Published var isRefreshingSelectedSession = false
-    @Published var isUpdatingThreadGoal = false
-    var threadGoalOperationIDs: Set<UUID> = []
-    @Published var threadGoalErrorMessage: String?
+    @Published var threadGoalOperationSessions: [UUID: SessionID] = [:]
+    // nil 对应尚未选择会话的目标草稿。
+    @Published var threadGoalErrorsBySessionID: [SessionID?: String] = [:]
     @Published var appServerModelOptions: [CodexAppServerModelOption] = []
     @Published var appServerPermissionProfiles: [CodexAppServerPermissionProfileSummary] = []
     @Published var activePermissionProfileBySessionID: [SessionID: CodexAppServerActivePermissionProfile] = [:]
@@ -183,10 +188,9 @@ final class SessionStore: ObservableObject {
         SessionID: CodexAppServerTurnOptions.CollaborationMode
     ] = [:]
     @Published var isRefreshingPermissionProfiles = false
-    /// 当前主机实际可用的 Runtime 集合。Codex 恒为可用（它是 app-server 基线通道），
-    /// 其余 provider 由 config.channels 的真实可用性决定；新增 Runtime 只扩这个集合，
-    /// 不再为每个 provider 各开一个 Bool。
+    /// 能力探测完成前先给已有会话提供 Codex 展示兜底。创建入口另核对实际观测。
     @Published var availableRuntimeProviders: Set<String> = ["codex"]
+    @Published var runtimeAvailabilityUpdateCount: UInt64 = 0
     var runtimeCapabilityProbeHistory = RuntimeCapabilityProbeHistory()
     var nativeHarnessAvailabilityObservation: (hostScope: HostScope, observedAt: Date)?
     var interruptedNativeHarnessProbeScope: HostScope?
@@ -237,9 +241,6 @@ final class SessionStore: ObservableObject {
     @Published var claudeSlashCommandCatalogs: [ClaudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogState] = [:]
     @Published var isCreatingWorktree = false
     @Published var duplicatingSessionIDs: Set<SessionID> = []
-    @Published var writerConflictForkAvailabilityByLease: [HostSessionLease: WriterConflictForkAvailability] = [:]
-    @Published var writerConflictForkErrorByLease: [HostSessionLease: String] = [:]
-    @Published var writerConflictForkPreparationRevision: UInt64 = 0
     @Published var worktreeBranchesByPath: [String: WorktreeBranchListResponse] = [:]
     @Published var worktreeBranchErrorByPath: [String: String] = [:]
     @Published var isRefreshingWorktreeBranches = false
@@ -256,6 +257,7 @@ final class SessionStore: ObservableObject {
     @Published var queuedCommandActionIDsByPath: [String: [String]] = [:]
     @Published var runningCommandActionPath: String?
     @Published var runningCommandActionID: String?
+    @Published var pendingSubagentDecisions: [UUID: SessionID] = [:]
     @Published var pendingApprovalDecisionIDsBySessionID: [SessionID: Set<String>] = [:]
     @Published var pendingUserInputResponseIDsBySessionID: [SessionID: Set<String>] = [:]
     var pendingUserInputRequestsBySessionID: [SessionID: [String: AgentUserInputRequest]] = [:]
@@ -265,6 +267,16 @@ final class SessionStore: ObservableObject {
     @Published var contextWindowUsageBySessionID: [SessionID: ContextWindowUsage] = [:]
     @Published var dismissedContextWindowNoticeSessionIDs: Set<SessionID> = []
     @Published var sessionControlStateByID: [SessionID: SessionControlState] = [:]
+    @Published var desktopRecovery: DesktopRecoveryBatch?
+    @Published var desktopHandoffInFlight: HostSessionLease?
+    @Published var desktopQueues: [HostSessionLease: DesktopQueueState] = [:]
+    @Published var desktopOrigins: [HostSessionLease: SessionID] = [:]
+    var desktopProgressCheckIDs: [HostSessionLease: UUID] = [:]
+    /// 仅在用户主动触发 writer 重试（`retrySelectedSessionWriterAccess`）期间非空，
+    /// 避免被动打开或后台状态变化把已可用的电脑队列输入框盖成「正在连接…」。
+    @Published var writerConflictRetryLease: HostSessionLease?
+    /// 记录当前 HostScope 已验证支持桌面队列的宿主能力，减少同一台 Mac 上打开其他锁定会话时的重复探测。
+    var desktopQueueVerifiedHostScopes: Set<HostScope> = []
     /// 仅记录 App Server 明确返回的单 writer 冲突。不能从 thread/list 的 idle/notLoaded
     /// 推断写权限，否则只读打开历史也会被误判为可写或被另一端占用。
     @Published var activeWriterConflictLeases: Set<HostSessionLease> = []
@@ -283,6 +295,11 @@ final class SessionStore: ObservableObject {
     @Published var pairingLinkAttempt: PairingLinkAttempt = .idle
     var lastPairingLinkRoute: ConnectionProfileRoute?
     var lastPairingOnboardingError: MappedPairingError?
+    var lastReportedPairingLinkFailure: String?
+    var activePairingLinkAttempt: PairingLinkAttemptOwnership? {
+        didSet { appStore.deferHostMetadataDuringPairing(activePairingLinkAttempt != nil) }
+    }
+    var externalPairingPreparationGeneration: Int?
     @Published private(set) var latestFileUploadCompletion: FileUploadCompletionEvent?
     /// 首次连接这台电脑的预热窗口。冷启动的隧道建立、agentd 网关上游就绪都允许失败重试，
     /// 窗口内的失败是过程而不是结论，界面必须给出连接过渡而不是错误态。
@@ -320,6 +337,7 @@ final class SessionStore: ObservableObject {
         pendingSessionArchiveMutationKeys.remove(key)
     }
 
+    weak var pushRegistrationStore: LockScreenApprovalStore?
     let appStore: AppStore
     let workspaceGitStore: WorkspaceGitStore
     let tailcatExperimentController: TailcatExperimentController?
@@ -360,7 +378,17 @@ final class SessionStore: ObservableObject {
     var composerPermissionSelectionCache = ComposerPermissionSelectionCache()
     // 外部追加草稿后通知 Composer。用订阅而不是 @Published：被遮住的输入框也能收到，且不刷新整个工作台。
     let composerDraftAppends = PassthroughSubject<ComposerDraftAppendEvent, Never>()
+    let composerQuotePreflights = PassthroughSubject<ComposerQuotePreflight, Never>()
+    var unobservedQuote: HostSessionLease?
+    let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
+    /// 服务端通过当前授权连接下发的无密级 A2UI 描述符（仅内存，切换主机/断线即清空）。
+    @Published var a2uiDescriptorsByItem: [A2UIArtifactItemKey: [A2UIArtifactDescriptor]] = [:]
+    var a2uiDescriptorOrderByRuntime: [String: [A2UIArtifactItemKey]] = [:]
+    @Published var a2uiRevocationVersion: UInt64 = 0
+    @Published var lastRevokedA2UITurn: A2UIRevokedTurnEvent?
+    var a2uiGrantRefreshVersion: UInt64 = 0
+    let a2uiGrantRefreshes = PassthroughSubject<A2UIGrantRefreshEvent, Never>()
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {
         guard scope != .none else {
@@ -381,6 +409,7 @@ final class SessionStore: ObservableObject {
     func clearFileUploadsForConnectionChange() {
         fileUploadStore.cancelAll()
         latestFileUploadCompletion = nil
+        clearAllA2UIArtifacts()
     }
 
     // Goal / Plan 选择同样需要跨横竖屏 View 重建，但不应持久化到下次启动。
@@ -395,6 +424,7 @@ final class SessionStore: ObservableObject {
     // 这样既能跨横竖屏导致的 ComposerView 重建恢复，又不会扩大敏感数据存储范围。
     var pendingUserInputFormStateCache = PendingUserInputFormState()
     let clientFactory: () throws -> any SessionStoreAPIClient
+    let usesInjectedSessionClients: Bool
     var fileImageCopies = FileImageCopyIndex()
     let workspaceHostClientFactory: () throws -> any WorkspaceHostAPIClient
     let webSocketFactory: () -> any SessionWebSocketClient
@@ -418,12 +448,33 @@ final class SessionStore: ObservableObject {
     var relatedSessionSocketID: SessionID?
     var relatedSessionSocketGeneration = 0
     let notificationNavigation = NotificationNavigationOwnership()
+    // 预览撤掉后仍可能停在旧回复。只有本次选择实际看到末尾，才恢复本机的选中即读。
+    var deferredNotificationRead: (lease: SessionSelectionLease, replyID: MessageID?)?
     var sessionCreationLoadingLease: SessionSelectionLease?
+    // 首发从模型准备开始占用草稿。切页会释放页面 loading，草稿锁则一直保留到请求结束。
+    @Published var submittingLocalDrafts: Set<HostSessionLease> = []
+    // 行内按钮和长按菜单共用。模型准备期间消息仍是失败态，按原气泡隔离并发点击。
+    var retryingUserMessageIDs: Set<UUID> = []
     var selectionGeneration: UInt64 = 0 {
-        didSet { clearSessionCreationLoading() }
+        didSet {
+            clearSessionCreationLoading()
+            preparedRecoverySocket = nil
+        }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
-    var webSocketConnectionGeneration = 0
+    var idleHistoryAlignmentTask: Task<Void, Never>?
+    var idleHistoryAlignmentPending = false
+    @Published var pendingCodexTakeover: (selection: SessionSelectionLease, turnID: TurnID?)?
+    var webSocketConnectionGeneration = 0 {
+        didSet {
+            pendingCodexTakeover = nil
+            idleHistoryAlignmentTask?.cancel()
+            idleHistoryAlignmentTask = nil
+            idleHistoryAlignmentPending = false
+            preparedRecoverySocket = nil
+            if openingTimeline != nil { openingTimeline = nil }
+        }
+    }
     /// 单调递增的重连租约。attempt 会在 reset 后从 1 重新开始，不能单独作为异步任务身份。
     var webSocketReconnectGeneration: UInt64 = 0
     var webSocketReconnectTask: Task<Void, Never>?
@@ -431,13 +482,16 @@ final class SessionStore: ObservableObject {
     var lastAppliedNetworkPathSequence: UInt64 = 0
     var networkPathGeneration = 0
     /// 前台/网络恢复各自推进一次代次；同一代次对当前会话只做一次强制历史对账。
-    var recoveryHistoryGeneration: UInt64 = 0
+    var recoveryHistoryGeneration: UInt64 = 0 {
+        didSet { preparedRecoverySocket = nil }
+    }
+    var preparedRecoverySocket: (sessionID: SessionID, socket: any HistoryRecoverySocket)?
     var reconciledRecoveryGenerationBySessionID: [SessionID: UInt64] = [:]
     var recoveryHistorySucceededBySessionID: [SessionID: Bool] = [:]
-    var networkSuspendedSessionID: SessionID?
+    @Published var networkSuspendedSessionID: SessionID?
     var networkRecoveryTask: Task<Void, Never>?
-    var appLifecycleSuspendedSessionID: SessionID?
-    var isAppInBackground = false
+    @Published var appLifecycleSuspendedSessionID: SessionID?
+    @Published var isAppInBackground = false
     /// 系统相机外链唤起时可能早于 `resumeFromForeground()` 抵达；按 ID 挂起直到前台恢复完成。
     var foregroundResumeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     // 评分邀请（#842）只在 App 进程里装配；测试和预览中的 Store 保持 nil，不产生任何请求。
@@ -458,7 +512,15 @@ final class SessionStore: ObservableObject {
         }
     }
     /// 记录按工作区真实目录查询到的会话 ID。默认列表只用这份证据接纳全局发现结果。
-    @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]
+    @Published var workspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:] {
+        didSet {
+            if workspaceDirectorySessionIDsByKey.isEmpty && !sessionLibraryDirectoryResets.isEmpty {
+                sessionLibraryDirectoryResets = [:]
+            }
+        }
+    }
+    /// 全库或前台刷新用权威首屏覆盖目录时更换。弱索引补充与分页器自身的请求不重启目录任务。
+    @Published var sessionLibraryDirectoryResets: [WorkspaceDirectorySessionScopeKey: DirectoryPageReset] = [:]
     /// 本设备在某个工作区里创建成功的会话 ID。目录页用 `replacing` 整页覆盖时必须并回它们：
     /// 创建时可能有一页更早发出的首屏还在路上，它落地时会把刚登记的新会话冲掉。
     var workspaceCreatedSessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]
@@ -477,6 +539,12 @@ final class SessionStore: ObservableObject {
     var historySnapshotSeqBySessionID: [SessionID: EventSequence] = [:]
     var historyReplayBoundaryBySessionID: [SessionID: HistoryReplayBoundary] = [:]
     var runtimeEventFlushTasks: [HostSessionLease: Task<Void, Never>] = [:]
+    var resumingTurnSelection: SessionSelectionLease?
+    /// 记录每个会话当前一次恢复/重开等待的起始时间，供尾部状态行在超过防闪宽限期后如实切换提示。
+    @Published var resumingTurnStartedAtBySessionID: [SessionID: Date] = [:]
+    /// 记录最近一次完整历史首屏明确观察到仍为 `.inProgress` 的最新 turn ID，避免重复点读。
+    var historyConfirmedInProgressTurnIDBySessionID: [SessionID: TurnID] = [:]
+    @Published var openingTimeline: ConversationTimelineFrame?
     // flush 跨 await 时 MainActor 可以重入；单独记录真正持有消费权的 lease，避免后续批次并发落地。
     var runtimeEventDrainingLeases: Set<HostSessionLease> = []
     var foregroundActivityClearTasks: [SessionID: Task<Void, Never>] = [:]
@@ -488,6 +556,11 @@ final class SessionStore: ObservableObject {
     /// 本地完成的凭据：只让落后的 running 快照让路，不挡住电脑端随后开始的新一轮（#805）。
     var locallyCompletedSessionMarks: [SessionID: SessionLocalCompletionMark] = [:]
     var locallyCompletedGoalThreadIDs: Set<SessionID> = []
+    #if DEBUG
+    var historyReadSyncCountForTesting = 0
+    #endif
+    let desktopStatusRows = DesktopStatusRows()
+    var codexSessionSync = CodexSessionSync()
     var historyReadStateBySessionID: [SessionID: SessionHistoryReadState] = [:]
     var sessionArchiveMutationToken: UInt64 = 0
     var sessionArchiveMutationsByKey: [ScopedSessionID: SessionArchiveMutation] = [:]
@@ -545,8 +618,6 @@ final class SessionStore: ObservableObject {
     var isDrainingDeferredEventReducerOutputs = false
     var sortedAllSessions: [AgentSession] = []
     var sortedSessionsByProjectID: [String: [AgentSession]] = [:]
-    var previewSessionsByProjectID: [String: [AgentSession]] = [:]
-    var hiddenSessionCountByProjectID: [String: Int] = [:]
     @Published var sessionVisibleLimitByProjectID: [String: Int] = [:]
     var sessionListSnapshotsByProjectID: [String: ProjectSessionListSnapshot] = [:]
     var sessionPageCursorByProjectID: [String: String] = [:]
@@ -566,6 +637,9 @@ final class SessionStore: ObservableObject {
     /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。
     var observedWorkspaceSessionFirstPageAdvancedPagesByKey: [WorkspaceSessionFirstPageKey: Int] = [:]
     var sessionListCooldownUntilByBudgetKey: [SessionListBudgetKey: Date] = [:]
+    var sessionListRecovery: (
+        id: UUID, projectID: String, runtime: String, message: String, task: Task<Void, Never>
+    )?
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
     var missingRunningSessionReconciliationTasksByID: [SessionID: Task<Void, Never>] = [:]
@@ -579,13 +653,22 @@ final class SessionStore: ObservableObject {
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
     /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。
     var isWorkspaceHorizontalScrollActive = false
-    /// 横向拖动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
+    /// 每个手机详情页独立登记，旧页退出不能提前结束新页的滚动。与工作区横滑共用延迟队列。
+    var scrollingConversationOwners: Set<UUID> = []
+    /// 紧凑「全部」与各项目页可能同时存活。拖动起停无需通知整棵视图树。
+    var scrollingSessionListOwners: Set<UUID> = []
+    /// 滚动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
     var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
     var sessionSearchLoadMoreTask: Task<Void, Never>?
     var sessionSearchGeneration = 0
     var sessionSearchLoadingCursor: String?
     var remoteSessionSearchSnippetByID: [SessionID: String] = [:]
+    var historyGapBoundaries: [SessionID: [HistoryGap]] = [:]
+    var historyFirstPageMarkers: [SessionID: HistoryWindowMarkers] = [:]
+    var economyHistorySessions: Set<SessionID> = []
+    @Published var historyItemFailures: [SessionID: [TurnID: HistoryItemFailure]] = [:]
+    @Published var earlierHistoryFailures: Set<SessionID> = []
     var historyPreviousCursorBySessionID: [SessionID: String] = [:]
     var historyHasMoreBeforeBySessionID: [SessionID: Bool] = [:]
     var historySeenPreviousCursorsBySessionID: [SessionID: Set<String>] = [:]
@@ -594,9 +677,19 @@ final class SessionStore: ObservableObject {
     var historyPageRequestTokenBySessionID: [SessionID: Int] = [:]
     var historyFirstPageInFlightByKey: [HistoryFirstPageRequestKey: HistoryFirstPageInFlight] = [:]
     var historyFirstPageCacheByKey: [HistoryFirstPageRequestKey: HistoryFirstPageCacheEntry] = [:]
-    var historyLoadJobsBySessionID: [SessionID: HistoryLoadJob] = [:]
+    var historyLoadJobsBySessionID: [SessionID: HistoryLoadJob] = [:] {
+        didSet {
+            guard let selectedSessionID else { return }
+            let hadJob = oldValue[selectedSessionID] != nil
+            let hasJob = historyLoadJobsBySessionID[selectedSessionID] != nil
+            if hadJob != hasJob, resumingTurnStartedAtBySessionID[selectedSessionID] != nil {
+                objectWillChange.send()
+            }
+        }
+    }
     var historyLoadJobTokenBySessionID: [SessionID: Int] = [:]
     var historyLoadedSignatureBySessionID: [SessionID: HistoryLoadSignature] = [:]
+    var historyReadEvidenceBySessionID: [SessionID: (latestTurn: HistoryTurnState?, replyID: MessageID?)] = [:]
     var historyLoadedQualityBySessionID: [SessionID: HistoryLoadQuality] = [:]
     var historyItemEnrichmentBySessionID: [SessionID: HistoryItemEnrichmentState] = [:]
     /// 运行中的 full 历史可能暂时携带大量过程输出。命中网关单包上限后先显示 summary，
@@ -726,7 +819,8 @@ final class SessionStore: ObservableObject {
         // 初始化阶段完成绑定，避免首批 bootstrap 数据落入空字符串兼容命名空间。
         conversationStore.activate(profileID: initialProfileID)
         logStore.activate(profileID: initialProfileID)
-        self.contextStore.activate(profileID: initialProfileID)
+        self.contextStore.activate(profileID: initialProfileID, installationID: appStore.activeHostScope.installationID)
+        conversationStore.turnProgress = self.contextStore.turnProgress
         self.eventReducer = EventReducer()
         if let recentWorkspaceStore {
             self.recentWorkspaceStore = recentWorkspaceStore
@@ -822,6 +916,7 @@ final class SessionStore: ObservableObject {
         }
         // 审批和补充信息始终允许提醒；完成/失败属于高频日常事件，首版默认关闭。
         self.runtimeCompletionNotificationsEnabled = runtimeCompletionNotificationsEnabled
+        self.usesInjectedSessionClients = clientFactory != nil || webSocketFactory != nil
         self.clientFactory = clientFactory ?? { try appStore.makeSessionStoreAPIClient() }
         if let workspaceHostClientFactory {
             self.workspaceHostClientFactory = workspaceHostClientFactory
@@ -868,6 +963,13 @@ final class SessionStore: ObservableObject {
         reloadSessionReminders()
         reloadQueuedTurns()
         installSessionIndexObserver()
+        notificationNavigation.onNavigation = { [weak self] in
+            // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。
+            guard let self, let generation = self.externalPairingPreparationGeneration,
+                  generation == self.inFlightConnectionChangeGeneration,
+                  generation == self.connectionChangeGeneration else { return }
+            self.invalidatePreparedConnectionChange()
+        }
         self.networkReachabilityStatus = self.networkPathStatusSource.currentStatus
         self.networkPathStatusSource.onStatusChange = { [weak self] update in
             Task { @MainActor in
@@ -911,7 +1013,9 @@ final class SessionStore: ObservableObject {
         guard isSessionSearchActive else {
             return nil
         }
-        return remoteSessionSearchSnippetByID[sessionID]
+        return remoteSessionSearchSnippetByID[sessionID].map {
+            HTMLArtifactPresentation.readableText(ConversationMarkdownPresentation.displayContent(from: $0))
+        }
     }
 
     func loadMoreSessionSearchResults() async {
@@ -1345,15 +1449,9 @@ final class SessionStore: ObservableObject {
             return false
         }
         let item = queue[location.index]
-        let hasEarlierFreshTurnBoundary = queue[..<location.index].contains {
-            $0.requiresFreshTurn == true
-        }
-        guard item.dispatchState == .waiting,
-              item.intent.canGuideCurrentTurn,
-              item.requiresFreshTurn != true,
-              !hasEarlierFreshTurnBoundary,
+        guard queue.permitsManualSteer(item),
               pendingPermissionTurnBoundariesBySessionID[location.sessionID]?.isEmpty != false,
-              item.waitsForAcceptedTurnStart != true,
+              !hasActiveWriterConflict(sessionID: location.sessionID),
               let activeTurnID = session.activeTurnID,
               let socket = readyWebSocket(for: session)
         else {
@@ -1467,7 +1565,7 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID = [:]
             pendingPermissionTurnBoundariesBySessionID = [:]
             permissionTurnRetryRequirementsByClientMessageID = [:]
-            reportQueuedTurnStorageError(error)
+            reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_restore_failed"))
         }
     }
 
@@ -1496,15 +1594,21 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID = previous
             pendingPermissionTurnBoundariesBySessionID = previousPermissionBoundaries
             permissionTurnRetryRequirementsByClientMessageID = previousRetryRequirements
-            reportQueuedTurnStorageError(error)
+            let reason = (error as? CocoaError)?.code == .fileWriteOutOfSpace
+                ? L10n.text("ui.queue_free_space_before_retry")
+                : L10n.text("ui.please_try_again_later")
+            reportQueuedTurnStorageError(error, fallback: L10n.format("ui.failed_to_save_local_queue_value", reason))
             return false
         }
     }
 
-    func reportQueuedTurnStorageError(_ error: Error) {
-        let message = L10n.format("ui.failed_to_save_local_queue_value", error.localizedDescription)
+    func reportQueuedTurnStorageError(_ error: Error, fallback: String) {
+        // 队列自身的版本和容量提示可直接展示，文件系统错误可能含文件名，只放在详情里。
+        let message = (error as? QueuedTurnStoreError)?.localizedDescription ?? fallback
         queuedTurnStorageErrorMessage = message
-        setErrorMessage(message)
+        setErrorMessage(message, presentation: UserFacingError(
+            category: .unknown, message: message, technicalDetail: error.localizedDescription
+        ))
     }
 
     func queuedTurnLocation(

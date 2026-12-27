@@ -1,12 +1,7 @@
 import Foundation
 import UserNotifications
 
-/// 在设备上把 Provider 的通用文案（「Codex / 发来一条新回复」）改写成会话标题。
-///
-/// 纯函数：输入推送解码结果与本地缓存条目，只改标题、副标题、正文。
-/// threadIdentifier、category、userInfo、声音与打断级别一律不碰——它们决定
-/// 通知的路由与动作，改写只负责让用户认出是哪个会话。
-///
+/// 终态标题只说结果。名称保留在受系统预览设置保护的正文，不会发给通知服务。
 /// 这个文件同时编译进通知扩展，只允许依赖 Foundation 与 UserNotifications。
 enum NotificationContentRewriter {
     static func runtimeDisplayName(_ runtime: LockScreenApprovalNotification.Runtime) -> String {
@@ -51,16 +46,47 @@ enum NotificationContentRewriter {
         return components.joined(separator: " · ")
     }
 
-    /// 返回是否真的改写了内容。缓存未命中或事件不可见时返回 false 且内容原样不动，
-    /// 调用方应把原始内容交回系统。
+    /// 即使没有本机缓存，也要按事件显示结果并消除旧服务下发的普通提示音。
     @discardableResult
     static func rewrite(
         _ content: UNMutableNotificationContent,
         notification: LockScreenApprovalNotification,
         entry: NotificationTitleCache.Entry?,
         showsHostName: Bool = false,
+        sourceName: String? = nil,
         localize: (String) -> String
     ) -> Bool {
+        switch notification.event {
+        case .completed, .interrupted, .failed:
+            guard let key = bodyLocalizationKey(for: notification) else { return false }
+            // 旧 Provider 只用 session_tag 分组。扩展可用现有匿名字段补齐来源，
+            // 让同名、同线程号的两台电脑在通知中心保持独立。
+            content.threadIdentifier = [notification.profileID, notification.runtime.rawValue,
+                                        notification.sessionTag].joined(separator: ".")
+            let result = localize(key)
+            if notification.event != .failed { content.sound = nil }
+            content.interruptionLevel = .active
+            guard result != key, !result.isEmpty else { return true }
+            let runtime = runtimeDisplayName(notification.runtime)
+            let host = sourceName ?? entry?.hostName ?? ""
+            let title = entry?.title ?? ""
+            content.title = result
+            content.subtitle = ""
+            if title.isEmpty, host.isEmpty {
+                let fallbackKey = "push.message.body.no_title_or_source"
+                let format = localize(fallbackKey)
+                if format != fallbackKey, !format.isEmpty {
+                    content.body = String(format: format, runtime)
+                }
+                return true
+            }
+            let details = [title, runtime, showsHostName || title.isEmpty ? host : ""]
+            content.body = details.filter { !$0.isEmpty }.joined(separator: " · ")
+            return true
+        case .pending, .holderWaiting, .resolved:
+            break
+        }
+        // 兼容升级前已经在途的旧消息。
         guard let entry, !entry.title.isEmpty,
               let bodyKey = bodyLocalizationKey(for: notification) else {
             return false

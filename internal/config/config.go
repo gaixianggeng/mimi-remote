@@ -249,9 +249,8 @@ type AppServerConfig struct {
 	// 启动时的自动迁移只改写历史默认值，不得覆盖被固定的选择。
 	PinTransport bool `json:"pin_transport,omitempty"`
 	// ApprovalBroker 让具名 gateway 会话的上游连接在移动端退到后台后有界存活，
-	// 使 agentd 仍能接住待审批请求。默认关闭：它改变了 gateway 的连接生命周期，
-	// 需要先在真机上验证后台/锁屏路径再放开。
-	ApprovalBroker bool `json:"approval_broker,omitempty"`
+	// 缺省时根据推送登记自动托管。显式关闭必须在配置重写后仍保留。
+	ApprovalBroker *bool `json:"approval_broker,omitempty"`
 	// SharedCodexHome 只隔离 Mac App 前门的后端历史；公共 SSH socket 仍使用原 CODEX_HOME。
 	// 默认留空，启用前必须完成独立登录与显式冷切换。
 	SharedCodexHome string `json:"shared_codex_home,omitempty"`

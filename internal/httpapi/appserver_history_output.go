@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -54,12 +53,12 @@ func (r *Router) appServerHistoryOutputHandler(w http.ResponseWriter, req *http.
 		writeError(w, http.StatusNotFound, "history output 已过期或不存在")
 		return
 	}
-	writeJSON(w, http.StatusOK, fileReadResponse{
-		Path:          appServerHistoryOutputURLPrefix + entry.id,
-		Name:          "history-output-" + entry.id + historyOutputFilenameSuffix(entry.contentType),
-		ContentType:   entry.contentType,
-		Size:          int64(len(entry.data)),
-		ContentBase64: base64.StdEncoding.EncodeToString(entry.data),
+	writeJSON(w, http.StatusOK, fileReadPayload{
+		Path:        appServerHistoryOutputURLPrefix + entry.id,
+		Name:        "history-output-" + entry.id + historyOutputFilenameSuffix(entry.contentType),
+		ContentType: entry.contentType,
+		Size:        int64(len(entry.data)),
+		Content:     fileReadContent(entry.data),
 	})
 }
 
@@ -70,26 +69,40 @@ func historyOutputFilenameSuffix(contentType string) string {
 	return ".txt"
 }
 
-// dehydrateHistoryOutputs 不裁剪用户/助手消息，只把可恢复的大过程输出外置到
-// 已有的短期鉴权缓存。原字段保留预览，完整输出仍可通过引用按需打开。
+// 图片外置后的实际字节数决定是否收紧输出阈值。保留这次序列化，复用同一棵
+// 已脱敏的 JSON 树，避免再次解码整页或把原始图片放进工具输出缓存。
+func (r *Router) rewriteHistoryResponse(payload []byte, redactOnly bool) []byte {
+	redacted, root, _ := r.redactHistoryImages(payload)
+	overHardCap := appServerGatewayHistoryResponseCapBytes > 0 && len(redacted) > appServerGatewayHistoryResponseCapBytes
+	if redactOnly || (!overHardCap && len(redacted) <= appServerHistoryInlinePageBytes) {
+		return redacted
+	}
+	minimumItemBytes := appServerHistoryInlineOutputBytes
+	if overHardCap {
+		minimumItemBytes = appServerHistoryOutputMinItemBytes
+	}
+	rewritten, _ := r.dehydrateHistoryOutputPage(redacted, root, minimumItemBytes)
+	return rewritten
+}
+
 func (r *Router) dehydrateHistoryOutputs(payload []byte, minimumItemBytes int) ([]byte, bool) {
+	return r.dehydrateHistoryOutputPage(payload, nil, minimumItemBytes)
+}
+
+// 不裁剪用户/助手消息，只把可恢复的大过程输出外置到已有的短期鉴权缓存。
+func (r *Router) dehydrateHistoryOutputPage(payload []byte, root any, minimumItemBytes int) ([]byte, bool) {
 	if r == nil || r.historyOutput == nil || len(payload) == 0 {
 		return payload, false
 	}
-	if !bytes.Contains(payload, []byte(`"commandExecution"`)) &&
-		!bytes.Contains(payload, []byte(`"mcpToolCall"`)) &&
-		!bytes.Contains(payload, []byte(`"dynamicToolCall"`)) &&
-		!bytes.Contains(payload, []byte(`"collabAgentToolCall"`)) &&
-		!bytes.Contains(payload, []byte(`"webSearch"`)) &&
-		!bytes.Contains(payload, []byte(`"fileChange"`)) {
+	if !historyHasItemType(payload, "commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch", "fileChange") {
 		return payload, false
 	}
-
-	var root any
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.UseNumber()
-	if err := decoder.Decode(&root); err != nil {
-		return payload, false
+	if root == nil {
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.UseNumber()
+		if err := decoder.Decode(&root); err != nil {
+			return payload, false
+		}
 	}
 	if !r.dehydrateHistoryOutputValue(root, minimumItemBytes) {
 		return payload, false

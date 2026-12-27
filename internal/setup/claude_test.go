@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -494,12 +495,28 @@ func TestParseClaudeAuthStatusRequiresExplicitLoggedInField(t *testing.T) {
 	}
 }
 
+// 生产环境先查询版本再检查登录状态。短时限从 auth status 开始计，
+// 否则新脚本首次启动可能耗尽预算，测不到输出之后超时或异常退出。
+func newClaudeAuthProbeFixture(t *testing.T, afterOutput string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "claude")
+	writeExecutableFixture(t, path, `if [ "$1" = "--version" ]; then echo "2.1.100 (Claude Code)"; exit 0; fi
+[ "$1" = "auth" ] && [ "$2" = "status" ] || exit 64
+printf '%s\n' '{"loggedIn":false}'
+`+afterOutput+"\n")
+	version := exec.CommandContext(t.Context(), path, "--version")
+	version.Env = []string{"PATH=/usr/bin:/bin"}
+	if out, err := version.Output(); err != nil || strings.TrimSpace(string(out)) != "2.1.100 (Claude Code)" {
+		t.Fatalf("模拟 CLI 未就绪，版本检查失败，err=%v", err)
+	}
+	return path
+}
+
 func TestProbeClaudeAuthStatusDoesNotTurnTimeoutIntoSignedOut(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("本测试使用 Unix 可执行脚本模拟 Claude CLI")
 	}
-	claude := filepath.Join(t.TempDir(), "claude")
-	writeExecutableFixture(t, claude, "if [ \"$1\" = \"auth\" ]; then printf '%s\\n' '{\"loggedIn\":false}'; exec sleep 10; fi\n")
+	claude := newClaudeAuthProbeFixture(t, "exec sleep 10")
 
 	loggedIn, err := probeClaudeAuthStatus(
 		context.Background(),
@@ -519,8 +536,7 @@ func TestProbeClaudeAuthStatusRejectsUnexpectedExit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("本测试使用 Unix 可执行脚本模拟 Claude CLI")
 	}
-	claude := filepath.Join(t.TempDir(), "claude")
-	writeExecutableFixture(t, claude, "if [ \"$1\" = \"auth\" ]; then printf '%s\\n' '{\"loggedIn\":false}'; exit 2; fi\n")
+	claude := newClaudeAuthProbeFixture(t, "exit 2")
 
 	loggedIn, err := probeClaudeAuthStatus(
 		context.Background(),
@@ -528,8 +544,9 @@ func TestProbeClaudeAuthStatusRejectsUnexpectedExit(t *testing.T) {
 		claudeCommandEnvironment(nil),
 		time.Second,
 	)
-	if err == nil {
-		t.Fatal("非约定退出码不得被误报为正常未登录")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Fatalf("应保留模拟程序的异常退出码 2，got=%v", err)
 	}
 	if loggedIn == nil || *loggedIn {
 		t.Fatalf("诊断仍应保留进程输出的 loggedIn=false，got=%v", loggedIn)
@@ -540,8 +557,7 @@ func TestProbeClaudeAuthStatusDoesNotTurnSignalExitIntoSignedOut(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("本测试使用 Unix signal 模拟 Claude CLI 异常退出")
 	}
-	claude := filepath.Join(t.TempDir(), "claude")
-	writeExecutableFixture(t, claude, "if [ \"$1\" = \"auth\" ]; then printf '%s\\n' '{\"loggedIn\":false}'; kill -TERM $$; fi\n")
+	claude := newClaudeAuthProbeFixture(t, "kill -TERM $$")
 
 	loggedIn, err := probeClaudeAuthStatus(
 		context.Background(),
@@ -549,8 +565,9 @@ func TestProbeClaudeAuthStatusDoesNotTurnSignalExitIntoSignedOut(t *testing.T) {
 		claudeCommandEnvironment(nil),
 		time.Second,
 	)
-	if err == nil {
-		t.Fatal("signal 终止不得被误报为正常未登录")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != -1 {
+		t.Fatalf("应保留模拟程序被信号终止的错误，got=%v", err)
 	}
 	if loggedIn == nil || *loggedIn {
 		t.Fatalf("诊断仍应保留进程输出的 loggedIn=false，got=%v", loggedIn)

@@ -2,15 +2,8 @@ import Foundation
 import SwiftUI
 
 enum DefaultModelDisplay {
-    static func inheritedTitle(
-        for runtime: DefaultModelRuntime,
-        allOptions: [CodexAppServerModelOption],
-        isRefreshing: Bool
-    ) -> String {
-        // 默认项继续跟随解析策略，固定模型项则保存 ID；同名时也必须能区分。
-        L10n.format("ui.default_model_inherited_name", title(
-            for: runtime, allOptions: allOptions, isRefreshing: isRefreshing
-        ))
+    static func followTitle(for runtime: DefaultModelRuntime) -> String {
+        L10n.format("ui.default_model_follow_runtime", runtime.settingsTitle)
     }
 
     static func title(
@@ -18,34 +11,127 @@ enum DefaultModelDisplay {
         allOptions: [CodexAppServerModelOption],
         isRefreshing: Bool
     ) -> String {
-        let candidates = DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
-        let option = ModelReasoningGridCatalog.preferredDefaultOption(
-            runtimeProvider: runtime.rawValue,
-            options: candidates
-        )
         // 展示复用发送策略，但不写入偏好或把空选项改成显式选择。
         // Claude 离线兜底只有稳定别名，不能把它当成已解析的实际版本。
-        if let option, !isUnresolvedClaudeAlias(option, runtime: runtime) {
+        if let option = resolvedDefaultOption(for: runtime, allOptions: allOptions) {
             return option.menuTitle
         }
         return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
     }
 
-    private static func isUnresolvedClaudeAlias(
-        _ option: CodexAppServerModelOption,
-        runtime: DefaultModelRuntime
-    ) -> Bool {
-        guard runtime == .claude else { return false }
-        let title = option.title.lowercased()
-        if option.model == "default", title == "default" { return true }
-        return CodexAppServerModelOption.builtInClaudeFallback.contains {
-            $0.model == option.model && (title == $0.title.lowercased() || title == $0.model)
+    /// 列表总览行使用的极简单行摘要：例如 `GPT-6 Astra · Extra High`、`跟随默认 · High`、`跟随默认`。
+    /// 不把「型号未确认（跟随默认）」或「此模型不支持推理强度」拼进总览行，避免窄屏折行。
+    static func overviewSummary(
+        for runtime: DefaultModelRuntime,
+        modelOptionID: String,
+        reasoningEffortRawValue: String,
+        allOptions: [CodexAppServerModelOption],
+        isRefreshing: Bool
+    ) -> String {
+        let candidates = DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
+        let pinnedOption = DefaultModelPreferences.pinnedOption(id: modelOptionID, in: candidates)
+
+        let modelTitle: String
+        let effortOption: CodexAppServerModelOption?
+
+        if let pinnedOption {
+            modelTitle = shortModelTitle(for: pinnedOption)
+            effortOption = pinnedOption
+        } else if runtime == .deepseek, !modelOptionID.isEmpty {
+            return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
+        } else if let defaultOption = resolvedDefaultOption(for: runtime, allOptions: allOptions) {
+            modelTitle = shortModelTitle(for: defaultOption)
+            effortOption = defaultOption
+        } else if isRefreshing {
+            return L10n.text("ui.default_model_loading")
+        } else if !modelOptionID.isEmpty {
+            return L10n.text("ui.default_model_unconfirmed")
+        } else {
+            modelTitle = L10n.text("ui.default_model_follow_default")
+            // Claude 离线兜底虽未确认具体版本，但仍可配置默认推理强度，汇总到单行摘要。
+            effortOption = ModelReasoningGridCatalog.preferredDefaultOption(
+                runtimeProvider: runtime.rawValue,
+                options: candidates
+            )
         }
+
+        guard let effortTitle = resolvedEffortTitle(
+            for: runtime,
+            option: effortOption,
+            candidates: candidates,
+            reasoningEffortRawValue: reasoningEffortRawValue
+        ) else {
+            return modelTitle
+        }
+        return "\(modelTitle) · \(effortTitle)"
     }
+
+    static func defaultSubtitle(
+        for runtime: DefaultModelRuntime,
+        allOptions: [CodexAppServerModelOption],
+        isRefreshing: Bool
+    ) -> String {
+        guard let option = resolvedDefaultOption(for: runtime, allOptions: allOptions) else {
+            return L10n.text(isRefreshing ? "ui.default_model_loading" : "ui.default_model_unconfirmed")
+        }
+        return L10n.format("ui.default_model_current_name", option.menuTitle)
+    }
+
+    static func resolvedDefaultOption(
+        for runtime: DefaultModelRuntime,
+        allOptions: [CodexAppServerModelOption]
+    ) -> CodexAppServerModelOption? {
+        // 内置目录只供离线选择和发送兜底，不能证明电脑当前的默认型号。
+        let catalog = CodexAppServerModelOption.visibleOptions(for: runtime.rawValue, in: allOptions)
+        guard let option = CodexAppServerModelOption.catalogDefault(in: catalog),
+              !option.isUnresolvedClaudeAlias else { return nil }
+        return option
+    }
+
+    private static func resolvedEffortTitle(
+        for runtime: DefaultModelRuntime,
+        option: CodexAppServerModelOption?,
+        candidates: [CodexAppServerModelOption],
+        reasoningEffortRawValue: String
+    ) -> String? {
+        guard let option else { return nil }
+        let layout = ModelReasoningGridCatalog.layout(
+            runtimeProvider: runtime.rawValue,
+            options: candidates
+        )
+        let availableEfforts = ModelReasoningGridCatalog.visibleEfforts(
+            for: option,
+            layout: layout
+        )
+        guard !availableEfforts.isEmpty else { return nil }
+
+        let resolvedEffort: CodexAppServerReasoningEffort
+        if let stored = CodexAppServerReasoningEffort(rawValue: reasoningEffortRawValue),
+           availableEfforts.contains(stored) {
+            resolvedEffort = stored
+        } else {
+            resolvedEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
+                runtimeProvider: runtime.rawValue,
+                option: option,
+                layout: layout
+            ) ?? availableEfforts.first ?? .medium
+        }
+        return ModelReasoningGridCatalog.effortTitle(
+            resolvedEffort,
+            runtimeProvider: runtime.rawValue
+        )
+    }
+
+    private static func shortModelTitle(for option: CodexAppServerModelOption) -> String {
+        let trimmed = option.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? option.model : trimmed
+    }
+
 }
 
 struct DefaultModelSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
@@ -65,7 +151,7 @@ struct DefaultModelSettingsView: View {
         let isRefreshing = isLoadingCatalog || sessionStore.isRefreshingAppServerModels
 
         Form {
-            // 第一组：用户自主选择在工作区启用哪些模型通道，并设置默认优先使用的通道。
+            // 第一组：已开启的助手，每行仅保留图标、名称和开关，说明统一收进分组脚注。
             Section {
                 ForEach(WorkspaceSessionRuntimeChoice.allCases) { choice in
                     let isEnabled = isRuntimeEnabled(choice)
@@ -83,62 +169,85 @@ struct DefaultModelSettingsView: View {
                                     width: SettingsLayoutMetrics.iconSlot,
                                     height: SettingsLayoutMetrics.iconSlot
                                 )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(choice.choiceTitle)
-                                    .settingsTitleFont()
-                                    .foregroundStyle(tokens.primaryText)
-                                Text(choice.listSubtitle)
-                                    .settingsDetailFont()
-                                    .foregroundStyle(tokens.secondaryText)
-                            }
+                            Text(choice.choiceTitle)
+                                .settingsTitleFont()
+                                .foregroundStyle(tokens.primaryText)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.tail)
                         }
                     }
                     .disabled(isLastEnabled)
-                    .settingsRow(.descriptive)
+                    .settingsRow(.standard)
                     .accessibilityIdentifier("settings.defaultModels.enabled.\(choice.rawValue)")
                 }
+            } header: {
+                SettingsGroupHeader(title: L10n.text("ui.enabled_assistants"), showsDivider: false)
+            } footer: {
+                Text(L10n.text("ui.enabled_assistants_footer"))
+                    .settingsSectionFooterStyle()
+            }
+            .settingsGroupRowStyle()
 
-                if enabledChoices.count > 1 {
-                    SettingsChoiceRow(
-                        title: L10n.text("ui.preferred_runtime"),
-                        systemImage: "terminal",
-                        options: enabledChoices,
-                        selection: preferredRuntimeBinding
-                    )
-                    .settingsRow()
+            // 第二组：新建会话与工作区汇总偏好（仅开启多助手时展示，单助手无须选择）。
+            if enabledChoices.count > 1 {
+                Section {
+                    Picker(selection: preferredRuntimeBinding) {
+                        ForEach(enabledChoices) { choice in
+                            Text(choice.choiceTitle).tag(choice)
+                        }
+                    } label: {
+                        HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: SettingsLayoutMetrics.symbolPointSize, weight: .regular))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(tokens.settingsIconTint)
+                                .frame(
+                                    width: SettingsLayoutMetrics.iconSlot,
+                                    height: SettingsLayoutMetrics.iconSlot
+                                )
+                                .accessibilityHidden(true)
+                            Text(L10n.text("ui.default_assistant"))
+                                .settingsTitleFont()
+                                .foregroundStyle(tokens.primaryText)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(tokens.secondaryText)
+                    .settingsRow(.standard)
                     .accessibilityIdentifier("settings.preferredRuntime")
 
                     Toggle(isOn: $defaultShowAllRuntimes) {
                         HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
                             Image(systemName: "square.stack.3d.up")
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(tokens.accentText)
+                                .font(.system(size: SettingsLayoutMetrics.symbolPointSize, weight: .regular))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(tokens.settingsIconTint)
                                 .frame(
                                     width: SettingsLayoutMetrics.iconSlot,
                                     height: SettingsLayoutMetrics.iconSlot
                                 )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L10n.text("ui.workspace_default_show_all_runtimes"))
-                                    .settingsTitleFont()
-                                    .foregroundStyle(tokens.primaryText)
-                                Text(L10n.text("ui.workspace_default_show_all_runtimes_description"))
-                                    .settingsDetailFont()
-                                    .foregroundStyle(tokens.secondaryText)
-                            }
+                                .accessibilityHidden(true)
+                            Text(L10n.text("ui.workspace_combine_all_assistants"))
+                                .settingsTitleFont()
+                                .foregroundStyle(tokens.primaryText)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.tail)
                         }
                     }
-                    .settingsRow(.descriptive)
+                    .settingsRow(.standard)
                     .accessibilityIdentifier("settings.defaultShowAllRuntimes")
+                } header: {
+                    SettingsGroupHeader(title: L10n.text("ui.new_session_3da224c4"), showsDivider: true)
+                } footer: {
+                    Text(L10n.text("ui.workspace_combine_all_assistants_footer"))
+                        .settingsSectionFooterStyle()
                 }
-            } header: {
-                SettingsGroupHeader(title: L10n.text("ui.preferred_runtime"), showsDivider: false)
-            } footer: {
-                Text(L10n.text("ui.enabled_runtimes_footer"))
-                    .settingsSectionFooterStyle()
+                .settingsGroupRowStyle()
             }
-            .settingsGroupRowStyle()
 
-            // 第二组：仅针对已启用的模型展示默认型号与推理强度摘要，点击进入二级选项页配置。
+            // 第三组：仅针对已启用的助手展示单行默认模型与推理强度摘要，点击进入详情页配置。
             Section {
                 ForEach(runtimes) { runtime in
                     DefaultModelRuntimeOverviewRow(
@@ -154,7 +263,15 @@ struct DefaultModelSettingsView: View {
                     )
                 }
             } header: {
-                SettingsGroupHeader(title: L10n.text("ui.default_model"), showsDivider: true)
+                SettingsGroupHeader(title: L10n.text("ui.default_model"), showsDivider: true) {
+                    DefaultModelCatalogRefreshButton(
+                        isRefreshing: isRefreshing,
+                        tokens: tokens,
+                        action: {
+                            Task { await loadCatalog(force: true) }
+                        }
+                    )
+                }
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(runtimes) { runtime in
@@ -164,32 +281,20 @@ struct DefaultModelSettingsView: View {
                                 .accessibilityIdentifier("settings.defaultModels.unavailable.\(runtime.rawValue)")
                         }
                     }
-                    Text(L10n.text("ui.default_model_settings_description"))
+                    Text(L10n.text("ui.default_models_footer"))
                 }
                 .settingsSectionFooterStyle()
             }
             .settingsGroupRowStyle()
         }
+        .refreshable {
+            await loadCatalog(force: true)
+        }
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
-        .navigationTitle(L10n.text("ui.default_model"))
+        .navigationTitle(L10n.text("ui.assistants_and_default_models"))
         .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
-        .toolbar {
-            // 与输入框模型菜单里的「刷新模型列表」同一条强制刷新路径。
-            ToolbarItem(placement: .topBarTrailing) {
-                if isRefreshing {
-                    ProgressView()
-                } else {
-                    Button {
-                        Task { await loadCatalog(force: true) }
-                    } label: {
-                        Label(L10n.text("ui.refresh_model_list"), systemImage: "arrow.clockwise")
-                    }
-                    .accessibilityIdentifier("settings.defaultModels.refresh")
-                }
-            }
-        }
         .onAppear {
             normalizePreferredRuntimeIfNeeded()
             normalizeStoredEfforts()
@@ -290,7 +395,10 @@ struct DefaultModelSettingsView: View {
             allOptions: allOptions
         )
         let storedID = DefaultModelPreferences.storedModelOptionID(for: runtime.rawValue)
-        guard storedID == nil || candidates.contains(where: { $0.id == storedID }) else {
+        if !DefaultModelPreferences.hasResolvedCatalog(for: runtime.rawValue, in: allOptions) {
+            return
+        }
+        if let storedID, DefaultModelPreferences.pinnedOption(id: storedID, in: candidates) == nil {
             return
         }
         guard let storedEffort = DefaultModelPreferences.storedReasoningEffort(for: runtime.rawValue),
@@ -319,8 +427,10 @@ private struct DefaultModelCatalogLoadKey: Equatable {
     let missingRuntimes: [DefaultModelRuntime]
 }
 
-/// 一级模型行：外显该通道当前生效的默认模型名称与推理强度，点击推入二级页面选择具体模型与推理强度。
+/// 一级模型行：单行展示助手图标、名称和当前生效的默认模型/推理强度摘要，点击进入详情页配置。
 private struct DefaultModelRuntimeOverviewRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let runtime: DefaultModelRuntime
     let allOptions: [CodexAppServerModelOption]
     let isRefreshing: Bool
@@ -364,109 +474,71 @@ private struct DefaultModelRuntimeOverviewRow: View {
                 onRefreshCatalog: onRefreshCatalog
             )
         } label: {
-            HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            HStack(
+                alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+                spacing: SettingsLayoutMetrics.iconSpacing
+            ) {
                 RuntimeBrandMarkIcon(mark: runtime.brandMark, size: 18)
                     .frame(
                         width: SettingsLayoutMetrics.iconSlot,
                         height: SettingsLayoutMetrics.iconSlot
                     )
 
-                VStack(alignment: .leading, spacing: 3) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(runtime.settingsTitle)
+                            .settingsTitleFont()
+                            .foregroundStyle(tokens.primaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(overviewSummary)
+                            .settingsDetailFont()
+                            .foregroundStyle(tokens.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
                     Text(runtime.settingsTitle)
                         .settingsTitleFont()
                         .foregroundStyle(tokens.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
 
-                    if let effortSummary = reasoningEffortSummary {
-                        Text("\(L10n.text("ui.reasoning_effort")) · \(effortSummary)")
-                            .settingsDetailFont()
-                            .foregroundStyle(tokens.secondaryText)
-                    }
+                    Spacer(minLength: 8)
+
+                    Text(overviewSummary)
+                        .settingsDetailFont()
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 8)
-
-                Text(modelSummaryTitle)
-                    .settingsDetailFont()
-                    .foregroundStyle(tokens.secondaryText)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(2)
             }
         }
-        .settingsRow(.descriptive)
+        .settingsRow(.standard)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(runtime.settingsTitle)
-        .accessibilityValue(modelSummaryTitle)
+        .accessibilityValue(overviewSummary)
         .accessibilityIdentifier("settings.defaultModels.model.\(runtime.rawValue)")
     }
 
-    private var modelOptions: [CodexAppServerModelOption] {
-        DefaultModelPreferences.options(for: runtime.rawValue, allOptions: allOptions)
-    }
-
-    private var selectedModelOption: CodexAppServerModelOption? {
-        if !modelOptionID.isEmpty,
-           let storedOption = modelOptions.first(where: { $0.id == modelOptionID }) {
-            return storedOption
-        }
-        return DefaultModelPreferences.resolvedSelection(
-            for: runtime.rawValue,
-            allOptions: allOptions
-        )?.option
-    }
-
-    private var modelSummaryTitle: String {
-        if !modelOptionID.isEmpty,
-           let storedOption = modelOptions.first(where: { $0.id == modelOptionID }) {
-            return storedOption.menuTitle
-        }
-        return DefaultModelDisplay.inheritedTitle(
+    private var overviewSummary: String {
+        DefaultModelDisplay.overviewSummary(
             for: runtime,
+            modelOptionID: modelOptionID,
+            reasoningEffortRawValue: reasoningEffortRawValue,
             allOptions: allOptions,
             isRefreshing: isRefreshing
-        )
-    }
-
-    private var availableEfforts: [CodexAppServerReasoningEffort] {
-        guard let selectedModelOption else {
-            return []
-        }
-        let layout = ModelReasoningGridCatalog.layout(
-            runtimeProvider: runtime.rawValue,
-            options: modelOptions
-        )
-        return ModelReasoningGridCatalog.visibleEfforts(for: selectedModelOption, layout: layout)
-    }
-
-    private var reasoningEffortSummary: String? {
-        guard let selectedModelOption else { return nil }
-        guard !availableEfforts.isEmpty else {
-            return L10n.text("ui.no_reasoning_effort_available")
-        }
-        let resolvedEffort: CodexAppServerReasoningEffort
-        if let stored = CodexAppServerReasoningEffort(rawValue: reasoningEffortRawValue),
-           availableEfforts.contains(stored) {
-            resolvedEffort = stored
-        } else {
-            let layout = ModelReasoningGridCatalog.layout(
-                runtimeProvider: runtime.rawValue,
-                options: modelOptions
-            )
-            resolvedEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
-                runtimeProvider: runtime.rawValue,
-                option: selectedModelOption,
-                layout: layout
-            ) ?? availableEfforts.first ?? .medium
-        }
-        return ModelReasoningGridCatalog.effortTitle(
-            resolvedEffort,
-            runtimeProvider: runtime.rawValue
         )
     }
 }
 
 /// 二级模型与推理强度配置页：用户先选择该通道下的具体默认模型，下方推理强度随之联动切换。
-private struct DefaultRuntimeModelDetailView: View {
+struct DefaultRuntimeModelDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.settingsUsesTranslucentSheet) private var settingsUsesTranslucentSheet
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
 
@@ -500,17 +572,18 @@ private struct DefaultRuntimeModelDetailView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let effectiveIsRefreshing = isRefreshing || sessionStore.isRefreshingAppServerModels
 
         Form {
             Section {
                 modelOptionRow(
                     id: "",
-                    title: DefaultModelDisplay.inheritedTitle(
+                    title: DefaultModelDisplay.followTitle(for: runtime),
+                    subtitle: DefaultModelDisplay.defaultSubtitle(
                         for: runtime,
                         allOptions: allOptions,
-                        isRefreshing: isRefreshing
+                        isRefreshing: effectiveIsRefreshing
                     ),
-                    subtitle: nil,
                     tokens: tokens
                 )
                 .accessibilityIdentifier("settings.defaultModels.option.\(runtime.rawValue).default")
@@ -525,7 +598,15 @@ private struct DefaultRuntimeModelDetailView: View {
                     .accessibilityIdentifier("settings.defaultModels.option.\(runtime.rawValue).\(option.id)")
                 }
             } header: {
-                SettingsGroupHeader(title: L10n.text("ui.model"), showsDivider: false)
+                SettingsGroupHeader(title: L10n.text("ui.model"), showsDivider: false) {
+                    DefaultModelCatalogRefreshButton(
+                        isRefreshing: effectiveIsRefreshing,
+                        tokens: tokens,
+                        action: {
+                            Task { await onRefreshCatalog() }
+                        }
+                    )
+                }
             } footer: {
                 if isCatalogUnavailable {
                     Text(L10n.format("ui.default_model_catalog_unavailable", runtime.settingsTitle))
@@ -541,12 +622,13 @@ private struct DefaultRuntimeModelDetailView: View {
                         LabeledContent(L10n.text("ui.reasoning_effort")) {
                             Text(L10n.text("ui.no_reasoning_effort_available"))
                                 .foregroundStyle(tokens.secondaryText)
-                                .multilineTextAlignment(.trailing)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                                .truncationMode(.tail)
                         }
                         .accessibilityIdentifier(
                             "settings.defaultModels.reasoning.\(runtime.rawValue).unavailable"
                         )
-                        .settingsRow(.descriptive)
+                        .settingsRow(.standard)
                     } else {
                         SettingsChoiceRow(
                             title: L10n.text("ui.reasoning_effort"),
@@ -581,7 +663,7 @@ private struct DefaultRuntimeModelDetailView: View {
                         )
                     }
                     .foregroundStyle(tokens.warning)
-                    .settingsRow()
+                    .settingsRow(.standard)
                     .accessibilityIdentifier("settings.defaultModels.reset.\(runtime.rawValue)")
                 } header: {
                     SettingsGroupHeader(showsDivider: true)
@@ -589,21 +671,18 @@ private struct DefaultRuntimeModelDetailView: View {
                 .settingsGroupRowStyle()
             }
         }
+        .refreshable {
+            await onRefreshCatalog()
+        }
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(runtime.settingsTitle)
         .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                if isRefreshing {
-                    ProgressView()
-                } else {
-                    Button {
-                        Task { await onRefreshCatalog() }
-                    } label: {
-                        Label(L10n.text("ui.refresh_model_list"), systemImage: "arrow.clockwise")
-                    }
+            if settingsUsesTranslucentSheet, let settingsSheetDismiss {
+                ToolbarItem(placement: .topBarTrailing) {
+                    SettingsSheetCloseButton(action: settingsSheetDismiss)
                 }
             }
         }
@@ -616,6 +695,8 @@ private struct DefaultRuntimeModelDetailView: View {
         tokens: ThemeTokens
     ) -> some View {
         let isSelected = modelSelectionBinding.wrappedValue == id
+        let trimmedSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSubtitle = trimmedSubtitle?.isEmpty == false
         return Button {
             modelSelectionBinding.wrappedValue = id
         } label: {
@@ -624,11 +705,13 @@ private struct DefaultRuntimeModelDetailView: View {
                     Text(title)
                         .settingsTitleFont(weight: isSelected ? .semibold : .regular)
                         .foregroundStyle(tokens.primaryText)
-                    if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(subtitle)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.tail)
+                    if let trimmedSubtitle, !trimmedSubtitle.isEmpty {
+                        Text(trimmedSubtitle)
                             .settingsDetailFont()
                             .foregroundStyle(tokens.secondaryText)
-                            .lineLimit(2)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     }
                 }
 
@@ -640,10 +723,11 @@ private struct DefaultRuntimeModelDetailView: View {
                         .foregroundStyle(tokens.accent)
                 }
             }
+            .padding(.vertical, hasSubtitle ? 8 : 0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .settingsRow(.descriptive)
+        .settingsRow(hasSubtitle ? .descriptive : .standard)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
@@ -661,13 +745,13 @@ private struct DefaultRuntimeModelDetailView: View {
 
     private func resolvedOption(for optionID: String) -> CodexAppServerModelOption? {
         if !optionID.isEmpty,
-           let storedOption = modelOptions.first(where: { $0.id == optionID }) {
+           let storedOption = DefaultModelPreferences.pinnedOption(id: optionID, in: modelOptions) {
             return storedOption
         }
-        return DefaultModelPreferences.resolvedSelection(
-            for: runtime.rawValue,
-            allOptions: allOptions
-        )?.option
+        return ModelReasoningGridCatalog.preferredDefaultOption(
+            runtimeProvider: runtime.rawValue,
+            options: modelOptions
+        )
     }
 
     private var selectedModelOption: CodexAppServerModelOption? {
@@ -692,12 +776,13 @@ private struct DefaultRuntimeModelDetailView: View {
     private var modelSelectionBinding: Binding<String> {
         Binding(
             get: {
-                guard !modelOptionID.isEmpty,
-                      modelOptions.contains(where: { $0.id == modelOptionID })
-                else {
-                    return ""
+                if let pinned = DefaultModelPreferences.pinnedOption(id: modelOptionID, in: modelOptions) {
+                    return pinned.id
                 }
-                return modelOptionID
+                if runtime == .deepseek || !DefaultModelPreferences.hasResolvedCatalog(for: runtime.rawValue, in: allOptions) {
+                    return modelOptionID
+                }
+                return ""
             },
             set: { newValue in
                 let nextEfforts = efforts(for: newValue)
@@ -744,6 +829,36 @@ private struct DefaultRuntimeModelDetailView: View {
     }
 }
 
+/// 分组头右侧轻量模型目录刷新钮：半高弹窗内提供不与下滑手势冲突的 44×44 点击入口，
+/// 避免占据导航栏右上角与原生关闭钮争位。
+private struct DefaultModelCatalogRefreshButton: View {
+    let isRefreshing: Bool
+    let tokens: ThemeTokens
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if isRefreshing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+            }
+            .frame(width: 44, height: 44, alignment: .trailing)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -12)
+        .disabled(isRefreshing)
+        .accessibilityLabel(L10n.text("ui.refresh_model_list"))
+        .accessibilityIdentifier("settings.defaultModels.catalogRefresh")
+    }
+}
+
 private extension DefaultModelRuntime {
     var settingsTitle: String {
         switch self {
@@ -754,7 +869,7 @@ private extension DefaultModelRuntime {
         case .agy:
             return "Antigravity"
         case .deepseek:
-            return "DeepSeek Harness"
+            return "DeepSeek"
         }
     }
 

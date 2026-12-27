@@ -189,6 +189,22 @@ func TestCodexGatewayOnlyAllowsRelatedThreadsFromAuthorizedParent(t *testing.T) 
 	}
 }
 
+func TestCodexGatewayAllowsSubagentApprovalAfterSubAgentActivity(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	activity := []byte(`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"subAgentActivity","kind":"started","agentThreadId":"child-activity","agentPath":"worker"}}}`)
+	if _, forward, policyErr := policy.observeUpstreamFrame(websocket.TextMessage, activity); policyErr != nil || !forward {
+		t.Fatalf("授权父 thread 的 subAgentActivity 应透传 forward=%t err=%+v", forward, policyErr)
+	}
+	if child, ok := policy.allowedThread("child-activity"); !ok || !child.readOnly || !child.readOnlySubagent {
+		t.Fatalf("subAgentActivity 应登记只读子 thread child=%+v ok=%t", child, ok)
+	}
+
+	approval := []byte(`{"id":"approval-child","method":"item/commandExecution/requestApproval","params":{"threadId":"child-activity","turnId":"turn-1","itemId":"item-1","command":"ls"}}`)
+	if _, forward, policyErr := policy.observeUpstreamFrame(websocket.TextMessage, approval); policyErr != nil || !forward {
+		t.Fatalf("已登记子 thread 的审批请求应透传 forward=%t err=%+v", forward, policyErr)
+	}
+}
+
 func quoteJSON(value string) string {
 	raw, _ := json.Marshal(value)
 	return string(raw)

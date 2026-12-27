@@ -12,7 +12,7 @@ struct ConnectionSpeedTestView: View {
     @State private var benchmarkDataset = ConnectionBenchmarkDataset.load()
     @State private var benchmarkExportDocument: ConnectionBenchmarkExportDocument?
     @State private var isPresentingBenchmarkExporter = false
-    @State private var benchmarkExportError: String?
+    @State private var benchmarkExportFailure: ConnectionBenchmarkExportFailure?
     @State private var confirmsBenchmarkReset = false
 
     init(transientPreferences: SettingsTransientPreferences? = nil) {
@@ -156,6 +156,7 @@ struct ConnectionSpeedTestView: View {
         // 这一页还检查助手连通、鉴权和握手，叫「诊断」比「测速」更准确；
         // 分项指标与默认检测目标的重排留在下一轮。
         .navigationTitle(L10n.text("ui.connection_diagnostics"))
+        .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .onAppear {
             guard !transientPreferences.didSelectInitialSpeedTestRoute else { return }
@@ -170,14 +171,14 @@ struct ConnectionSpeedTestView: View {
             contentType: ConnectionBenchmarkExportDocument.contentType,
             defaultFilename: benchmarkExportFilename
         ) { result in
-            if case .failure(let error) = result {
-                benchmarkExportError = error.localizedDescription
+            if let failure = ConnectionBenchmarkExportFailure.saving(result) {
+                benchmarkExportFailure = failure
             }
         }
         .alert(L10n.text("ui.connection_benchmark_export_failed"), isPresented: benchmarkExportErrorBinding) {
             Button(L10n.text("ui.got_it"), role: .cancel) {}
         } message: {
-            Text(benchmarkExportError ?? L10n.text("ui.please_try_again_later"))
+            Text(L10n.text(benchmarkExportFailure?.messageKey ?? "ui.please_try_again_later"))
         }
         .confirmationDialog(
             L10n.text("ui.connection_benchmark_clear_confirmation"),
@@ -556,6 +557,7 @@ struct ConnectionSpeedTestView: View {
                 refreshPathDiagnosticAfterPreparation: false
             )
             preparationMillis = elapsedMilliseconds(since: preparationStartedAt)
+            guard !Task.isCancelled else { return }
             guard preparationSucceeded, let restartedEndpoint = selectedEndpoint else {
                 appStore.lastConnectionTestDurationMillis = nil
                 appStore.lastConnectionTestReport = nil
@@ -578,22 +580,22 @@ struct ConnectionSpeedTestView: View {
             preparation = .tailcatReusedClient
         }
 
-        await appStore.testConnection(
+        let scope = ConnectionProbeScope(appStore)
+        let outcome = await appStore.testConnection(
             endpoint: endpoint,
             token: appStore.token,
             route: route,
-            affectsConnectionStatus: route.isActive(in: appStore)
+            statusPolicy: route.isActive(in: appStore) ? .update : .reportOnly
         )
+
+        guard case .finished(let report) = outcome else { return }
 
         var tailcatDiagnostic: TailcatPathDiagnostic?
         if route == .tailcat {
             // 路径探测放在业务测速之后，避免 DISCO Ping 预热冷连接样本。
-            await tailcatController.refreshPathDiagnostic()
-            tailcatDiagnostic = tailcatController.lastDiagnostic
+            tailcatDiagnostic = await tailcatController.refreshPathDiagnostic()?.diagnostic
         }
-        guard shouldRecordBenchmark,
-              let report = appStore.lastConnectionTestReport,
-              report.route == route else { return }
+        guard shouldRecordBenchmark, scope.canVerify(appStore), let report, report.route == route else { return }
         recordBenchmarkSample(
             route: route,
             scenario: scenario,
@@ -630,24 +632,27 @@ struct ConnectionSpeedTestView: View {
     }
 
     private func prepareBenchmarkExport() {
-        do {
-            let data = try benchmarkDataset.encodedExport(
+        let encoded = Result {
+            try benchmarkDataset.encodedExport(
                 appVersion: SessionLogExportBuilder.currentAppVersion(),
                 osVersion: ProcessInfo.processInfo.operatingSystemVersionString
             )
+        }
+        switch ConnectionBenchmarkExportFailure.preparing(encoded) {
+        case .success(let data):
             benchmarkExportDocument = ConnectionBenchmarkExportDocument(data: data)
             isPresentingBenchmarkExporter = true
-        } catch {
-            benchmarkExportError = error.localizedDescription
+        case .failure(let failure):
+            benchmarkExportFailure = failure
         }
     }
 
     private var benchmarkExportErrorBinding: Binding<Bool> {
         Binding(
-            get: { benchmarkExportError != nil },
+            get: { benchmarkExportFailure != nil },
             set: { isPresented in
                 if !isPresented {
-                    benchmarkExportError = nil
+                    benchmarkExportFailure = nil
                 }
             }
         )
@@ -866,6 +871,27 @@ private struct ConnectionSpeedMetricRow: View {
                 .monospacedDigit()
         }
         .settingsRow()
+    }
+}
+
+enum ConnectionBenchmarkExportFailure: Error {
+    case preparation
+    case save
+
+    static func preparing(_ result: Result<Data, Error>) -> Result<Data, Self> {
+        result.mapError { _ in .preparation }
+    }
+
+    static func saving(_ result: Result<URL, Error>) -> Self? {
+        if case .failure = result { return .save }
+        return nil
+    }
+
+    var messageKey: String {
+        switch self {
+        case .preparation: "ui.connection_benchmark_export_preparation_failed"
+        case .save: "ui.connection_benchmark_export_save_failed"
+        }
     }
 }
 

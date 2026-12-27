@@ -131,13 +131,11 @@ type harnessNativeSearchArgs struct {
 // "没传" 和 "传了 0" 混成同一种情况，而后者恰好是网关判定的必填项。
 type harnessNativePageArgs struct {
 	Request struct {
-		Address struct {
-			Kind      string `json:"kind"`
-			SessionID string `json:"sessionId"`
-		} `json:"address"`
-		ThroughSeq  *int64 `json:"throughSeq"`
-		BeforeSeq   int64  `json:"beforeSeq,omitempty"`
-		MaxMessages int    `json:"maxMessages,omitempty"`
+		Address         harnessNativeReadAddress `json:"address"`
+		MemberCreatedAt *int64                   `json:"memberCreatedAt,omitempty"`
+		ThroughSeq      *int64                   `json:"throughSeq"`
+		BeforeSeq       int64                    `json:"beforeSeq,omitempty"`
+		MaxMessages     int                      `json:"maxMessages,omitempty"`
 	} `json:"request"`
 }
 
@@ -215,6 +213,7 @@ func harnessNativeDecodeStrict(raw json.RawMessage, target any) error {
 // 而不是让转发参数兼作授权依据——两者一旦混用，任何让上游解析结果与本地解析结果
 // 不一致的输入都会变成越权。
 type harnessNativeParsedArgs struct {
+	Member *harnessNativePageArgs
 	// Forward 是要转发给 Harness 的原生参数对象。
 	Forward any
 	// SessionID 是本次调用的目标会话；零参数方法（list/modelCatalog/create）为空。
@@ -261,13 +260,13 @@ func harnessNativeArgsForMethod(method string, raw json.RawMessage) (harnessNati
 		if err := harnessNativeDecodeStrict(raw, &args); err != nil {
 			return harnessNativeParsedArgs{}, harnessNativeReject(http.StatusBadRequest, "session/page 参数非法："+err.Error())
 		}
-		sessionID := strings.TrimSpace(args.Request.Address.SessionID)
-		if sessionID == "" {
-			return harnessNativeParsedArgs{}, harnessNativeReject(http.StatusBadRequest, "session/page 必须给出 address.sessionId")
-		}
-		if kind := strings.TrimSpace(args.Request.Address.Kind); kind != "" && kind != "session" {
-			// subagent 形态首版不开放，认下它等于放宽目标集合。
-			return harnessNativeParsedArgs{}, harnessNativeReject(http.StatusBadRequest, "session/page 只支持 address.kind=session")
+		address := args.Request.Address
+		sessionID := strings.TrimSpace(address.SessionID)
+		var member *harnessNativePageArgs
+		if address.member(args.Request.MemberCreatedAt, args.Request.MaxMessages) && args.Request.BeforeSeq > 0 {
+			member = &args
+		} else if !address.ordinary() || args.Request.MemberCreatedAt != nil || sessionID == "" || (address.Kind != "" && address.Kind != "session") {
+			return harnessNativeParsedArgs{}, harnessNativeReject(http.StatusBadRequest, "session/page 地址或分页范围无效")
 		}
 		if args.Request.ThroughSeq == nil {
 			// throughSeq 是必填：它必须来自本次 follow 开场 snapshot 的 cursor。
@@ -283,6 +282,9 @@ func harnessNativeArgsForMethod(method string, raw json.RawMessage) (harnessNati
 		}
 		// Harness 把 beforeSeq=0 当成“从 seq 0 之前读取”，而不是“未提供”。
 		// 只转发客户端实际给出的有效边界，避免完整历史被错误截成空页。
+		if member != nil {
+			request["address"] = address
+		}
 		if args.Request.BeforeSeq > 0 {
 			request["beforeSeq"] = args.Request.BeforeSeq
 		}
@@ -290,6 +292,7 @@ func harnessNativeArgsForMethod(method string, raw json.RawMessage) (harnessNati
 			request["maxMessages"] = args.Request.MaxMessages
 		}
 		return harnessNativeParsedArgs{
+			Member:    member,
 			Forward:   map[string]any{"request": request},
 			SessionID: sessionID,
 		}, nil
@@ -449,8 +452,27 @@ func (r *Router) harnessNativeVisibleSessions(
 	if err != nil {
 		return nil, err
 	}
+	// A conflict must be detected before filtering by workspace. Otherwise the
+	// surviving duplicate could establish a false parent or member identity.
+	type identity struct {
+		cwd, parent string
+		child       bool
+	}
+	seen := make(map[string]identity, len(sessions))
+	conflicts := make(map[string]bool)
+	for _, session := range sessions {
+		key := identity{session.CWD, session.ParentSessionID, harnessNativeIsSubagent(session)}
+		if prior, ok := seen[session.SessionID]; ok && prior != key {
+			conflicts[session.SessionID] = true
+		}
+		seen[session.SessionID] = key
+	}
 	visible := make([]harnessclient.SessionSummary, 0, len(sessions))
 	for _, session := range sessions {
+		if conflicts[session.SessionID] || session.SessionID == "" || session.SessionID == session.ParentSessionID ||
+			strings.TrimSpace(session.SessionID) != session.SessionID || strings.TrimSpace(session.ParentSessionID) != session.ParentSessionID {
+			continue
+		}
 		if strings.TrimSpace(session.CWD) == "" {
 			// 没有 cwd 的会话无法证明属于授权工作区，fail closed。
 			continue
@@ -468,6 +490,9 @@ func (r *Router) harnessNativeVisibleSessions(
 			// 无 cwd 请求只代表受控全局发现，不代表全局授权。逐行重新映射授权作用域，
 			// 不能把另一个本机会话的 cwd 借列表响应泄露给移动端。
 			continue
+		}
+		if harnessNativeIsSubagent(session) {
+			session.Projections = nil
 		}
 		visible = append(visible, session)
 	}
@@ -492,20 +517,30 @@ func harnessNativeSessionInDirectory(scope gatewayScope, cwd string) bool {
 // 会话的 cwd 只能从上游会话列表取：中继不接受调用方自报的 cwd 作为该会话的归属证据，
 // 否则伪造一个 cwd 就能读到任意会话。列表里找不到该会话时同样拒绝——拿不到摘要就
 // 无法证明它属于授权工作区。
-func (r *Router) harnessNativeAuthorizeSession(
+func (r *Router) harnessNativeAuthorizeSession(ctx context.Context, up harnessNativeRPCUpstream, id string, scope *gatewayScope) error {
+	return r.authorizeHarnessTarget(ctx, up, id, scope, false)
+}
+
+func (r *Router) authorizeHarnessTarget(
 	ctx context.Context,
 	upstream harnessNativeRPCUpstream,
 	sessionID string,
 	scope *gatewayScope,
+	interaction bool,
 ) error {
 	sessions, err := upstream.ListSessions(ctx, harnessclient.SessionListRequest{})
 	if err != nil {
 		return err
 	}
+	found := false
 	for _, session := range sessions {
 		if session.SessionID != sessionID {
 			continue
 		}
+		if found || (!interaction && harnessNativeIsSubagent(session)) {
+			return memberDenied()
+		}
+		found = true
 		if strings.TrimSpace(session.CWD) == "" {
 			return harnessNativeReject(http.StatusForbidden, "目标会话缺少 cwd，无法确认授权")
 		}
@@ -513,11 +548,13 @@ func (r *Router) harnessNativeAuthorizeSession(
 			if !gatewayScopeContainsPath(*scope, session.CWD) {
 				return harnessNativeReject(http.StatusForbidden, "目标会话不在授权目录内")
 			}
-			return nil
+			continue
 		}
 		if _, ok := r.gatewayScopeForPath(session.CWD); !ok {
 			return harnessNativeReject(http.StatusForbidden, "目标会话不在授权目录内")
 		}
+	}
+	if found {
 		return nil
 	}
 	return harnessNativeReject(http.StatusForbidden, "目标会话不存在或不可见")

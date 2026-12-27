@@ -23,15 +23,31 @@ extension CodexAppServerSessionRuntime {
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
     func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
         if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
 
+        if let beforeConnectCapabilitySync {
+            await beforeConnectCapabilitySync()
+            try checkConnectionLifetime()
+            if let connection {
+                let ready = await connection.isReadyForRequests()
+                let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+                if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
+                await retireConnection(connection)
+            }
+            if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        }
+
         let config = try await connectionConfig()
         // 配置读取会让 actor 重入；恢复后必须重新检查，避免并发冷启动创建第二条连接。
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
         if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
@@ -41,10 +57,19 @@ extension CodexAppServerSessionRuntime {
 
         let gatewayURL = try gatewayURL(from: config)
         let next = CodexAppServerConnection(transport: transportFactory(), requestTimeout: requestTimeout)
-        let task = Task { [next, gatewayURL, token] in
+        let allowsA2UI = allowsA2UIArtifact
+        let task = Task { [weak self, next, gatewayURL, token, allowsA2UI] in
             let notifications = await next.notifications()
             let serverRequests = await next.serverRequests()
-            try await next.connect(url: gatewayURL, token: token, initializeTimeout: handshakeTimeout)
+            await next.setA2UIEventHandler { [weak self, weak next] event in
+                Task { await self?.forwardA2UIEvent(event, from: next) }
+            }
+            try await next.connect(
+                url: gatewayURL,
+                token: token,
+                initializeTimeout: handshakeTimeout,
+                allowsA2UIArtifact: allowsA2UI
+            )
             return CodexAppServerPreparedConnection(
                 connection: next,
                 notifications: notifications,
@@ -178,6 +203,10 @@ extension CodexAppServerSessionRuntime {
         threadResumeTasksBySessionID.values.forEach { $0.task.cancel() }
         threadResumeTasksBySessionID.removeAll(keepingCapacity: true)
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
+        pendingA2UICapabilityRecycle = false
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
             for await notification in notifications {
@@ -186,15 +215,25 @@ extension CodexAppServerSessionRuntime {
             guard !Task.isCancelled else { return }
             await self?.handleNotificationStreamEnded(for: installedConnection)
         }
-        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests] in
-            for await request in serverRequests { await self?.handle(request) }
+        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests, source = prepared.connection] in
+            for await request in serverRequests { await self?.handle(request, from: source) }
         }
     }
 
+    func handle(_ request: CodexAppServerServerRequest, from source: CodexAppServerConnection) {
+        guard connection === source else { return }
+        handle(request)
+    }
+
     func handle(_ notification: CodexAppServerNotification, from source: CodexAppServerConnection) {
-        // 取消旧 pump 后仍可能有已排队的尾包；建议不能跨连接代次进入当前草稿。
-        if notification.method == "_mimi/turn/promptSuggestion", connection !== source { return }
+        // Old pumps may still deliver queued resolutions or ownership after a reconnect.
+        guard connection === source else { return }
         handle(notification)
+        if pendingA2UICapabilityRecycle,
+           notification.method == "turn/completed" || notification.method == "thread/closed",
+           !hasActiveTurnOrInteraction() {
+            Task { await self.recycleConnectionIfA2UICapabilityMismatched() }
+        }
     }
 
     func handleNotificationStreamEnded(for endedConnection: CodexAppServerConnection) async {
@@ -207,8 +246,12 @@ extension CodexAppServerSessionRuntime {
         serverRequestPumpTask = nil
         cancelThreadResumeTasks(for: endedConnection)
         connection = nil
+        pendingA2UICapabilityRecycle = false
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         threadUnsubscribeRetryTasksBySessionID.values.forEach { $0.task.cancel() }
         threadUnsubscribeRetryTasksBySessionID.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
@@ -217,6 +260,8 @@ extension CodexAppServerSessionRuntime {
             emitUserInputResolved(sessionID: sessionID, skipped: false)
         }
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
+        unexpectedDisconnectObserver?()
         await endedConnection.disconnect()
     }
 
@@ -264,6 +309,10 @@ extension CodexAppServerSessionRuntime {
         threadRuntimeOwnerLookup = lookup
     }
 
+    func setThreadCWDLookup(_ lookup: (@Sendable (SessionID) -> String?)?) {
+        threadCWDLookup = lookup
+    }
+
     /// 用列表让网关在当前连接上重新授权这个会话。同一连接、同一列表范围（目录或全局）同时只翻一次：
     /// 网关会把参数相同的并发列表当成重复请求拒绝；后到的会话先等前一次翻完，已被翻到（即已授权）就直接成功。
     func reauthorizeThread(_ threadID: SessionID, on connection: CodexAppServerConnection) async -> Bool {
@@ -272,7 +321,9 @@ extension CodexAppServerSessionRuntime {
             // 别的 Runtime 的会话不会出现在本通道列表里，翻满也找不到，只会拖慢回前台（#784）。
             return false
         }
-        let scopedCWD = contextsBySessionID[threadID]?.cwd
+        let scopedCWD = [contextsBySessionID[threadID]?.cwd, threadCWDLookup?(threadID)]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
         let key = "\(ObjectIdentifier(connection).hashValue)|\(scopedCWD ?? "")"
         while let running = threadReauthorizationTasks[key] {
             if await running.value.contains(threadID) {

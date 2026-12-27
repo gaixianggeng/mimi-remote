@@ -6,6 +6,136 @@ import XCTest
 /// 列表落地之后，晚到的列表快照不能盖掉状态点读。
 @MainActor
 final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
+    func testRunningTurnReentryKeepsProgressUntilFreshHistoryAndLiveUpdatesArrive() async throws {
+        for (fromBackground, kind) in [(false, MessageKind.message), (true, .message), (false, .commentary), (true, .commentary)] {
+            let turnID = "running-turn"
+            let fixture = makeFixture(status: "running", runtimeProvider: "codex", activeTurnID: turnID)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            let session = fixture.session
+            let user = CodexHistoryMessage(
+                id: "user", role: "user", content: "开始任务", createdAt: Date(timeIntervalSince1970: 10),
+                turnID: turnID, itemID: "user", turnLifecycle: .inProgress
+            )
+            fixture.client.historyPage = HistoryMessagesPage(messages: [user])
+            await store.refreshAll(autoAttach: false)
+            store.takeOverSession(session)
+            await store.selectSession(session)
+            fixture.socket.emitStatus(.connected)
+            await waitUntil("初次接入") { store.webSocketStatus == .connected }
+            func emitText(_ text: String, revision: Int) {
+                fixture.socket.emitEvent(.assistantDelta(
+                    AgentDelta(text: text, role: .assistant, kind: kind),
+                    AgentEventMetadata(seq: nil, sessionID: session.id, turnID: turnID, itemID: "answer",
+                                       messageID: "appserver:\(turnID):answer", clientMessageID: nil,
+                                       revision: revision, createdAt: nil)
+                ))
+            }
+            emitText("当前", revision: 1)
+            await waitUntil("离开前已有实时正文") { store.conversationStore.messages(for: session.id).last?.content == "当前" }
+            if fromBackground {
+                store.suspendForBackground()
+            } else {
+                store.returnToSessionList()
+            }
+
+            fixture.client.blocksHistory = true
+            fixture.client.pointReadSession = session
+            let reopen = Task {
+                if fromBackground {
+                    await store.resumeFromForeground()
+                } else {
+                    await store.selectSession(session)
+                }
+            }
+            await waitUntil("重开时读取最新历史") { fixture.client.blockedHistoryCount == 1 }
+            XCTAssertEqual(store.conversationStore.messages(for: session.id).map(\.content), ["开始任务", "当前"])
+            XCTAssertNil(store.conversationReadiness(for: session).title, "已有当前回合，fromBackground=\(fromBackground)")
+            fixture.client.historyPage = HistoryMessagesPage(messages: [user, CodexHistoryMessage(
+                id: "appserver:\(turnID):answer", role: "assistant", kind: kind, content: "当前进展",
+                createdAt: Date(timeIntervalSince1970: 20),
+                turnID: turnID, itemID: "answer", sendStatus: .sending, turnLifecycle: .inProgress
+            )])
+            let boundary = HistoryReplayBoundary(runtimeID: UUID(), sessionID: session.id, generation: 1)
+            fixture.client.historyPage.replayBoundary = boundary
+            fixture.client.releaseBlockedHistory()
+            await reopen.value
+            await waitUntil("显示离开期间的进展") { store.conversationStore.messages(for: session.id).last?.content == "当前进展" }
+            await waitUntil("仅接收恢复首屏之后的新进展") { fixture.socket.historyReplayBoundariesByConnect.last == boundary }
+            XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false)
+            XCTAssertNil(store.conversationReadiness(for: session).title)
+            fixture.socket.emitStatus(.connected)
+            await waitUntil("实时连接恢复") { store.webSocketStatus == .connected }
+            emitText("更新", revision: 3)
+            await waitUntil("后续进展继续进入同一个气泡") {
+                store.conversationStore.messages(for: session.id).map(\.content) == ["开始任务", "当前进展更新"]
+            }
+        }
+    }
+
+    func testNetworkRecoveryTakesOverPendingRunningTurnReopen() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        fixture.client.blocksHistory = true
+        await store.selectSession(fixture.session)
+        await waitUntil("首次补齐正在等待") { fixture.client.blockedHistoryCount == 1 }
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .disconnected)
+        store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+        let recovery = store.networkRecoveryTask
+        await waitUntil("网络恢复接手本轮补齐") { fixture.client.blockedHistoryCount == 2 }
+        fixture.client.releaseBlockedHistory()
+        await recovery?.value
+        await waitUntil("旧请求退出") { store.resumingTurnSelection == nil }
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, 2)
+    }
+
+    func testCachedRunningTurnReopenDoesNotReconnectAfterLeavingAgain() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        fixture.client.blocksHistory = true
+        await store.selectSession(fixture.session)
+        await waitUntil("缓存可读，后台正在补齐") { fixture.client.blockedHistoryCount == 1 }
+        store.returnToSessionList()
+        fixture.client.releaseBlockedHistory()
+        await waitUntil("重开请求结束") { store.resumingTurnSelection == nil }
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, 1)
+    }
+
+    func testCachedRunningTurnReopenFallsBackToReplayAndReportsNetworkFailure() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        fixture.client.historyError = URLError(.networkConnectionLost)
+        await store.selectSession(fixture.session)
+        await waitUntil("首屏失败仍恢复实时订阅") { fixture.socket.connectedSessionIDs.count == 2 }
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, true)
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .resumingTurn)
+        store.networkReachabilityStatus = .unsatisfied
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .disconnected)
+        store.connectionTermination = .credentialsInvalid
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .unavailable(.credentialsInvalid))
+    }
+
+    private func cachedRunningTurnOnList() async -> Fixture {
+        let fixture = makeFixture(status: "running", runtimeProvider: "codex", activeTurnID: "running-turn")
+        fixture.client.historyPage = HistoryMessagesPage(messages: [
+            CodexHistoryMessage(
+                id: "user", role: "user", content: "开始任务", createdAt: Date(timeIntervalSince1970: 10),
+                turnID: "running-turn", itemID: "user", turnLifecycle: .inProgress
+            )
+        ])
+        await fixture.store.refreshAll(autoAttach: false)
+        fixture.store.takeOverSession(fixture.session)
+        await fixture.store.selectSession(fixture.session)
+        fixture.store.returnToSessionList()
+        return fixture
+    }
+
     func testVerifiedTailcatForegroundPreparesCodexWhileFetchingProjects() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let client = fixture.client
@@ -113,6 +243,93 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(fixture.store.historyLoadedQualityBySessionID[fixture.session.id], .summary)
         XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, true,
                        "缺少完整快照且没有补齐任务时不能省略内容回放")
+    }
+
+    func testForegroundRecoveryKeepsNotificationReadForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex")
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let client = fixture.client
+        client.historyPage = recoveredHistoryPage()
+        client.blocksHistory = true
+        client.listBehavior = .blocked
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        var open: Task<SessionNotificationOpenOutcome, Never>?
+        let resume = Task {
+            await store.resumeFromForeground {
+                open = Task { await store.openSessionFromNotification(route) }
+                await self.waitUntil("通知先开始读取挂起前的会话") { client.blockedHistoryCount == 1 }
+            }
+        }
+        await waitUntil("恢复任务继续刷新列表") { client.blockedListCount == 1 }
+        client.releaseBlockedHistory()
+        let outcome = await open?.value
+        client.releaseBlockedLists(with: fixture.listPage)
+        await resume.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertTrue(hasRecoveredAnswer(store, fixture.session.id))
+        XCTAssertEqual(client.historyRequestCount, 2, "只有离开前的首屏和通知直读，旧恢复不能取代通知")
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false, "通知应当拿到成功的首屏")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "迟到的恢复列表不能断开通知建立的订阅")
+    }
+
+    func testForegroundListRetryKeepsSubscriptionOpenedDuringBackoff() async {
+        let gate = SessionListSleepGate()
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex",
+                                  sessionListSleep: { _ in await gate.wait() })
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        fixture.client.listBehavior = .failing
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("恢复列表失败后进入退避") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "codex"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        let completed = fixture.client.completedListCount
+        fixture.client.listBehavior = .immediate
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertGreaterThan(fixture.client.completedListCount, completed, "列表仍应完成重试")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "重试不能接管新的会话选择")
+    }
+
+    func testLateForegroundStateReadKeepsNotificationSubscriptionForSameSession() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await enterBackgroundWithSelectedSession(fixture)
+        let gate = SessionListSleepGate()
+        var stale = fixture.session
+        stale.status = SessionStatus.running.rawValue
+        fixture.client.pointReadSession = stale
+        fixture.client.pointReadGate = gate
+        let resume = Task { await store.resumeFromForeground() }
+        await waitUntil("旧恢复已经采样运行状态") { gate.waiterCount == 1 }
+
+        let route = SessionNotificationRoute.current(
+            profileID: store.appStore.notificationRoutingProfileID, projectID: fixture.session.projectID,
+            sessionID: fixture.session.id, runtimeProvider: "claude"
+        )
+        let outcome = await store.openSessionFromNotification(route)
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        gate.releaseAll()
+        await resume.value
+
+        XCTAssertEqual(store.selectedSession?.isRunning, false, "旧点读不能覆盖通知打开后的状态")
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id, "旧点读不能断开新订阅")
     }
 
     func testRecoveryHistoryLandsWhileCodexListIsStillPending() async {
@@ -357,6 +574,405 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false)
     }
 
+    /// #1687：久置退后台重开已缓存运行态时，唤醒线路期间显示「正在连接…」，拉取历史期间切为「正在同步最新进展…」，
+    /// 完整首屏确认终态后立即收敛 `isRunning`（不等无关列表完成，也不被晚到旧 running 列表拉回）。
+    func testStaleForegroundRecoveryShowsHonestStagesAndConvergesTerminalHistoryBeforeListFinishes() async throws {
+        for runtime in ["agy", "codex", "claude"] {
+            let turnID = "\(runtime)-turn-7"
+            let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: runtime, activeTurnID: turnID)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            let staleStart = Date().addingTimeInterval(-74 * 60)
+            let userMsg = CodexHistoryMessage(
+                id: "user-\(turnID)", role: "user", content: "继续", createdAt: staleStart,
+                turnID: turnID, itemID: "user", turnLifecycle: .inProgress
+            )
+            fixture.client.historyPage = HistoryMessagesPage(
+                messages: [userMsg],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .inProgress)]
+            )
+            await enterBackgroundWithSelectedSession(fixture)
+            store.recordRuntimeActivity(
+                sessionID: fixture.session.id,
+                turnStartedAt: staleStart,
+                activityAt: staleStart.addingTimeInterval(20)
+            )
+
+            // 模拟 RootView 回前台先做 Tailcat 线路预热（此时还未进 resumeFromForeground）。
+            store.noteForegroundResumeStarting()
+            let warmUpToken = store.beginConnectionWarmUp()
+            let warmUpSource = store.conversationStore.timelineSource(for: fixture.session.id)
+            let warmUpStatus = try XCTUnwrap(store.timelineFrame(for: fixture.session.id, source: warmUpSource)?.status)
+            XCTAssertEqual(warmUpStatus.readiness, .resumingTurn)
+            XCTAssertEqual(warmUpStatus.text(at: Date()), L10n.text("ui.connecting"))
+
+            fixture.client.blocksHistory = true
+            fixture.client.listBehavior = .blocked
+            var idle = fixture.session
+            idle.status = SessionStatus.idle.rawValue
+            idle.activeTurnID = nil
+            fixture.client.pointReadSession = idle
+            let completedAt = Date().addingTimeInterval(-30 * 60)
+            fixture.client.historyPage = HistoryMessagesPage(
+                messages: [
+                    userMsg,
+                    CodexHistoryMessage(
+                        id: "assistant-\(turnID)", role: "assistant", content: "已全部合并并收尾完成",
+                        createdAt: completedAt, turnID: turnID, itemID: "assistant",
+                        sendStatus: .confirmed, turnLifecycle: .completed
+                    )
+                ],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .completed)]
+            )
+
+            store.endConnectionWarmUp(warmUpToken)
+            let resumeTask = Task { await store.resumeFromForeground() }
+            await waitUntil("\(runtime) 恢复历史已发出") { fixture.client.blockedHistoryCount == 1 }
+            await waitUntil("\(runtime) 列表刷新进入阻塞") { fixture.client.blockedListCount == 1 }
+
+            let syncingSource = store.conversationStore.timelineSource(for: fixture.session.id)
+            let syncingStatus = try XCTUnwrap(store.timelineFrame(for: fixture.session.id, source: syncingSource)?.status)
+            XCTAssertEqual(syncingStatus.text(at: Date()), L10n.text("ui.live_status_syncing_progress"))
+
+            // 仅放行历史首屏，列表仍保持阻塞；UI 与运行态应立即收敛。
+            fixture.client.releaseBlockedHistory()
+            await waitUntil("\(runtime) 权威终态首屏落地即收敛") {
+                store.sessionsByID[fixture.session.id]?.isRunning == false
+            }
+            XCTAssertNil(store.sessionsByID[fixture.session.id]?.activeTurnID)
+            let convergedSource = store.conversationStore.timelineSource(for: fixture.session.id)
+            XCTAssertNil(store.timelineFrame(for: fixture.session.id, source: convergedSource)?.status)
+
+            // 随后晚到的列表仍是旧 running 快照，不应把已确认终态的会话拉回运行中。
+            fixture.client.releaseBlockedLists(with: fixture.listPage)
+            await resumeTask.value
+            XCTAssertEqual(store.sessionsByID[fixture.session.id]?.isRunning, false)
+        }
+    }
+
+    /// #1687：从会话列表重开久置的缓存运行会话时，首屏加载期如实显示同步，拿到终态首屏即收敛，无需等 Socket。
+    func testReopeningStaleCachedRunningSessionFromListShowsSyncingAndConvergesWithoutSocket() async throws {
+        for runtime in ["agy", "codex", "claude"] {
+            let turnID = "\(runtime)-list-reopen"
+            let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: runtime, activeTurnID: turnID)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            let staleStart = Date().addingTimeInterval(-60 * 60)
+            let userMsg = CodexHistoryMessage(
+                id: "user-\(turnID)", role: "user", content: "继续", createdAt: staleStart,
+                turnID: turnID, itemID: "user", turnLifecycle: .inProgress
+            )
+            fixture.client.historyPage = HistoryMessagesPage(
+                messages: [userMsg],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .inProgress)]
+            )
+            await store.refreshAll(autoAttach: false)
+            store.takeOverSession(fixture.session)
+            await store.selectSession(fixture.session)
+            store.returnToSessionList()
+            store.recordRuntimeActivity(
+                sessionID: fixture.session.id,
+                turnStartedAt: staleStart,
+                activityAt: staleStart.addingTimeInterval(15)
+            )
+
+            fixture.client.blocksHistory = true
+            fixture.client.historyPage = HistoryMessagesPage(
+                messages: [
+                    userMsg,
+                    CodexHistoryMessage(
+                        id: "assistant-\(turnID)", role: "assistant", content: "已完成",
+                        createdAt: Date().addingTimeInterval(-10 * 60), turnID: turnID, itemID: "assistant",
+                        sendStatus: .confirmed, turnLifecycle: .completed
+                    )
+                ],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: .completed)]
+            )
+
+            await store.selectSession(fixture.session)
+            await waitUntil("\(runtime) 列表重开历史发出") { fixture.client.blockedHistoryCount == 1 }
+            let syncingSource = store.conversationStore.timelineSource(for: fixture.session.id)
+            let syncingStatus = try XCTUnwrap(store.timelineFrame(for: fixture.session.id, source: syncingSource)?.status)
+            XCTAssertEqual(syncingStatus.text(at: Date()), L10n.text("ui.live_status_syncing_progress"))
+
+            fixture.client.releaseBlockedHistory()
+            await waitUntil("\(runtime) 列表重开终态收敛") {
+                store.sessionsByID[fixture.session.id]?.isRunning == false
+            }
+            // Socket 从未回报 .connected，终态已收敛。
+            XCTAssertNotEqual(store.webSocketStatus, .connected)
+            XCTAssertNil(store.sessionsByID[fixture.session.id]?.activeTurnID)
+        }
+    }
+
+    /// 历史首屏缺失 `turnStates` 时，`resumeCachedTurn` 仍通过点读立即收敛陈旧 running 状态。
+    func testReopeningCachedRunningSessionWithoutTurnStatesReconcilesViaPointRead() async {
+        let turnID = "legacy-turn"
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "agy", activeTurnID: turnID)
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        let userMsg = CodexHistoryMessage(
+            id: "user-\(turnID)", role: "user", content: "继续", createdAt: Date().addingTimeInterval(-3600),
+            turnID: turnID, itemID: "user", turnLifecycle: .inProgress
+        )
+        fixture.client.historyPage = HistoryMessagesPage(messages: [userMsg])
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        await store.selectSession(fixture.session)
+        store.returnToSessionList()
+
+        var idle = fixture.session
+        idle.status = SessionStatus.idle.rawValue
+        idle.activeTurnID = nil
+        fixture.client.pointReadSession = idle
+        fixture.client.historyPage = recoveredHistoryPage()
+        let pointReadsBefore = fixture.client.pointReadCount
+
+        await store.selectSession(fixture.session)
+        await waitUntil("旧通道重开后点读收敛") {
+            fixture.client.pointReadCount == pointReadsBefore + 1
+                && store.sessionsByID[fixture.session.id]?.isRunning == false
+        }
+    }
+
+    /// 边界：旧 turn 已完成但同页存在更新的 `.inProgress` 回合时，绝不误清运行态。
+    func testAuthoritativeHistoryWithNewerInProgressTurnPreservesRunningState() async {
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "agy", activeTurnID: "turn-6")
+        let store = fixture.store
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        let page = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "u7", role: "user", content: "继续", createdAt: Date(),
+                    turnID: "turn-7", itemID: "u7", turnLifecycle: .inProgress
+                )
+            ],
+            turnStates: [
+                HistoryTurnState(id: "turn-6", lifecycle: .completed),
+                HistoryTurnState(id: "turn-7", lifecycle: .inProgress),
+            ]
+        )
+        store.applyHistoryFirstPage(page, sessionID: fixture.session.id)
+        XCTAssertTrue(store.sessionsByID[fixture.session.id]?.isRunning == true)
+    }
+
+    /// PR #1694 P2 回归：完整绕过缓存的历史刷新是唯一完成证据时，不能提前清掉 `activeTurnID` 绕过
+    /// `reconcileTurnCompletionFromHistoryPage`，必须解除等待项的 `expectedTurnID` 并推进排队消息派发。
+    func testAuthoritativeBypassHistoryRefreshAdvancesWaitingQueuedTurn() async {
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q1")
+        let store = fixture.store
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        await store.selectSession(fixture.session)
+        fixture.socket.onStatus?(.connected)
+
+        let queuedEntry = QueuedTurnEntry(
+            sessionID: fixture.session.id,
+            projectID: fixture.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "下一条排队指令"),
+            clientMessageID: "queued-followup-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q1"
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[fixture.session.id] = [queuedEntry]
+        })
+
+        fixture.client.historyPage = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "done-q1", role: "assistant", content: "第一轮已完成",
+                    createdAt: Date(timeIntervalSince1970: 500),
+                    turnID: "turn-q1", itemID: "done-q1",
+                    sendStatus: .confirmed, turnLifecycle: .completed
+                )
+            ],
+            turnStates: [HistoryTurnState(id: "turn-q1", lifecycle: .completed)]
+        )
+
+        let loaded = await store.loadHistory(
+            for: fixture.session,
+            quiet: true,
+            loadMode: .full,
+            force: true
+        )
+        XCTAssertTrue(loaded)
+        await waitUntil("权威历史收敛后应清空 activeTurnID 并立即派发排队后续指令") {
+            store.sessionsByID[fixture.session.id]?.isRunning == false
+                && store.sessionsByID[fixture.session.id]?.activeTurnID == nil
+                && fixture.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-followup-1" })
+        }
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.expectedTurnID)
+        XCTAssertEqual(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.dispatchState, .dispatching)
+    }
+
+    /// 直接通过 `applyHistoryFirstPage` 触发权威收敛时，同样要解除绑定的 `expectedTurnID` 与
+    /// accepted-start 门闩，并保持对重复 `blockedCompletionID` 门闩的保护。
+    func testDirectApplyHistoryFirstPageConvergenceReconcilesQueuedTurnBarriers() async {
+        let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q2")
+        let store = fixture.store
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(fixture.session)
+        await store.selectSession(fixture.session)
+        fixture.socket.onStatus?(.connected)
+        await waitUntil("主连接已就绪") { store.webSocketStatus == .connected }
+
+        let waitingItem = QueuedTurnEntry(
+            sessionID: fixture.session.id,
+            projectID: fixture.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "被门闩挡住的后续项"),
+            clientMessageID: "queued-barrier-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q2",
+            waitsForAcceptedTurnStart: true,
+            blockedCompletionID: "turn-prev"
+        )
+        XCTAssertTrue(store.mutateAndPersistQueuedTurns {
+            store.queuedRunningTurnsBySessionID[fixture.session.id] = [waitingItem]
+        })
+
+        let page = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "done-q2", role: "assistant", content: "第二轮已完成",
+                    createdAt: Date(timeIntervalSince1970: 600),
+                    turnID: "turn-q2", itemID: "done-q2",
+                    sendStatus: .confirmed, turnLifecycle: .completed
+                )
+            ],
+            turnStates: [HistoryTurnState(id: "turn-q2", lifecycle: .completed)]
+        )
+        store.applyHistoryFirstPage(page, sessionID: fixture.session.id)
+
+        XCTAssertEqual(store.sessionsByID[fixture.session.id]?.isRunning, false)
+        XCTAssertNil(store.sessionsByID[fixture.session.id]?.activeTurnID)
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.expectedTurnID)
+        XCTAssertNil(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.waitsForAcceptedTurnStart)
+        XCTAssertEqual(store.queuedRunningTurnsBySessionID[fixture.session.id]?.first?.dispatchState, .dispatching)
+        XCTAssertTrue(fixture.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-barrier-1" }))
+
+        // 边界：若队列门闩明确等待上一轮 `turn-q3` 后的新 turn 启动（blockedCompletionID == "turn-q3"），
+        // 重复收到 `turn-q3` 完成的历史页不得提前释放门闩。
+        let guarded = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: "codex", activeTurnID: "turn-q3")
+        await guarded.store.refreshAll(autoAttach: false)
+        guarded.store.takeOverSession(guarded.session)
+        await guarded.store.selectSession(guarded.session)
+        guarded.socket.onStatus?(.connected)
+        await waitUntil("门闩保护用例主连接已就绪") { guarded.store.webSocketStatus == .connected }
+        let blockedItem = QueuedTurnEntry(
+            sessionID: guarded.session.id,
+            projectID: guarded.session.projectID,
+            payload: CodexAppServerTurnPayload(prompt: "重复完成不能放行"),
+            clientMessageID: "queued-blocked-1",
+            intent: .standard,
+            dispatchState: .waiting,
+            expectedTurnID: "turn-q3",
+            waitsForAcceptedTurnStart: true,
+            blockedCompletionID: "turn-q3"
+        )
+        XCTAssertTrue(guarded.store.mutateAndPersistQueuedTurns {
+            guarded.store.queuedRunningTurnsBySessionID[guarded.session.id] = [blockedItem]
+        })
+        guarded.store.applyHistoryFirstPage(
+            HistoryMessagesPage(
+                messages: [
+                    CodexHistoryMessage(
+                        id: "done-q3", role: "assistant", content: "第三轮已完成",
+                        createdAt: Date(timeIntervalSince1970: 700),
+                        turnID: "turn-q3", itemID: "done-q3",
+                        sendStatus: .confirmed, turnLifecycle: .completed
+                    )
+                ],
+                turnStates: [HistoryTurnState(id: "turn-q3", lifecycle: .completed)]
+            ),
+            sessionID: guarded.session.id
+        )
+        XCTAssertEqual(guarded.store.queuedRunningTurnsBySessionID[guarded.session.id]?.first?.waitsForAcceptedTurnStart, true)
+        XCTAssertFalse(guarded.socket.sentTurns.contains(where: { $0.clientMessageID == "queued-blocked-1" }))
+    }
+
+    /// 已有已协商能力且未发生断线脏标记时，回前台 `/api/version` 并行刷新，不阻塞当前会话首屏恢复。
+    func testForegroundCapabilityRefreshRunsInParallelWhenAlreadyNegotiated() async throws {
+        let project = makeProject(id: "proj_cap_parallel")
+        let session = makeSession(
+            id: "agy_cap_parallel",
+            projectID: project.id,
+            title: "AGY",
+            status: SessionStatus.running.rawValue,
+            source: "agy",
+            runtimeProvider: "agy",
+            activeTurnID: "turn-1"
+        )
+        let client = ForegroundRecoveryOrderingClient(projects: [project], listPage: SessionsPage(sessions: [session]))
+        let gate = SessionListSleepGate()
+        let suiteName = "MimiRemoteTests.CapParallel.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let versionResponse = VersionResponse(
+            name: "mimi-agentd",
+            version: "1.0.0",
+            installationID: "inst-test",
+            capabilities: ["interactive_artifact_v1"]
+        )
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in
+                await gate.wait()
+                return versionResponse
+            }
+        )
+        appStore.token = "test-token"
+        appStore.replaceCapabilityNegotiation(
+            versionResponse.capabilityNegotiation,
+            preserving: appStore.activeHostState
+        )
+        appStore.needsCapabilityRefreshAfterDisconnect = false
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { socket },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        store.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
+        store.selectedProjectID = project.id
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(session)
+        await store.selectSession(session)
+        store.suspendForBackground()
+
+        client.historyPage = HistoryMessagesPage(
+            messages: [
+                CodexHistoryMessage(
+                    id: "done", role: "assistant", content: "已完成", createdAt: Date(),
+                    turnID: "turn-1", itemID: "done", sendStatus: .confirmed, turnLifecycle: .completed
+                )
+            ],
+            turnStates: [HistoryTurnState(id: "turn-1", lifecycle: .completed)]
+        )
+        var idle = session
+        idle.status = SessionStatus.idle.rawValue
+        idle.activeTurnID = nil
+        client.pointReadSession = idle
+
+        let resumeTask = Task { await store.resumeFromForeground() }
+        await waitUntil("能力刷新已发出并阻塞") { gate.waiterCount == 1 }
+        await waitUntil("能力刷新尚未返回时，单会话恢复历史已先落地并收敛运行态") {
+            store.sessionsByID[session.id]?.isRunning == false
+        }
+        gate.releaseAll()
+        await resumeTask.value
+    }
+
     // MARK: - Fixture
 
     private struct Fixture {
@@ -370,6 +986,7 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
     private func makeFixture(
         status: String,
         runtimeProvider: String = "claude",
+        activeTurnID: TurnID? = nil,
         sessionListSleep: @escaping (UInt64) async -> Void = { _ in }
     ) -> Fixture {
         let project = makeProject(id: "proj_gh790_foreground")
@@ -379,7 +996,8 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
             title: "Claude 会话",
             status: status,
             source: runtimeProvider,
-            runtimeProvider: runtimeProvider
+            runtimeProvider: runtimeProvider,
+            activeTurnID: activeTurnID
         )
         let listPage = SessionsPage(sessions: [session])
         let client = ForegroundRecoveryOrderingClient(projects: [project], listPage: listPage)
@@ -468,6 +1086,7 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
     var blocksHistory = false
     var historyError: Error?
     var pointReadSession: AgentSession?
+    var pointReadGate: SessionListSleepGate?
     private(set) var completedListCount = 0
     private(set) var listFailureCount = 0
     private(set) var listRuntimeProviders: [String] = []
@@ -579,6 +1198,10 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
         pointReadCount += 1
         guard let pointReadSession, pointReadSession.id == id else {
             throw MockError.unimplemented
+        }
+        if let gate = pointReadGate {
+            pointReadGate = nil
+            await gate.wait()
         }
         return SessionResponse(session: pointReadSession)
     }

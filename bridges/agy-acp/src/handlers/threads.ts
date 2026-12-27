@@ -12,9 +12,12 @@ export type AdapterThread = Thread & {
   canAcceptDirectInput: boolean;
   cwdMissing?: boolean;
   claudeOwner?: Record<string, unknown>;
+  /** 仅用于 Go 网关全局搜索与适配器本地过滤对齐的内部字段，不透传给客户端。 */
+  searchPreview?: string;
 };
 
-export type AgyThreadListResponse = ThreadListResponse & {
+export type AgyThreadListResponse = Omit<ThreadListResponse, "data"> & {
+  data: AdapterThread[];
   listMeta: AgyThreadListMeta;
 };
 
@@ -41,6 +44,7 @@ export function toThread(
   record: SessionRecord,
   turns: Turn[] = [],
   live: LiveState = { canAcceptDirectInput: true },
+  searchPreview?: string,
 ): AdapterThread {
   return {
     id: record.id,
@@ -74,6 +78,7 @@ export function toThread(
     canAcceptDirectInput: record.cwdMissing ? false : live.canAcceptDirectInput,
     cwdMissing: Boolean(record.cwdMissing || live.cwdMissing),
     ...(live.claudeOwner ? { claudeOwner: live.claudeOwner } : {}),
+    ...(searchPreview !== undefined ? { searchPreview } : {}),
   };
 }
 
@@ -173,8 +178,16 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
 
       const data = await Promise.all(
         page.map(async (record) => {
-          const { live } = await liveStateOf(record.id);
-          return toThread(record, [], live);
+          const [{ live }, preview] = await Promise.all([
+            liveStateOf(record.id),
+            catalog.resolveListPreview(record),
+          ]);
+          return toThread(
+            preview === record.preview ? record : { ...record, preview },
+            [],
+            live,
+            record.preview,
+          );
         }),
       );
 
@@ -197,9 +210,12 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
         throw RpcError.invalidParams(`找不到 Antigravity 会话 ${threadId}`);
       }
       const running = liveSource?.activeTurnId(threadId) !== undefined;
-      const { live, holderActive } = await liveStateOf(threadId);
+      const [{ live, holderActive }, preview] = await Promise.all([
+        liveStateOf(threadId),
+        catalog.resolveListPreview(record),
+      ]);
       const turns = params.includeTurns === true ? await history.turns(threadId, running, holderActive) : [];
-      return { thread: toThread(record, turns, live) };
+      return { thread: toThread(preview === record.preview ? record : { ...record, preview }, turns, live) };
     },
 
     loaded(): ThreadLoadedListResponse {

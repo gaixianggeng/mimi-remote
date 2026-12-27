@@ -175,6 +175,90 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.commands.count, commandCount)
     }
 
+    func testSubsequentHistoryEnrichmentProtectsSameCountRowsWithoutBlockingLiveUpdates() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker(id: rig.messages[0].id)
+        rig.publish(changes: .historyPrepend)
+        rig.advance(by: .milliseconds(300))
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2, "摘要后的条目补齐需要独立保护")
+        marker.frame.origin.y += 60
+        rig.report(offset: 1_200, height: 2_060)
+        rig.drain()
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 100, accuracy: 1)
+        rig.publish(changes: [.live, .historyEnrichment])
+        rig.publish(changes: [.presentation, .historyReplacement])
+        XCTAssertEqual(rig.historyTransitions, 2)
+        rig.controller.phaseChanged(.tracking)
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2)
+    }
+
+    func testPendingMediaCapturesTextBeforeIdleReestimatesRows() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.phaseChanged(.tracking)
+        rig.report(offset: 500)
+        let marker = rig.addMarker(y: 966)
+        rig.controller.mediaReadyDuringScroll()
+        rig.controller.phaseChanged(.decelerating)
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.controller.phaseChanged(.idle)
+        // 失败卡和占位卡同高，但 List 解冻时先回写了一个临时 offset。
+        rig.report(offset: 184)
+        rig.controller.mediaLayoutWillChange()
+        rig.advance(by: .milliseconds(100))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(500)])
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 466, accuracy: 1)
+    }
+
+    func testMediaUsesSettledLayoutAndCancelsOnNewGesture() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker()
+        rig.controller.mediaLayoutWillChange()
+        for (index, delta) in [214, -281, 168].enumerated() {
+            marker.frame.origin.y = 1_300 + CGFloat(delta)
+            rig.report(offset: 1_200, height: 2_500 + CGFloat(index))
+            rig.advance(by: .milliseconds(16))
+        }
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.advance(by: .milliseconds(50))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(1_368)])
+        rig.controller.mediaLayoutWillChange()
+        marker.frame.origin.y += 150
+        rig.controller.phaseChanged(.tracking)
+        rig.advance(by: .milliseconds(300))
+        XCTAssertEqual(rig.commands.count, 1)
+    }
+
+    func testHistoryBurstAndMediaRetainPositionAcrossCellRecycling() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        rig.report(offset: 0)
+        let original = rig.messages[0].id
+        let marker = rig.addMarker(y: 178, id: original)
+        rig.publish(changes: .historyPrepend)
+        marker.removeFromSuperview()
+        _ = rig.addMarker(y: 126)
+        rig.controller.mediaLayoutWillChange()
+        rig.publish(changes: .historyEnrichment)
+        rig.report(offset: 0, height: 6_000)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.anchorItem(rig.snapshot.rowIDs[0])])
+        _ = rig.addMarker(y: 3_178, id: original)
+        rig.drain()
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 3_000, accuracy: 0.5)
+    }
+
     func testReusedNativeMarkerCannotStandInForAnOldMessage() throws {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
@@ -293,6 +377,27 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.scrollView.contentOffset.y, 1_100, "不能修正用户手势中的位置")
     }
 
+    func testMeasuredReplyCaptionDoesNotRepeatAnAlreadyAppliedTailAdjustment() throws {
+        let rig = ScrollRig()
+        XCTAssertEqual(rig.controller.mode, .followingTail)
+        // 进入窗口前，最后一行已经完成自测量并贴底。稍后视口缩短仍须纠偏。
+        XCTAssertNil(rig.scrollView.window)
+        rig.report(offset: 1_220, height: 2_020)
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.scrollView.bounds.size.height = 760
+        rig.report(offset: 1_220, height: 2_020)
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_260, accuracy: 0.5)
+
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.commands.removeAll()
+        rig.scrollView.contentInset.top = 12
+        rig.report(offset: 1_260, height: 2_020)
+        rig.drain()
+        XCTAssertTrue(rig.commands.isEmpty, "原生列表已经贴底时不再执行一次定位")
+    }
+
     func testRepeatedNativeOffsetFeedbackDoesNotCreateNewTailCommands() {
         let rig = ScrollRig()
         let marker = rig.addMarker()
@@ -344,6 +449,128 @@ final class ConversationScrollStabilityTests: XCTestCase {
         scheduler.drain()
         XCTAssertNil(controller.viewport.scrollView)
         XCTAssertEqual(commands.map(\.target), [.tail])
+    }
+
+    func testLateNativeViewportRecoversInitialTailAfterProxyMiss() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        var proxyAttempts = 0
+        var nativeAttempts = 0
+        rig.controller.connect(epoch: epoch) { command in
+            XCTAssertEqual(command.target, .tail)
+            if rig.controller.viewport.scrollToTail(animated: command.animated) {
+                nativeAttempts += 1
+            } else {
+                // SwiftUI has reported geometry, but the new List snapshot cannot resolve the sentinel yet.
+                proxyAttempts += 1
+            }
+        }
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(proxyAttempts, 1)
+        XCTAssertFalse(rig.controller.isReadable)
+
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.report(offset: 0)
+        rig.drain()
+
+        XCTAssertEqual(nativeAttempts, 1, "Binding a usable native view must recover the missed tail command")
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.drain()
+        XCTAssertEqual(nativeAttempts, 1, "Repeated binding is not a new scroll intent")
+    }
+
+    func testMountedZeroHeightViewportDefersNativeTailUntilSameLayoutIsReady() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        rig.report(offset: 0)
+
+        rig.scrollView.contentSize.height = 0
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        var proxyAttempts = 0
+        var nativeAttempts = 0
+        rig.controller.connect(epoch: epoch) { command in
+            XCTAssertEqual(command.target, .tail)
+            if rig.controller.viewport.scrollToTail(animated: command.animated) {
+                nativeAttempts += 1
+            } else {
+                proxyAttempts += 1
+            }
+        }
+        rig.drain()
+        XCTAssertEqual(proxyAttempts, 1, "An empty native layout must leave the proxy fallback available")
+        XCTAssertEqual(nativeAttempts, 0)
+        XCTAssertFalse(rig.controller.isReadable, "A zero-height view at offset zero cannot confirm the tail")
+
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(nativeAttempts, 1, "The now-usable viewport must recover at the original layout size")
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+    }
+
+    func testLateNativeViewportDoesNotReplayProxyTailAfterReadingGesture() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        rig.controller.connect(epoch: epoch) { rig.commands.append($0) }
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+
+        rig.controller.phaseChanged(.tracking, epoch: epoch)
+        rig.report(offset: 0)
+        rig.controller.phaseChanged(.idle, epoch: epoch)
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        let row = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 40))
+        rig.scrollView.addSubview(row)
+        rig.controller.anchorViewDidLayout([rig.markerID], view: row, epoch: epoch)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 0)
+    }
+
+    func testCurrentListGeometryConnectsMissingExecutorAfterRapidReplacement() throws {
+        let rig = ScrollRig(connect: false)
+        let oldEpoch = rig.controller.epoch
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertTrue(rig.commands.isEmpty)
+        XCTAssertFalse(rig.controller.isReadable)
+
+        var connections = 0
+        let connect = {
+            connections += 1
+            rig.connect()
+        }
+        rig.controller.geometryChanged(rig.metrics(offset: 0, height: 2_000), epoch: oldEpoch, connectIfMissing: connect)
+        XCTAssertEqual(connections, 0, "Stale geometry cannot install a new executor")
+        rig.controller.geometryChanged(rig.metrics(offset: 0, height: 2_000), epoch: epoch, connectIfMissing: connect)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.tail])
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+        rig.controller.geometryChanged(rig.metrics(offset: 1_200, height: 2_000), epoch: epoch, connectIfMissing: connect)
+        XCTAssertEqual(connections, 1)
     }
 
     func testEmptyListCallbacksCannotAffectFirstContentList() {
@@ -452,6 +679,69 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.scrollView.contentOffset.y, 450, accuracy: 0.5)
     }
 
+    func testReleasingBeforeFinalGeometryDoesNotResumeFollowingOnHistoryUpdate() {
+        let rig = ScrollRig()
+        rig.controller.phaseChanged(.tracking)
+        // UIKit 已移动，SwiftUI 的几何回调到停稳后才送达。
+        rig.scrollView.contentOffset.y = 800
+        rig.controller.phaseChanged(.idle)
+        rig.report(offset: 800)
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 800)
+        rig.publish(changes: .historyReplacement)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 800, accuracy: 0.5)
+    }
+
+    func testSmallDragStaysAtReadingPositionOnHistoryUpdate() {
+        for distance: CGFloat in [5, 8, 10, 12, 14, 18] {
+            let rig = ScrollRig()
+            rig.controller.phaseChanged(.interacting)
+            let offset = 1_200 - distance
+            rig.report(offset: offset)
+            rig.controller.phaseChanged(.idle)
+            rig.publish(changes: .historyEnrichment)
+            rig.drain()
+            XCTAssertEqual(rig.controller.mode, .readingHistory)
+            XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+            XCTAssertEqual(rig.scrollView.contentOffset.y, offset, accuracy: 0.5)
+        }
+    }
+
+    func testTailToleranceAndPassiveGrowthDoNotDetachOnTouch() {
+        for (offset, height): (CGFloat, CGFloat) in [(1_196, 2_000), (1_203, 2_000), (1_200, 2_065)] {
+            let rig = ScrollRig()
+            rig.controller.phaseChanged(.tracking)
+            rig.report(offset: offset, height: height)
+            rig.controller.phaseChanged(.idle)
+            rig.publish(changes: .historyEnrichment)
+            rig.drain()
+            XCTAssertEqual(rig.controller.mode, .followingTail)
+            XCTAssertEqual(rig.scrollView.contentOffset.y, height - 800, accuracy: 0.5)
+        }
+    }
+
+    func testDecelerationEndsAboveTailBeforeMediaOrHistoryIsPublished() {
+        let rig = ScrollRig()
+        rig.controller.phaseChanged(.tracking)
+        rig.report(offset: 1_198)
+        rig.controller.phaseChanged(.decelerating)
+        rig.scrollView.contentOffset.y = 1_190
+        rig.controller.mediaReadyDuringScroll()
+        rig.controller.phaseChanged(.idle)
+        rig.publish(changes: .historyEnrichment)
+        rig.drain()
+        XCTAssertEqual(rig.controller.mode, .readingHistory)
+        XCTAssertFalse(rig.commands.contains { $0.target == .tail })
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_190, accuracy: 0.5)
+        rig.controller.returnToTail()
+        rig.controller.phaseChanged(.animating)
+        rig.controller.phaseChanged(.idle)
+        XCTAssertEqual(rig.controller.mode, .followingTail)
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 0.5)
+    }
+
     func testLeavingBottomShowsReturnButtonFromMeasuredDistance() {
         let rig = ScrollRig()
         XCTAssertFalse(rig.controller.canReturnToTail)
@@ -473,10 +763,14 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertTrue(rig.controller.canReturnToTail)
     }
 
-    func testNativeViewportScrollsToActualBottomWithContentInset() {
+    func testNativeViewportScrollsToActualBottomWithContentInset() throws {
         let rig = ScrollRig()
         rig.scrollView.contentInset.bottom = 40
         rig.scrollView.contentOffset.y = 400
+        XCTAssertFalse(rig.controller.viewport.scrollToTail(animated: false))
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 400)
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
         XCTAssertTrue(rig.controller.viewport.scrollToTail(animated: false))
         XCTAssertEqual(rig.scrollView.contentOffset.y, 1_240, accuracy: 0.5)
     }
@@ -649,6 +943,7 @@ private final class ScrollRig {
     let markerID = UUID()
     var commands: [ConversationTimelineScrollCommand] = []
     private var revision = 0
+    private(set) var historyTransitions = 0
     private(set) var snapshot = ConversationTimelineSnapshot.empty
 
     init(connect shouldConnect: Bool = true, startsEmpty: Bool = false) {
@@ -692,8 +987,13 @@ private final class ScrollRig {
             scope: scope, rows: rows, rowIDs: rows.map(\.id), tail: nil,
             changes: changes, revision: revision
         )
-        controller.prepare(snapshot)
+        controller.prepare(snapshot, canvas: transitionCanvas())
         controller.snapshotWasPublished()
+    }
+
+    private func transitionCanvas() -> UIColor {
+        historyTransitions += 1
+        return .systemBackground
     }
 
     func connect() {

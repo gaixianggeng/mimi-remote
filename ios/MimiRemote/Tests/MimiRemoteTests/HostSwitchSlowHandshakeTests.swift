@@ -1,4 +1,5 @@
 import Combine
+import Security
 import XCTest
 @testable import MimiRemote
 
@@ -7,6 +8,719 @@ import XCTest
 /// 用例走真实的切换预热（version + config + 网关 initialize），只把 REST 与网关传输换成假主机。
 @MainActor
 final class HostSwitchSlowHandshakeTests: XCTestCase {
+    func testUpgradeKeepsSavedHostAndResidentSessionWhenAddingClientPresence() async throws {
+        let suite = "HostUpgrade.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let primary = ConnectionProfile(
+            id: "desk", displayName: "Desk", endpoint: "http://desk.local:8787",
+            lastSuccessfulAt: nil, installationID: "desk-installation"
+        )
+        let other = ConnectionProfile(
+            id: "other", displayName: "Other", endpoint: "http://other.local:8787", lastSuccessfulAt: nil
+        )
+        // 覆盖前已保存两台电脑，单机时代的旧地址和凭据都不属于当前电脑。
+        defaults.set(try JSONEncoder().encode([other, primary]), forKey: "agentd.connectionProfiles.v1")
+        defaults.set(primary.id, forKey: "agentd.activeConnectionProfileID.v1")
+        defaults.set(other.endpoint, forKey: "agentd.endpoint")
+        let keychain = TestKeychainOperations(itemData: Data("unused".utf8))
+        let original = UUID().uuidString
+        keychain.setData(Data(original.utf8), account: "agentd-profile.desk")
+        keychain.setData(Data("different".utf8), account: "agentd-profile.other")
+        let sessionKey = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        defaults.set(sessionKey, forKey: "appServer.gatewaySessionKey")
+        CodexAppServerSessionRuntime.storeGatewayLastSeenSequence(
+            17, endpoint: primary.endpoint, gatewaySession: "\(sessionKey)-claude",
+            runtimeProvider: "claude", defaults: defaults
+        )
+
+        // 首次读旧格式、再次读现有格式，覆盖正常启动和解锁恢复。
+        for status: OSStatus? in [nil, errSecInteractionNotAllowed, errSecNotAvailable] {
+            keychain.forcedCopyStatus = status
+            let store = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+            XCTAssertEqual(store.activeConnectionProfileID, primary.id)
+            XCTAssertEqual(store.endpoint, primary.endpoint)
+            XCTAssertEqual(store.activeHostScope.installationID, primary.installationID)
+            XCTAssertEqual(store.needsStartupCredentialRecovery, status != nil)
+            if status != nil {
+                XCTAssertNil(store.authenticatedCredentialFingerprint)
+                XCTAssertFalse(store.hasNoConfiguredHost)
+                keychain.forcedCopyStatus = nil
+                try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                    appStore: store, scope: ForegroundCredentialRestoreScope(store)
+                ) {}
+            }
+            XCTAssertTrue(store.isConfigured)
+            XCTAssertFalse(store.needsStartupCredentialRecovery)
+            XCTAssertFalse(store.requiresRePairing)
+            XCTAssertEqual(store.token, original)
+            for runtime in ["codex", "agy", "claude"] {
+                let url = try CodexAppServerSessionRuntime.gatewayURL(
+                    endpoint: store.connectionEndpoint, sessionID: "", runtimeProvider: runtime, defaults: defaults
+                )
+                let request = URLSessionCodexAppServerTransport.makeConnectRequest(url: url, token: store.token)
+                let query = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(query?.first { $0.name == "session" }?.value, "\(sessionKey)-\(runtime)")
+                XCTAssertEqual(query?.first { $0.name == "last_seen" }?.value, runtime == "claude" ? "17" : nil)
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(original)")
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Platform"))
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Instance"))
+            }
+        }
+        XCTAssertEqual(keychain.updateCallCount + keychain.addCallCount + keychain.deleteCallCount, 0)
+    }
+
+    func testLockedUpgradeRestoresOnlyTheSelectedComputersBuiltInRoute() async throws {
+        let suite = "HostUpgrade.Route.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = TestKeychainOperations()
+        let tokens = TokenStore(keychain: keychain)
+        let profiles = [
+            ConnectionProfile(id: "a", displayName: "A", endpoint: "http://a.local:8787",
+                              lastSuccessfulAt: nil, connectionRoute: .customTailcat),
+            ConnectionProfile(id: "b", displayName: "B", endpoint: "http://b.local:8787",
+                              lastSuccessfulAt: nil, connectionRoute: .managedTailcat)
+        ]
+        defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
+        defaults.set("b", forKey: "agentd.activeConnectionProfileID.v1")
+        try tokens.saveTailcatExperimentPrivateKey("fixture-key")
+        try tokens.saveTailcatExperimentAddress("tailcat:unused")
+        for profile in profiles {
+            try tokens.save("fixture-\(profile.id)", profileID: profile.id)
+            try tokens.saveTailcatAddress("tailcat:\(profile.id)", profileID: profile.id)
+        }
+        keychain.forcedCopyStatus = errSecInteractionNotAllowed
+        let store = AppStore(defaults: defaults, tokenStore: tokens, prefersLocalConnection: false)
+        let endpoint = "http://127.0.0.1:49152"
+        let runtime = TailcatExperimentRuntimeStub(startResults: [.success(endpoint)])
+        let controller = TailcatExperimentController(
+            appStore: store, defaults: defaults, tokenStore: tokens, runtime: runtime,
+            bridge: .init(isAvailable: true, generatePrivateKey: {
+                XCTFail("恢复不得重新生成密钥")
+                return ""
+            }, publicKey: { _ in "nodekey:fixture" })
+        )
+        XCTAssertTrue(controller.isEnabled)
+        XCTAssertTrue(controller.address.isEmpty)
+        XCTAssertNil(store.authenticatedCredentialFingerprint)
+        XCTAssertNotEqual(store.connectionEndpoint, profiles[1].endpoint)
+        keychain.forcedCopyStatus = nil
+        try await store.restoreCredentialsForForeground()
+        // 凭据已恢复，线路地址仍短暂不可读时，不能用全局地址或其它电脑的地址代替。
+        keychain.forcedCopyStatus = errSecNotAvailable
+        let blocked = await controller.recoverRouteFromForeground(appStore: store, refreshPathDiagnosticAfterPreparation: false)
+        XCTAssertFalse(blocked)
+        XCTAssertTrue(controller.hasDeferredStartupRoute)
+        XCTAssertTrue(controller.address.isEmpty)
+        keychain.forcedCopyStatus = nil
+        let ready = await controller.recoverRouteFromForeground(appStore: store, refreshPathDiagnosticAfterPreparation: false)
+        XCTAssertTrue(ready)
+        XCTAssertFalse(controller.hasDeferredStartupRoute)
+        XCTAssertEqual(controller.address, "tailcat:b")
+        XCTAssertEqual(store.token, "fixture-b")
+        XCTAssertEqual(store.connectionEndpoint, endpoint)
+        XCTAssertEqual(store.activeConnectionProfile?.connectionRoute, .managedTailcat)
+        XCTAssertEqual(try tokens.loadTailcatExperimentAddress(), "tailcat:unused")
+        XCTAssertEqual(try tokens.loadTailcatAddress(profileID: "a"), "tailcat:a")
+    }
+
+    func testForegroundCredentialErrorAfterBackgroundIsRetired() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "RetiredForegroundRead")
+        defer { fixture.tearDown() }
+        let appStore = fixture.appStore
+        appStore.suspendCredentialsForBackground()
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        fixture.keychain.blockReads(
+            account: "agentd-profile.\(FakeHost.a.profileID)",
+            failingWith: errSecInteractionNotAllowed
+        )
+        let restore = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                scope: scope
+            ) {}
+        }
+        try await waitUntil { fixture.keychain.isBlocking }
+
+        restore.cancel()
+        fixture.store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        fixture.keychain.release()
+
+        guard case .failure(let error) = await restore.result else {
+            return XCTFail("迟到的旧读取失败不能成为当前恢复结论")
+        }
+        XCTAssertTrue(error is CancellationError)
+        let outcome = await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+            error, appStore: appStore, sessionStore: fixture.store, scope: scope
+        )
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertTrue(fixture.store.isAppInBackground)
+        XCTAssertNotEqual(appStore.credentialLifecycleGeneration, scope.credentialLifecycleGeneration)
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(appStore.token.isEmpty)
+        XCTAssertNil(appStore.lastError)
+    }
+
+    func testCurrentForegroundCredentialReadFailureSurvivesCancellationFlag() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "CurrentForegroundRead")
+        defer { fixture.tearDown() }
+        let appStore = fixture.appStore
+        appStore.suspendCredentialsForBackground()
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        fixture.keychain.blockReads(
+            account: "agentd-profile.\(FakeHost.a.profileID)",
+            failingWith: errSecInteractionNotAllowed
+        )
+        let restore = Task { @MainActor in
+            do {
+                try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                    appStore: appStore, scope: scope
+                ) {}
+                XCTFail("当前恢复应保留真实读取错误")
+                return ForegroundResumeOutcome.completed
+            } catch {
+                if case TokenStoreError.loadFailed(errSecInteractionNotAllowed) = error {
+                    return await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+                        error, appStore: appStore, sessionStore: fixture.store, scope: scope
+                    )
+                }
+                XCTFail("当前真实读取错误被替换：\(error)")
+                return ForegroundResumeOutcome.cancelled
+            }
+        }
+        try await waitUntil { fixture.keychain.isBlocking }
+
+        restore.cancel()
+        fixture.keychain.release()
+
+        let outcome = await restore.value
+        XCTAssertEqual(outcome, .credentialsUnavailable)
+        XCTAssertEqual(appStore.lastError, TokenStoreError.loadFailed(errSecInteractionNotAllowed).localizedDescription)
+        XCTAssertEqual(appStore.connectionStatus, .failed(try XCTUnwrap(appStore.lastError)))
+        XCTAssertEqual(appStore.credentialLifecycleGeneration, scope.credentialLifecycleGeneration)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(appStore.hasPendingKeychainRecovery)
+    }
+
+    func testExplicitForegroundKeychainCancellationAllowsSwitchingHostsWithoutReportingFailure() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ExplicitCancelForegroundRead")
+        defer { fixture.tearDown() }
+        let appStore = fixture.appStore
+        fixture.store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        XCTAssertTrue(appStore.connectionStatus.isConnected)
+        let oldConnectCount = fixture.gateway.connectCount(.a)
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        fixture.keychain.blockReads(
+            account: "agentd-profile.\(FakeHost.a.profileID)",
+            failingWith: errSecUserCanceled
+        )
+        let restore = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                scope: scope
+            ) {}
+        }
+        try await waitUntil { fixture.keychain.isBlocking }
+        fixture.keychain.release()
+
+        guard case .failure(let error) = await restore.result else {
+            return XCTFail("系统取消没有恢复凭据")
+        }
+        let outcome = await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+            error, appStore: appStore, sessionStore: fixture.store, scope: scope
+        )
+
+        XCTAssertEqual(outcome, .credentialsUnavailable)
+        XCTAssertTrue(outcome.blocksNotificationRouting)
+        XCTAssertFalse(fixture.store.isAppInBackground)
+        XCTAssertEqual(fixture.gateway.connectCount(.a), oldConnectCount)
+        let presentation = DeviceConnectionPresentation(appStore: appStore, sessionStore: fixture.store, phase: .settled)
+        XCTAssertEqual(presentation.status, .idle)
+        XCTAssertFalse(presentation.status.isConnected)
+        XCTAssertNil(presentation.blockingDiagnosis)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.credentialLifecycleGeneration, scope.credentialLifecycleGeneration)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(appStore.hasPendingKeychainRecovery)
+        XCTAssertTrue(appStore.token.isEmpty)
+        XCTAssertNil(appStore.authenticatedCredentialFingerprint)
+
+        let didSwitch = try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+        XCTAssertTrue(didSwitch)
+        XCTAssertEqual(appStore.activeConnectionProfileID, FakeHost.b.profileID)
+        XCTAssertNotNil(appStore.authenticatedCredentialFingerprint)
+        XCTAssertFalse(appStore.hasPendingKeychainRecovery)
+    }
+
+    func testExplicitForegroundLegacyCancellationKeepsPendingReadRetry() async throws {
+        let suiteName = "ForegroundLegacyCancellation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = GatedKeychainOperations(wrapping: TestKeychainOperations(
+            itemData: Data("legacy-token".utf8), forcedAddStatus: errSecAuthFailed
+        ))
+        defer { keychain.release() }
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+        XCTAssertTrue(appStore.hasValidLegacySingleHostCredential)
+        let previousFailure = "Earlier connection failure"
+        appStore.connectionStatus = .failed(previousFailure)
+        appStore.lastError = previousFailure
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: {
+                XCTFail("取消后的本地恢复不得创建会话客户端")
+                throw AgentAPIError.invalidResponse
+            }
+        )
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        keychain.blockReads(account: "agentd-token", failingWith: errSecUserCanceled)
+        let restore = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(appStore: appStore, scope: scope) {}
+        }
+        try await waitUntil { keychain.isBlocking }
+        keychain.release()
+
+        guard case .failure(let error) = await restore.result else {
+            return XCTFail("取消的旧凭据读取不应返回成功")
+        }
+        let outcome = await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+            error, appStore: appStore, sessionStore: store, scope: scope
+        )
+
+        XCTAssertEqual(outcome, .credentialsUnavailable)
+        XCTAssertFalse(store.isAppInBackground)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(appStore.hasPendingKeychainRecovery)
+        XCTAssertFalse(appStore.hasNoConfiguredHost)
+        XCTAssertTrue(appStore.token.isEmpty)
+        XCTAssertEqual(appStore.connectionStatus, .failed(previousFailure))
+        XCTAssertEqual(appStore.lastError, previousFailure)
+        try await appStore.restoreCredentialsForForeground()
+        XCTAssertEqual(appStore.token, "legacy-token")
+        XCTAssertFalse(appStore.hasPendingKeychainRecovery)
+    }
+
+    func testForegroundReconciliationCannotRestoreAReplacementHost() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ForegroundHostReplacement")
+        defer { fixture.tearDown() }
+        let appStore = fixture.appStore
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        let oldHost = appStore.activeHostScope
+        let reconcile = PreparedConnectionGate()
+        let restore = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                scope: scope
+            ) {
+                await reconcile.wait()
+            }
+        }
+        await reconcile.waitUntilStarted()
+        defer { Task { await reconcile.release() } }
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: FakeHost.b.endpoint,
+            token: "token-b",
+            profileTarget: .existingProfile(id: FakeHost.b.profileID),
+            installationID: FakeHost.b.installationID
+        ))
+        let currentStatus = appStore.connectionStatus
+        await reconcile.release()
+        let result = await restore.result
+
+        XCTAssertThrowsError(try result.get()) { error in
+            XCTAssertTrue(error is CancellationError, "旧电脑的恢复任务不得接管新电脑")
+        }
+        XCTAssertNotEqual(appStore.activeHostScope, oldHost)
+        XCTAssertEqual(appStore.credentialLifecycleGeneration, scope.credentialLifecycleGeneration)
+        XCTAssertEqual(appStore.activeConnectionProfileID, FakeHost.b.profileID)
+        XCTAssertEqual(appStore.connectionStatus, currentStatus)
+        XCTAssertNil(appStore.lastError)
+    }
+
+    private func suspendExternalPairingCommit(
+        to target: FakeHost, in fixture: HostSwitchFixture
+    ) async throws -> Task<Void, Never> {
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(target.endpoint)&token=replacement"))
+        fixture.keychain.blockMutation(.update, profileID: target.profileID)
+        let opening = Task { await fixture.store.openPairingLink(url) }
+        try await waitUntil { fixture.keychain.isBlocking }
+        return opening
+    }
+
+    func testDirectCommitCannotInterleaveWithPendingExternalWrite() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "DirectCommitDuringPairing")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let target = try XCTUnwrap(app.connectionProfiles.first { $0.id == FakeHost.b.profileID })
+        let previous = try await app.credentialVault.token(for: target.id)
+        let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+        let competing = PreparedConnectionSettings(
+            endpoint: target.endpoint, token: UUID().uuidString,
+            profileTarget: .existingProfile(id: target.id), installationID: target.installationID
+        )
+        await XCTAssertThrowsErrorAsync(try await app.commitConnectionSettings(competing)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        _ = fixture.store.notificationNavigation.accept()
+        fixture.keychain.release()
+        await opening.value
+        let restored = try await app.credentialVault.token(for: target.id)
+        XCTAssertTrue(restored == previous)
+        XCTAssertEqual(app.activeConnectionProfileID, FakeHost.a.profileID)
+    }
+
+    func testRejectedExternalRollbackReportsFailureWithoutOverwritingFreshFeedback() async throws {
+        for hasNewFeedback in [false, true] {
+            let fixture = try await makeHostSwitchFixture(testName: "RollbackFeedback")
+            defer { fixture.tearDown() }
+            let app = fixture.appStore
+            let saved = try XCTUnwrap(app.activeConnectionProfile)
+            let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+            _ = fixture.store.notificationNavigation.accept()
+            let currentMessage = "More recent connection result"
+            if hasNewFeedback {
+                app.connectionStatus = .failed(currentMessage)
+                app.lastError = currentMessage
+            }
+            let status = app.connectionStatus
+            fixture.keychain.rejectNextUpdate(profileID: FakeHost.b.profileID)
+            fixture.keychain.release()
+            await opening.value
+            XCTAssertEqual(app.activeConnectionProfile, saved)
+            XCTAssertEqual(app.connectionStatus, status)
+            XCTAssertEqual(app.lastError, hasNewFeedback ? currentMessage : L10n.text("ui.need_to_re_pair"))
+            let target = try? await app.hostProbeDescriptor(profileID: FakeHost.b.profileID)
+            XCTAssertTrue(target == nil)
+            XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0)
+        }
+    }
+
+    func testExpiredExternalPairingCannotCommitWhileCredentialWriteIsBlocked() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ExpiredExternalPairing", preparationTimeout: 2)
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let oldScope = app.activeHostScope
+        let profiles = app.connectionProfiles
+        let targetID = FakeHost.b.profileID
+        let storage = TokenStore(keychain: fixture.keychain)
+        let prior = try storage.load(profileID: targetID)
+        XCTAssertFalse(prior.isEmpty)
+
+        // 此时已完成真实预热和首次租约校验，写入仍停在 Vault 中。
+        let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+        do {
+            XCTAssertEqual(fixture.gateway.connectCount(.b), 1)
+            // 以候选连接实际关闭为准，不能只等一个估计的剩余时长。
+            try await waitUntil(timeout: 5) { fixture.gateway.openConnectionCount(.b) == 0 }
+            XCTAssertTrue(fixture.keychain.isBlocking)
+        } catch {
+            fixture.keychain.release()
+            await opening.value
+            throw error
+        }
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(app.lastError, ConnectionProfileError.preparedContextExpired.localizedDescription)
+        XCTAssertEqual(app.activeHostScope, oldScope)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0)
+        XCTAssertEqual(fixture.store.selectedSessionID, FakeHost.a.sessionID)
+        XCTAssertNil(fixture.store.inFlightConnectionChangeGeneration)
+        let restored = try await app.credentialVault.token(for: targetID)
+        XCTAssertTrue(restored == prior)
+        XCTAssertTrue(try storage.load(profileID: targetID) == prior)
+        let reopened = AppStore(defaults: fixture.defaults, tokenStore: storage, prefersLocalConnection: false)
+        XCTAssertEqual(reopened.activeConnectionProfileID, oldScope.profileID)
+        XCTAssertEqual(reopened.connectionProfiles, profiles)
+    }
+
+    func testExternalPairingKeepsPlatformRefreshDuringCommit() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PairingPlatformDuringCommit")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let saved = try XCTUnwrap(app.activeConnectionProfile)
+        let target = try XCTUnwrap(app.connectionProfiles.first { $0.id == FakeHost.b.profileID })
+        let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+
+        app.rememberHostPlatform(.linux, profileID: saved.id, expectedRevision: saved.revision)
+        app.rememberHostPlatform(.windows, profileID: target.id, expectedRevision: target.revision)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .linux)
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfileID, target.id)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .apple, "目标电脑以本次验证的平台为准")
+        XCTAssertEqual(app.connectionProfiles.first { $0.id == saved.id }?.hostPlatform, .linux)
+        let restored = AppStore(
+            defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in }
+        )
+        XCTAssertEqual(restored.activeConnectionProfileID, target.id)
+        XCTAssertEqual(restored.connectionProfiles.first { $0.id == saved.id }?.hostPlatform, .linux)
+    }
+
+    func testExternalPairingRollsBackSupersededCommit() async throws {
+        enum Change: CaseIterable { case rename, installation, notification }
+        for change in Change.allCases {
+            let fixture = try await makeHostSwitchFixture(testName: "PairingSupersededDuringCommit")
+            defer { fixture.tearDown() }
+            let app = fixture.appStore
+            let saved = try XCTUnwrap(app.activeConnectionProfile)
+            let target = FakeHost.b
+            let memory = TokenStore(keychain: fixture.keychain)
+            let original = try memory.load(profileID: target.profileID)
+            let opening = try await suspendExternalPairingCommit(to: target, in: fixture)
+
+            switch change {
+            case .rename:
+                XCTAssertTrue(try app.renameConnectionProfile(id: saved.id, displayName: "Edited"))
+            case .installation:
+                // 身份单独变化，即使没有递增 revision 也不能放行。
+                var profiles = app.connectionProfiles
+                let index = try XCTUnwrap(profiles.firstIndex { $0.id == target.profileID })
+                profiles[index].installationID = "replacement-installation"
+                app.replaceConnectionProfiles(profiles)
+            case .notification:
+                _ = fixture.store.notificationNavigation.accept()
+            }
+            let latest = app.connectionProfiles
+            fixture.keychain.release()
+            await opening.value
+
+            XCTAssertEqual(app.activeConnectionProfileID, saved.id, "\(change)")
+            XCTAssertEqual(app.connectionProfiles, latest, "\(change)")
+            XCTAssertNil(app.lastError, "\(change)")
+            XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0, "\(change)")
+            XCTAssertTrue(try memory.load(profileID: target.profileID) == original, "\(change)")
+        }
+    }
+
+    func testLaterCrossHostNotificationSupersedesExternalPairing() async throws {
+        for pairingInFlight in [false, true] {
+            let fixture = try await makeHostSwitchFixture(testName: "NotificationDuringPairing")
+            defer { fixture.tearDown() }
+            let store = fixture.store
+            let app = fixture.appStore
+            let savedB = try XCTUnwrap(app.connectionProfiles.first { $0.id == FakeHost.b.profileID })
+            let destination = FakeHost.c
+            let inbox = LockScreenApprovalInbox()
+            inbox.navigationOwnership = store.notificationNavigation
+            let registration = try notificationRegistration(for: destination, defaults: fixture.defaults)
+            let opening: Task<Void, Never>?
+            if pairingInFlight {
+                // 握手挂起时 Vault 仍能读取 C；不能把 B 停在写凭据处，否则通知也会一直等 Vault。
+                fixture.gateway.setBehavior(.b, FakeHostBehavior(hangsHandshake: true))
+                let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(FakeHost.b.endpoint)&token=replacement"))
+                opening = Task { await store.openPairingLink(url) }
+                try await waitUntil { fixture.gateway.connectCount(.b) == 1 }
+            } else {
+                opening = nil
+            }
+            defer { opening?.cancel() }
+
+            let delivery = try receiveMessage(from: destination, deviceID: registration.deviceID, inbox: inbox)
+            let notification = delivery.notification
+            let intent = delivery.navigationIntent
+            XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+            XCTAssertFalse(LockScreenApprovalRouting.isLocalRouteEligible(
+                notification, activeProfileID: app.activeConnectionProfileID, profiles: app.connectionProfiles
+            ))
+            _ = try registration.ticketForRoute(notification, id: destination.profileID)
+            let source = try await LockScreenApprovalRouting.sourceClient(
+                for: notification, appStore: app, sessionStore: store,
+                recoverRouteFromBackground: false, navigationIntent: intent
+            )
+            // RootView 在直连电脑上先定位再切机。只替换远端定位结果，不向真实服务发送请求。
+            let located = PushActionRouteResponse(
+                runtime: "codex", threadID: destination.sessionID, projectID: destination.project.id,
+                kind: "message", threadAuthorized: true
+            )
+            XCTAssertTrue(located.matches(notification, requireAuthorization: registration.isMultiSource(source.profileID)))
+            _ = try registration.ticketForRoute(notification, id: source.profileID)
+            XCTAssertEqual(source.profileID, destination.profileID)
+            XCTAssertEqual(app.activeConnectionProfileID, FakeHost.a.profileID)
+            do {
+                _ = try await store.switchConnectionProfile(id: source.profileID, notificationIntent: intent)
+            } catch {
+                opening?.cancel()
+                await opening?.value
+                throw error
+            }
+            await opening?.value
+
+            XCTAssertEqual(app.activeConnectionProfileID, destination.profileID)
+            XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+            XCTAssertEqual(app.connectionProfiles.first { $0.id == savedB.id }, savedB)
+            XCTAssertNil(app.lastError)
+        }
+    }
+
+    func testNotificationLookupWaitsForExternalRollbackOnTheSameHost() async throws {
+        for replaceIntent in [false, true] {
+            let fixture = try await makeHostSwitchFixture(testName: "NotificationLookupDuringRollback")
+            defer { fixture.tearDown() }
+            let store = fixture.store
+            let app = fixture.appStore
+            let target = FakeHost.b
+            let previous = try await app.credentialVault.token(for: target.profileID)
+            let inbox = LockScreenApprovalInbox()
+            inbox.navigationOwnership = store.notificationNavigation
+            let registration = try notificationRegistration(for: target, defaults: fixture.defaults)
+            let opening = try await suspendExternalPairingCommit(to: target, in: fixture)
+            defer { opening.cancel() }
+
+            let delivery = try receiveMessage(from: target, deviceID: registration.deviceID, inbox: inbox)
+            let intent = delivery.navigationIntent
+            _ = try registration.ticketForRoute(delivery.notification, id: target.profileID)
+            // 直连通知先定位，直接调用 switchConnectionProfile 会跳过这次凭据读取。
+            let lookup = Task { @MainActor in
+                let source = try await LockScreenApprovalRouting.sourceClient(
+                    for: delivery.notification, appStore: app, sessionStore: store,
+                    recoverRouteFromBackground: false, navigationIntent: intent
+                )
+                XCTAssertTrue(source.client.token == previous, "定位只能使用回滚后的原凭据")
+                return source.profileID
+            }
+            defer { lookup.cancel() }
+            try await waitUntil { !store.connectionSwitchSupersession.idleWaiters.isEmpty }
+            if replaceIntent { _ = store.notificationNavigation.accept() }
+            fixture.keychain.release()
+            await opening.value
+            let result = await lookup.result
+            XCTAssertTrue(store.connectionSwitchSupersession.idleWaiters.isEmpty)
+            XCTAssertEqual(app.activeConnectionProfileID, FakeHost.a.profileID)
+            if replaceIntent {
+                XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+            } else {
+                let sourceID = try result.get()
+                XCTAssertEqual(sourceID, target.profileID)
+                _ = try await store.switchConnectionProfile(id: sourceID, notificationIntent: intent)
+                XCTAssertEqual(app.activeConnectionProfileID, target.profileID)
+                XCTAssertNil(app.lastError)
+            }
+        }
+    }
+
+    func testNotificationSwitchWaitsForExternalRollbackAndRechecksNavigation() async throws {
+        enum Action: CaseIterable { case proceed, cancel, navigate, replace }
+        for action in Action.allCases {
+            let fixture = try await makeHostSwitchFixture(testName: "NotificationDuringExternalRollback")
+            defer { fixture.tearDown() }
+            let store = fixture.store
+            let vault = fixture.appStore.credentialVault
+            let previous = try await vault.token(for: FakeHost.b.profileID)
+            let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+            let intent = store.notificationNavigation.accept()
+            let switching = Task {
+                try await store.switchConnectionProfile(id: FakeHost.c.profileID, notificationIntent: intent)
+            }
+            try await waitUntil { !store.connectionSwitchSupersession.idleWaiters.isEmpty }
+            XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+            XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0)
+            XCTAssertEqual(fixture.gateway.connectCount(.c), 0)
+
+            switch action {
+            case .proceed: break
+            case .cancel:
+                switching.cancel()
+                try await waitUntil { store.connectionSwitchSupersession.idleWaiters.isEmpty }
+            case .navigate:
+                store.returnToSessionList()
+            case .replace:
+                _ = store.notificationNavigation.accept()
+            }
+            fixture.keychain.release()
+            await opening.value
+            let result = await switching.result
+            let restored = try await vault.token(for: FakeHost.b.profileID)
+            XCTAssertTrue(previous == restored)
+            XCTAssertTrue(store.connectionSwitchSupersession.idleWaiters.isEmpty)
+            if action == .proceed {
+                XCTAssertTrue(try result.get())
+                XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.c.profileID)
+                XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+            } else {
+                XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+                XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+                XCTAssertEqual(fixture.gateway.connectCount(.c), 0)
+            }
+        }
+    }
+
+    private func notificationRegistration(for host: FakeHost, defaults: UserDefaults) throws -> LockScreenApprovalStore {
+        let keychain = TestKeychainOperations()
+        let identity = PushInstallationIdentityStore(keychain: keychain)
+        try identity.save(.make())
+        defaults.set(true, forKey: "lockScreenApproval.enabled")
+        defaults.set(host.profileID, forKey: "lockScreenApproval.registeredProfileID")
+        return LockScreenApprovalStore(
+            defaults: defaults, ticketStore: PushTicketStore(keychain: keychain), identityStore: identity,
+            environment: .sandbox,
+            resultCache: NotificationResultCache(directory: URL.temporaryDirectory.appending(path: UUID().uuidString)),
+            clearNotificationTitleCache: {}, requestAuthorization: { false }
+        )
+    }
+
+    private func receiveMessage(
+        from host: FakeHost, deviceID: String, inbox: LockScreenApprovalInbox
+    ) throws -> LockScreenApprovalDelivery {
+        let payload: [String: Any] = [
+            "version": 1, "event": "turn.completed", "runtime": "codex", "approval_kind": "",
+            "action_id": "act-notification-switch", "device_id": deviceID, "host_tag": "A1C3",
+            "profile_id": LockScreenApprovalRouting.profileTag(installationID: host.installationID),
+            "session_tag": LockScreenApprovalRouting.messageSessionTag(threadID: host.sessionID),
+            "expires_at": ISO8601DateFormatter().string(from: Date().addingTimeInterval(300))
+        ]
+        XCTAssertTrue(inbox.receive(userInfo: ["mimi": payload], actionIdentifier: "open"))
+        return try XCTUnwrap(inbox.pending)
+    }
+
+    func testExternalPairingCommitExcludesDeletionAndForgetting() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PairingBeforeDelete")
+        defer { fixture.tearDown() }
+        let target = FakeHost.b
+        let opening = try await suspendExternalPairingCommit(to: target, in: fixture)
+
+        await XCTAssertThrowsErrorAsync(try await fixture.store.deleteConnectionProfile(id: target.profileID)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        await XCTAssertThrowsErrorAsync(try await fixture.store.clearCurrentConnectionProfile()) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, target.profileID)
+        XCTAssertEqual(fixture.appStore.connectionProfiles.count, FakeHost.allCases.count)
+        XCTAssertEqual(try TokenStore(keychain: fixture.keychain).load(profileID: target.profileID), "replacement")
+    }
+
+    func testSavedHostDeletionExcludesExternalPairingCommit() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "DeleteBeforePairing")
+        defer { fixture.tearDown() }
+        let target = FakeHost.b
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(target.endpoint)&token=replacement"))
+        fixture.keychain.blockMutation(.delete, profileID: target.profileID)
+        let deletion = Task { try await fixture.store.deleteConnectionProfile(id: target.profileID) }
+        try await waitUntil { fixture.keychain.isBlocking }
+
+        await fixture.store.openPairingLink(url)
+        XCTAssertEqual(fixture.appStore.lastError, ConnectionProfileError.operationInProgress.localizedDescription)
+        fixture.keychain.release()
+        try await deletion.value
+
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+        XCTAssertEqual(fixture.appStore.connectionProfiles.map(\.id), [FakeHost.a.profileID, FakeHost.c.profileID])
+        XCTAssertEqual(try TokenStore(keychain: fixture.keychain).load(profileID: target.profileID), "")
+    }
+
     func testSlowHostHandshakeDoesNotBlockSwitchingToAnotherHost() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "SupersedeSlowHost")
         defer { fixture.tearDown() }
@@ -307,7 +1021,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         defer { slowSwitch.cancel() }
 
         fixture.store.cancelConnectionSwitch()
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
         do {
             _ = try await slowSwitch.value
             XCTFail("提交途中被取消的切换不能生效")
@@ -334,7 +1048,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
             try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
         }
         try await Task.sleep(nanoseconds: 50_000_000)
-        fixture.keychain.releaseReads()
+        fixture.keychain.release()
         let staleOutcome = await slowSwitch.result
         XCTAssertThrowsError(try staleOutcome.get(), "被改选的切换不能提交") {
             XCTAssertTrue($0 is CancellationError, "\($0)")
@@ -944,7 +1658,7 @@ private struct HostSwitchFixture {
     let keychain: GatedKeychainOperations
 
     func tearDown() {
-        keychain.releaseReads()
+        keychain.release()
         FakeHostURLProtocol.uninstall(gateway)
         defaults.removePersistentDomain(forName: suiteName)
     }
@@ -1027,12 +1741,19 @@ private func makeHostSwitchFixture(
     )
 }
 
-/// 可以把某个账号的 Keychain 读取卡住的包装：凭据保管库 actor 被这次读取占住时，
-/// 切换提交里对保管库的 await 就停在那里，用例可以在「提交途中」改选或取消。
-private final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
+/// 在指定账号的一次 Keychain 操作中暂停 Vault，便于从 MainActor 发起竞争操作。
+final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
+    enum Operation { case read, update, delete }
+    private var blockedOperation: Operation = .read
     private let wrapped: TestKeychainOperations
     private let lock = NSLock()
     private var blockedAccount: String?
+    private var blockedReadStatus: OSStatus?
+    private var rejectedUpdateAccount: String?
+
+    func rejectNextUpdate(profileID: String) {
+        lock.withLock { rejectedUpdateAccount = "agentd-profile." + profileID }
+    }
     private var gate = DispatchSemaphore(value: 0)
     private var blockingCount = 0
 
@@ -1042,14 +1763,24 @@ private final class GatedKeychainOperations: KeychainOperating, @unchecked Senda
 
     var isBlocking: Bool { lock.withLock { blockingCount > 0 } }
 
-    func blockReads(account: String) {
+    func blockReads(account: String, failingWith status: OSStatus? = nil) {
+        block(.read, account: account, failingWith: status)
+    }
+
+    func blockMutation(_ operation: Operation, profileID: String) {
+        block(operation, account: "agentd-profile." + profileID, failingWith: nil)
+    }
+
+    private func block(_ operation: Operation, account: String, failingWith status: OSStatus?) {
         lock.withLock {
+            blockedOperation = operation
             blockedAccount = account
+            blockedReadStatus = status
             gate = DispatchSemaphore(value: 0)
         }
     }
 
-    func releaseReads() {
+    func release() {
         let (gate, waiters) = lock.withLock { () -> (DispatchSemaphore, Int) in
             blockedAccount = nil
             return (self.gate, blockingCount)
@@ -1057,24 +1788,39 @@ private final class GatedKeychainOperations: KeychainOperating, @unchecked Senda
         for _ in 0..<waiters { gate.signal() }
     }
 
-    func copyMatching(_ query: CFDictionary, result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+    private func waitIfBlocked(_ operation: Operation, query: CFDictionary) -> OSStatus? {
         let account = (query as NSDictionary)[kSecAttrAccount as String] as? String
-        let gate = lock.withLock { () -> DispatchSemaphore? in
-            guard let account, account == blockedAccount else { return nil }
+        let read = lock.withLock { () -> (DispatchSemaphore, OSStatus?)? in
+            guard let account, account == blockedAccount, blockedOperation == operation else { return nil }
             blockingCount += 1
-            return self.gate
+            return (gate, blockedReadStatus)
         }
-        if let gate {
+        if let (gate, status) = read {
             _ = gate.wait(timeout: .now() + 10)
             lock.withLock { blockingCount -= 1 }
+            return status
         }
-        return wrapped.copyMatching(query, result: result)
+        return nil
+    }
+
+    func copyMatching(_ query: CFDictionary, result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        waitIfBlocked(.read, query: query) ?? wrapped.copyMatching(query, result: result)
     }
 
     func update(_ query: CFDictionary, attributesToUpdate: CFDictionary) -> OSStatus {
-        wrapped.update(query, attributesToUpdate: attributesToUpdate)
+        let account = (query as NSDictionary)[kSecAttrAccount as String] as? String
+        let reject = lock.withLock {
+            guard let account, account == rejectedUpdateAccount else { return false }
+            rejectedUpdateAccount = nil
+            return true
+        }
+        if reject { return errSecInteractionNotAllowed }
+        return waitIfBlocked(.update, query: query) ?? wrapped.update(query, attributesToUpdate: attributesToUpdate)
     }
 
     func add(_ attributes: CFDictionary) -> OSStatus { wrapped.add(attributes) }
-    func delete(_ query: CFDictionary) -> OSStatus { wrapped.delete(query) }
+
+    func delete(_ query: CFDictionary) -> OSStatus {
+        waitIfBlocked(.delete, query: query) ?? wrapped.delete(query)
+    }
 }

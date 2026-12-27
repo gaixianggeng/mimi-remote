@@ -93,8 +93,13 @@ func TestFileUploadCapabilityRolloutMatrix(t *testing.T) {
 			if capabilityListContains(version.Capabilities, fileUploadCapability) != item.wantDeclared {
 				t.Fatalf("capability 声明不符：%+v", version.Capabilities)
 			}
-			if len(version.CapabilityStatuses) != 2 {
+			if len(version.CapabilityStatuses) != len(protocolcontract.Capabilities()) {
 				t.Fatalf("状态声明应覆盖已知可选能力：%+v", version.CapabilityStatuses)
+			}
+			artifact := findCapabilityStatus(version.CapabilityStatuses, htmlArtifactCapability)
+			if capabilityListContains(version.Capabilities, htmlArtifactCapability) ||
+				artifact.State != capabilityStateDependencyUnavailable || artifact.Reason != capabilityReasonStorageUnavailable {
+				t.Fatal("缺少本地 Codex 目录的主机不应启用 HTML 扩展读取")
 			}
 			status := findCapabilityStatus(version.CapabilityStatuses, fileUploadCapability)
 			if status.Name != fileUploadCapability ||

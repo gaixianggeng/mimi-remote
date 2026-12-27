@@ -130,7 +130,7 @@ func newRuntimeDeepSeekHarness(t *testing.T, token string, withModel bool) *http
 		http.SetCookie(w, &http.Cookie{Name: "harness_session", Value: "fixture", Path: "/"})
 		w.WriteHeader(http.StatusSeeOther)
 	})
-	mux.HandleFunc("/api/session/modelCatalog", func(w http.ResponseWriter, request *http.Request) {
+	mux.HandleFunc("/api/models/catalog", func(w http.ResponseWriter, request *http.Request) {
 		if cookie, err := request.Cookie("harness_session"); err != nil || cookie.Value != "fixture" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

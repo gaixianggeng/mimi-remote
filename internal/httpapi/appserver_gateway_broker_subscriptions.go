@@ -16,6 +16,10 @@ type brokerSubscriptionRelease struct {
 
 // 调用方持有 b.mu。只读取任务标识，不缓存对话内容。
 func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool {
+	b.removeCompletedLocked()
+	if !b.canObserveOffline() {
+		return false
+	}
 	if b.threadHasActiveTurnLocked(threadID) {
 		return true
 	}
@@ -130,9 +134,8 @@ func (b *codexGatewayBroker) reserveDeferredSubscriptionRelease(threadID string)
 	return release
 }
 
-func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(payload []byte) bool {
-	var frame appServerGatewayFrame
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || frame.Method != "" {
+func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(frame *appServerGatewayFrame) bool {
+	if frame == nil || frame.ID == nil || frame.Method != "" {
 		return false
 	}
 	var id string

@@ -527,6 +527,7 @@ open_simulator_ui() {
   fi
 }
 
+# development-cache 例外：设备选择函数从共享缓存派生各 UDID 的目录，显式覆盖只用于本次运行。
 run_xcodebuild() {
   local action="$1"
   shift
@@ -535,12 +536,17 @@ run_xcodebuild() {
   echo "    DerivedData: $SELECTED_DERIVED_DATA"
   echo "    reason: $SELECTED_REASON"
 
+  # a2ui 的 A2UIJSON / BasicCatalog 使用 SwiftPM `.buildTool()` 插件 A2UISchemaGeneratorPlugin
+  # 从规范 JSON 生成源码；a2ui 已在 project.yml / Package.resolved 中锁定精确提交并经许可门禁校验。
+  # 无头 xcodebuild（本机、Mac Studio、GitHub Actions）需传 -skipPackagePluginValidation，
+  # 仅跳过插件交互确认，不关闭 SwiftPM 插件沙盒，也不放宽 Swift Macro 校验。
   "$XCODEBUILD_BIN" \
     -project "$PROJECT_PATH" \
     -scheme "$SCHEME" \
     -configuration "$CONFIGURATION" \
     -destination "$SELECTED_DESTINATION" \
     -derivedDataPath "$SELECTED_DERIVED_DATA" \
+    -skipPackagePluginValidation \
     CODE_SIGNING_ALLOWED=NO \
     "$@" \
     "$action"

@@ -695,6 +695,56 @@ enum ConnectionRouteFormatting {
         return parts.joined(separator: " · ")
     }
 
+    /// 首页「连接线路」单行摘要：合并连接方式与实时探测结果（如 `Tailscale · 直连 14 ms`、`局域网 · 12 ms`、`Tailscale`）。
+    /// 未探测时不附带「未检测」，保持行尾干净只展示方式名；连接中或失败则明确写出状态。
+    static func connectionRouteSummary(
+        methodTitle: String,
+        pendingTitle: String? = nil,
+        probeDetail: String? = nil
+    ) -> String {
+        let trimmedMethod = methodTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pending = pendingTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return trimmedMethod.isEmpty ? pending : "\(trimmedMethod) · \(pending)"
+        }
+        if let detail = probeDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            return trimmedMethod.isEmpty ? detail : "\(trimmedMethod) · \(detail)"
+        }
+        return trimmedMethod
+    }
+
+    /// 首页「连接线路」拼接在方式名之后的紧凑探测明细（路径与延迟用空格隔开，避免双中点过长）。
+    static func inlineProbeDetail(_ diagnostic: TailcatPathDiagnostic) -> String {
+        guard diagnostic.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(diagnostic.path)
+        if diagnostic.requestSucceeded == false {
+            return "\(pathText) · \(L10n.text("ui.tailcat_request_failed"))"
+        }
+        if let millis = diagnostic.latencyMillis ?? diagnostic.requestLatencyMillis {
+            return "\(pathText) \(latencyText(millis))"
+        }
+        return pathText
+    }
+
+    static func inlineProbeDetail(_ probe: FallbackRouteProbe) -> String? {
+        guard probe.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(probe.pathKind)
+        let latency = probe.httpMillis.map(latencyText)
+        switch (pathText, latency) {
+        case let (path?, ms?):
+            return "\(path) \(ms)"
+        case let (path?, nil):
+            return path
+        case let (nil, ms?):
+            return ms
+        case (nil, nil):
+            return nil
+        }
+    }
+
     /// 「连接方式」页的完整摘要：路径 · 延迟 · HTTP 耗时 · 时间。数字只代表探测那一刻。
     static func compactSummary(_ diagnostic: TailcatPathDiagnostic) -> String {
         var parts: [String] = []

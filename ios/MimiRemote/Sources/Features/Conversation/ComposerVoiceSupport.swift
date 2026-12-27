@@ -2,6 +2,100 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+/// 优先保留一行说明和完整的操作名。放不下时仅把恢复操作移到下一行。
+struct ComposerVoiceErrorRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .footnote) private var labelSize: CGFloat = 13
+
+    let message: String
+    let isTranscribing: Bool
+    let retry: (() -> Void)?
+    let useCodex: (() -> Void)?
+    let dismiss: () -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                notice.fixedSize()
+                Spacer(minLength: 4)
+                recovery.fixedSize()
+                close
+            }
+            VStack(alignment: .trailing, spacing: 0) {
+                HStack(spacing: 4) {
+                    notice.fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    close
+                }
+                recovery
+            }
+        }
+        .padding(.leading, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .buttonStyle(.plain)
+    }
+
+    private var notice: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+            Text(message)
+                .foregroundStyle(themeStore.tokens(for: scheme).conversationSecondaryText)
+        }
+        .font(themeStore.uiFont(size: labelSize))
+    }
+
+    @ViewBuilder
+    private var recovery: some View {
+        if let retry {
+            Button(action: retry) {
+                if isTranscribing {
+                    ProgressView().controlSize(.small)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                } else {
+                    actionTitle(L10n.text("ui.try_transcribing_again"))
+                }
+            }
+            .disabled(isTranscribing)
+            .accessibilityLabel(L10n.text("ui.retry_speech_transcription"))
+            .help(L10n.text("ui.resubmit_the_recording_you_just_made"))
+        } else if let useCodex {
+            Button(action: useCodex) {
+                actionTitle(L10n.text("ui.use_codex_voice_input"))
+            }
+            .accessibilityIdentifier("composer.voice.useCodex")
+        }
+    }
+
+    private func actionTitle(_ title: String) -> some View {
+        let accent = themeStore.tokens(for: scheme).accent
+        return Text(title)
+            .font(themeStore.uiFont(size: labelSize, weight: .medium))
+            .foregroundStyle(accent)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minHeight: 32)
+            .background(accent.opacity(0.09), in: Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private var close: some View {
+        Button(action: dismiss) {
+            Image(systemName: "xmark")
+                .font(themeStore.uiFont(size: 13, weight: .medium))
+                .foregroundStyle(themeStore.tokens(for: scheme).conversationSecondaryText)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L10n.text("ui.close_prompt"))
+        .accessibilityIdentifier("composer.voice.dismissError")
+    }
+}
+
 struct AppleVoiceStartupWatchdog {
     static let defaultTimeout: Duration = .seconds(15)
 
@@ -158,14 +252,15 @@ struct VoiceMicButton: View {
             }
             // 与工具栏其它图标同一尺寸与字重（#835 规则 3.6）。
             .font(themeStore.uiFont(size: 17, weight: .medium))
-            // 空闲态和其它工具按钮保持中性；录音、准备和转写才使用主题紫表达活动状态。
-            .foregroundStyle(
-                state.isActive
-                    ? tokens.accentText
-                    : (usesPhoneStyle ? tokens.conversationPrimaryText : tokens.primaryText)
-            )
+            // 手机上的语音/发送共用主操作位置，宽屏的独立语音按钮保持次级。
+            .foregroundStyle(usesPhoneStyle ? tokens.primaryActionForeground : (state.isActive ? tokens.accentText : tokens.primaryText))
+            .tint(usesPhoneStyle ? tokens.primaryActionForeground : tokens.accent)
+            .frame(width: 36, height: 36)
+            .background {
+                Circle().fill(usesPhoneStyle ? tokens.primaryAction : tokens.composerInactiveActionSurface)
+            }
             .frame(width: 44, height: 44)
-            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         // 准备音频会话可能耗时，必须允许用户再次点击取消；否则准备卡住时按钮会永久无响应。
@@ -388,6 +483,14 @@ struct AdvancedTurnOptionsSheet: View {
                         }
                     }
 
+                    Picker(L10n.text("ui.summary"), selection: $draft.reasoningSummary) {
+                        Text(L10n.text("ui.default_option"))
+                            .tag(Optional<CodexAppServerReasoningSummary>.none)
+                        ForEach(CodexAppServerReasoningSummary.allCases) { summary in
+                            Text(summary.rawValue).tag(Optional(summary))
+                        }
+                    }
+
                     Picker(L10n.text("ui.service_tier"), selection: $draft.serviceTier) {
                         Text(L10n.text("ui.default_option"))
                             .tag(Optional<String>.none)
@@ -462,7 +565,7 @@ struct AdvancedTurnOptionsSheet: View {
         if let modelID {
             return scoped.first { $0.model.caseInsensitiveCompare(modelID) == .orderedSame }
         }
-        return scoped.first(where: \.isDefault) ?? scoped.first
+        return CodexAppServerModelOption.catalogDefault(in: scoped)
     }
 
     private var serviceTierOptions: [CodexAppServerModelServiceTier] {
@@ -529,6 +632,7 @@ struct AdvancedTurnOptionsSheet: View {
         draft.runtimeProvider = nil
         draft.modelProvider = nil
         draft.reasoningEffort = nil
+        draft.reasoningSummary = nil
         draft.serviceTier = nil
         draft.config = nil
         draft.baseInstructions = nil
@@ -1005,10 +1109,18 @@ final class VoiceInputController: NSObject, ObservableObject {
                 guard startRequestID == requestID else {
                     return
                 }
-                errorMessage = error.localizedDescription
+                errorMessage = Self.userFacingCodexRecordingStartupError(error)
                 finish(fileURL: nil)
             }
         }
+    }
+
+    nonisolated static func userFacingCodexRecordingStartupError(_ error: Error) -> String {
+        // 系统音频错误常含设备和实现细节；启动失败只给出稳定结论与明确恢复动作。
+        [
+            L10n.text("ui.recording_startup_failed"),
+            L10n.text("ui.please_try_again_later")
+        ].joined(separator: "\n")
     }
 
     @available(iOS 26.0, *)
@@ -1089,7 +1201,7 @@ final class VoiceInputController: NSObject, ObservableObject {
                         // 防止外层启动任务随后又把已经失败的会话标成录音中。
                         startRequestID = nil
                         cancelAppleStartupWatchdog()
-                        errorMessage = userFacingAppleSpeechError(error)
+                        errorMessage = Self.userFacingAppleSpeechError(error)
                         isPreparing = false
                         isRecording = false
                         levelMeter.reset()
@@ -1118,7 +1230,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch {
                 await session.cancel()
                 guard startRequestID == requestID else { return }
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 completeAppleInteraction(notifyFinish: true)
             }
         }
@@ -1180,7 +1292,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch is CancellationError {
                 await session.cancel()
             } catch {
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 await session.cancel()
             }
             completeAppleInteraction(notifyFinish: true)
@@ -1251,14 +1363,14 @@ final class VoiceInputController: NSObject, ObservableObject {
                 return
             }
             (self.appleSession as? AppleSpeechTranscriptionSession)?.logStartupTimeout()
-            self.errorMessage = self.userFacingAppleSpeechError(
+            self.errorMessage = Self.userFacingAppleSpeechError(
                 AppleSpeechTranscriptionError.startupTimedOut
             )
             self.cancelAppleTranscription(notifyFinish: true)
         }
     }
 
-    private func userFacingAppleSpeechError(_ error: Error) -> String {
+    static func userFacingAppleSpeechError(_ error: Error) -> String {
         let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             return L10n.text("ui.apple_voice_input_is_currently_unavailable")
@@ -1266,7 +1378,8 @@ final class VoiceInputController: NSObject, ObservableObject {
         if error is AppleSpeechTranscriptionError {
             return message
         }
-        return L10n.format("ui.apple_voice_input_failed", message)
+        // 系统语音框架的原始说明仅供诊断，输入区应给出用户可以执行的恢复动作。
+        return L10n.text("ui.apple_voice_input_stopped_please_try_again")
     }
 
     func setErrorMessage(_ message: String?) {

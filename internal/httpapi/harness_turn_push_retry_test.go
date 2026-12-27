@@ -69,3 +69,22 @@ func TestDeepSeekTurnEndWithoutIdentityClearsNotificationArm(t *testing.T) {
 		t.Fatal("后续真实的 Mimi 提交仍应收到一次完成提醒")
 	}
 }
+
+func TestDeepSeekOnlyAcceptedFollowUpMakesResultIntermediate(t *testing.T) {
+	record, ok := decodeHarnessTurnPushRecord([]byte(`{"type":"event","event":{"type":"turn/end","seq":15,"data":{"turn":3}}}`))
+	if !ok {
+		t.Fatal("无效的结束事件")
+	}
+	for _, accepted := range []bool{true, false} {
+		watcher := &harnessTurnPushWatcher{
+			sessionID: turnPushSession,
+			pending:   map[string]*harnessTurnPushSubmission{"next": {mayBeAccepted: accepted}},
+			armed:     true,
+		}
+		watchers := harnessTurnPushWatchers{watchers: map[string]*harnessTurnPushWatcher{turnPushSession: watcher}}
+		message, deliver, done := watchers.observe(watcher, record)
+		if !deliver || done || message.Intermediate != accepted {
+			t.Fatalf("后续提交已接受=%t，错误的结束提醒状态 intermediate=%t deliver=%t done=%t", accepted, message.Intermediate, deliver, done)
+		}
+	}
+}

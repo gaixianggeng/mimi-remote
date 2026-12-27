@@ -5,8 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import type { Options, Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import { listSkills } from "../src/handlers/skills.ts";
 import { executionPolicyFor, sandboxOptions } from "../src/runtime/sandboxPolicy.ts";
-import { runSettingsFor } from "../src/runtime/settings.ts";
+import { permissionMetaFor, runSettingsFor } from "../src/runtime/settings.ts";
 import { ThreadRuntime, type RuntimeHost } from "../src/runtime/threadRuntime.ts";
 
 let root: string;
@@ -49,6 +50,7 @@ describe("执行策略", () => {
     expect(options.strictMcpConfig).toBe(true);
     expect(options.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, excludedCommands: [], filesystem: { allowWrite: [cwd], denyWrite: [], disabled: false }, network: { allowedDomains: [], deniedDomains: ["*"], strictAllowlist: true, allowAllUnixSockets: false } });
     expect(await decision(options, "Bash", { command: "echo ok" })).toBeUndefined();
+    expect(await decision(options, "ToolSearch", { query: "select:Read" })).toBeUndefined();
     expect(await decision(options, "WebFetch", { url: "https://example.com" })).toBe("deny");
     expect(await decision(options, "WebSearch", { query: "query" })).toBe("deny");
     expect(await decision(options, "mcp__server__write", {})).toBe("deny");
@@ -108,6 +110,74 @@ describe("执行策略", () => {
     expect(await sandboxOptions(executionPolicyFor("danger-full-access"), cwd)).toEqual({});
     expect(runSettingsFor({ sandbox: "danger-full-access", approvalPolicy: "never" }).permissionMode).toBe("bypassPermissions");
     expect(runSettingsFor({ approvalPolicy: "never" }).permissionMode).toBe("default");
+  });
+
+  test("permissionMetaFor 按运行时实际 permissionMode 与 executionPolicy 回报权威权限字段", () => {
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "guardian_subagent",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+    }))).toEqual({
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: { type: "dangerFullAccess" },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "read-only",
+      approvalPolicy: "on-request",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+    });
+
+    expect(permissionMetaFor({
+      executionPolicy: { type: "workspaceWrite", networkAccess: false },
+      permissionMode: "plan",
+    })).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+    });
+
+    expect(permissionMetaFor({
+      executionPolicy: { type: "workspaceWrite", networkAccess: false },
+      permissionMode: "acceptEdits",
+    })).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "accept_edits",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
+
+    expect(permissionMetaFor(runSettingsFor({
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    }))).toEqual({
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: { type: "workspaceWrite", networkAccess: false },
+    });
   });
 });
 
@@ -183,6 +253,49 @@ test("无效边界不会污染下一轮继承的设置", async () => {
   }
 });
 
+for (const sandbox of ["danger-full-access", "workspace-write", "read-only"]) {
+  test(`子目录技能与祖先命令同名时，不能把附件悄悄转为正文（${sandbox}）`, async () => {
+    const repo = path.join(root, sandbox);
+    const sub = path.join(repo, "sub");
+    const file = path.join(sub, ".claude", "skills", "probe", "SKILL.md");
+    const commands = path.join(repo, ".claude", "commands");
+    await mkdir(path.join(repo, ".git"), { recursive: true });
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, "synthetic skill");
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = path.join(root, "empty-config");
+    const harness = runtimeHarness();
+    const runtime = new ThreadRuntime("shadow", sub, harness.host, runSettingsFor({ sandbox }), false);
+    try {
+      const list = () => listSkills({ cwds: [sub], forceReload: true });
+      const before = await list();
+      expect(before.data[0]!.skills).toMatchObject([{ name: "probe", path: file, enabled: true }]);
+      await mkdir(commands, { recursive: true });
+      await writeFile(path.join(commands, "probe.md"), "other command");
+      // 目录仅授权到 sub，不应通过列表差异暴露祖先命令。发送端仍需独立核对身份。
+      expect(await list()).toEqual(before);
+      const skill: UserInput = { type: "skill", name: "probe", path: file };
+      const body: UserInput = { type: "text", text: "body", text_elements: [] };
+      for (const input of [[skill], [body, skill]]) {
+        await expect(runtime.startTurn({ input, clientUserMessageId: null, settings: {} }))
+          .rejects.toMatchObject({
+            code: -32602,
+            message: "无法确认所选 Claude 技能对应的命令。请移除该技能附件后重试。",
+            data: { accepted: false, reason: "skill_identity_conflict", retryable: false },
+          });
+      }
+      expect(harness.calls).toHaveLength(0);
+      expect(harness.sent).toHaveLength(0);
+      await complete(runtime, harness, {}, [body]);
+      expect(harness.sent).toEqual(["body"]);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+      await runtime.close();
+    }
+  });
+}
+
 test("受限档位提前合成插件里的技能并改写成插件前缀，插件外的技能不提前；完全访问不用插件，进程退出后删除插件目录", async () => {
   const workspaceWithSkills = path.join(root, "skills-workspace");
   // git 根限定技能查找范围，不受临时目录上级的影响。
@@ -235,5 +348,73 @@ test("受限档位提前合成插件里的技能并改写成插件前缀，插�
       else process.env[key] = value;
     }
     await fallback.close();
+  }
+});
+
+test("ThreadRuntime enables askWhenAutoModeCannotCheck, adopts effective permissionMode, and strips persistent suggestions when unchecked or suppressed", async () => {
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const calls: Options[] = [];
+  const completed: string[] = [];
+  let canUseToolRef: Options["canUseTool"];
+  const host: RuntimeHost = {
+    publish: (_id, method, params) => { if (method === "turn/completed") completed.push((params.turn as { id: string }).id); },
+    request: async (_id, method, params) => {
+      requests.push({ method, params });
+      return { decision: "accept" };
+    },
+    claudeExecutable: () => "unused",
+    deliveryOptions: () => ({ settingsDelivery: "initialize", mcpServersDelivery: "initialize" }),
+    log: () => {},
+    ownPids: new Set(),
+    processReady: () => {},
+    turnFinished: () => {},
+    idleCloseMs: 60_000,
+    startQuery: ({ prompt, options }) => {
+      calls.push(options!);
+      canUseToolRef = options!.canUseTool;
+      const input = prompt as AsyncIterable<SDKUserMessage> & { close(): void };
+      return {
+        async *[Symbol.asyncIterator]() {
+          for await (const message of input) {
+            if (message.message.content === "check-approvals" && canUseToolRef) {
+              const suggestion = [{ type: "addRules" as const, rules: [{ toolName: "Bash" }], behavior: "allow" as const, destination: "localSettings" as const }];
+              await canUseToolRef("Bash", { command: "echo 1" }, { signal: new AbortController().signal, toolUseID: "t1", requestId: "r1", suggestions: suggestion, autoModeUnchecked: true });
+              await canUseToolRef("Bash", { command: "echo 2" }, { signal: new AbortController().signal, toolUseID: "t2", requestId: "r2", suggestions: suggestion, suppressAlwaysAllowRule: true });
+              await canUseToolRef("Bash", { command: "echo 3" }, { signal: new AbortController().signal, toolUseID: "t3", requestId: "r3", suggestions: suggestion });
+            }
+            yield { type: "result", subtype: "success", user_message_uuids: [message.uuid], usage: {} } as unknown as SDKMessage;
+          }
+        },
+        initializationResult: async () => ({}),
+        close: () => input.close(),
+        setModel: async () => {},
+        // 模拟网关/策略不支持 auto，CLI 实际保持 default。
+        setPermissionMode: async () => ({ mode: "default" }),
+        applyFlagSettings: async () => {},
+      } as unknown as Query;
+    },
+  };
+  const runtime = new ThreadRuntime("sdk353", cwd, host, runSettingsFor({ sandbox: "danger-full-access", approvalPolicy: "on-request" }), false);
+  try {
+    const t1 = await runtime.startTurn({ input: [{ type: "text", text: "check-approvals", text_elements: [] }], clientUserMessageId: null, settings: {} });
+    for (let i = 0; i < 100 && !completed.includes(t1.id); i++) await Bun.sleep(1);
+    expect(calls[0]!.askWhenAutoModeCannotCheck).toBe(true);
+    expect(calls[0]!.settingsDelivery).toBe("initialize");
+    expect(calls[0]!.mcpServersDelivery).toBe("initialize");
+    expect(requests.map((r) => r.params.availableDecisions)).toEqual([
+      ["accept", "decline"],
+      ["accept", "decline"],
+      ["accept", "acceptWithPermissionUpdate", "decline"],
+    ]);
+
+    const t2 = await runtime.startTurn({
+      input: [{ type: "text", text: "switch-mode", text_elements: [] }],
+      clientUserMessageId: null,
+      settings: { permissionMode: "auto" },
+    });
+    for (let i = 0; i < 100 && !completed.includes(t2.id); i++) await Bun.sleep(1);
+    expect(runtime.currentSettings.permissionMode).toBe("default");
+  } finally {
+    await runtime.close();
   }
 });

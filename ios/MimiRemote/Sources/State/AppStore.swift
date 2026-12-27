@@ -12,6 +12,7 @@ final class AppStore: ObservableObject {
 
     @Published var endpoint: String
     @Published private(set) var connectionProfiles: [ConnectionProfile]
+    var deferredHostMetadata: [String: DeferredHostMetadata]?
     @Published private(set) var activeConnectionProfileID: String?
     @Published private(set) var connectionGeneration = 0
     @Published private(set) var activeHostState: ActiveHostState
@@ -42,6 +43,7 @@ final class AppStore: ObservableObject {
     private let defaults: UserDefaults
     private let tokenStore: TokenStore
     let credentialVault: HostCredentialVault
+    private var isCommittingConnectionSettings = false
     private let routeProbeTimeout: TimeInterval
     private let prefersLocalConnection: Bool
     private let allowsEphemeralLocalCredentialFallback: Bool
@@ -55,6 +57,7 @@ final class AppStore: ObservableObject {
     private let gatewayTransportFactory: (() -> CodexAppServerTransport)?
     private let hostSwitchPreparationTimeout: TimeInterval
     private let usesDefaultRouteProbe: Bool
+    let hasExplicitRouteVersionProbe: Bool
     var ephemeralLocalProfileID: String?
     private var runningPreflight: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
@@ -65,10 +68,21 @@ final class AppStore: ObservableObject {
     var isTailcatExperimentModeEnabled = false
     var tailcatExperimentEndpoint: String?
     var verifiedTailcatRoute: (generation: Int, credential: String)?
+    let memberIndex = MemberAttentionIndex()
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
+            if oldValue !== activeRuntimeBundle {
+                memberIndex.clear()
+                needsCapabilityRefreshAfterDisconnect = false
+                inFlightCapabilityRefreshTask?.cancel()
+                inFlightCapabilityRefreshTask = nil
+                if oldValue != nil { a2uiArtifactObserver?(.clearedAll) }
+            }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
+                installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
+                installA2UIArtifactObserver(on: activeRuntimeBundle)
+                installCapabilityLifecycleHooks(on: activeRuntimeBundle)
             }
         }
     }
@@ -81,6 +95,7 @@ final class AppStore: ObservableObject {
     private var runtimeRoutesHostKey: String?
     /// SessionStore 注入：Runtime 对没有被页面订阅的会话收到的权威快照（#683）。
     /// 只保存一份；bundle 换代（切主机、快速切换）时由 `activeRuntimeBundle` 的 didSet 重新挂上。
+    var codexReceiptObserver: ((SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: ((AgentSession) -> Void)? {
         didSet {
             if let activeRuntimeBundle {
@@ -88,10 +103,20 @@ final class AppStore: ObservableObject {
             }
         }
     }
+    var a2uiArtifactObserver: ((A2UIArtifactEvent) -> Void)? {
+        didSet {
+            if let activeRuntimeBundle { installA2UIArtifactObserver(on: activeRuntimeBundle) }
+        }
+    }
     private var credentialSuspensionTask: Task<Void, Never>?
     private(set) var credentialLifecycleGeneration: UInt64 = 0
     // 仅由 AppStoreCapabilities extension 使用，用 generation 拒绝迟到的协商响应。
     var capabilityNegotiationGeneration: UInt64 = 0
+    var needsCapabilityRefreshAfterDisconnect = false
+    var inFlightCapabilityRefreshTask: Task<Void, Never>?
+    var versionProbeForCapabilities: ConnectionRouteVersionProbe? { routeVersionProbe }
+    var capabilityRefreshURLSession: URLSession { agentAPISession }
+    var shouldProbeCapabilitiesInBackground: Bool { usesDefaultRouteProbe || hasExplicitRouteVersionProbe }
 #if DEBUG
     @Published private var debugWorkbenchBypassEnabled = false
     let debugLaunchConfiguration = DebugLaunchConfiguration.current()
@@ -115,7 +140,7 @@ final class AppStore: ObservableObject {
     ) {
         self.defaults = defaults
         self.tokenStore = tokenStore
-        credentialVault = HostCredentialVault(tokenStore: tokenStore)
+        credentialVault = HostCredentialVault(tokenStore: tokenStore, defaults: defaults)
         self.routeProbeTimeout = routeProbeTimeout
         self.prefersLocalConnection =
             prefersLocalConnection ?? HostConnectionEndpointPolicy.prefersLocalConnectionByDefault
@@ -139,6 +164,7 @@ final class AppStore: ObservableObject {
             )
         }
         usesDefaultRouteProbe = routeProbe == nil
+        hasExplicitRouteVersionProbe = routeVersionProbe != nil
         self.routeVersionProbe = routeProbe == nil
             ? (routeVersionProbe ?? { endpoint, token, timeout in
                 try await Self.defaultConnectionRouteVersionProbe(
@@ -225,7 +251,7 @@ final class AppStore: ObservableObject {
         )
 #if DEBUG
         debugWorkbenchBypassEnabled = debugLaunchConfiguration.opensWorkbenchWithoutPairing
-        _ = debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError)
+        _ = debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self)
 #endif
         // 当前客户端只保留一个 Tailscale 地址；网络直连、Peer Relay 与 DERP 切换统一交给 Tailscale。
         // 启动即清理旧公网备用地址，避免升级后继续保留已下线入口或敏感公网配置。
@@ -300,7 +326,7 @@ final class AppStore: ObservableObject {
         return HostProbeDescriptor(
             profileID: profile.id,
             profileRevision: profile.revision,
-            endpoints: profile.connectionCandidates,
+            endpoints: automaticProbeEndpoints(for: current),
             token: token,
             expectedInstallationID: profile.installationID
         )
@@ -369,11 +395,11 @@ final class AppStore: ObservableObject {
         if debugLaunchConfiguration.restoreStoreScreenshotCredentials(token: &token, isCredentialMemorySuspended: &isCredentialMemorySuspended, connectionStatus: &connectionStatus, lastError: &lastError) { return }
 #endif
         try Task.checkCancellation()
-        let lifecycleGeneration = expectedLifecycleGeneration ?? credentialLifecycleGeneration
-        guard credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        let scope = ForegroundCredentialRestoreScope(self, expectedLifecycleGeneration: expectedLifecycleGeneration)
+        guard scope.isCurrent(self) else { throw CancellationError() }
         let suspensionTask = credentialSuspensionTask
         await suspensionTask?.value
-        guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        guard !Task.isCancelled, scope.isCurrent(self) else { throw CancellationError() }
         credentialSuspensionTask = nil
         guard let profileID = activeConnectionProfileID,
               connectionProfiles.contains(where: { $0.id == profileID }) else {
@@ -383,8 +409,7 @@ final class AppStore: ObservableObject {
             }
             do {
                 let restoredLegacyToken = try await credentialVault.legacyToken()
-                guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                      connectionProfiles.isEmpty else {
+                guard !Task.isCancelled, scope.isCurrent(self), connectionProfiles.isEmpty else {
                     throw CancellationError()
                 }
                 let trimmedLegacy = restoredLegacyToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,11 +420,11 @@ final class AppStore: ObservableObject {
                 hasPendingKeychainRecovery = false
                 isCredentialMemorySuspended = false
             } catch {
-                if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                    isCredentialMemorySuspended = false
-                    if (error as? TokenStoreError)?.isMissingEntitlement == true {
-                        hasPendingKeychainRecovery = false
-                    }
+                let disposition = scope.failureDisposition(error, for: self)
+                guard disposition != .cancelled else { throw CancellationError() }
+                isCredentialMemorySuspended = false
+                if disposition == .deferred || (error as? TokenStoreError)?.isMissingEntitlement == true {
+                    hasPendingKeychainRecovery = disposition == .deferred
                 }
                 throw error
             }
@@ -411,20 +436,18 @@ final class AppStore: ObservableObject {
                 throw ConnectionProfileError.missingToken
             }
             // await 期间若再次进入后台、取消恢复或切换连接，旧 Token 不得重新出现在内存中。
-            guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                  activeConnectionProfileID == profileID else {
+            guard !Task.isCancelled, scope.isCurrent(self) else {
                 throw CancellationError()
             }
             token = restoredToken
             hasPendingKeychainRecovery = false
             isCredentialMemorySuspended = false
         } catch {
-            // 真正的凭据读取失败仍应退出工作台；取消或新的后台代次继续保留挂起状态。
-            if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                isCredentialMemorySuspended = false
-                if (error as? TokenStoreError)?.isMissingEntitlement != true {
-                    hasPendingKeychainRecovery = true
-                }
+            // 已退役的恢复保留挂起状态。仍在前台的读取取消保留重试入口，让用户可以换电脑。
+            guard scope.failureDisposition(error, for: self) != .cancelled else { throw CancellationError() }
+            isCredentialMemorySuspended = false
+            if (error as? TokenStoreError)?.isMissingEntitlement != true {
+                hasPendingKeychainRecovery = true
             }
             throw error
         }
@@ -519,18 +542,34 @@ final class AppStore: ObservableObject {
         return MultiRuntimeSessionWebSocketClient(bundle: bundle)
     }
 
-    func replaceCapabilityNegotiation(_ negotiation: HostCapabilityNegotiation, preserving state: ActiveHostState) { activeHostState = state.replacingCapabilityNegotiation(with: negotiation) }
+    func replaceCapabilityNegotiation(
+        _ negotiation: HostCapabilityNegotiation,
+        preserving state: ActiveHostState,
+        syncRuntimes: Bool = true
+    ) {
+        activeHostState = state.replacingCapabilityNegotiation(with: negotiation)
+        if syncRuntimes {
+            activeRuntimeBundle?.setAllowsA2UIArtifact(allowsA2UIArtifact)
+        }
+    }
+
+    func needsCredentialRepair(for profileID: String) -> Bool {
+        PendingHostCredential(profileID, in: defaults).isPending
+    }
 
     func prepareConnectionSettings(
         endpoint: String,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget = .currentOrNew(displayName: nil),
+        selection: ConnectionProfileSelection = .specified(.currentOrNew(displayName: nil)),
         tailscaleDNSName: String? = nil,
         tailscaleDeviceName: String? = nil,
         hostDeviceName: String? = nil,
         adoptsHostDeviceName: Bool = true,
         preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
+        if selection.requiresVerifiedTarget, token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw PairingLinkError.missingToken
+        }
         let normalizedEndpoint = try Self.validatedEndpoint(endpoint)
         let normalizedDNSName = ConnectionProfile.normalizedTailscaleDNSName(tailscaleDNSName)
         let normalizedDeviceName = ConnectionProfile.normalizedTailscaleDeviceName(
@@ -549,7 +588,7 @@ final class AppStore: ObservableObject {
                         activeEndpoint: candidate,
                         fallbackEndpoint: normalizedEndpoint,
                         token: token,
-                        profileTarget: profileTarget,
+                        selection: selection,
                         tailscaleDNSName: normalizedDNSName,
                         tailscaleDeviceName: normalizedDeviceName,
                         hostDeviceName: hostDeviceName,
@@ -560,14 +599,29 @@ final class AppStore: ObservableObject {
 
                 // 测试和兼容注入仍保留原 routeProbe seam，但候选顺序与生产路径一致。
                 try await routeProbe(candidate, token, routeProbeTimeout)
+                let target: PreparedConnectionProfileTarget
+                var version: VersionResponse?
+                var installationID: String?
+                switch selection {
+                case .specified(let requested):
+                    target = requested
+                case .externalPairing, .recoverPending:
+                    guard let routeVersionProbe else { throw ConnectionProfileError.installationIdentityRequired }
+                    let response = try await routeVersionProbe(candidate, token, routeProbeTimeout)
+                    try Task.checkCancellation()
+                    try response.requireCompatible()
+                    (target, installationID) = try resolveProfileTarget(selection, version: response)
+                    version = response
+                }
                 return PreparedConnectionSettings(
                     endpoint: normalizedEndpoint,
                     activeEndpoint: candidate,
                     token: token,
-                    profileTarget: profileTarget,
-                    tailscaleDNSName: normalizedDNSName,
-                    tailscaleDeviceName: normalizedDeviceName,
-                    hostDeviceName: adoptsHostDeviceName ? hostDeviceName : nil
+                    profileTarget: target,
+                    installationID: installationID,
+                    tailscaleDNSName: version?.tailscaleDNSName ?? normalizedDNSName,
+                    tailscaleDeviceName: version?.tailscaleDeviceName ?? normalizedDeviceName,
+                    hostDeviceName: adoptsHostDeviceName ? (version?.deviceName ?? hostDeviceName) : nil
                 )
             } catch {
                 if Task.isCancelled || error is CancellationError {
@@ -587,23 +641,23 @@ final class AppStore: ObservableObject {
         try await prepareConnectionSettings(
             endpoint: endpoint,
             token: token,
-            profileTarget: .newProfile(
+            selection: .specified(.newProfile(
                 id: UUID().uuidString,
                 displayName: Self.normalizedProfileDisplayName(displayName, endpoint: endpoint)
-            )
+            ))
         )
     }
 
     func preparePairingURL(
         _ url: URL,
-        profileTarget: PreparedConnectionProfileTarget = .currentOrNew(displayName: nil)
+        selection: ConnectionProfileSelection = .specified(.currentOrNew(displayName: nil))
     ) async throws -> PreparedConnectionSettings {
         if let ticket = try Self.pairingTicket(from: url) {
             let credentials = try await claimPairing(ticket)
             return try await prepareConnectionSettings(
                 endpoint: credentials.endpoint,
                 token: credentials.token,
-                profileTarget: profileTarget,
+                selection: selection,
                 tailscaleDNSName: credentials.tailscaleDNSName,
                 tailscaleDeviceName: credentials.tailscaleDeviceName
             )
@@ -612,7 +666,7 @@ final class AppStore: ObservableObject {
         return try await prepareConnectionSettings(
             endpoint: credentials.endpoint,
             token: credentials.token,
-            profileTarget: profileTarget,
+            selection: selection,
             tailscaleDNSName: credentials.tailscaleDNSName,
             tailscaleDeviceName: credentials.tailscaleDeviceName
         )
@@ -624,10 +678,10 @@ final class AppStore: ObservableObject {
         // 当前档案更换了安装身份，且 PreparedHostLease 仍会保留错误目标。
         return try await preparePairingURL(
             url,
-            profileTarget: .newProfile(
+            selection: .specified(.newProfile(
                 id: UUID().uuidString,
                 displayName: displayName
-            )
+            ))
         )
     }
 
@@ -638,6 +692,10 @@ final class AppStore: ObservableObject {
         _ prepared: PreparedConnectionSettings,
         isStillCurrent: () -> Bool = { true }
     ) async throws -> Bool {
+        // 自动配对可以不经过 SessionStore，与外链争用同一次凭据和档案提交。
+        guard !isCommittingConnectionSettings else { throw ConnectionProfileError.operationInProgress }
+        isCommittingConnectionSettings = true
+        defer { isCommittingConnectionSettings = false }
         let normalizedEndpoint = try Self.validatedEndpoint(prepared.endpoint)
         let normalizedActiveEndpoint = try Self.validatedEndpoint(prepared.activeEndpoint)
         let acceptsHostDeviceName = ConnectionProfile.acceptsHostDeviceName(
@@ -645,25 +703,19 @@ final class AppStore: ObservableObject {
         )
         let preparedHostDeviceName = acceptsHostDeviceName ? prepared.hostDeviceName : nil
         let installationID = Self.normalizedInstallationID(prepared.installationID)
-        let preparedLease = installationID.map {
-            PreparedHostLease(
+        func validatedCandidate() throws -> AppServerRuntimeBundle? {
+            guard let context = prepared.hostContext else { return nil }
+            guard let installationID else { throw ConnectionProfileError.preparedContextMismatch }
+            return try context.validatedRuntimeBundle(matching: PreparedHostLease(
                 endpoint: normalizedActiveEndpoint,
-                installationID: $0,
+                installationID: installationID,
                 profileTarget: prepared.profileTarget,
                 profileRevision: profileRevision(for: prepared.profileTarget),
                 tokenFingerprint: Self.tokenFingerprint(prepared.token)
-            )
+            ))
         }
-        let candidateRuntime: AppServerRuntimeBundle?
-        if let hostContext = prepared.hostContext {
-            guard let preparedLease else {
-                throw ConnectionProfileError.preparedContextMismatch
-            }
-            candidateRuntime = try hostContext.validatedRuntimeBundle(matching: preparedLease)
-        } else {
-            candidateRuntime = nil
-        }
-        let targetProfile: ConnectionProfile
+        _ = try validatedCandidate()
+        var targetProfile: ConnectionProfile
         switch prepared.profileTarget {
         case .currentOrNew(let displayName):
             if let activeConnectionProfileID,
@@ -788,20 +840,15 @@ final class AppStore: ObservableObject {
         // 临时开发档案从未持久化凭据；切到其它档案时必须在同一次提交中淘汰，
         // 否则稍后切回会把“只有内存 Token”的档案误写成可恢复的持久档案。
         let previousEphemeralProfileID = ephemeralLocalProfileID
-        var nextProfiles = connectionProfiles.filter {
-            $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+        let profilesBeforeWrite = connectionProfiles
+        func profilesForCommit() throws -> ([ConnectionProfile], Data) {
+            var profiles = connectionProfiles.filter {
+                $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+            }
+            profiles.append(targetProfile)
+            return (profiles, try JSONEncoder().encode(profiles))
         }
-        nextProfiles.append(targetProfile)
-        let encodedProfiles = try JSONEncoder().encode(nextProfiles)
-        let didChange = normalizedEndpoint != endpoint ||
-            prepared.token != token ||
-            targetProfile.id != activeConnectionProfileID ||
-            targetProfile.installationID != activeConnectionProfile?.installationID ||
-            targetProfile.tailscaleDNSName != activeConnectionProfile?.tailscaleDNSName ||
-            targetProfile.tailscaleDeviceName != activeConnectionProfile?.tailscaleDeviceName ||
-            targetProfile.displayName != activeConnectionProfile?.displayName ||
-            targetProfile.hostPlatform != activeConnectionProfile?.hostPlatform ||
-            targetProfile.connectionRoute != activeConnectionProfile?.connectionRoute
+        var (nextProfiles, encodedProfiles) = try profilesForCommit()
 
         // Token 优先按档案经 Vault actor 写入 Keychain；MainActor 不执行安全框架 I/O。
         // 未签入 provisioning profile 的开发包只在受限私网 + -34018 时使用进程内凭据。
@@ -839,15 +886,44 @@ final class AppStore: ObservableObject {
                 usesEphemeralLocalCredential = true
             }
         }
-        guard credentialLifecycle == credentialLifecycleGeneration, !Task.isCancelled, isStillCurrent() else {
+        let candidateRuntime: AppServerRuntimeBundle?
+        do {
+            guard credentialLifecycle == credentialLifecycleGeneration, !Task.isCancelled, isStillCurrent() else {
+                throw CancellationError()
+            }
+            // Vault 写入期间探活仍能补齐平台。用最新档案重建内存和持久化快照，目标机优先用本次验证值。
+            if connectionProfiles != profilesBeforeWrite {
+                guard matchesProfilesIgnoringHostPlatform(profilesBeforeWrite) else { throw CancellationError() }
+                if prepared.hostPlatform == .unknown,
+                   let latest = connectionProfiles.first(where: { $0.id == targetProfile.id }) {
+                    targetProfile.hostPlatform = latest.hostPlatform
+                }
+                (nextProfiles, encodedProfiles) = try profilesForCommit()
+            }
+            // 等待钥匙串时，候选连接可能已到期并关闭。复核后连续发布档案和运行时。
+            candidateRuntime = try validatedCandidate()
+        } catch {
             // App 在 Keychain await 期间进入后台或切换被取消时，候选提交必须回滚，A 的元数据和 Runtime 不变。
             if usesEphemeralLocalCredential {
                 await credentialVault.rollbackMemory(credentialReceipt, profileID: targetProfile.id)
             } else {
-                try? await credentialVault.rollback(credentialReceipt, profileID: targetProfile.id)
+                do {
+                    try await credentialVault.rollback(credentialReceipt, profileID: targetProfile.id)
+                } catch {
+                    throw HostCredentialRecoveryRequired.rollbackFailed
+                }
             }
-            throw CancellationError()
+            throw error
         }
+        let didChange = normalizedEndpoint != endpoint ||
+            prepared.token != token ||
+            targetProfile.id != activeConnectionProfileID ||
+            targetProfile.installationID != activeConnectionProfile?.installationID ||
+            targetProfile.tailscaleDNSName != activeConnectionProfile?.tailscaleDNSName ||
+            targetProfile.tailscaleDeviceName != activeConnectionProfile?.tailscaleDeviceName ||
+            targetProfile.displayName != activeConnectionProfile?.displayName ||
+            targetProfile.hostPlatform != activeConnectionProfile?.hostPlatform ||
+            targetProfile.connectionRoute != activeConnectionProfile?.connectionRoute
         if usesEphemeralLocalCredential {
             ephemeralLocalProfileID = targetProfile.id
         } else {
@@ -855,6 +931,7 @@ final class AppStore: ObservableObject {
             persistProfiles(encodedProfiles)
             defaults.set(targetProfile.id, forKey: Self.activeProfileIDKey)
             defaults.set(normalizedEndpoint, forKey: endpointKey)
+            PendingHostCredential(targetProfile.id, in: defaults).finish()
             defaults.removeObject(forKey: retiredFallbackEndpointKey)
             defaults.removeObject(forKey: retiredConnectionModeKey)
         }
@@ -865,11 +942,6 @@ final class AppStore: ObservableObject {
         connectionProfiles = nextProfiles
         activeConnectionProfileID = targetProfile.id
         hasPendingKeychainRecovery = false
-        if let previousEphemeralProfileID,
-           previousEphemeralProfileID != targetProfile.id {
-            // 旧临时档案没有 Keychain 项，只清理进程内 Token，避免 entitlement 错误扩大失败面。
-            await credentialVault.forgetMemory(profileID: previousEphemeralProfileID)
-        }
         connectionTermination = nil
         // 每次提交都开启新的连接代次。即使地址没变，旧异步结果也必须失效。
         connectionGeneration += 1
@@ -912,6 +984,11 @@ final class AppStore: ObservableObject {
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
         HostSwitchSignpost.event("host_commit")
+        if let previousEphemeralProfileID,
+           previousEphemeralProfileID != targetProfile.id {
+            // 旧临时档案没有 Keychain 项，只清理进程内 Token，避免 entitlement 错误扩大失败面。
+            await credentialVault.forgetMemory(profileID: previousEphemeralProfileID)
+        }
 
         if let previousRuntimeBundle,
            candidateRuntime.map({ previousRuntimeBundle === $0 }) != true {
@@ -1044,8 +1121,11 @@ final class AppStore: ObservableObject {
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
-        affectsConnectionStatus: Bool = true
+        affectsConnectionStatus: Bool = true,
+        onReport: ((ConnectionTestReport) -> Void)? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
+        let scope = ConnectionProbeScope(self)
         let startedAt = Date()
         var stages: [ConnectionTestStageTiming] = []
         var gatewayDiagnosticsBaseline: RelayDiagnosticsResponse?
@@ -1056,9 +1136,7 @@ final class AppStore: ObservableObject {
             connectionStatus = .testing
             lastError = nil
         }
-        lastConnectionTestDurationMillis = nil
-        lastConnectionTestReport = nil
-
+        let statusRevision = connectionStatusRevision
         func appendStage(_ kind: ConnectionTestStageTiming.Kind, since stageStartedAt: Date, status: ConnectionTestStageTiming.Status) {
             stages.append(ConnectionTestStageTiming(
                 kind: kind,
@@ -1067,7 +1145,9 @@ final class AppStore: ObservableObject {
             ))
         }
 
-        func publishReport() {
+        func publishReport() throws {
+            guard scope.canVerify(self),
+                  !affectsConnectionStatus || statusRevision == connectionStatusRevision else { throw CancellationError() }
             // 诊断快照是为了定位瓶颈，不属于真实业务链路；总耗时只汇总上面几个测试阶段。
             let totalMillis = stages.reduce(0) { $0 + $1.durationMillis }
             let report = ConnectionTestReport(
@@ -1082,6 +1162,14 @@ final class AppStore: ObservableObject {
             lastConnectionTestDurationMillis = totalMillis
             lastConnectionTestReport = report
             rememberConnectionTestReport(report)
+            onReport?(report)
+        }
+
+        func recordFailure(_ kind: ConnectionTestStageTiming.Kind, since startedAt: Date, error: Error) throws -> Never {
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
+            appendStage(kind, since: startedAt, status: .failed(error.localizedDescription))
+            try publishReport()
+            throw error
         }
 
         func captureGatewayDiagnostics(client: AgentAPIClient, gatewayStartedAt: Date) async {
@@ -1095,7 +1183,7 @@ final class AppStore: ObservableObject {
                 gatewayDiagnosticsError = nil
             } catch {
                 gatewayDiagnostics = nil
-                gatewayDiagnosticsError = error.localizedDescription
+                gatewayDiagnosticsError = CodexAppServerConnection.isExplicitCancellation(error) ? nil : error.localizedDescription
             }
         }
 
@@ -1112,9 +1200,7 @@ final class AppStore: ObservableObject {
             _ = try await client.health()
             appendStage(.health, since: healthStartedAt, status: .succeeded)
         } catch {
-            appendStage(.health, since: healthStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.health, since: healthStartedAt, error: error)
         }
 
         let versionStartedAt = Date()
@@ -1123,9 +1209,7 @@ final class AppStore: ObservableObject {
             version = try await client.version()
             appendStage(.version, since: versionStartedAt, status: .succeeded)
         } catch {
-            appendStage(.version, since: versionStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.version, since: versionStartedAt, error: error)
         }
 
         let configStartedAt = Date()
@@ -1134,30 +1218,31 @@ final class AppStore: ObservableObject {
             config = try await client.appServerConfig()
             appendStage(.appServerConfig, since: configStartedAt, status: .succeeded)
         } catch {
-            appendStage(.appServerConfig, since: configStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.appServerConfig, since: configStartedAt, error: error)
         }
 
         gatewayDiagnosticsBaseline = try? await client.relayDiagnostics()
 
         let gatewayStartedAt = Date()
         do {
+            try Task.checkCancellation()
             try await Self.validateAvailableGateway(
                 endpoint: normalized,
                 token: token,
                 timeout: routeProbeTimeout,
                 config: config,
-                transportFactory: gatewayProbeTransportFactory
+                transportFactory: gatewayProbeTransportFactory,
+                preservesInitializeCancellation: true
             )
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .succeeded)
         } catch {
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .failed(error.localizedDescription))
             await captureGatewayDiagnostics(client: client, gatewayStartedAt: gatewayStartedAt)
             if route == .tailscale {
                 await captureTailscaleNetworkPath(client: client)
             }
-            publishReport()
+            try publishReport()
             throw error
         }
 
@@ -1165,7 +1250,8 @@ final class AppStore: ObservableObject {
         if route == .tailscale {
             await captureTailscaleNetworkPath(client: client)
         }
-        publishReport()
+        try Task.checkCancellation()
+        try publishReport()
         if affectsConnectionStatus {
             connectionStatus = .connected(version.version)
         }
@@ -1191,7 +1277,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func testConnectionOnFirstSettingsAppearanceIfNeeded() async -> Bool {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return false }
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) { return false }
 #endif
         guard case .pending = automaticSettingsConnectionTestState else {
             return false
@@ -1224,12 +1310,13 @@ final class AppStore: ObservableObject {
             return false
         }
 
-        await testConnection(
+        let outcome = await testConnection(
             endpoint: connectionEndpoint,
             token: token,
-            route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale
+            route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale,
+            statusPolicy: .automatic
         )
-        if Task.isCancelled {
+        if case .cancelled = outcome {
             shouldRetryAfterCancellation = true
         }
         return true
@@ -1242,7 +1329,7 @@ final class AppStore: ObservableObject {
         preferredProfileRoute: ConnectionProfileRoute? = nil
     ) async -> Bool {
 #if DEBUG
-        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return true }
+        if debugLaunchConfiguration.applyStoreScreenshotConnectionState(to: self) { return true }
 #endif
         let scope = ConnectionProbeScope(self)
         guard scope.canVerify(self) else { return false }
@@ -1340,7 +1427,7 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                try await verifyPreflightCandidate(
+                let negotiation = try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
                     timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
                     retryTransient: usesTailcatExperiment && !force,
@@ -1349,6 +1436,10 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
+                if let negotiation {
+                    replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
+                    needsCapabilityRefreshAfterDisconnect = false
+                }
                 rememberVerifiedTailcatRoute()
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
@@ -1356,15 +1447,25 @@ final class AppStore: ObservableObject {
                 return true
             } catch {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
-                if Self.isConnectionProbeCancellation(error) {
+                let isSavedCandidate = candidate.route == .configured ||
+                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
+                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint)
+                let cancelledByProbe = isSavedCandidate
+                    ? CodexAppServerConnection.isExplicitCancellation(error)
+                    : Self.isConnectionProbeCancellation(error)
+                if cancelledByProbe || Task.isCancelled {
+                    if let confirmedFailure = retainedConfiguredPreflightFailure(
+                        current: isSavedCandidate && !cancelledByProbe ? error : nil,
+                        previous: configuredRouteError, snapshot: probeSnapshot
+                    ) {
+                        return finishConnectionPreflight(with: confirmedFailure, usesTailcatExperiment: usesTailcatExperiment)
+                    }
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
                 // loopback 可能运行着另一个用户配置；本机 Token 不匹配时继续尝试档案地址，
                 // 不能提前把仍有效的 Tailscale 凭据标记为失效。
-                if candidate.route == .configured ||
-                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
-                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
+                if isSavedCandidate {
                     // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
                     if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
                         || !Self.isTransientGatewayProbeFailure(error) {
@@ -1391,20 +1492,7 @@ final class AppStore: ObservableObject {
 
         guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
-        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(finalError) {
-            return true
-        }
-        if !usesTailcatExperiment { resetConnectionRoute() }
-        if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
-            markCredentialsInvalid()
-            return false
-        }
-        if usesTailcatExperiment {
-            onTailcatPreflightFailure?(finalError)
-        }
-        connectionStatus = .failed(finalError.localizedDescription)
-        lastError = finalError.localizedDescription
-        return false
+        return finishConnectionPreflight(with: finalError, usesTailcatExperiment: usesTailcatExperiment)
     }
 
     /// Catalyst 只探测固定 loopback 健康端点，不扫描局域网，也不读取服务端配置文件。
@@ -1487,8 +1575,13 @@ final class AppStore: ObservableObject {
         return max(0, Int((elapsed * 1_000).rounded()))
     }
 
+    /// 直连和临时配对隧道共用同一 HTTP 会话，领票时都不携带原电脑的凭据。
+    func pairingClaimClient(endpoint: String) -> AgentAPIClient {
+        AgentAPIClient(endpoint: endpoint, token: "", session: agentAPISession)
+    }
+
     private func claimPairing(_ ticket: PairingTicket) async throws -> PairingCredentials {
-        let client = AgentAPIClient(endpoint: ticket.endpoint, token: "", session: agentAPISession)
+        let client = pairingClaimClient(endpoint: ticket.endpoint)
         let response = try await Self.claimPairingWithRetry {
             try await client.claimPairing(ticket.claimRequest)
         }
@@ -1651,7 +1744,7 @@ final class AppStore: ObservableObject {
         activeEndpoint: String,
         fallbackEndpoint: String,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget,
+        selection: ConnectionProfileSelection,
         tailscaleDNSName: String?,
         tailscaleDeviceName: String?,
         hostDeviceName: String?,
@@ -1679,10 +1772,9 @@ final class AppStore: ObservableObject {
         let (version, config) = try await (versionResponse, configResponse)
         try Task.checkCancellation()
         try version.requireCompatible()
-        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
-            throw ConnectionProfileError.installationIdentityRequired
-        }
-        try validateCandidateInstallationIdentity(installationID, target: profileTarget)
+        let (profileTarget, installationID) = try resolveProfileTarget(selection, version: version)
+        // 租约绑定选定档案时的版本，握手中途发生的改名或删除不能被候选覆盖。
+        let revision = profileRevision(for: profileTarget)
 
         var gatewayAttempt = 0
         while true {
@@ -1695,6 +1787,7 @@ final class AppStore: ObservableObject {
             let bundle = AppServerRuntimeBundle(
                 endpoint: activeEndpoint,
                 token: token,
+                allowsA2UIArtifact: version.capabilityNegotiation.decision(for: CodexHTMLAccess.a2uiCapability) == .enabled,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
                 transportFactory: gatewayTransportFactory
@@ -1729,7 +1822,7 @@ final class AppStore: ObservableObject {
                             endpoint: activeEndpoint,
                             installationID: installationID,
                             profileTarget: profileTarget,
-                            profileRevision: profileRevision(for: profileTarget),
+                            profileRevision: revision,
                             tokenFingerprint: Self.tokenFingerprint(token)
                         ),
                         runtimeBundle: bundle,
@@ -1746,43 +1839,6 @@ final class AppStore: ObservableObject {
                     throw error
                 }
                 gatewayAttempt += 1
-            }
-        }
-    }
-
-    private func validateCandidateInstallationIdentity(
-        _ installationID: String,
-        target: PreparedConnectionProfileTarget
-    ) throws {
-        switch target {
-        case .existingProfile(let id):
-            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
-                throw ConnectionProfileError.notFound
-            }
-            try Self.validateInstallationIdentity(
-                actual: installationID,
-                expected: profile.installationID,
-                profileName: profile.displayName
-            )
-            try rejectDuplicateInstallation(
-                installationID,
-                excludingProfileID: profile.id
-            )
-        case .newProfile(let id, _):
-            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
-        case .currentOrNew:
-            if let activeConnectionProfile {
-                try Self.validateInstallationIdentity(
-                    actual: installationID,
-                    expected: activeConnectionProfile.installationID,
-                    profileName: activeConnectionProfile.displayName
-                )
-                try rejectDuplicateInstallation(
-                    installationID,
-                    excludingProfileID: activeConnectionProfile.id
-                )
-            } else {
-                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
             }
         }
     }
@@ -1812,38 +1868,6 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private static func isRetryableTransportError(_ error: Error) -> Bool {
-        guard let urlError = error as? URLError else {
-            return false
-        }
-        switch urlError.code {
-        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
-             .networkConnectionLost, .notConnectedToInternet, .internationalRoamingOff,
-             .callIsActive, .dataNotAllowed:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func isRetryableGatewayInitializationError(_ error: Error) -> Bool {
-        if isCredentialInvalidatingError(error) {
-            return false
-        }
-        if isRetryableTransportError(error) {
-            return true
-        }
-        guard let connectionError = error as? CodexAppServerConnectionError else {
-            return false
-        }
-        switch connectionError {
-        case .disconnected, .notInitialized, .timeout, .transport, .outcomeUnknown, .decoding:
-            return true
-        case .duplicateRequestID, .appServer:
-            return false
-        }
-    }
-
     private func profileRevision(for target: PreparedConnectionProfileTarget) -> UInt64? {
         switch target {
         case .existingProfile(let id), .newProfile(let id, _):
@@ -1855,19 +1879,6 @@ final class AppStore: ObservableObject {
 
     private static func tokenFingerprint(_ token: String) -> String {
         connectionCredentialFingerprint(token)
-    }
-
-    private func rejectDuplicateInstallation(
-        _ installationID: String?,
-        excludingProfileID: String?
-    ) throws {
-        guard let installationID,
-              let duplicate = connectionProfiles.first(where: {
-                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
-              }) else {
-            return
-        }
-        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
     }
 
     static func validateInstallationIdentity(
@@ -1897,9 +1908,9 @@ final class AppStore: ObservableObject {
         let prepared = try await prepareConnectionSettings(
             endpoint: localAgentEndpoint,
             token: claimedToken,
-            profileTarget: .currentOrNew(
+            selection: .specified(.currentOrNew(
                 displayName: activeConnectionProfile == nil ? L10n.text("ui.this_mac") : nil
-            ),
+            )),
             // 本机直连指向的就是当前设备，「这台电脑」比读到的设备名更准确。
             adoptsHostDeviceName: false
         )
@@ -1921,7 +1932,7 @@ final class AppStore: ObservableObject {
         activeConnectionRoute = route
     }
 
-    private func resetConnectionRoute() {
+    func resetConnectionRoute() {
         activeRouteEndpoint = isTailcatExperimentModeEnabled ? tailcatExperimentEndpoint : nil
         activeConnectionRoute = isTailcatExperimentModeEnabled ? .tailcat : .configured
         resetDirectRuntime()
@@ -1960,22 +1971,13 @@ final class AppStore: ObservableObject {
         let bundle = AppServerRuntimeBundle(
             endpoint: endpoint,
             token: token,
+            allowsA2UIArtifact: allowsA2UIArtifact,
             harnessFactory: nativeHarnessFactory,
             routes: runtimeRoutesForActiveHost()
         )
         activeRuntimeIdentity = identity
         activeRuntimeBundle = bundle
         return bundle
-    }
-
-    /// 退役 bundle 的迟到快照不能写进新主机的列表：回调时核对它仍是当前 bundle。
-    private func installSessionIndexObserver(on bundle: AppServerRuntimeBundle) {
-        bundle.setSessionIndexObserver { [weak self, weak bundle] session in
-            Task { @MainActor in
-                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
-                self.sessionIndexObserver?(session)
-            }
-        }
     }
 
     private func resetDirectRuntime() {

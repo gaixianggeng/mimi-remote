@@ -138,6 +138,163 @@ final class SessionHierarchyPresentationTests: XCTestCase {
         XCTAssertEqual(partition.orderedFamilies.map(\.root.id), ["root", "other"])
     }
 
+    func testSessionListFamilyPartitionOrdersAttentionActivePinnedHistoryAndHidesEmptyAttention() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 10, day: 18, hour: 15)))
+        let yesterday = now.addingTimeInterval(-26 * 3_600)
+
+        let approval = session("approval", status: SessionStatus.waitingForApproval.rawValue, recencyAt: now)
+        let running = session("running", status: SessionStatus.running.rawValue, recencyAt: now)
+        let pinned = session("pinned", status: SessionStatus.history.rawValue, recencyAt: yesterday)
+        let todayHistory = session("today-history", status: SessionStatus.history.rawValue, recencyAt: now.addingTimeInterval(-600))
+        let yesterdayHistory = session("yesterday-history", status: SessionStatus.history.rawValue, recencyAt: yesterday)
+
+        let withAttention = SessionListFamilyPartition(
+            SessionListPartition(
+                sessions: [approval, running, pinned, todayHistory, yesterdayHistory],
+                pinnedIDs: [pinned.id],
+                now: now
+            ),
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(withAttention.attention.map(\.root.id), ["approval"])
+        XCTAssertEqual(withAttention.active.map(\.root.id), ["running"])
+        XCTAssertEqual(withAttention.pinned.map(\.root.id), ["pinned"])
+        XCTAssertEqual(withAttention.historyGroups.map(\.bucket), [.today, .yesterday])
+        XCTAssertEqual(
+            withAttention.orderedFamilies.map(\.root.id),
+            ["approval", "running", "pinned", "today-history", "yesterday-history"]
+        )
+
+        // 无待处理会话时「待你处理」为空，页面自动隐藏该分组。
+        let withoutAttention = SessionListFamilyPartition(
+            SessionListPartition(
+                sessions: [running, pinned, todayHistory],
+                pinnedIDs: [pinned.id],
+                now: now
+            ),
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertTrue(withoutAttention.attention.isEmpty)
+        XCTAssertEqual(withoutAttention.orderedFamilies.map(\.root.id), ["running", "pinned", "today-history"])
+    }
+
+    func testSessionListPartitionUsesSharedAttentionPolicy12hWindowAndDeduplicatesPinned() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_785_110_400)
+        let approval = session("approval", status: SessionStatus.waitingForApproval.rawValue, recencyAt: baseDate)
+        let waitingInput = session("input", status: SessionStatus.waitingForInput.rawValue, recencyAt: baseDate)
+        var computerWaiting = session("computer-wait", status: SessionStatus.running.rawValue, recencyAt: baseDate)
+        computerWaiting.canAcceptDirectInput = false
+        computerWaiting.claudeOwner = ClaudeSessionOwner(
+            entrypoint: "cli", kind: "interactive", status: "waiting", pid: 99, waitingKind: .permission
+        )
+        let memberBlocked = session("member-blocked", status: SessionStatus.history.rawValue, recencyAt: baseDate)
+        let memberWorking = session("member-working", status: SessionStatus.history.rawValue, recencyAt: baseDate)
+        let pinnedFailed = session("pinned-failed", status: SessionStatus.failed.rawValue, recencyAt: baseDate)
+        let localDraft = AgentSession(
+            id: "local:draft", projectID: "demo", project: "Demo", dir: "/tmp/demo",
+            title: "draft", status: "draft", source: "local", runtimeProvider: nil,
+            resumeID: nil, createdAt: baseDate, updatedAt: baseDate, recencyAt: baseDate
+        )
+        let normalPinned = session("normal-pinned", status: SessionStatus.history.rawValue, recencyAt: baseDate)
+
+        var members = MemberActivityGroups()
+        members.values[MemberIndexKey(memberBlocked)] = .attention
+        members.values[MemberIndexKey(memberWorking)] = .working
+
+        let allInputs = [
+            approval, waitingInput, computerWaiting, memberBlocked,
+            pinnedFailed, pinnedFailed, // 重复输入须去重
+            memberWorking, localDraft, normalPinned
+        ]
+
+        // 12h 窗口内：已置顶的失败会话只进「待你处理」，不重复出现在「已置顶」。
+        let beforeExpiry = baseDate.addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow - 1)
+        let fresh = SessionListPartition(
+            sessions: allInputs,
+            pinnedIDs: [pinnedFailed.id, normalPinned.id, approval.id],
+            now: beforeExpiry,
+            members: members
+        )
+        XCTAssertEqual(
+            fresh.attention.map(\.id),
+            ["approval", "input", "computer-wait", "member-blocked", "pinned-failed"]
+        )
+        XCTAssertEqual(fresh.active.map(\.id), ["member-working", "local:draft"])
+        XCTAssertEqual(fresh.pinned.map(\.id), ["normal-pinned"])
+        XCTAssertTrue(fresh.history.isEmpty)
+
+        // 跨过 12h 窗口：失败会话移出「待你处理」，因已置顶自动回到「已置顶」，仍保持每条只出现一次。
+        let afterExpiry = baseDate.addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow + 1)
+        let expired = SessionListPartition(
+            sessions: allInputs,
+            pinnedIDs: [pinnedFailed.id, normalPinned.id, approval.id],
+            now: afterExpiry,
+            members: members
+        )
+        XCTAssertEqual(
+            expired.attention.map(\.id),
+            ["approval", "input", "computer-wait", "member-blocked"]
+        )
+        XCTAssertEqual(expired.pinned.map(\.id), ["pinned-failed", "normal-pinned"])
+        XCTAssertTrue(expired.history.isEmpty)
+
+        // 显式分区构造也必须按优先级去重。
+        let deduped = SessionListPartition(
+            attention: [approval],
+            active: [approval, memberWorking],
+            pinned: [approval, normalPinned],
+            history: [normalPinned]
+        )
+        XCTAssertEqual(deduped.attention.map(\.id), ["approval"])
+        XCTAssertEqual(deduped.active.map(\.id), ["member-working"])
+        XCTAssertEqual(deduped.pinned.map(\.id), ["normal-pinned"])
+        XCTAssertTrue(deduped.history.isEmpty)
+    }
+
+    func testAttentionFamilyStaysIntactWhenEitherChildOrParentNeedsAttention() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 10, day: 18, hour: 15)))
+
+        // 子会话等待审批、父会话已置顶历史：整个家族整体进入「待你处理」，不被撕裂到两个分组。
+        let pinnedParent = session("parent-a", status: SessionStatus.history.rawValue, recencyAt: now)
+        let waitingChild = session(
+            "child-a",
+            spawnedFrom: "parent-a",
+            status: SessionStatus.waitingForApproval.rawValue,
+            recencyAt: now
+        )
+        // 父会话 12h 内失败、子会话正在运行：整个家族整体进入「待你处理」。
+        let failedParent = session("parent-b", status: SessionStatus.failed.rawValue, recencyAt: now.addingTimeInterval(-3_600))
+        let runningChild = session(
+            "child-b",
+            spawnedFrom: "parent-b",
+            status: SessionStatus.running.rawValue,
+            recencyAt: now
+        )
+        let unrelated = session("other", status: SessionStatus.history.rawValue, recencyAt: now)
+
+        let partition = SessionListFamilyPartition(
+            SessionListPartition(
+                sessions: [waitingChild, runningChild, failedParent, pinnedParent, unrelated],
+                pinnedIDs: [pinnedParent.id],
+                now: now
+            ),
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(partition.attention.map(\.root.id), ["parent-a", "parent-b"])
+        XCTAssertEqual(partition.attention[0].children.map(\.id), ["child-a"])
+        XCTAssertEqual(partition.attention[1].children.map(\.id), ["child-b"])
+        XCTAssertTrue(partition.active.isEmpty, "已被带进待你处理的运行中子会话不得留在进行中")
+        XCTAssertTrue(partition.pinned.isEmpty, "已被带进待你处理的置顶父会话不得留在已置顶")
+        XCTAssertEqual(partition.historyGroups.flatMap(\.families).map(\.root.id), ["other"])
+    }
+
     func testThreadListFieldProjectsIntoTheSession() async throws {
         let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1:8787", token: "test")
         let project = AgentProject(id: "repo", name: "Repo", path: "/tmp/repo")
@@ -185,6 +342,7 @@ final class SessionHierarchyPresentationTests: XCTestCase {
         spawnedFrom: String? = nil,
         resumeID: String? = nil,
         runtime: String = "claude",
+        status: String = "history",
         recencyAt: Date? = nil
     ) -> AgentSession {
         AgentSession(
@@ -193,7 +351,7 @@ final class SessionHierarchyPresentationTests: XCTestCase {
             project: "Demo",
             dir: "/tmp/demo",
             title: id,
-            status: "history",
+            status: status,
             source: runtime,
             runtimeProvider: runtime,
             resumeID: resumeID ?? id,

@@ -27,12 +27,6 @@ struct ClaudeTakeoverFailureNotice {
 // #451：Claude 会话被 Mac 上的终端 / Claude 桌面持有时，等当前轮完成后从这台设备接管：bridge 结束
 // Mac 侧进程后同 id 续聊。这里只负责发起请求、放开输入和走既有 takenOver 控制态。
 extension SessionStore {
-    /// 冲突卡会整块替换输入框。Claude 被 Mac 持有时，持有方说明和接管入口都在输入框托盘里，
-    /// 冲突卡的分叉对只读会话又不可用，所以持有态优先保留输入框。
-    var selectedSessionShowsWriterConflictCard: Bool {
-        selectedSessionHasActiveWriterConflict && selectedOwnershipNotice == nil
-    }
-
     func refreshClaudeTakeoverSupportIfNeeded(sessionID: SessionID) async {
         guard let session = sessions.first(where: { $0.id == sessionID }) else {
             return
@@ -173,7 +167,7 @@ extension SessionStore {
         setStatusMessage(message)
     }
 
-    /// bridge 的结构化失败原因映射成可操作的提示；其余错误保留原文。
+    /// bridge 的结构化失败原因映射成可操作的提示；其余请求错误隐藏协议细节。
     func claudeTakeoverFailureMessage(_ error: Error) -> String {
         if let failure = CodexAppServerThreadTakeoverResult.failure(from: error) {
             switch failure.reason {
@@ -194,7 +188,7 @@ extension SessionStore {
                 break
             }
         }
-        return L10n.format("ui.take_over_failed_value", error.localizedDescription)
+        return L10n.format("ui.take_over_failed_value", UserFacingError(error).message)
     }
 
     // MARK: - 在电脑上继续（#726）

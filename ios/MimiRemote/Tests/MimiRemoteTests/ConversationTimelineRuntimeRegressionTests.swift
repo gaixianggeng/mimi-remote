@@ -8,6 +8,110 @@ import XCTest
 /// fixture 只写入脱敏的本地历史，不连接真实 runtime，也不依赖某个滚动策略布尔函数。
 @MainActor
 final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
+    func testRuntimeErrorCardsRevealTechnicalDetailsWithoutHidingReadableReasons() async throws {
+        let technical = L10n.format("ui.run_error_value", "HTTP 503 from https://provider.example.invalid/run")
+        let readable = L10n.format("ui.run_error_value", "The context limit was exceeded. Start a new conversation.")
+        let messages = [technical, readable].map {
+            ConversationMessage(role: .system, kind: .error, content: $0)
+        }
+        let layout = ConversationLayout(containerWidth: 600, horizontalSizeClass: .regular)
+        let client = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: []))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        let suite = "RuntimeErrorCardTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        var copiedText: String?
+        let view = VStack(spacing: 12) {
+            ForEach(messages) { message in
+                MessageRow(
+                    message: message, themeVersion: 0, layout: layout,
+                    showsActiveDeliveryStatus: false, showsCrossSessionOrigin: false,
+                    skills: [], retry: { _ in }, stop: {}, previewFile: { _ in throw CancellationError() }
+                )
+            }
+        }
+        .frame(width: 600)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environment(\.copyTechnicalDetail) { copiedText = $0 }
+        .environment(\.accessibilityEnabled, true)
+        let host = UIHostingController(rootView: view)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let copyDetails = L10n.text("ui.copy_error_details")
+        let copiedDetails = L10n.text("ui.error_details_copied")
+        _ = try await waitForRuntimeErrorCardElement(readable, in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.error_run_failed"), in: window)
+        let show = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertTrue(show.accessibilityActivate())
+
+        // 展开的详情可以直接复制原文，无需依赖 SwiftUI 滚动容器如何暴露文字节点。
+        let copy = try await waitForRuntimeErrorCardElement(copyDetails, in: window)
+        // 只检查按钮实际提交的文本，避免读取通用剪贴板触发跨 App 粘贴许可。
+        XCTAssertNil(copiedText)
+        XCTAssertTrue(copy.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(copiedDetails, in: window)
+        let appVersion = L10n.format("ui.app_version_value", SessionLogExportBuilder.currentAppVersion())
+        XCTAssertEqual(copiedText, "\(appVersion)\n\(technical)", "详情应复制完整的运行失败原文")
+        XCTAssertNotNil(runtimeErrorCardElement(readable, in: window))
+
+        let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)
+        XCTAssertTrue(hide.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copiedDetails, in: window))
+    }
+
+    private func waitForRuntimeErrorCardElement(_ label: String, in window: UIWindow) async throws -> NSObject {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            window.layoutIfNeeded()
+            if let element = runtimeErrorCardElement(label, in: window) {
+                return element
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        return try XCTUnwrap(runtimeErrorCardElement(label, in: window), "Missing accessibility label: \(label)")
+    }
+
+    private func runtimeErrorCardElement(_ label: String, in root: UIView) -> NSObject? {
+        var visited: Set<ObjectIdentifier> = []
+        func search(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if object.accessibilityLabel == label { return object }
+            for case let child as NSObject in object.accessibilityElements ?? [] {
+                if let match = search(child) { return match }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let match = search(child) { return match }
+                }
+            }
+            for subview in (object as? UIView)?.subviews ?? [] {
+                if let match = search(subview) { return match }
+            }
+            return nil
+        }
+        return search(root)
+    }
+
     func testActiveProcessCollapsesByDefaultWhileCommentaryStaysVisible() async throws {
         for provider in [TimelineRuntimeProviderFixture.codex, .claude, .deepseek] {
             let fixture = try makeFixture(provider: provider)
@@ -85,6 +189,153 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
 
     func testDeepSeekTimelineKeepsReadableViewportAcrossRuntimeUpdates() async throws {
         try await assertRuntimeTimelineUserResults(provider: .deepseek)
+    }
+
+    func testDeliveryMarkStaysOnTheVisibleMessageAfterSyncAndReply() async throws {
+        let fixture = try makeFixture(provider: .codex)
+        defer {
+            fixture.tearDown()
+            ConversationTimelineViewport.testingViewObserver = nil
+        }
+        let root = try XCTUnwrap(fixture.host.view)
+        let scroll = try await waitForFirstReadableTail(in: root, provider: .codex)
+        let list = try XCTUnwrap(scroll as? UICollectionView)
+        let store = fixture.conversationStore
+        let session = fixture.primarySessionID
+        let client = "user-input"
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let prompt = "按相关度排序，记住上次的选择。"
+        store.appendLocalUser(prompt, sessionID: session, clientMessageID: client, createdAt: date)
+        let input = try XCTUnwrap(store.messages(for: session).last)
+        let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        var previousHash: Int?
+
+        // 同一行会复用宿主。等内容变更真正提交到列表后再量高、截取当前屏幕。
+        func captureVisibleInput(_ stage: String) async throws -> CGFloat {
+            let deadline = ContinuousClock.now + .seconds(3)
+            repeat {
+                try await Task.sleep(for: .milliseconds(25))
+                root.layoutIfNeeded()
+                if let index = layout.items.firstIndex(where: { $0.anchorMessageIDs.contains(input.id) }),
+                   layout.items[index].contentHash != previousHash,
+                   let cell = list.cellForItem(at: IndexPath(item: index, section: 0)),
+                   list.visibleCells.contains(cell) {
+                    previousHash = layout.items[index].contentHash
+                    let image = UIGraphicsImageRenderer(bounds: root.bounds).image { _ in
+                        root.drawHierarchy(in: root.bounds, afterScreenUpdates: true)
+                    }
+                    let attachment = XCTAttachment(image: image)
+                    attachment.name = stage
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                    return cell.bounds.height
+                }
+            } while ContinuousClock.now < deadline
+            XCTFail("消息未在可见行中刷新 \(stage)")
+            return 0
+        }
+        let sendingHeight = try await captureVisibleInput("Sending")
+        store.updateSendStatus(clientMessageID: client, sessionID: session, status: .sent)
+        let sentHeight = try await captureVisibleInput("Delivered")
+        XCTAssertEqual(sentHeight, sendingHeight, accuracy: 1)
+        store.completeMessage(
+            AgentMessage(id: "user", sessionID: session, clientMessageID: client, turnID: "new",
+                         itemID: "input", role: .user, content: prompt, createdAt: date),
+            metadata: .empty, fallbackSessionID: session
+        )
+        store.completeMessage(
+            AgentMessage(id: "reply", sessionID: session, turnID: "new",
+                         itemID: "result", role: .assistant, content: "好，下次搜索会沿用你的选择。", createdAt: date),
+            metadata: .empty, fallbackSessionID: session
+        )
+        let confirmedHeight = try await captureVisibleInput("After reply")
+        XCTAssertEqual(confirmedHeight, sendingHeight, accuracy: 1)
+    }
+
+    func testMissingDetailsCanBeRetriedInPlace() async throws {
+        let fixture = try makeFixture(provider: .codex)
+        defer {
+            fixture.tearDown()
+            ConversationTimelineViewport.testingViewObserver = nil
+        }
+        let root = try XCTUnwrap(fixture.host.view)
+        let window = try XCTUnwrap(root.window)
+        _ = try await waitForFirstReadableTail(in: root, provider: .codex)
+        let id = fixture.primarySessionID
+        let turn = id + "-turn-71"
+        let work = HistoryTurnItemsContinuation(
+            turnID: turn, turn: ["id": .string(turn), "status": .string("completed")],
+            turnIndex: 0, itemOffset: 1, cursor: "details", pageLimit: 10,
+            threadIsActive: false, isLatestTurn: true, hasVisibleUserMessageBefore: true
+        )
+        fixture.sessionStore.appendHistoryItemEnrichment(
+            page: HistoryMessagesPage(messages: [], itemContinuations: [work]), sessionID: id
+        )
+        await fixture.client.waitForHistoryItemRequestCount(1)
+        fixture.client.resolveHistoryItemRequest(at: 0, result: .failure(AgentAPIError.invalidResponse))
+        let label = L10n.text("ui.retry_turn_details")
+        func capture(_ title: String) {
+            root.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: root.bounds).image { _ in
+                root.drawHierarchy(in: root.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = title
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        // 缺页返回后再插入的 cell 可能复用既有行。等目标行实际可见后读取它的辅助功能树，
+        // 避免先遍历整窗拿到插入前的快照，并验证按钮确实落在本轮。
+        let list = try XCTUnwrap(conversationTimelineScrollView(in: root) as? UICollectionView)
+        let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
+        func retryIndex() -> Int? { layout.items.firstIndex { $0.id == "history-retry:" + turn } }
+        let insertionDeadline = ContinuousClock.now + .seconds(3)
+        var visibleCell: UICollectionViewCell?
+        repeat {
+            try await Task.sleep(for: .milliseconds(25))
+            window.layoutIfNeeded()
+            if let index = retryIndex() {
+                visibleCell = list.visibleCells.first { list.indexPath(for: $0)?.item == index }
+            }
+        } while visibleCell == nil && ContinuousClock.now < insertionDeadline
+        capture("Missing details")
+        XCTAssertNil(fixture.sessionStore.selectedHistorySavingsNotice)
+        XCTAssertNotNil(fixture.sessionStore.historyItemFailures[id]?[turn])
+        let cell = try XCTUnwrap(visibleCell)
+        let next = try XCTUnwrap(retryIndex()) + 1
+        XCTAssertEqual(layout.items.dropFirst(next).first?.anchorMessageIDs.first,
+                       fixture.conversationStore.messages(for: id).last?.id)
+        let button = try XCTUnwrap(runtimeErrorCardElement(label, in: cell.contentView) as? UIButton)
+        XCTAssertEqual(button.accessibilityIdentifier, "conversation.history.retryTurn")
+        XCTAssertTrue(button.isAccessibilityElement)
+        XCTAssertGreaterThanOrEqual(button.bounds.height, 44)
+        button.sendActions(for: .primaryActionTriggered)
+        await fixture.client.waitForHistoryItemRequestCount(2)
+        XCTAssertEqual(fixture.client.requestedItemContinuations, [work, work])
+        fixture.client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
+            messages: [fixture.message(index: 71, lineCount: 3)], itemIDs: [id + "-item-71"], continuation: nil
+        ))
+        // 和插入时一样读取当前显示的行。删除后窗口仍可能持有复用池里的旧按钮。
+        func visibleRetryButton() -> NSObject? {
+            for row in list.visibleCells {
+                if let match = runtimeErrorCardElement(label, in: row.contentView) { return match }
+            }
+            return nil
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            try await Task.sleep(for: .milliseconds(25))
+            window.layoutIfNeeded()
+            if fixture.sessionStore.historyItemEnrichmentBySessionID[id] == nil,
+               retryIndex() == nil, visibleRetryButton() == nil { break }
+        } while ContinuousClock.now < deadline
+        XCTAssertNil(retryIndex())
+        XCTAssertNil(fixture.sessionStore.historyItemEnrichmentBySessionID[id])
+        XCTAssertNil(fixture.sessionStore.historyItemFailures[id])
+        XCTAssertFalse(list.visibleCells.isEmpty)
+        XCTAssertNil(visibleRetryButton())
+        XCTAssertEqual(fixture.conversationStore.messages(for: id).count, 72)
+        capture("Restored details")
     }
 
     func testCodexLoadingEarlierHistoryKeepsTopMessageInPlace() async throws {
@@ -257,10 +508,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
 
         var selectedAnchor: (id: UUID, frame: CGRect)?
         ConversationTimelineViewport.testingSelectionObserver = { selectedAnchor = ($0, $1) }
-        let loadTask = Task { @MainActor in
-            await fixture.sessionStore.loadEarlierHistory(sessionID: fixture.primarySessionID)
-        }
-        await fixture.client.waitForHistoryRequestCount(1)
+        XCTAssertEqual(fixture.client.requestedMessageCursors.count, 1, "一次上滑只应自动读取一页")
         XCTAssertTrue(fixture.sessionStore.isLoadingEarlierHistory(sessionID: fixture.primarySessionID))
         XCTAssertTrue(fixture.sessionStore.isShowingHistoryLoading(sessionID: fixture.primarySessionID))
 
@@ -284,7 +532,7 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                 hasMoreBefore: pageHasMoreBefore
             )
         )
-        await loadTask.value
+        await Task.yield()
 
         let deadline = Date().addingTimeInterval(4)
         var preservedFrame: CGRect?
@@ -298,6 +546,11 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                     preservedFrame = frame
                     break
                 }
+            }
+            if selectedAnchor != nil {
+                let transition = scrollView.superview?.subviews.first { $0 is HistoryViewportTransition }
+                XCTAssertNotNil(transition, "重新挂载前不能显示与原文无关的历史页")
+                XCTAssertEqual(transition?.isUserInteractionEnabled, false)
             }
             try await Task.sleep(for: .milliseconds(16))
         } while Date() < deadline
@@ -371,6 +624,8 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
             )
             try await Task.sleep(for: .milliseconds(16))
         }
+        XCTAssertFalse(scrollView.superview?.subviews.contains { $0 is HistoryViewportTransition } == true)
+
         var anchorItemCountByInput: [Int: Int] = [:]
         for record in commandRecorder.records where record.scope.sessionID == fixture.primarySessionID {
             if case .anchorItem = record.target {

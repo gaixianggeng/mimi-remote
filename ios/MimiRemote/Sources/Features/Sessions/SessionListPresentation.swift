@@ -226,7 +226,8 @@ enum SessionListPresentation {
 
     /// 标题是否只是一串会话标识（UUID，可能带截断省略号）。
     static func isBareIdentifier(_ title: String) -> Bool {
-        title.range(
+        guard title.first?.isHexDigit == true, title.utf8.dropFirst(8).first == UInt8(ascii: "-") else { return false }
+        return title.range(
             of: #"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{1,12}){1,4}(…|\.\.\.)?$"#,
             options: .regularExpression
         ) != nil
@@ -375,6 +376,200 @@ enum SessionListPresentation {
                 labels[projectID] = name
             }
         }
+    }
+
+    /// 紧凑/窄屏会话行按需消歧副标题（session.id → 轻量副标题）。
+    ///
+    /// 仅当不展示 iPad 宽列摘要/项目右轨，且当前可见会话中存在 2 条及以上 `titleDisplayText(for:)`
+    /// 相同的会话时，才为冲突行生成消歧信息；无冲突或所有维度完全相同时返回空，避免无信息重复。
+    static func sessionLibraryDisambiguationSubtitles(
+        visibleSessions: [AgentSession],
+        workspaces: [AgentWorkspace] = [],
+        selectedWorkspaceID: String,
+        usesWideIPadRow: Bool
+    ) -> [SessionID: String] {
+        sessionLibraryTitles(
+            visibleSessions: visibleSessions,
+            workspaces: workspaces,
+            selectedWorkspaceID: selectedWorkspaceID,
+            usesWideIPadRow: usesWideIPadRow
+        ).subtitles
+    }
+
+    /// 窄屏消歧已经读过每个标题，行进入视口时直接复用同一份结果。宽屏仍按行取值。
+    static func sessionLibraryTitles(
+        visibleSessions: [AgentSession],
+        workspaces: [AgentWorkspace],
+        selectedWorkspaceID: String,
+        usesWideIPadRow: Bool
+    ) -> (titles: [SessionID: String], subtitles: [SessionID: String]) {
+        guard !usesWideIPadRow else { return ([:], [:]) }
+
+        var titles: [SessionID: String] = [:]
+        titles.reserveCapacity(visibleSessions.count)
+        let groupedByTitle = Dictionary(grouping: stableUniqueSessions(visibleSessions)) { session in
+            let title = titleDisplayText(for: session)
+            titles[session.id] = title
+            return title
+        }
+        var subtitles: [SessionID: String] = [:]
+
+        for group in groupedByTitle.values where group.count >= 2 {
+            let projectLabelsByID = disambiguatedProjectLabels(in: group, workspaces: workspaces)
+            let hasDistinctProjects = selectedWorkspaceID == "all"
+                && Set(group.map { disambiguationProjectKey(for: $0, projectLabelsByID: projectLabelsByID) }).count > 1
+            let hasDistinctAssistants = Set(group.map { disambiguationAssistantName(for: $0) ?? "" }).count > 1
+            var groupSubtitles: [SessionID: String] = [:]
+
+            if hasDistinctProjects {
+                var baseByID: [SessionID: String] = [:]
+                for session in group {
+                    let project = disambiguationProjectName(for: session, projectLabelsByID: projectLabelsByID)
+                    let assistant = disambiguationAssistantName(for: session)
+                    let parts = [project, assistant].compactMap { value -> String? in
+                        guard let value, !value.isEmpty else { return nil }
+                        return value
+                    }
+                    if !parts.isEmpty {
+                        baseByID[session.id] = parts.joined(separator: " · ")
+                    }
+                }
+                assignDisambiguationSubtitles(
+                    for: group,
+                    baseByID: baseByID,
+                    into: &groupSubtitles
+                )
+            } else if hasDistinctAssistants {
+                var baseByID: [SessionID: String] = [:]
+                for session in group {
+                    if let assistant = disambiguationAssistantName(for: session), !assistant.isEmpty {
+                        baseByID[session.id] = assistant
+                    }
+                }
+                assignDisambiguationSubtitles(
+                    for: group,
+                    baseByID: baseByID,
+                    into: &groupSubtitles
+                )
+            } else {
+                // 项目与助手都相同时，优先按分支区分，再按目录末段/路径尾段区分；仍无差异则保持空白。
+                groupSubtitles = distinguishingLocationDetails(in: group)
+            }
+
+            // 只有当生成的副标题真的能区分组内至少两条会话时才输出，杜绝所有冲突行显示同一句无信息重复文案。
+            guard Set(group.map { groupSubtitles[$0.id] ?? "" }).count > 1 else { continue }
+            for (id, subtitle) in groupSubtitles {
+                subtitles[id] = subtitle
+            }
+        }
+
+        return (titles, subtitles)
+    }
+
+    private static func disambiguatedProjectLabels(
+        in sessions: [AgentSession],
+        workspaces: [AgentWorkspace]
+    ) -> [String: String] {
+        var namesByProjectID: [String: String] = [:]
+        for session in sessions {
+            let name = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !session.projectID.isEmpty, !name.isEmpty, namesByProjectID[session.projectID] == nil else {
+                continue
+            }
+            namesByProjectID[session.projectID] = name
+        }
+        let nameCounts = namesByProjectID.values.reduce(into: [String: Int]()) {
+            $0[$1, default: 0] += 1
+        }
+        return namesByProjectID.reduce(into: [:]) { labels, entry in
+            let (projectID, name) = entry
+            if nameCounts[name, default: 0] > 1,
+               let workspace = workspaces.first(where: { $0.id == projectID }) {
+                labels[projectID] = projectPathSuffix(workspace.path) ?? name
+            } else {
+                labels[projectID] = name
+            }
+        }
+    }
+
+    private static func disambiguationProjectName(
+        for session: AgentSession,
+        projectLabelsByID: [String: String]
+    ) -> String? {
+        if let mapped = projectLabelsByID[session.projectID], !mapped.isEmpty {
+            return mapped
+        }
+        let trimmed = session.project.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func disambiguationProjectKey(
+        for session: AgentSession,
+        projectLabelsByID: [String: String]
+    ) -> String {
+        if !session.projectID.isEmpty {
+            return session.projectID
+        }
+        return disambiguationProjectName(for: session, projectLabelsByID: projectLabelsByID) ?? ""
+    }
+
+    private static func disambiguationAssistantName(for session: AgentSession) -> String? {
+        SessionRuntimePresentation.listPresentation(for: session)?.title
+    }
+
+    /// 组内基础副标题仍有二级撞车时，对撞车子集补充分支或目录差异，避免信息退化。
+    private static func assignDisambiguationSubtitles(
+        for group: [AgentSession],
+        baseByID: [SessionID: String],
+        into subtitles: inout [SessionID: String]
+    ) {
+        let subgroups = Dictionary(grouping: group) { baseByID[$0.id] ?? "" }
+        for (base, members) in subgroups {
+            guard members.count >= 2 else {
+                if let member = members.first, !base.isEmpty {
+                    subtitles[member.id] = base
+                }
+                continue
+            }
+            let details = distinguishingLocationDetails(in: members)
+            for member in members {
+                let parts = [base, details[member.id] ?? ""].filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    subtitles[member.id] = parts.joined(separator: " · ")
+                }
+            }
+        }
+    }
+
+    private static func distinguishingLocationDetails(in sessions: [AgentSession]) -> [SessionID: String] {
+        let branches: [(SessionID, String)] = sessions.map {
+            ($0.id, normalizedBranch($0.gitBranchName) ?? "")
+        }
+        if Set(branches.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: branches.compactMap { id, branch in
+                branch.isEmpty ? nil : (id, branch)
+            })
+        }
+
+        let directoryTails: [(SessionID, String)] = sessions.map {
+            ($0.id, directoryTail(for: $0).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if Set(directoryTails.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: directoryTails.compactMap { id, tail in
+                tail.isEmpty ? nil : (id, tail)
+            })
+        }
+
+        let directorySuffixes: [(SessionID, String)] = sessions.map {
+            ($0.id, projectPathSuffix($0.dir.trimmingCharacters(in: .whitespacesAndNewlines)) ?? "")
+        }
+        if Set(directorySuffixes.map(\.1)).count > 1 {
+            return Dictionary(uniqueKeysWithValues: directorySuffixes.compactMap { id, suffix in
+                suffix.isEmpty ? nil : (id, suffix)
+            })
+        }
+
+        return [:]
     }
 
     static func projectPathSuffix(_ path: String) -> String? {
@@ -547,8 +742,7 @@ enum SessionListPresentation {
     /// 先恢复纯活动时间顺序，避免 Store 的置顶投影改变各动态分区内部顺序；重复 ID 只保留第一次出现的会话。
     ///
     /// “刚完成”只读取 Store 观察到终态转换的本地时间，并限制时间窗口和条数。它与
-    /// Mimi 本地未读水位无关：Codex Desktop 没有向当前协议回传已读回执，不能让
-    /// 本地未读冒充跨 App 完成状态。超过条数上限的完成会话继续参与置顶/最近，不会被静默丢弃。
+    /// 本机或共享的阅读记录无关。超过条数上限的会话继续参与置顶/最近。
     static func sidebarSections(
         _ sessions: [AgentSession],
         pinnedIDs: Set<SessionID> = [],
@@ -556,35 +750,30 @@ enum SessionListPresentation {
         now: Date = Date(),
         justCompletedWindow: TimeInterval = SessionListPresentation.sidebarJustCompletedWindow,
         justCompletedLimit: Int = 5,
-        recentLimit: Int = 8
+        recentLimit: Int = 8,
+        members: MemberActivityGroups = .init()
     ) -> [SessionSidebarSection] {
-        var unclaimed = chronologicallySortedUniqueSessions(sessions)
-
-        func consume(where predicate: (AgentSession) -> Bool) -> [AgentSession] {
-            var consumed: [AgentSession] = []
-            var remaining: [AgentSession] = []
-            consumed.reserveCapacity(unclaimed.count)
-            remaining.reserveCapacity(unclaimed.count)
-
-            for session in unclaimed {
-                if predicate(session) {
-                    consumed.append(session)
-                } else {
-                    remaining.append(session)
-                }
-            }
-            unclaimed = remaining
-            return consumed
-        }
+        let ordered = chronologicallySortedUniqueSessions(sessions)
+        var needYou = [AgentSession]()
+        var running = [AgentSession]()
+        var unclaimed = [AgentSession]()
+        unclaimed.reserveCapacity(ordered.count)
 
         // 分类来自 SessionActivityState：等待审批 / 输入的会话即使还没拿到请求载荷也归「待你处理」；
         // 「进行中」含本 App 的运行时、电脑上正在处理的 Claude Code，以及尚未发送首条消息的本地草稿
         // （草稿固定留在这里，不能被 recent 上限截掉）。
         // 「待你处理」与工作区页同一判定：等待你的会话，加上 12 小时内失败的会话（#546）。
-        let needYou = consume { SessionAttentionPolicy.needsAttention($0, now: now) }
-        let running = consume { session in
+        for session in ordered {
+            if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
+                needYou.append(session)
+                continue
+            }
             let state = session.activityState
-            return state.isRunning || state == .draft
+            if state.isRunning || state == .draft || members[session] == .working {
+                running.append(session)
+            } else {
+                unclaimed.append(session)
+            }
         }
         let completionCandidates = unclaimed.enumerated().compactMap { index, session -> (AgentSession, Date, Int)? in
             guard let completionDate = completionObservedAtByID[session.id] else { return nil }
@@ -602,9 +791,15 @@ enum SessionListPresentation {
             .prefix(max(0, justCompletedLimit))
             .map { $0.0 }
         let justCompletedIDs = Set(justCompleted.map(\.id))
-        unclaimed.removeAll { justCompletedIDs.contains($0.id) }
-        let pinned = consume { pinnedIDs.contains($0.id) }
-        let recent = Array(unclaimed.prefix(max(0, recentLimit)))
+        var pinned = [AgentSession]()
+        var recent = [AgentSession]()
+        for session in unclaimed where !justCompletedIDs.contains(session.id) {
+            if pinnedIDs.contains(session.id) {
+                pinned.append(session)
+            } else if recent.count < recentLimit {
+                recent.append(session)
+            }
+        }
 
         var sections: [SessionSidebarSection] = []
         sections.reserveCapacity(SessionSidebarSectionKind.displayOrder.count)
@@ -626,7 +821,8 @@ enum SessionListPresentation {
         now: Date = Date(),
         justCompletedWindow: TimeInterval = SessionListPresentation.sidebarJustCompletedWindow,
         justCompletedLimit: Int = 5,
-        recentLimit: Int = 8
+        recentLimit: Int = 8,
+        members: MemberActivityGroups = .init()
     ) -> [SessionSidebarSection] {
         sidebarSections(
             sessions,
@@ -635,7 +831,8 @@ enum SessionListPresentation {
             now: now,
             justCompletedWindow: justCompletedWindow,
             justCompletedLimit: justCompletedLimit,
-            recentLimit: recentLimit
+            recentLimit: recentLimit,
+            members: members
         )
     }
 
@@ -668,17 +865,10 @@ enum SessionListPresentation {
 
     /// 按活动时间倒序排列；时间完全相同时保留输入顺序，避免刷新时同秒会话无意义跳动。
     private static func chronologicallySortedUniqueSessions(_ sessions: [AgentSession]) -> [AgentSession] {
-        let uniqueSessions = stableUniqueSessions(sessions)
-        let inputOrderByID = Dictionary(
-            uniqueKeysWithValues: uniqueSessions.enumerated().map { ($0.element.id, $0.offset) }
-        )
-
-        return uniqueSessions.sorted { lhs, rhs in
+        // Swift 的稳定排序保留时间相等时的输入次序，无需另建 ID 到下标的映射。
+        stableUniqueSessions(sessions).sorted { lhs, rhs in
             let leftDate = lhs.recencyAt ?? lhs.updatedAt ?? lhs.createdAt ?? .distantPast
             let rightDate = rhs.recencyAt ?? rhs.updatedAt ?? rhs.createdAt ?? .distantPast
-            if leftDate == rightDate {
-                return (inputOrderByID[lhs.id] ?? 0) < (inputOrderByID[rhs.id] ?? 0)
-            }
             return leftDate > rightDate
         }
     }

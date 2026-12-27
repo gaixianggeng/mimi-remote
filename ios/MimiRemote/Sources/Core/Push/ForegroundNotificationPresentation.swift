@@ -6,7 +6,7 @@ import UserNotifications
 /// - 回复类（会话完成 / 失败 / 中断，agentd 推送与本机运行态通知同等对待）不再弹系统横幅，
 ///   改由 App 在顶部给一条轻提示，点按跳到对应会话；
 /// - 目标会话此刻就在某个窗口里可见时什么都不出；
-/// - 审批、补充信息与用户自设的定时提醒有时效，继续走系统横幅和声音；
+/// - 旧审批、提问、等待通知静默，用户自设的定时提醒保持原行为；
 /// - 类别不确定（旧版已排队的运行态通知、无法解码的载荷）或此刻没有能显示轻提示的前台窗口时，
 ///   按系统横幅兜底，不能把通知静默丢掉。
 ///
@@ -15,6 +15,7 @@ import UserNotifications
 enum ForegroundNotificationPresentation: Equatable {
     case quiet
     case system
+    case silentBanner
     case inApp(ForegroundSessionNotice.Tone, ForegroundSessionNotice.Target)
 
     var options: UNNotificationPresentationOptions {
@@ -26,6 +27,8 @@ enum ForegroundNotificationPresentation: Equatable {
             // 不弹横幅、不响铃，但仍写进通知中心：轻提示只有一个位置，几秒内连续收到时
             // 后到的会替换先到的；留在通知中心里的记录保证前一条不会丢，之后也能点开跳转。
             return [.list]
+        case .silentBanner:
+            return [.banner, .list]
         case .system:
             return [.banner, .sound]
         }
@@ -35,9 +38,32 @@ enum ForegroundNotificationPresentation: Equatable {
     var diagnosticOutcome: String {
         switch self {
         case .quiet: return "quiet"
+        case .silentBanner: return "silent_banner"
         case .system: return "system"
         case .inApp: return "in_app"
         }
+    }
+}
+
+/// SwiftUI 同时观察来源、运行时与别名，草稿获得远端 ID 后立即更新可见会话。
+struct VisibleSessionNotificationRoute: Equatable {
+    let route: SessionNotificationRoute
+    let installationID: String?
+    let resumeID: String?
+
+    var messageTargets: Set<ForegroundSessionNotice.Target> {
+        guard let installationID, !installationID.isEmpty else { return [] }
+        let profileTag = NotificationSessionTag.profileTag(installationID: installationID)
+        let tags = NotificationSessionTag.messageTags(id: route.sessionID, resumeID: resumeID)
+        return Set(tags.map {
+            .message(profileTag: profileTag, runtime: route.runtimeProvider ?? "codex", sessionTag: $0)
+        })
+    }
+
+    func matches(_ local: SessionNotificationRoute) -> Bool {
+        guard local.profileID == route.profileID, local.projectID == route.projectID,
+              local.sessionID == route.sessionID || local.sessionID == resumeID else { return false }
+        return local.runtimeProvider == nil || local.runtimeProvider == (route.runtimeProvider ?? "codex")
     }
 }
 
@@ -53,7 +79,6 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
             case .completed: self = .completed
             case .failed: self = .failed
             case .interrupted: self = .interrupted
-            // 电脑端在等你确认，与审批一样需要当场看到，继续走系统横幅。
             case .pending, .resolved, .holderWaiting: return nil
             }
         }
@@ -72,7 +97,7 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
         /// 本机运行态通知：带完整会话路由。
         case route(SessionNotificationRoute)
         /// agentd 推送：只有匿名的电脑标签与会话标签，真正的会话由通知收件箱解析。
-        case message(profileTag: String, sessionTag: String)
+        case message(profileTag: String, runtime: String, sessionTag: String)
     }
 
     let id: UUID
@@ -98,7 +123,7 @@ struct ForegroundSessionNotice: Identifiable, Equatable {
         userInfo: [AnyHashable: Any],
         hostSceneID: UUID? = nil
     ) {
-        // 远程推送经通知扩展改写后标题是会话名、正文是结果；未改写时标题是通用文案。
+        // 扩展改写后的终态标题只写结果，正文展示会话名和来源。
         // 卡片只有两行：标题为空时依次顺延到副标题、正文，保证第一行永远有字。
         let lines = [title, subtitle, body]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

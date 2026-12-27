@@ -225,14 +225,29 @@ enum WorkspaceSessionPresentation {
     }
 }
 
-/// 工作区只保留自己的分组节奏；会话行几何直接使用 `SessionIndexRowDensity`。
+/// 工作区的状态分组和时间分界共用一套标题布局。
 enum WorkspaceSessionRowMetrics {
-    /// 小节标题与上一段最后一行之间的留白。它必须明显大于行内间距，
-    /// 因为扁平列表里分组边界完全由这段留白表达，没有卡片边缘可依。
-    static let sectionBoundarySpacing: CGFloat = 18
-    /// 小节标题到它所辖第一行之间的留白，明显小于 `sectionBoundarySpacing`，
-    /// 标题才会被读成"属于下面这段"而不是浮在两段中间。
+    static let sectionBoundarySpacing = ConversationMetrics.sectionSpacing
     static let sectionHeaderBottomSpacing: CGFloat = 6
+
+    static func sectionHeaderInsets(
+        rowDensity: SessionIndexRowDensity,
+        showsRuntime: Bool,
+        isPhone: Bool,
+        isFirst: Bool
+    ) -> EdgeInsets {
+        // iPhone 对齐会话行第一个可见元素。图标在前导槽内居中，单通道筛选时没有这个槽。
+        let leading = isPhone && showsRuntime
+            ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
+            : rowDensity.titleInset(showsRuntime: showsRuntime)
+        let spacing: CGFloat = isPhone ? 16 : sectionBoundarySpacing
+        return EdgeInsets(
+            top: isFirst ? 0 : spacing,
+            leading: leading,
+            bottom: isPhone ? 2 : sectionHeaderBottomSpacing,
+            trailing: rowDensity.horizontalPadding
+        )
+    }
 }
 
 /// 新建会话按钮浮在列表右下角。它不再与筛选器并排，因此可以画得比原来的 36pt 更实体；
@@ -251,6 +266,12 @@ enum WorkspaceSessionFabMetrics {
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
+
+    /// 分屏窄列和辅助字号下把按钮放在滚动视口之外，避免遮盖状态和摘要。
+    static func viewportInset(isFloating: Bool, density: SessionIndexRowDensity, insets: EdgeInsets) -> CGFloat {
+        guard isFloating, density == .compact else { return 0 }
+        return max(0, diameter + insets.bottom + 8)
+    }
 }
 
 extension EnvironmentValues {
@@ -278,14 +299,18 @@ enum WorkspaceSessionGroup: String, CaseIterable {
         }
     }
 
-    static func of(_ session: AgentSession, now: Date = Date()) -> WorkspaceSessionGroup {
+    static func of(
+        _ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()
+    ) -> WorkspaceSessionGroup {
         let state = session.activityState
         // 「待你处理」与侧栏同一判定（SessionAttentionPolicy）：等待你的会话，加上
         // 12 小时内失败的会话；草稿与进行中同组。
-        if SessionAttentionPolicy.needsAttention(session, now: now) {
+        if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
             return .needsAttention
         }
-        if state.isRunning || state == .draft {
+        if state.isRunning
+            || state == .draft
+            || members[session] == .working {
             return .running
         }
         return .recent

@@ -529,6 +529,12 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 	isolateOnboardingCommandEnv(t)
 	useManagedServicePlatform(t, "linux")
 	const token = "status-human-pairing-token-012345"
+	type readyReply struct {
+		status int
+		report *doctor.Results
+	}
+	var readyResponse atomic.Value
+	readyResponse.Store(readyReply{http.StatusOK, &doctor.Results{OK: true, Version: version}})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/healthz":
@@ -538,7 +544,11 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(doctor.Results{OK: true, Version: version})
+			reply := readyResponse.Load().(readyReply)
+			w.WriteHeader(reply.status)
+			if reply.report != nil {
+				_ = json.NewEncoder(w).Encode(reply.report)
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -550,7 +560,7 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 	if err := os.Mkdir(projectDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	configPath := filepath.Join(root, "config.json")
+	configPath := filepath.Join(root, "foreground 'config'.json")
 	quotedConfig := shellQuoteArgument(configPath)
 	raw, err := json.Marshal(map[string]any{
 		"listen":     strings.TrimPrefix(server.URL, "http://"),
@@ -568,6 +578,23 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 
 	orig := runHostPreflight
 	t.Cleanup(func() { runHostPreflight = orig })
+	assertForegroundAdvice := func(t *testing.T, nextSection string) {
+		t.Helper()
+		for _, want := range []string{
+			"agentd doctor --config " + quotedConfig + " --fix",
+			"查看启动此实例的终端",
+			"重定向的日志",
+		} {
+			if !strings.Contains(nextSection, want) {
+				t.Errorf("下一步缺少 %q：\n%s", want, nextSection)
+			}
+		}
+		for _, wrong := range []string{"agentd doctor --fix", "agentd logs"} {
+			if strings.Contains(nextSection, wrong) {
+				t.Errorf("自定义配置不应显示指向另一实例的 %q：\n%s", wrong, nextSection)
+			}
+		}
+	}
 
 	t.Run("unavailable_removes_pair_from_first_next_step", func(t *testing.T) {
 		runHostPreflight = func(context.Context, agentsetup.PreflightOptions, func(agentsetup.PreflightCheck)) agentsetup.PreflightReport {
@@ -602,6 +629,7 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 		if !strings.Contains(firstNextLine, wantNext) {
 			t.Fatalf("配对不可用时，下一步第一条应保留 --config 并引导检查配对前提：%q", firstNextLine)
 		}
+		assertForegroundAdvice(t, nextSection)
 	})
 
 	t.Run("ready_recommends_pair_qr_only", func(t *testing.T) {
@@ -632,6 +660,66 @@ func TestStatusHumanOutputShowsPairingPrerequisitesAndNextSteps(t *testing.T) {
 		firstNextLine, _, _ := strings.Cut(nextSection, "\n")
 		if !strings.Contains(firstNextLine, wantPair) {
 			t.Fatalf("配对可用时，下一步第一条应推荐 %q：%q", wantPair, firstNextLine)
+		}
+		assertForegroundAdvice(t, nextSection)
+	})
+
+	const authoredFix = "readyz 返回的原始建议"
+	for _, tc := range []struct {
+		name   string
+		report *doctor.Results
+	}{
+		{"missing_readyz_report", nil},
+		{"contradictory_readyz_report", &doctor.Results{
+			OK: true, Version: version, Checks: []doctor.Check{{Name: "readyz-report", Fix: authoredFix}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readyResponse.Store(readyReply{http.StatusServiceUnavailable, tc.report})
+			var stdout, stderr bytes.Buffer
+			if err := runStatusWithWriters([]string{"status", "--config", configPath, "--json"}, &stdout, &stderr); err != nil {
+				t.Fatalf("status --json 失败：%v stderr=%q", err, stderr.String())
+			}
+			var status struct {
+				Doctor doctor.Results `json:"doctor"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &status); err != nil {
+				t.Fatal(err)
+			}
+			checks := status.Doctor.Checks
+			if len(checks) == 0 || checks[len(checks)-1].Name != "service-readiness" || status.Doctor.OK {
+				t.Fatalf("缺少本地就绪诊断：%+v", status.Doctor)
+			}
+			fix := checks[len(checks)-1].Fix
+			if !strings.Contains(fix, "查看启动此实例的终端") || strings.Contains(fix, "agentd logs") {
+				t.Errorf("本地就绪诊断没有指向当前前台实例：%q", fix)
+			}
+			if tc.report != nil && (len(checks) != 2 || checks[0].Fix != authoredFix) {
+				t.Errorf("readyz 原有诊断没有保留：%+v", checks)
+			}
+		})
+	}
+
+	t.Run("managed_instance_keeps_managed_log_advice", func(t *testing.T) {
+		managedPath := config.PlatformDefaultPath()
+		if err := os.MkdirAll(filepath.Dir(managedPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		configtest.CreatePrivateFile(t, managedPath, raw)
+		fakeCoreManager(t, "systemd", func(_, _ string) error {
+			t.Fatal("读取状态不应提交受管服务操作")
+			return nil
+		})
+		readyResponse.Store(readyReply{status: http.StatusServiceUnavailable})
+		var stdout, stderr bytes.Buffer
+		if err := runStatusWithWriters([]string{"status", "--config", managedPath}, &stdout, &stderr); err != nil {
+			t.Fatalf("status 失败：%v stderr=%q", err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"运行 agentd logs 查看服务与 Codex app-server 状态", "agentd doctor --fix", "查看最近日志"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("受管实例的诊断缺少 %q：\n%s", want, out)
+			}
 		}
 	})
 }

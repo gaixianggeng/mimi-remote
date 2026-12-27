@@ -130,3 +130,72 @@ func TestBrokerQueueOverflowReleasesUnforwardedRPCID(t *testing.T) {
 			frame.Method == "thread/queue/add" && frame.ID != nil && string(*frame.ID) == "10"
 	}, time.Second)
 }
+
+func TestBrokerOnlyNotifiesLastQueuedTurnInSameThread(t *testing.T) {
+	b := &codexGatewayBroker{}
+	router := &Router{codexBrokers: map[string]*codexGatewayBroker{"a": b, "b": {}}}
+	trackQueueForTest(t, b, 1, "last")
+	b.observeQueuedResponse(websocket.TextMessage, []byte(`{"id":1,"result":{}}`))
+	var frame appServerGatewayFrame
+	if err := json.Unmarshal([]byte(`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"first"}}}`), &frame); err != nil {
+		t.Fatal(err)
+	}
+	trackQueueForTest(t, b, 2, "unconfirmed")
+	if !router.hasFollowingTurn(&frame, "thread-1", "first") || router.hasFollowingTurn(&frame, "thread-2", "other") {
+		t.Fatal("queue must suppress only the same thread")
+	}
+	if err := json.Unmarshal([]byte(`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"second","items":[{"type":"userMessage","clientId":"last"}]}}}`), &frame); err != nil {
+		t.Fatal(err)
+	}
+	if router.hasFollowingTurn(&frame, "thread-1", "second") {
+		t.Fatal("the last turn itself is no longer queued")
+	}
+	if len(b.queuedTurns) != 2 {
+		t.Fatal("notification filtering mutated the broker queue")
+	}
+	router.codexBrokers["b"].activateTurnLocked("thread-1", "next")
+	if !router.hasFollowingTurn(&frame, "thread-1", "second") {
+		t.Fatal("another connection is already running the next turn")
+	}
+}
+
+func TestBrokerLaggingConnectionDoesNotSuppressFinalResult(t *testing.T) {
+	provider := newFakePushProvider(t)
+	server, router := pushTestFixture(t, "ws://unused", provider.server.URL)
+	registerPushDeviceWithFields(t, server, "device-current", map[string]any{"terminal_only": true})
+	slow, fast := &codexGatewayBroker{}, &codexGatewayBroker{}
+	slow.activateTurnLocked("thread-1", "first")
+	trackQueueForTest(t, fast, 1, "last")
+	fast.observeQueuedResponse(websocket.TextMessage, []byte(`{"id":1,"result":{}}`))
+	router.codexBrokers = map[string]*codexGatewayBroker{"fast": fast, "slow": slow}
+	defer func() { router.codexBrokers = nil }()
+
+	finish := func(turnID string) bool {
+		t.Helper()
+		frame := &appServerGatewayFrame{
+			Method: "turn/completed",
+			Params: json.RawMessage(fmt.Sprintf(`{"threadId":"thread-1","turn":{"id":%q,"status":"completed"}}`, turnID)),
+		}
+		message, ok := terminalMessageFromFrame(frame)
+		if !ok {
+			t.Fatal("无效的终态事件")
+		}
+		message.Runtime = "codex"
+		message.Intermediate = router.hasFollowingTurn(frame, message.ThreadID, turnID)
+		return router.push.PrepareMessage(message) != nil
+	}
+
+	if finish("first") {
+		t.Fatal("仍有已确认的排队消息，不应发送中间结果")
+	}
+	fast.observeQueuedTurn(&appServerGatewayFrame{
+		Method: "item/started",
+		Params: json.RawMessage(`{"threadId":"thread-1","turnId":"second","item":{"type":"userMessage","clientId":"last"}}`),
+	})
+	if !finish("second") {
+		t.Fatal("慢连接还停留在已结束的上一轮，不应吞掉最后一轮的通知")
+	}
+	if finish("first") || finish("second") {
+		t.Fatal("另一连接重播完成事件时不应重复通知")
+	}
+}

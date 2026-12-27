@@ -1,10 +1,10 @@
-# README 公开截图清单
+# 产品介绍与截图
 
-## 目标
+## 当前素材
 
-这里只保留 README 正在引用的截图。iOS 与 iPadOS 的历史截图（DeviceHub、模拟器、App Store 各版本提交素材与推广图）已于 2026-09-13 删除，当前界面截图统一以官网 `web/assets/shots/` 为准（2026-09-12 重拍，由 `web/capture-screenshots.sh` 生成）。
+中英文 README 和官网使用 [mi 回环字标](../designs/mi-loop/README.md)与[手机、平板预览](../../web/assets/demo/)。官网分享使用[当前分享图](../../web/assets/og.png)。各场景的尺寸、语言和更新步骤见[官网维护说明](../../docs/operations/website.md#更新素材)。
 
-## 当前资产
+## 历史 Mac 调试截图
 
 | 设备 | 文件名 | 尺寸 | 展示内容 |
 | --- | --- | --- | --- |

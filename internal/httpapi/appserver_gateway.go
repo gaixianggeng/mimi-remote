@@ -161,10 +161,12 @@ var appServerAllowedMethods = map[string]struct{}{
 	"thread/resume":           {},
 	"thread/fork":             {},
 	"thread/read":             {},
+	"thread/readState/update": {},
 	"thread/turns/list":       {},
 	"thread/items/list":       {},
 	"thread/queue/add":        {},
 	"thread/queue/list":       {},
+	"thread/queue/start":      {},
 	"thread/settings/update":  {},
 	"thread/name/set":         {},
 	"thread/compact/start":    {},
@@ -279,6 +281,10 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	AppServerOnlyReads          bool `json:"app_server_only_reads_v1,omitempty"`
+	DesktopHandoff              bool `json:"desktop_handoff_v1,omitempty"`
+	ReleaseWriterWhenIdle       bool `json:"release_writer_when_idle,omitempty"`
+	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
 	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
 	Streaming                   bool `json:"streaming"`
@@ -345,9 +351,12 @@ type appServerGatewayPolicy struct {
 	pendingThreads        map[string]appServerGatewayPendingThreadRequest
 	pendingClientRequests map[string]appServerGatewayPendingClientRequest
 	pendingServerRequests map[string]appServerGatewayPendingServerRequest
+	submittedOwners       map[string]gatewaySubmittedOwner
 	// activeServerTurns 让 Claude 观察者在客户端断开时继承真实运行态，避免把仍在
 	// 执行、尚未产生审批的 turn 误判为空闲并提前关闭 bridge 读端。
 	activeServerTurns                 map[string]struct{}
+	turnOutcomes                      map[string]string
+	turnOutcomeOrder                  []string
 	pendingHistory                    map[string]appServerGatewayPendingHistoryRequest
 	historyBudgets                    map[string]appServerGatewayHistoryBudget
 	historyContinuations              map[string]time.Time
@@ -364,6 +373,9 @@ type appServerGatewayPolicy struct {
 }
 
 type appServerGatewayPendingThreadRequest struct {
+	statusProbe            bool
+	readStateIDs           map[string]struct{}
+	appServerOnly          bool
 	pendingSeq             uint64
 	clientSinkGen          uint64
 	method                 string
@@ -375,6 +387,8 @@ type appServerGatewayPendingThreadRequest struct {
 	upstreamCursor         string
 	agySearch              *agyGlobalListSearch
 	threadID               string
+	itemsTurnID            string
+	historyPageChunks      bool
 	requireReadValidation  bool
 	expectedReadScopeID    string
 	expectedReadCWDMissing bool
@@ -387,14 +401,18 @@ type appServerGatewayPendingThreadRequest struct {
 }
 
 type appServerGatewayPendingClientRequest struct {
-	method    string
-	createdAt time.Time
+	notificationThread string
+	notificationClient string
+	method             string
+	createdAt          time.Time
 	// expired 与 pendingThreads 同义：客户端已放弃，但上游仍可能回这个 id，
 	// 登记保留，id 不可复用，迟到的成功响应丢弃。
 	expired bool
 }
 
 type appServerGatewayPendingServerRequest struct {
+	identity             [32]byte
+	independent          bool
 	method               string
 	threadID             string
 	turnID               string
@@ -405,6 +423,8 @@ type appServerGatewayPendingServerRequest struct {
 }
 
 type appServerGatewayPendingHistoryRequest struct {
+	artifactSinkGen   uint64
+	forkHTML          htmlForkPageProof
 	method            string
 	threadID          string
 	cwd               string
@@ -436,6 +456,7 @@ type appServerGatewayHistoryBudget struct {
 }
 
 type appServerGatewayValidatedParams struct {
+	releaseWriterWhenIdle      bool
 	cwd                        string
 	hasCWD                     bool
 	cwdScope                   gatewayScope
@@ -500,21 +521,15 @@ type appServerGatewayAllowedThread struct {
 }
 
 type appServerGatewayThreadWire struct {
-	ID                   string `json:"id"`
-	ThreadID             string `json:"threadId"`
-	SessionID            string `json:"sessionId"`
-	CWD                  string `json:"cwd"`
-	Path                 string `json:"path"`
-	ParentThreadID       string `json:"parentThreadId"`
-	CanAcceptDirectInput *bool  `json:"canAcceptDirectInput"`
-	CWDMissing           *bool  `json:"cwdMissing"`
-	Turns                []struct {
-		Items []struct {
-			Type              string         `json:"type"`
-			ReceiverThreadIDs []string       `json:"receiverThreadIds"`
-			AgentsStates      map[string]any `json:"agentsStates"`
-		} `json:"items"`
-	} `json:"turns"`
+	ID                   string                     `json:"id"`
+	ThreadID             string                     `json:"threadId"`
+	SessionID            string                     `json:"sessionId"`
+	CWD                  string                     `json:"cwd"`
+	Path                 string                     `json:"path"`
+	ParentThreadID       string                     `json:"parentThreadId"`
+	CanAcceptDirectInput *bool                      `json:"canAcceptDirectInput"`
+	CWDMissing           *bool                      `json:"cwdMissing"`
+	Turns                []appServerGatewayTurnWire `json:"turns"`
 }
 
 func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request) {
@@ -536,7 +551,7 @@ func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request
 		response.ConfigScope = appServerRuntimeCodexID
 		response.Channels = []appServerChannel{r.codexAppServerChannel(req, true)}
 	} else {
-		r.refreshClaudeBridgeProbeIfStale()
+		r.refreshClaudeBridgeProbeForConfig()
 		response.Channels = r.appServerChannels(req)
 	}
 	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(response.Projects), response.Runtime.Transport, response.Runtime.GatewayAvailable)
@@ -603,6 +618,9 @@ func (r *Router) appServerGatewayURLForRuntime(req *http.Request, runtimeID stri
 
 func (r *Router) codexAppServerChannel(req *http.Request, gatewayAvailable bool) appServerChannel {
 	codexSpec, _ := appServerRuntimeSpecFor(appServerRuntimeCodexID)
+	codexSpec.Capabilities.ReleaseWriterWhenIdle = r.supportsCodexIdleRelease()
+	codexSpec.Capabilities.AppServerOnlyReads = gatewayAvailable
+	codexSpec.Capabilities.DesktopHandoff = gatewayAvailable && r.supportsDesktopHandoff()
 	return appServerChannel{
 		ID:               codexSpec.ID,
 		RuntimeID:        codexSpec.ID,
@@ -725,6 +743,7 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 				"session/follow", "$events", "$events/result",
 			},
 			Capabilities: appServerChannelCapability{
+				MemberRead:       true,
 				Streaming:        true,
 				History:          true,
 				ApprovalRequests: true,
@@ -831,6 +850,7 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 	if !gateway.attachClient(client) {
 		return
 	}
+	defer r.bindHTMLClient(client, req)()
 
 	// 具名会话可能已经有存活的 broker。命中时完全跳过拨号：复用同一条上游连接，
 	// 离线期间登记的审批请求 id 才继续有效，重连后可以直接重放。
@@ -898,6 +918,7 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 	}()
 
 	log.Printf("app-server gateway connected upstream=%s", sanitizeGatewayURL(upstreamURL))
+	defer r.trackConnectedClient(req, appServerRuntimeCodexID)()
 	monitor := r.monitor.startGatewayConnection(requestRemoteHost(req), req.Host, sanitizeGatewayURL(upstreamURL), dialDuration)
 	if brokerKey != "" && r.serveNewCodexGatewayBroker(req, client, upstream, monitor, brokerKey) {
 		upstreamOwnedByBroker = true

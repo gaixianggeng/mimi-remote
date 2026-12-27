@@ -279,7 +279,41 @@ extension TailcatExperimentRoutingTests {
         await sessions.mimiRelay.task?.value
 
         XCTAssertEqual(fixture.controller.relayServiceChoice(profileID: profileID), .tailcatDefault)
-        XCTAssertNotNil(sessions.mimiRelayNotice, "用户要能看到这次为什么没启用")
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format("ui.relay_activation_failed", L10n.text("ui.pairing_onboarding_no_enabled_assistant"))
+        )
+    }
+
+    func testInvalidRelayActivationReceiptUsesRecoveryMessage() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        // 依次模拟缺少必需字段和回执不属于本次启用。两者都不能把内部错误拼进提示。
+        for receipt in [#"{"state":"completed"}"#, #"{"id":"other","state":"pending"}"#] {
+            ManagedUpgradeURLProtocol.configure { request in
+                if request.request.url?.lastPathComponent == "rollback" {
+                    request.respond(body: #"{"state":"rolled_back"}"#)
+                } else {
+                    request.respond(body: receipt)
+                }
+            }
+            let fixture = try makeControllerFixture(startResults: [])
+            defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+            try await seedUpgradeProfile(fixture.store, endpoint: "http://localhost:9")
+            let sessions = SessionStore(
+                appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+                tailcatExperimentController: fixture.controller
+            )
+
+            sessions.activateMimiRelay()
+            await sessions.mimiRelay.task?.value
+
+            XCTAssertEqual(
+                sessions.mimiRelayNotice,
+                L10n.format("ui.relay_activation_failed", L10n.text("ui.error_invalid_response"))
+            )
+            XCTAssertEqual(ManagedUpgradeURLProtocol.requests.last?.url?.lastPathComponent, "rollback")
+        }
     }
 
     func testTransportFailureRollbackUsesNewRequestForRetry() async throws {
@@ -302,6 +336,13 @@ extension TailcatExperimentRoutingTests {
         )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format(
+                "ui.relay_activation_failed",
+                L10n.text("ui.managed_devices_pairing_network_error")
+            )
+        )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
 
@@ -315,6 +356,13 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(ids.count, 2)
         XCTAssertEqual(Set(ids).count, 2, "传输失败后已回滚的请求不能再次用于启用")
         XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "rollback" }.count, 2)
+    }
+
+    func testRelayActivationTimeoutUsesTimedOutRecoveryMessage() {
+        XCTAssertEqual(
+            SessionStore.mimiRelayActivationFailureReason(URLError(.timedOut)),
+            L10n.text("ui.error_timed_out")
+        )
     }
 
     func testCancelledActivationClearsRequestWithoutDeletingNextAttempt() async throws {
@@ -584,6 +632,55 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(probes, ["http://127.0.0.1:49152"])
     }
 
+    func testNotificationUsesFirstPageAfterAutomaticRelayFallback() async throws {
+        let fixture = try makeControllerFixture(
+            startResults: [.success("http://127.0.0.1:49152")], blockedStartCall: 1, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try fixture.tokenStore.saveFreeTailcatAddress("tailcat:free-backup", profileID: "managed-mac")
+        let project = makeProject(id: "relay-notice")
+        let target = makeSession(id: "notice", projectID: project.id, title: "通知会话", status: "history", source: "codex")
+        let firstRead = expectation(description: "旧线路拒绝会话读取")
+        let old = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionHandler: { _, _ in
+                firstRead.fulfill()
+                throw URLError(.cannotConnectToHost)
+            }, workspaceSessionsError: [project.id: URLError(.cannotConnectToHost)]
+        )
+        let recovered = MockSessionStoreClient(projects: [project], sessions: [target])
+        let store = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller,
+            clientFactory: { fixture.controller.state == .usingTemporaryRoute(.customTailcat) ? recovered : old },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        store.projects = [project]
+        store.selectedProjectID = project.id
+        fixture.store.connectionStatus = .failed("timeout")
+        store.reconcileMimiRelay(ManagedConnectionEntitlementStore(
+            storeKit: StoreKitFake(), entitlementAPI: EntitlementAPIFake(result: .failure(MockError.unimplemented))
+        ))
+        let recovery = try XCTUnwrap(store.mimiRelay.task)
+        await fixture.runtime.waitForBlockedStart()
+        XCTAssertTrue(store.isEstablishingConnection)
+        let route = SessionNotificationRoute.current(
+            profileID: fixture.store.notificationRoutingProfileID, projectID: project.id,
+            sessionID: target.id, runtimeProvider: "codex"
+        )
+        let open = Task { await store.openSessionFromNotification(route) }
+        await fulfillment(of: [firstRead], timeout: 2)
+        await fixture.runtime.releaseBlockedStart()
+        await recovery.value
+        let outcome = await open.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        XCTAssertTrue(old.requestedWorkspaceIDs.isEmpty, "旧线路已断开，不再用它补查列表")
+        XCTAssertTrue(recovered.requestedSessionIDs.isEmpty, "首屏命中后不再直读")
+        XCTAssertFalse(store.isConnectionWarmUpActive)
+    }
+
     /// 系统可能在后台杀掉本地隧道：回前台要重建同一条免费线路，不能继续用失效的端口。
     func testForegroundRebuildsDeadTunnelForTemporaryFreeRoute() async throws {
         let fixture = try makeControllerFixture(
@@ -814,21 +911,19 @@ extension TailcatExperimentRoutingTests {
 
         let grant = ManagedConnectionEntitlementGrant(
             entitlement: ManagedConnectionEntitlement(
-                id: "ent-1", productID: ManagedConnectionProductID.betaRedemption, status: .active,
+                id: "ent-1", productID: ManagedConnectionProductID.monthly, status: .active,
                 expiresAt: Date().addingTimeInterval(3600)
             ),
             token: "tok", tokenExpiresAt: Date().addingTimeInterval(900)
         )
-        struct StubEntitlementAPI: ManagedConnectionEntitlementAPIClient {
-            let grant: ManagedConnectionEntitlementGrant
-            func resolve(signedAppTransaction: String, signedTransaction: String) async throws -> ManagedConnectionEntitlementGrant { grant }
-            func redeem(code: String) async throws -> ManagedConnectionEntitlementGrant { grant }
-        }
+        let kit = StoreKitFake()
+        await kit.setCurrent(.verified(.init(
+            transactionID: 42, productID: grant.entitlement.productID, signedTransaction: "fixture"
+        )), productID: grant.entitlement.productID)
         let entitlements = ManagedConnectionEntitlementStore(
-            storeKit: LiveManagedConnectionStoreKitClient(),
-            entitlementAPI: StubEntitlementAPI(grant: grant)
+            storeKit: kit, entitlementAPI: EntitlementAPIFake(result: .success(grant))
         )
-        await entitlements.redeem(code: "MIMI-TEST-1200")
+        await entitlements.refreshEntitlement()
 
         let sessions = SessionStore(
             appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),

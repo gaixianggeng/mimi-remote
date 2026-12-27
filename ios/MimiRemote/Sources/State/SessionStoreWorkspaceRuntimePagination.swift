@@ -89,17 +89,29 @@ struct SessionLibraryDirectoryBatchEntry {
     let requestLineage: UUID?
 }
 
+enum SessionLibraryDirectorySettlement: Equatable {
+    case firstUsablePage
+    case completedDirectoryPhase
+}
+
 enum DeferredSessionLibraryCommit {
+    case selectedProjectPoll(
+        workspace: AgentWorkspace,
+        result: SessionListFirstPageResult,
+        hostScope: HostScope,
+        generation: Int,
+        token: Int
+    )
     case directoryBatch(
         entries: [SessionLibraryDirectoryBatchEntry],
         hostScope: HostScope,
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     )
     case controlledGlobal(
-        discovered: [AgentSession],
+        discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
@@ -112,8 +124,6 @@ struct DirectoryScopedLibraryRefreshOutcome {
     var fetchedSessionIDs: Set<SessionID> = []
     /// 只有真正取得目录响应才计数；原生 deepseek 协调器不计入。
     var succeededRequestCount = 0
-    /// `deferCommit == true` 时收集的待批量落库目录页。
-    var collectedEntries: [SessionLibraryDirectoryBatchEntry] = []
 }
 
 /// `SessionStore` 投影输入的轻量版本快照：
@@ -592,15 +602,45 @@ extension SessionStore {
         )
     }
 
+    final class DirectoryPageReset {
+        let id = UUID()
+        private var nextCursor: String?
+        private var hasMore: Bool
+
+        // 相同首屏既不重复通知整个工作台，也不让宽屏再发一次相同的目录请求。
+        // 新旧成员可能相同而下一页已改变，因此仍需核对游标。
+        init?(page: SessionsPage, previous: DirectoryPageReset?, membershipChanged: Bool) {
+            if !membershipChanged, let previous,
+               previous.hasMore == page.hasMore, previous.nextCursor == page.nextCursor {
+                return nil
+            }
+            nextCursor = page.nextCursor
+            hasMore = page.hasMore
+        }
+
+        // 分页器已持有这页结果，只更新下次比较的基准。保持原标识，不重启正在执行的请求。
+        func recordPagerFirstPage(_ page: SessionsPage) {
+            nextCursor = page.nextCursor
+            hasMore = page.hasMore
+        }
+    }
+
+    @discardableResult
     func recordWorkspaceDirectorySessionPage(
         _ items: [AgentSession],
         in workspace: AgentWorkspace,
         runtimeProvider: String,
         replacing: Bool
-    ) {
-        guard isCurrentWorkspaceIdentity(workspace) else { return }
+    ) -> Bool {
+        guard isCurrentWorkspaceIdentity(workspace) else { return false }
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
+        if replacing && normalizedRuntime == Self.nativeHarnessRuntimeProvider {
+            let owner = appStore.activeRuntimeBundle.map {
+                HarnessMemberOwner(host: appStore.activeHostScope, bundle: ObjectIdentifier($0))
+            }
+            contextStore.replaceHarnessDirectory(items, workspace: workspace.id, owner: owner)
+        }
         // agentd 已按 canonical scope 校验本次 cwd 查询；返回项仍可能保留 symlink 形式的上游 cwd。
         // 因此归属只认“由该查询返回的 ID”，不能再次用 item.dir 的原始拼写做路径比较。
         let pageIDs = Set(items.compactMap { item in
@@ -613,9 +653,9 @@ extension SessionStore {
         // 不并回去就会在下一轮全局发现后被过滤掉。
         let created = workspaceCreatedSessionIDsByKey[key] ?? []
         next[key] = replacing ? pageIDs.union(created) : next[key, default: []].union(pageIDs)
-        if next != workspaceDirectorySessionIDsByKey {
-            workspaceDirectorySessionIDsByKey = next
-        }
+        guard next[key] != workspaceDirectorySessionIDsByKey[key] else { return false }
+        workspaceDirectorySessionIDsByKey = next
+        return true
     }
 
     /// 创建成功时用服务端确认的工作区和 runtime 登记归属。除了并入目录登记，还单独
@@ -695,9 +735,8 @@ extension SessionStore {
                 let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
                     ? confirmedGlobalIDs.contains(item.id)
                     : item.projectID == workspace.id
-                guard isListableSession(item),
-                      Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime,
-                      belongsToWorkspace
+                guard belongsToWorkspace, isListableSession(item),
+                      Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime
                 else {
                     return nil
                 }
@@ -811,12 +850,13 @@ extension SessionStore {
             var seen: Set<CanonicalSessionKey> = []
             var combined: [AgentSession] = []
             for item in sessions {
+                // 其他目录的普通会话无需规范化运行时。受控全局会话仍以各通道的目录确认为准。
+                let isControlled = controlledGlobalSessionIDs.contains(item.id)
+                guard isControlled || item.projectID == workspace.id else { continue }
                 let runtime = Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
                 guard normalizedProviders.contains(runtime) else { continue }
-                let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
-                    ? (confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true)
-                    : item.projectID == workspace.id
-                guard belongsToWorkspace, isListableSession(item) else { continue }
+                guard !isControlled || confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true,
+                      isListableSession(item) else { continue }
                 let key = CanonicalSessionKey(
                     hostScope: hostScope,
                     runtimeProvider: runtime,
@@ -865,16 +905,12 @@ extension SessionStore {
         }
     }
 
-    func alignGlobalSessionToKnownDirectoryScope(_ item: AgentSession) -> AgentSession {
-        guard controlledGlobalSessionIDs.contains(item.id),
-              let workspace = workspaceForDirectoryScopedSession(item) else {
-            return item
-        }
-        return session(item, in: workspace)
-    }
-
     func removeWorkspaceDirectorySessionScopes(workspaceID: String) {
+        contextStore.clearHarnessAccess(workspace: workspaceID)
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
+        if sessionLibraryDirectoryResets.keys.contains(where: { $0.workspaceID == workspaceID }) {
+            sessionLibraryDirectoryResets = sessionLibraryDirectoryResets.filter { $0.key.workspaceID != workspaceID }
+        }
         let next = workspaceDirectorySessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
         if next != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = next
@@ -883,6 +919,7 @@ extension SessionStore {
 
     func removeWorkspaceDirectorySessionIDs(_ sessionIDs: Set<SessionID>) {
         guard !sessionIDs.isEmpty else { return }
+        contextStore.clearHarnessAccess(revoking: sessionIDs)
         // 全局发现完整遍历后撤权的会话已经不存在，"本设备创建"的记忆也一起清掉。
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.mapValues { $0.subtracting(sessionIDs) }
         let next = workspaceDirectorySessionIDsByKey.mapValues { $0.subtracting(sessionIDs) }
@@ -901,15 +938,21 @@ extension SessionStore {
         client: any SessionStoreAPIClient,
         hostScope: HostScope,
         generation: Int,
-        deferCommit: Bool = false
+        collectPage: (SessionLibraryDirectoryBatchEntry) -> Void
     ) async -> DirectoryScopedLibraryRefreshOutcome {
+        @MainActor func isCurrent() -> Bool {
+            appStore.activeHostScope == hostScope && appStore.connectionGeneration == generation
+                && !isAppInBackground && !Task.isCancelled
+        }
         var outcome = DirectoryScopedLibraryRefreshOutcome()
         let runtimes = RuntimeFeatureSupport.runtimeProviders
         let orderedRuntimes = runtimes.filter { $0 == preferredRuntimeProvider }
             + runtimes.filter { $0 != preferredRuntimeProvider }
         for runtimeProvider in orderedRuntimes {
+            guard isCurrent() else { return outcome }
             if runtimeProvider != "codex",
                (try? await client.runtimeChannelAvailable(runtimeProvider: runtimeProvider)) != true { continue }
+            guard isCurrent() else { return outcome }
             // 只有选中工作区的主渠道由 15 秒前台轮询维护，可以复用；
             // 其他渠道没有别的刷新来源，每轮都必须查询。主渠道未知时也不能跳过。
             if consistency == .fastIndexed, workspace.id == selectedProjectID,
@@ -922,7 +965,6 @@ extension SessionStore {
                     continue
                 }
             }
-            guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return outcome }
             // deepseek 由原生通道承接时走协调器：它管代次、single-flight 与失败保留旧页。
             // 未启用时这段完全不参与，下面照旧走既有 app-server 路径。
             if isNativeHarnessDirectoryEnabled,
@@ -944,30 +986,19 @@ extension SessionStore {
                 client: client,
                 hostScope: hostScope
             )
-            if result.page != nil { outcome.succeededRequestCount += 1 }
-            guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return outcome }
-            outcome.fetchedSessionIDs.formUnion((result.page?.sessions ?? []).filter {
+            guard isCurrent() else { return outcome }
+            guard let page = result.page else { continue }
+            outcome.succeededRequestCount += 1
+            outcome.fetchedSessionIDs.formUnion(page.sessions.filter {
                 Self.normalizedRuntimeProvider($0.runtimeProvider ?? $0.source) == runtimeProvider
             }.map(\.id))
-            if deferCommit {
-                if let page = result.page {
-                    outcome.collectedEntries.append(SessionLibraryDirectoryBatchEntry(
-                        workspace: result.workspace,
-                        runtimeProvider: runtimeProvider,
-                        page: page,
-                        requestedCursor: result.requestedCursor,
-                        requestLineage: result.requestLineage
-                    ))
-                }
-            } else {
-                mergeSessionLibraryPages(
-                    [result],
-                    generation: generation,
-                    consistency: consistency,
-                    runtimeProvider: runtimeProvider,
-                    restartsFromFirst: restartFromFirst
-                )
-            }
+            collectPage(SessionLibraryDirectoryBatchEntry(
+                workspace: result.workspace,
+                runtimeProvider: runtimeProvider,
+                page: page,
+                requestedCursor: result.requestedCursor,
+                requestLineage: result.requestLineage
+            ))
         }
         return outcome
     }
@@ -981,22 +1012,92 @@ extension SessionStore {
         }
     }
 
-    /// 拖动停稳后按收集顺序落库所有仍在当前 Host/代次内的会话库批次。
+    func setConversationScrollActive(_ active: Bool, owner: UUID) {
+        if active {
+            scrollingConversationOwners.insert(owner)
+        } else if scrollingConversationOwners.remove(owner) != nil {
+            flushDeferredSessionLibraryCommitsIfIdle()
+        }
+    }
+
+    func setSessionListScrollActive(_ active: Bool, owner: UUID) {
+        if active {
+            scrollingSessionListOwners.insert(owner)
+        } else if scrollingSessionListOwners.remove(owner) != nil {
+            flushDeferredSessionLibraryCommitsIfIdle()
+        }
+    }
+
+    private var isVerticalScrollActive: Bool {
+        !scrollingConversationOwners.isEmpty || !scrollingSessionListOwners.isEmpty
+    }
+
+    /// 横向翻页和详情滚动保留原有策略。仅列表纵滑时，首个可用页和主动刷新可越过等待，
+    /// 但须先按接收顺序消化旧结果，避免停稳后旧批次覆盖新内容。
+    private func shouldDeferLibraryCommit(allowDuringListScroll: Bool) -> Bool {
+        if isWorkspaceHorizontalScrollActive || !scrollingConversationOwners.isEmpty { return true }
+        guard !scrollingSessionListOwners.isEmpty else { return false }
+        guard allowDuringListScroll else { return true }
+        flushDeferredSessionLibraryCommits()
+        return false
+    }
+
+    /// 工作区停稳时，不能让仍在滚动的会话继续拖延原本已能处理的撤权。
     func flushDeferredSessionLibraryCommitsIfIdle() {
-        guard !isWorkspaceHorizontalScrollActive, !deferredSessionLibraryCommits.isEmpty else {
+        guard !isWorkspaceHorizontalScrollActive else { return }
+        if isVerticalScrollActive {
+            guard deferredSessionLibraryCommits.contains(where: { commit in
+                guard case let .controlledGlobal(_, _, revoked, settled, _, _) = commit else { return false }
+                return removesGlobalAccess(revoked: revoked, settled: settled)
+            }) else { return }
+        }
+        flushDeferredSessionLibraryCommits()
+    }
+
+    private func removesGlobalAccess(revoked: Set<SessionID>, settled: Set<SessionID>?) -> Bool {
+        // 某行即使保留目录来源，也可能已经失去全局发现资格。
+        !revoked.isEmpty || settled.map { !controlledGlobalSessionIDs.isSubset(of: $0) } == true
+    }
+
+    func settlePreviousDiscoveryBeforeRefresh() {
+        // 极长的连续滚动可能跨过下一轮刷新。先结算上一轮，再取本轮撤权基线。
+        guard !isWorkspaceHorizontalScrollActive, isVerticalScrollActive,
+              deferredSessionLibraryCommits.contains(where: {
+                  if case .controlledGlobal = $0 { return true }
+                  return false
+              }) else { return }
+        flushDeferredSessionLibraryCommits()
+    }
+
+    private func flushDeferredSessionLibraryCommits() {
+        guard !deferredSessionLibraryCommits.isEmpty else {
             return
         }
         let pending = deferredSessionLibraryCommits
         deferredSessionLibraryCommits.removeAll()
+        defer { codexSessionSync.deferredNotices.removeAll() }
         for commit in pending {
             switch commit {
+            case let .selectedProjectPoll(workspace, result, scope, generation, token):
+                guard appStore.activeHostScope == scope, appStore.connectionGeneration == generation,
+                      selectedProjectID == workspace.id,
+                      isCurrentSessionPageRequest(projectID: workspace.id, token: token),
+                      sessionListRecovery?.projectID != workspace.id else { continue }
+                applyWorkspaceSessionFirstPage(
+                    workspace: workspace,
+                    page: result.page,
+                    runtimeProvider: result.runtimeProvider,
+                    consistency: .fastIndexed,
+                    requestedCursor: result.requestedCursor,
+                    requestLineage: result.requestLineage
+                )
             case let .directoryBatch(
                 entries,
                 hostScope,
                 generation,
                 consistency,
                 restartsFromFirst,
-                settlesInitialLibraryProfileID
+                settlement
             ):
                 commitSessionLibraryDirectoryBatch(
                     entries,
@@ -1004,7 +1105,7 @@ extension SessionStore {
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: restartsFromFirst,
-                    settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+                    settlement: settlement
                 )
             case let .controlledGlobal(
                 discovered,
@@ -1026,27 +1127,56 @@ extension SessionStore {
         }
     }
 
-    /// 目录阶段批量提交：若正处于工作区横向拖动期则暂缓至停稳，否则立刻一次合并写入 `sessions`。
+    func hasListableSessionLibraryPage(_ entry: SessionLibraryDirectoryBatchEntry) -> Bool {
+        guard isCurrentWorkspaceIdentity(entry.workspace) else { return false }
+        let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
+        if let lineage = entry.requestLineage,
+           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime) {
+            return false
+        }
+        return entry.page.sessions.contains { session in
+            Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == runtime
+                && isListableSession(session)
+        }
+    }
+
+    /// 目录阶段批量提交：若正处于列表或会话滚动期则暂缓至停稳，否则立刻一次合并写入 `sessions`。
     func commitOrDeferSessionLibraryDirectoryBatch(
         _ entries: [SessionLibraryDirectoryBatchEntry],
         hostScope: HostScope,
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
             return
         }
-        if isWorkspaceHorizontalScrollActive {
+        if shouldDeferLibraryCommit(allowDuringListScroll: consistency == .authoritative || settlement == .firstUsablePage) {
+            var queuedEntries = entries
+            // 停稳前旧页仍可能失效。把已到的候选页按顺序放入同一批，停稳时逐页校验并一次发布。
+            if settlement == .firstUsablePage,
+               case .directoryBatch(
+                   var previousEntries, let previousScope, let previousGeneration,
+                   let previousConsistency, let previousRestart, let previousSettlement
+               ) = deferredSessionLibraryCommits.last,
+               previousScope == hostScope,
+               previousGeneration == generation,
+               previousConsistency == consistency,
+               previousRestart == restartsFromFirst,
+               previousSettlement == .firstUsablePage {
+                deferredSessionLibraryCommits.removeLast()
+                previousEntries.append(contentsOf: entries)
+                queuedEntries = previousEntries
+            }
             deferredSessionLibraryCommits.append(.directoryBatch(
-                entries: entries,
+                entries: queuedEntries,
                 hostScope: hostScope,
                 generation: generation,
                 consistency: consistency,
                 restartsFromFirst: restartsFromFirst,
-                settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+                settlement: settlement
             ))
             return
         }
@@ -1056,7 +1186,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: restartsFromFirst,
-            settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+            settlement: settlement
         )
     }
 
@@ -1067,17 +1197,20 @@ extension SessionStore {
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
             return
         }
         var nextDirectoryIDs = workspaceDirectorySessionIDsByKey
+        var resets = sessionLibraryDirectoryResets
+        var didReset = false
         var nextSessions = sessions
         var nextIndexByID = sessionIndexByID
         var allPreparedSessions: [AgentSession] = []
         var acceptedEntries: [(entry: SessionLibraryDirectoryBatchEntry, normalizedRuntime: String)] = []
+        var acceptedFirstPageIDs: Set<SessionID> = []
 
         for entry in entries {
             guard isCurrentWorkspaceIdentity(entry.workspace) else { continue }
@@ -1112,6 +1245,13 @@ extension SessionStore {
             nextDirectoryIDs[directoryKey] = replacing
                 ? pageIDs.union(created)
                 : nextDirectoryIDs[directoryKey, default: []].union(pageIDs)
+            if replacing, let reset = DirectoryPageReset(
+                page: entry.page, previous: resets[directoryKey],
+                membershipChanged: nextDirectoryIDs[directoryKey] != workspaceDirectorySessionIDsByKey[directoryKey]
+            ) {
+                resets[directoryKey] = reset
+                didReset = true
+            }
 
             let protectAuthoritative = consistency == .fastIndexed
                 && shouldProtectAuthoritativeWorkspaceSessionFirstPage(
@@ -1119,35 +1259,21 @@ extension SessionStore {
                     incomingConsistency: .fastIndexed,
                     runtimeProvider: normalizedRuntime
                 )
-            let pageSessions = sessions(entry.page.sessions, in: entry.workspace)
-            let resolvedPageSessions: [AgentSession]
-            if protectAuthoritative {
-                resolvedPageSessions = pageSessions.map { incoming in
-                    guard let existingIndex = nextIndexByID[incoming.id],
-                          nextSessions.indices.contains(existingIndex) else {
-                        return incoming
-                    }
-                    return sessionPreservingSubagentOwnership(nextSessions[existingIndex], withKnown: incoming)
-                }
-            } else {
-                resolvedPageSessions = pageSessions
+            if settlement == .firstUsablePage {
+                acceptedFirstPageIDs.formUnion(pageIDs)
             }
-            let prepared = resolvedPageSessions.map(sessionPreparedForStorage)
-            if !prepared.isEmpty {
-                allPreparedSessions.append(contentsOf: prepared)
-                for session in prepared {
-                    if let existingIndex = nextIndexByID[session.id],
-                       nextSessions.indices.contains(existingIndex) {
-                        nextSessions[existingIndex] = session
-                    } else {
-                        nextIndexByID[session.id] = nextSessions.count
-                        nextSessions.append(session)
-                    }
-                }
+            for row in sessions(entry.page, in: entry.workspace) {
+                allPreparedSessions.append(mergeSessionIntoBatch(
+                    row, preservingScan: protectAuthoritative, sessions: &nextSessions, indexByID: &nextIndexByID
+                ))
             }
             acceptedEntries.append((entry, normalizedRuntime))
         }
 
+        // 只在实际提交时撤销旧游标。滚动期间延迟的批次和已过期的响应不应提前打断翻页。
+        if didReset {
+            sessionLibraryDirectoryResets = resets
+        }
         if nextDirectoryIDs != workspaceDirectorySessionIDsByKey {
             workspaceDirectorySessionIDsByKey = nextDirectoryIDs
         }
@@ -1175,25 +1301,33 @@ extension SessionStore {
             }
             clearWorkspaceUnavailable(entry.workspace.id)
         }
-        if let profileID = settlesInitialLibraryProfileID {
-            settleInitialSessionLibrary(profileID: profileID)
+        // 以整批落库后的行判断是否可展示。稀疏页可能继承到最新的子会话归属。
+        if settlement == .completedDirectoryPhase || acceptedFirstPageIDs.contains(where: { id in
+            sessionsByID[id].map(isListableSession) == true
+        }) {
+            settleInitialSessionLibrary(profileID: hostScope.profileID)
         }
     }
 
     /// 全局发现与撤权批量提交：拖动期暂缓至停稳（同代次累计中间快照直接被最终快照覆盖）。
     func commitOrDeferControlledGlobalSessions(
-        _ discovered: [AgentSession],
+        _ discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
         hostScope: HostScope,
-        generation: Int
+        generation: Int,
+        authoritative: Bool = false
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
             return
         }
-        if isWorkspaceHorizontalScrollActive {
+        // 纵向滚动只推迟后台列表刷新。撤权仍按原时序处理，先消费旧批次以免其事后回填。
+        if !isWorkspaceHorizontalScrollActive,
+           removesGlobalAccess(revoked: revokedSessionIDs, settled: settledControlledGlobalIDs) {
+            flushDeferredSessionLibraryCommits()
+        } else if shouldDeferLibraryCommit(allowDuringListScroll: authoritative || sessions.isEmpty) {
             let commit = DeferredSessionLibraryCommit.controlledGlobal(
                 discovered: discovered,
                 ids: ids,
@@ -1227,7 +1361,7 @@ extension SessionStore {
 
     /// 一次性原子提交全局发现结果与授权撤权，最多触发一次 `sessions` 写入与索引重建。
     func commitControlledGlobalSessions(
-        _ discovered: [AgentSession],
+        _ discovered: [SessionsPage],
         ids: Set<SessionID>,
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
@@ -1256,21 +1390,21 @@ extension SessionStore {
                 remoteSessionSearchSnippetByID.removeValue(forKey: sessionID)
             }
         }
-        let preparedDiscovered = discovered
-            .map(alignGlobalSessionToKnownDirectoryScope)
-            .map(sessionPreparedForStorage)
-        if !preparedDiscovered.isEmpty {
-            ingestSessionContexts(preparedDiscovered)
-        }
         var next = sessions
         var indexByID = sessionIndexByID
-        for session in preparedDiscovered {
-            if let index = indexByID[session.id], next.indices.contains(index) {
-                next[index] = session
-            } else {
-                indexByID[session.id] = next.count
-                next.append(session)
+        var lookup = DirectorySessionLookup()
+        let preparedDiscovered = discovered.flatMap { page in
+            page.sessions.map { row in
+                var latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
+                if controlledGlobalSessionIDs.contains(latest.id),
+                   let workspace = lookup.workspace(for: latest, in: self) {
+                    latest = session(latest, in: workspace)
+                }
+                return mergeSessionIntoBatch(latest, sessions: &next, indexByID: &indexByID)
             }
+        }
+        if !preparedDiscovered.isEmpty {
+            ingestSessionContexts(preparedDiscovered)
         }
         if !revokedSessionIDs.isEmpty {
             next.removeAll { revokedSessionIDs.contains($0.id) }
@@ -1299,6 +1433,8 @@ extension SessionStore {
         }
         let lease = try captureProjectsGitHostLease()
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
+        let directoryKey = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
+        let resetID = sessionLibraryDirectoryResets[directoryKey]?.id
         let requestedLimit = max(1, limit)
         let baseContext = WorkspaceSwipeSignpost.rpcContext
         let resolvedMode = baseContext?.mode ?? .single
@@ -1378,6 +1514,7 @@ extension SessionStore {
             try requireCurrentProjectsGitHost(lease)
             // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
             guard isRequestCurrent?() != false,
+                  cursor == nil || sessionLibraryDirectoryResets[directoryKey]?.id == resetID,
                   isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
                 throw CancellationError()
             }
@@ -1400,7 +1537,9 @@ extension SessionStore {
             throw error
         }
 
-        let prepared = sessions(page.sessions, in: workspace).map(sessionPreparedForStorage)
+        if cursor == nil {
+            sessionLibraryDirectoryResets[directoryKey]?.recordPagerFirstPage(page)
+        }
         recordWorkspaceDirectorySessionPage(
             page.sessions,
             in: workspace,
@@ -1420,14 +1559,16 @@ extension SessionStore {
                 // Claude 会话或旧分页；沿用该入口原先的 merge-only 展示语义。
                 preserveAllLoaded: true,
                 restartsFromFirst: restartFromFirst,
+                directoryPageAlreadyRecorded: true,
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
-            mergeSessionPage(prepared)
+            mergeSessionPage(sessions(page, in: workspace))
             clearWorkspaceUnavailable(workspace.id)
         }
 
-        let listable = prepared.filter { session in
+        // 沿用本页顺序，只返回实际落库的行，避免为返回值先消费一次暂存推送。
+        let listable = page.sessions.compactMap { sessionsByID[$0.id] }.filter { session in
             isListableSession(session)
                 && !excludingListableSessionIDs.contains(session.id)
                 && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == normalizedRuntime

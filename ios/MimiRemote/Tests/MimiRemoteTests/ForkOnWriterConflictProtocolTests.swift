@@ -91,6 +91,55 @@ final class ForkOnWriterConflictProtocolTests: XCTestCase {
         XCTAssertEqual(forked.id, "thread-forked")
     }
 
+    func testSuccessfulForkResponseWithoutUsableThreadKeepsOutcomeUnconfirmed() async throws {
+        let project = AgentProject(id: "proj-fork", name: "Fork", path: "/tmp/fork-boundary")
+        let unusableResults = [
+            #"{}"#,
+            #"{"thread":{"cwd":"/tmp/fork-boundary"}}"#,
+            #"{"thread":{"id":" ","cwd":"/tmp/fork-boundary"}}"#
+        ]
+        for reply in unusableResults {
+            let transport = FakeCodexAppServerTransport()
+            let runtime = CodexAppServerSessionRuntime(
+                endpoint: "http://127.0.0.1:8787",
+                token: "outer-token",
+                transportFactory: { transport },
+                configProvider: {
+                    makeDirectAppServerConfig(
+                        project: project,
+                        allowedMethods: ["initialize", "initialized", "thread/fork"]
+                    )
+                }
+            )
+            let client = CodexAppServerSessionAPIClient(runtime: runtime)
+            let task = Task {
+                try await client.forkSession(
+                    threadID: "thread-source",
+                    workspace: AgentWorkspace(project: project),
+                    reason: .worktreeHandoff
+                )
+            }
+            defer { task.cancel() }
+            let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            transportResponse(
+                transport,
+                id: initialize.id,
+                result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#
+            )
+            let fork = try await waitForFakeAppServerRequest(transport, method: "thread/fork", after: 1)
+            transportResponse(transport, id: fork.id, result: reply)
+
+            do {
+                _ = try await task.value
+                XCTFail("Fork result had no usable thread identity: \(reply)")
+            } catch {
+                XCTAssertEqual(UserFacingError(error).category, .outcomeUnknown, reply)
+            }
+            let pendingReconciliations = await runtime.pendingForkReconciliationsByToken.count
+            XCTAssertEqual(pendingReconciliations, 0)
+        }
+    }
+
     func testForkTimeoutReconcilesLateResponseFromThreadStarted() async throws {
         let project = AgentProject(id: "proj-late-fork", name: "Late Fork", path: "/tmp/late-fork")
         let transport = FakeCodexAppServerTransport()
@@ -225,7 +274,7 @@ final class ForkOnWriterConflictProtocolTests: XCTestCase {
         ])
     }
 
-    func testEconomyHistoryUsesRawTerminalTurnWithoutItemsHydration() async throws {
+    func testEconomyHistoryRetainsEmptyTurnsWithoutItemsHydration() async throws {
         let project = AgentProject(id: "proj-history", name: "History", path: "/tmp/fork-history")
         let transport = FakeCodexAppServerTransport()
         let runtime = CodexAppServerSessionRuntime(
@@ -273,53 +322,11 @@ final class ForkOnWriterConflictProtocolTests: XCTestCase {
 
         let page = try await pageTask.value
         XCTAssertTrue(page.messages.isEmpty)
-        XCTAssertEqual(page.latestForkableTurnID, "turn-failed-empty")
+        XCTAssertEqual(page.turnStates.map(\.id), ["turn-completed", "turn-failed-empty", "turn-active"])
         let requests = (await transport.sentMessages()).compactMap { try? decodeAppServerRequest($0) }
         XCTAssertFalse(requests.contains { $0.method == "thread/items/list" })
         XCTAssertFalse(requests.contains {
             $0.method == "thread/read" && $0.params?.objectValue?["includeTurns"]?.boolValue == true
         })
-    }
-
-    func testLatestForkableTurnAcceptsOnlyDeclaredTerminalStatuses() {
-        let completed: [String: CodexAppServerJSONValue] = [
-            "id": .string("turn-completed"),
-            "status": .string("completed")
-        ]
-        let interrupted: [String: CodexAppServerJSONValue] = [
-            "id": .string("turn-interrupted"),
-            "status": .object(["type": .string("interrupted")])
-        ]
-        let failed: [String: CodexAppServerJSONValue] = [
-            "id": .string("turn-failed"),
-            "status": .object(["status": .string("failed")])
-        ]
-        let active: [String: CodexAppServerJSONValue] = [
-            "id": .string("turn-active"),
-            "status": .string("inProgress")
-        ]
-        let blankCompleted: [String: CodexAppServerJSONValue] = [
-            "id": .string("  "),
-            "status": .string("completed")
-        ]
-
-        XCTAssertEqual(
-            CodexAppServerSessionRuntime.latestForkableTurnID(
-                fromTurns: [completed, interrupted, failed, active]
-            ),
-            "turn-failed"
-        )
-        XCTAssertEqual(
-            CodexAppServerSessionRuntime.latestForkableTurnID(
-                fromTurns: [completed, interrupted, active]
-            ),
-            "turn-interrupted"
-        )
-        XCTAssertNil(
-            CodexAppServerSessionRuntime.latestForkableTurnID(
-                fromTurns: [blankCompleted, active]
-            )
-        )
-        XCTAssertNil(HistoryMessagesPage(messages: []).latestForkableTurnID)
     }
 }

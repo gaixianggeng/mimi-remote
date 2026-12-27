@@ -586,6 +586,10 @@ func (e *LiveActivityEngine) dispatchJobs(jobs []liveActivityJob) {
 	for _, job := range jobs {
 		job := job
 		e.dispatch(func(ctx context.Context) {
+			if !e.deviceActive(job.deviceID) {
+				e.complete(job, context.Canceled)
+				return
+			}
 			err := e.send(ctx, job.notification)
 			e.complete(job, err)
 		})

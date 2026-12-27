@@ -55,6 +55,26 @@
       "name": "full-width closing parenthesis is not an extension terminator",
       "text": "（见 /tmp/x.png）",
       "expected": []
+    },
+    {
+      "name": "markdown link to non-preview code file with parentheses does not bleed into next markdown link",
+      "text": "已更新 [version(s).ts](/repo/scripts/version(s).ts) 与 [THIRD_PARTY_NOTICES.md](/repo/THIRD_PARTY_NOTICES.md)",
+      "expected": ["/repo/THIRD_PARTY_NOTICES.md"]
+    },
+    {
+      "name": "bare non-preview code path does not swallow following prose and markdown link",
+      "text": "已更新 /repo/scripts/version(s).ts 与 [THIRD_PARTY_NOTICES.md](/repo/THIRD_PARTY_NOTICES.md)",
+      "expected": ["/repo/THIRD_PARTY_NOTICES.md"]
+    },
+    {
+      "name": "bare non-preview code path does not merge with following relative preview filename",
+      "text": "已更新 /repo/scripts/version(s).ts 与 THIRD_PARTY_NOTICES.md，另见 /repo/app.swift，以及 summary.txt",
+      "expected": []
+    },
+    {
+      "name": "balanced parentheses inside markdown link path remain valid while non-preview sibling stops at closing paren",
+      "text": "详见 [截图](/tmp/photo (1).png) 与 [脚本](/repo/script(v2).ts) 和 summary.txt",
+      "expected": ["/tmp/photo (1).png"]
     }
   ]
 }

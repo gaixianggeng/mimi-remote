@@ -8,22 +8,24 @@ import (
 	"testing"
 )
 
-func TestWindowsApplicationIconCanBeLoaded(t *testing.T) {
+func TestWindowsTrayIconsCanBeLoaded(t *testing.T) {
 	_, sourceFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate icon test source")
 	}
-	iconPath := filepath.Join(
-		filepath.Dir(sourceFile),
-		"..",
-		"..",
-		"packaging",
-		"windows",
-		"mimi-remote.ico",
-	)
-	icon := loadIconFromPath(iconPath)
-	if icon == 0 {
-		t.Fatalf("Windows could not load the packaged multi-size icon: %s", iconPath)
+	for _, name := range []string{"mimi-remote.ico", "mimi-remote-tray-white.ico", "mimi-remote-tray-black.ico"} {
+		iconPath := filepath.Join(
+			filepath.Dir(sourceFile),
+			"..",
+			"..",
+			"packaging",
+			"windows",
+			name,
+		)
+		icon := loadIconFromPath(iconPath)
+		if icon == 0 {
+			t.Fatalf("Windows could not load the packaged icon: %s", iconPath)
+		}
+		procDestroyIcon.Call(icon)
 	}
-	procDestroyIcon.Call(icon)
 }

@@ -145,13 +145,16 @@ rust_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "rust" { print $2 }
 macos_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "macos" { print $2 }')"
 docs_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "docs" { print $2 }')"
 windows_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "windows" { print $2 }')"
+ios_full_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "ios_full" { print $2 }')"
+tailcat_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "tailcat" { print $2 }')"
+tailcat_integration_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "tailcat_integration" { print $2 }')"
 darwin_go_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "darwin_go" { print $2 }')"
 
 # config.example.json 与 README/示例文档同类：对外发布的配置示例，不是产品源码。
 # 此前它没有映射，改一行也会让 quick 在任何检查前 fail closed；这里按文档路径归口到文档静态门禁。
 is_documentation_path() {
   case "$1" in
-    *.md|README|README.*|CONTRIBUTING.*|AGENTS.md|SECURITY.md|LICENSE|LICENSE.*|*/LICENSE|*/LICENSE.*|config.example.json|docs/*|web/*|artifacts/*)
+    *.md|README|README.*|CONTRIBUTING.*|AGENTS.md|SECURITY.md|LICENSE|LICENSE.*|*/LICENSE|*/LICENSE.*|config.example.json|docs/*|web/*|artifacts/*|output/imagegen/*.png)
       return 0
       ;;
   esac
@@ -424,7 +427,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py)
+    .github/workflows/*|.github/actions/*|.github/dependabot.yml|scripts/ci-ios-cache-keys.sh|scripts/ci-pr-scope.sh|scripts/ci-main.py|scripts/test-ci-main.py|scripts/ci-apple-*.py|scripts/ci-apple-go.sh|scripts/ci-apple-go-format.sh|scripts/test-ci-apple-*.py|scripts/check-pr-gate.sh|scripts/test-darwin-go.py|scripts/test-windows-go.py)
       has_gate_control=true
       ;;
   esac
@@ -449,7 +452,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    scripts/check-source-size.sh)
+    scripts/check-source-size.sh|scripts/test-check-source-size.sh)
       has_source_size_control=true
       ;;
   esac
@@ -659,7 +662,12 @@ if [[ "$has_critical_mapping_control" == true && "$has_gate_control" == false &&
   add_check "关键用户链路 selector 与结果保留策略执行无设备自检" "bash ./scripts/check-critical-regressions.sh && python3 ./scripts/test-conversation-results.py"
 fi
 if [[ "$has_ios_test_inventory_control" == true && "$has_gate_control" == false && "$mode" != "full" && "$has_repository_security_control" == false ]]; then
-  add_check "iOS 测试类、selector、每晚集合与隔离清单保持一致" "bash ./scripts/test-ios-test-inventory.sh && bash ./scripts/check-ios-test-selectors.sh"
+  inventory_command="bash ./scripts/test-ios-test-inventory.sh"
+  # check-critical-regressions.sh 已扫描真实清单，夹具自测仍需独立执行。
+  if [[ "$has_critical_mapping_control" == false ]]; then
+    inventory_command+=" && bash ./scripts/check-ios-test-selectors.sh"
+  fi
+  add_check "iOS 测试类、selector、每晚集合与隔离清单保持一致" "$inventory_command"
 fi
 if [[ "$has_linear_polling_control" == true ]]; then
   add_check "Linear 自动化变化保持本地 guard 和单轮调用约束" "bash ./scripts/check-linear-polling-safety.sh"
@@ -670,13 +678,22 @@ fi
 if [[ "$has_development_cache_control" == true ]]; then
   add_check "本地重型构建必须复用仓库外缓存并串行写入" "bash ./scripts/test-development-cache.sh" "all"
 fi
+if [[ "$direct_go" == true && ( "$mode" == "full" || "${#go_packages[@]}" -gt 8 ) ]]; then
+  go_requires_full=true
+fi
 if [[ "$has_contract" == true ]]; then
-  add_check "Go/iOS 共享契约变化" "bash ./scripts/check-mimi-protocol-contract.sh" "go ios"
+  if [[ "$go_requires_full" == true || " ${go_packages[*]:-} " == *" ./internal/httpapi "* ]]; then
+    add_check "Go 回归已包含 HTTP 契约用例，单独核对两端生成文件" "go run ./internal/protocolcontract/cmd/generate --check" "go ios"
+  else
+    add_check "Go/iOS 共享契约变化" "bash ./scripts/check-mimi-protocol-contract.sh" "go ios"
+  fi
 fi
 if [[ "$has_harness_native_contract" == true ]]; then
   add_check "原生 Harness 契约夹具完整性" "bash ./scripts/check-harness-native-contract.sh" "go ios"
 fi
-if [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true || "$has_source_size_control" == true ]]; then
+if [[ "$has_source_size_control" == true ]]; then
+  add_check "源码体积门禁自测包含真实工作树检查" "bash ./scripts/test-check-source-size.sh" "go ios windows"
+elif [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true ]]; then
   # 先用秒级门禁拦住超大源文件，避免等到 Xcode/Go 构建后才失败。
   add_check "Go/iOS/Windows 源码体积快速门禁" "bash ./scripts/check-source-size.sh" "go ios windows"
 fi
@@ -693,17 +710,18 @@ fi
 preflight_count="${#checks[@]}"
 
 if [[ "$direct_go" == true ]]; then
-  if [[ "$mode" == "full" || "$go_requires_full" == true || "${#go_packages[@]}" -gt 8 ]]; then
-    add_check "Go 受影响范围使用完整回归" "go test ./... -count=1" "go"
+  # 计划按包承诺覆盖范围，不能继承 GOFLAGS 中的定向筛选或只列出用例。
+  go_test_flags="-count=1 -run=. -skip= -list="
+  if [[ "$go_requires_full" == true ]]; then
+    add_check "Go 受影响范围使用完整回归" "go test ./... $go_test_flags" "go"
   elif [[ "${#go_packages[@]}" -gt 0 ]]; then
     go_test_command="go test"
     for package_path in "${go_packages[@]}"; do
       go_test_command+=" $(shell_quote "$package_path")"
     done
-    go_test_command+=" -count=1"
-    add_check "Go quick 只测试直接变更的 package" "$go_test_command" "go"
+    add_check "Go quick 只测试直接变更的 package" "$go_test_command $go_test_flags" "go"
   elif [[ "$has_contract" == false && "$has_harness_native_contract" == false ]]; then
-    add_check "Go 受影响范围无法定位 package，使用完整回归" "go test ./... -count=1" "go"
+    add_check "Go 受影响范围无法定位 package，使用完整回归" "go test ./... $go_test_flags" "go"
   fi
   if [[ "$mode" == "full" ]]; then
     add_check "Go full 补充静态分析" "go vet ./..." "go"
@@ -747,7 +765,11 @@ if [[ "$direct_claude_sdk" == true ]]; then
 fi
 
 if [[ "$direct_agy_acp" == true ]]; then
-  add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "bash ./scripts/check-agy-acp-adapter.sh" "agy-acp"
+  agy_command="bash ./scripts/check-agy-acp-adapter.sh"
+  if [[ "$direct_claude_sdk" == true ]]; then
+    agy_command+=" --adapter-only"
+  fi
+  add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "$agy_command" "agy-acp"
 fi
 
 if [[ "$direct_windows" == true ]]; then
@@ -772,7 +794,7 @@ print_plan() {
     echo "- 来源计数：committed=${committed_count}, staged=${staged_count}, unstaged=${unstaged_count}, untracked=${untracked_count}"
   fi
   echo "- 去重后路径：${#changed_paths[@]}"
-  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}"
+  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}, ios_full=${ios_full_scope}, tailcat=${tailcat_scope}, tailcat_integration=${tailcat_integration_scope}"
   echo
 
   echo "验证阶段："

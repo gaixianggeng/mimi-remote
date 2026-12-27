@@ -60,6 +60,29 @@ function effortFor(value: unknown): EffortLevel | undefined {
   return EFFORTS.has(value as EffortLevel) ? (value as EffortLevel) : undefined;
 }
 
+export function permissionMetaFor(
+  settings: Pick<RunSettings, "executionPolicy" | "permissionMode">,
+): { approvalPolicy: string; approvalsReviewer: string; sandbox: ExecutionPolicy } {
+  const { executionPolicy, permissionMode } = settings;
+  if (executionPolicy.type === "dangerFullAccess" && permissionMode === "bypassPermissions") {
+    return { approvalPolicy: "never", approvalsReviewer: "user", sandbox: executionPolicy };
+  }
+  if (executionPolicy.type === "readOnly" || permissionMode === "plan") {
+    return {
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandbox: executionPolicy.type === "readOnly" ? executionPolicy : { type: "readOnly", networkAccess: false },
+    };
+  }
+  if (permissionMode === "auto") {
+    return { approvalPolicy: "on-request", approvalsReviewer: "auto_review", sandbox: executionPolicy };
+  }
+  if (permissionMode === "acceptEdits") {
+    return { approvalPolicy: "on-request", approvalsReviewer: "accept_edits", sandbox: executionPolicy };
+  }
+  return { approvalPolicy: "on-request", approvalsReviewer: "user", sandbox: executionPolicy };
+}
+
 export function runSettingsFor(params: Params): RunSettings {
   const model = typeof params.model === "string" && params.model.trim() ? params.model.trim() : undefined;
   return { model, effort: effortFor(params.effort), permissionMode: permissionModeFor(params), executionPolicy: executionPolicyFor(params.sandboxPolicy ?? params.sandbox) };

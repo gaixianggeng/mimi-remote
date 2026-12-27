@@ -25,8 +25,14 @@ import (
 const (
 	gatewayLocalImageMaxBytes             int64 = 20 << 20
 	gatewayLocalImageMaxPixels            int64 = 50_000_000
+	gatewayReleaseWriterWhenIdleParam           = "mimiReleaseWriterWhenIdle"
 	gatewayPreserveThreadPermissionsParam       = "mimiPreserveThreadPermissions"
 )
+
+func (r *Router) supportsCodexIdleRelease() bool {
+	return strings.EqualFold(strings.TrimSpace(r.cfg.AppServer.Transport), "local") &&
+		strings.TrimSpace(r.cfg.AppServer.SharedCodexHome) == ""
+}
 
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {
 	validated := appServerGatewayValidatedParams{}
@@ -37,6 +43,14 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			r.releaseManagedWorktreePendingUse(validated.pendingManagedWorktreePath)
 		}
 	}()
+	if value, exists := params[gatewayReleaseWriterWhenIdleParam]; exists {
+		optIn, _ := value.(bool)
+		if !optIn || runtimeID != appServerRuntimeCodexID || !r.supportsCodexIdleRelease() ||
+			(method != "thread/start" && method != "thread/resume") {
+			return validated, fmt.Errorf("%s 仅允许本机 Codex thread/start 或 thread/resume 使用 true", gatewayReleaseWriterWhenIdleParam)
+		}
+		validated.releaseWriterWhenIdle = true
+	}
 	if value, exists := params[gatewayPreserveThreadPermissionsParam]; exists {
 		preserve, ok := value.(bool)
 		allowedCodex := runtimeID == appServerRuntimeCodexID && (method == "thread/resume" || method == "thread/fork" || method == "turn/start")
@@ -576,7 +590,11 @@ func (r *Router) gatewayScopeForPath(raw string) (gatewayScope, bool) {
 }
 
 func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse bool) (gatewayScope, string, bool) {
-	path := strings.TrimSpace(raw)
+	return r.gatewayScopeForExactPathWithPendingUse(strings.TrimSpace(raw), acquirePendingUse)
+}
+
+// 文件系统返回的名字可能以空白结尾。只分离输入清理，所有入口仍共用同一套路径解析和授权。
+func (r *Router) gatewayScopeForExactPathWithPendingUse(path string, acquirePendingUse bool) (gatewayScope, string, bool) {
 	if path == "" {
 		return gatewayScope{}, "", false
 	}
@@ -896,6 +914,11 @@ func normalizePolicyValue(value string) string {
 }
 
 func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *appServerGatewayPolicyError) bool {
+	payload, err := gatewayPolicyErrorPayload(policyErr)
+	return err == nil && writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
+}
+
+func gatewayPolicyErrorPayload(policyErr *appServerGatewayPolicyError) ([]byte, error) {
 	id := json.RawMessage("null")
 	if policyErr.id != nil && len(*policyErr.id) > 0 {
 		id = *policyErr.id
@@ -907,14 +930,10 @@ func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *ap
 	if len(policyErr.data) > 0 {
 		errorBody["data"] = policyErr.data
 	}
-	payload, err := json.Marshal(map[string]any{
+	return json.Marshal(map[string]any{
 		"id":    id,
 		"error": errorBody,
 	})
-	if err != nil {
-		return false
-	}
-	return writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
 }
 
 func sanitizeGatewayURL(raw string) string {

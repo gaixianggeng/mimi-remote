@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -117,7 +118,7 @@ func (c *Client) OpenStream(ctx context.Context, endpoint string, args any) (*St
 
 	frame := openFrame{Type: "open", StreamID: stream.streamID, Endpoint: endpoint}
 	frame.Payload.Args = args
-	if err := writeJSON(conn, frame); err != nil {
+	if err := writeJSON(ctx, conn, frame); err != nil {
 		stream.Close()
 		return nil, fmt.Errorf("harnessclient: 声明订阅失败：%w", err)
 	}
@@ -146,6 +147,10 @@ func (s *Stream) readLoop() {
 			// 单帧无法解析不终止订阅：Harness 的帧类型会演进，丢掉不认识的帧
 			// 比整条订阅失效更安全。上层直接消费 Frames 并决定需要哪些帧。
 			continue
+		}
+		// A physical upstream connection carries just this subscription.
+		if frame.StreamID != "" && frame.StreamID != s.streamID {
+			return
 		}
 		value, deliver := decodeMuxFrame(frame)
 		if !deliver {
@@ -254,12 +259,16 @@ func (c *Client) RespondOutcome(ctx context.Context, clientID, eventID string, o
 	return c.Call(ctx, EndpointEventsResult, args, nil)
 }
 
-func writeJSON(conn *websocket.Conn, value any) error {
+func writeJSON(ctx context.Context, conn *websocket.Conn, value any) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	if err := conn.SetWriteDeadline(time.Now().Add(eventsWriteWait)); err != nil {
+	deadline := time.Now().Add(eventsWriteWait)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return conn.WriteMessage(websocket.TextMessage, payload)
@@ -290,12 +299,13 @@ func websocketURL(baseURL, path string) (string, error) {
 }
 
 var streamSequence atomic.Uint64
+var streamIDReplacer = strings.NewReplacer("/", "-", "$", "")
 
 // newStreamID 生成连接内唯一的订阅编号。用 endpoint 前缀便于在日志里分辨，
 // 但日志本身不应打印 streamId 之外的会话标识。
 func newStreamID(endpoint string) string {
-	sanitized := strings.NewReplacer("/", "-", "$", "").Replace(endpoint)
-	return fmt.Sprintf("%s-%d", sanitized, streamSequence.Add(1))
+	sanitized := streamIDReplacer.Replace(endpoint)
+	return sanitized + "-" + strconv.FormatUint(streamSequence.Add(1), 10)
 }
 
 // API 路径前缀。

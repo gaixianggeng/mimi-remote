@@ -267,7 +267,7 @@ func TestPairingAssistantDeepSeekRequiresReadOnlyAuthenticatedNonemptyCatalog(t 
 	slow := make(chan struct{})
 	defer close(slow)
 	var delayCatalog atomic.Bool
-	h.handle(harnessclient.MethodSessionModelCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
+	h.handle(harnessclient.MethodModelsCatalog, func(json.RawMessage) (any, *harnessclient.RemoteError) {
 		if delayCatalog.Swap(false) {
 			<-slow
 		}

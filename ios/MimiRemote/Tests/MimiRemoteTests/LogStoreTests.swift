@@ -13,7 +13,8 @@ final class LogStoreTests: XCTestCase {
         let didFlush = await waitUntil { !store.log(for: sessionID).isEmpty }
         XCTAssertTrue(didFlush)
 
-        XCTAssertLessThanOrEqual(store.log(for: sessionID).count, 120_000)
+        XCTAssertEqual(store.cachedLogForExport(for: sessionID).count, 120_000)
+        XCTAssertEqual(store.log(for: sessionID).count, 80_000)
     }
 
     func testVisibleLogKeepsTailWindowAfterFlush() async {
@@ -34,21 +35,22 @@ final class LogStoreTests: XCTestCase {
     func testPendingFlushQueueKeepsLatestTailWhenBacklogged() async {
         let store = LogStore()
         let sessionID = "sess_pending_tail"
-        let prefix = "drop-pending-prefix-" + String(repeating: "x", count: 120_000)
+        let chunks = (0..<30).map { "chunk-\($0)-" + String(repeating: "y", count: 2_000) }
         let suffix = "pending-tail-suffix"
-
-        store.append(prefix, sessionID: sessionID)
-        for index in 0..<30 {
-            store.append("chunk-\(index)-" + String(repeating: "y", count: 2_000), sessionID: sessionID)
-        }
+        let retained = "keep-" + chunks.joined() + suffix
+        // 清洗前跨过 16 万字符的待刷边界，清洗后不足 8 万。否则即使不裁剪待刷队列，
+        // UI 的可见窗口也会丢掉前缀，掩盖回归。NUL 在清洗时被移除。
+        let padding = String(repeating: "\u{0}", count: 160_000 - retained.count)
+        store.append("drop-pending-prefix-keep-" + padding, sessionID: sessionID)
+        for chunk in chunks { store.append(chunk, sessionID: sessionID) }
         store.append(suffix, sessionID: sessionID)
-        let didFlush = await waitUntil { store.log(for: sessionID).hasSuffix(suffix) }
-        XCTAssertTrue(didFlush)
 
+        guard await waitUntil({ !store.log(for: sessionID).isEmpty }) else {
+            return XCTFail("积压日志未刷出")
+        }
         let log = store.log(for: sessionID)
-        XCTAssertLessThanOrEqual(log.count, 80_000)
-        XCTAssertTrue(log.hasSuffix(suffix))
-        XCTAssertFalse(log.contains("drop-pending-prefix-"))
+        XCTAssertEqual(log.count, retained.count)
+        XCTAssertTrue(log == retained, "待刷队列必须从 keep- 开始，按顺序保留全部后续分片和末尾标记")
     }
 
     func testPendingFlushQueueTrimsManySmallChunksWithoutDroppingTail() async {
@@ -272,6 +274,28 @@ final class LogStoreTests: XCTestCase {
         XCTAssertFalse(payload.content.contains("super-secret-token"))
         XCTAssertFalse(payload.content.contains("http://100.64.0.1:8080"))
         XCTAssertFalse(payload.content.localizedCaseInsensitiveContains("keychain"))
+    }
+
+    func testSessionLogExportFailureSuggestsAnotherFolderInBothLanguages() {
+        let error = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileWriteNoPermission.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: "Synthetic writer diagnostic"]
+        )
+
+        XCTAssertEqual(
+            LogTailView.exportFailureMessage(for: .failure(error), language: .english),
+            "Try exporting again and choose a different folder."
+        )
+        XCTAssertEqual(
+            LogTailView.exportFailureMessage(for: .failure(error), language: .simplifiedChinese),
+            "请重新导出并选择其他文件夹。"
+        )
+    }
+
+    func testSessionLogExportSuccessHasNoFailureMessage() {
+        let destination = URL(fileURLWithPath: "synthetic-export.log")
+        XCTAssertNil(LogTailView.exportFailureMessage(for: .success(destination)))
     }
 
     func testSessionLogExportFilenameBoundsUnsafeMultibyteTitle() throws {

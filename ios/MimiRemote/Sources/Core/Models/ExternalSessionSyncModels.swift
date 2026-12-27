@@ -62,7 +62,11 @@ extension AgentSession {
             }
             return .idle
         }
-        // Codex 非共享模式：只有服务端确认 rollout 正在增长（busy）或等待（waiting）才激活。
+        if codexStateConnection != nil {
+            if case .running = desktopTurn { return .busy }
+            return .idle
+        }
+        // Earlier gateways only provide an activity hint.
         return externalSyncState?.activity ?? .idle
     }
 

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -536,14 +537,14 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             appStore: fixture.store,
             client: AgentAPIClient(endpoint: fixture.store.connectionEndpoint, token: "token-a", session: session)
         )
-        let started = expectation(description: "request is waiting")
-        ManagedUpgradeURLProtocol.configure { _ in started.fulfill() }
-        let task = Task { try await context.requestPairingLink(confirmResetSelfHosted: false, appStore: fixture.store) }
-        await fulfillment(of: [started], timeout: 2)
-
-        task.cancel()
+        // 当前测试让出主执行器后任务才开始。由协议在收到请求、还未回包时取消，避免和调度耗时竞速。
+        let task = Task { @MainActor in
+            try await context.requestPairingLink(confirmResetSelfHosted: false, appStore: fixture.store)
+        }
+        ManagedUpgradeURLProtocol.configure { _ in task.cancel() }
 
         await XCTAssertThrowsErrorAsync(try await task.value) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(ManagedUpgradeURLProtocol.requests.map { $0.url?.path }, ["/api/tailcat/managed-pairing-link"])
         XCTAssertEqual(fixture.store.activeConnectionProfileID, "mac-a")
         XCTAssertEqual(fixture.store.activeConnectionProfile?.connectionRoute, .lan)
     }
@@ -618,6 +619,31 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertTrue(usedFallback)
         XCTAssertEqual(fixture.controller.state, .usingTemporaryRoute(.tailscale))
         XCTAssertFalse(fixture.store.isTailcatExperimentModeEnabled)
+    }
+
+    func testFailedExternalPairingPreservesTemporaryDirectRoute() async throws {
+        let fixture = try makeControllerFixture(startResults: [.failure(.startFailed)], managedProfile: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let app = fixture.store
+        let controller = fixture.controller
+        let usedFallback = await controller.useSavedRouteOnce(.tailscale, appStore: app)
+        XCTAssertTrue(usedFallback)
+        let previous = app.connectionEndpoint
+        let saved = app.activeConnectionProfile
+        let client = MockSessionStoreClient(projects: [], sessions: [], messagesResult: [])
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: controller, clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+
+        await store.openPairingLink(try XCTUnwrap(URL(string: Self.freeTailcatPairingURL)))
+
+        XCTAssertNotNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfile, saved)
+        XCTAssertEqual(controller.state, .usingTemporaryRoute(.tailscale))
+        XCTAssertFalse(app.isTailcatExperimentModeEnabled)
+        XCTAssertTrue(app.connectionEndpoint == previous)
     }
 
     func testForegroundRecoveryPreservesTemporaryManagedFallback() async throws {
@@ -799,7 +825,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil),
+                selection: .specified(.currentOrNew(displayName: nil)),
                 requiresManagedAuthorization: true
             )
             XCTFail("旧版托管二维码缺少临时配对公钥时必须停止")
@@ -825,7 +851,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil),
+                selection: .specified(.currentOrNew(displayName: nil)),
                 requiresManagedAuthorization: true
             )
         )
@@ -853,7 +879,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         )
 
@@ -877,7 +903,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         )
 
@@ -910,7 +936,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             let prepared = try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
 
             XCTAssertEqual(authorizer.requests.count, 0)
@@ -941,7 +967,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = try await fixture.controller.preparePairingURL(
             url,
             appStore: fixture.store,
-            profileTarget: .currentOrNew(displayName: nil)
+            selection: .specified(.currentOrNew(displayName: nil))
         )
 
         XCTAssertFalse(prepared.route.profileRoute.isManaged)
@@ -964,7 +990,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
         let url = try XCTUnwrap(URL(string: Self.managedTailcatPairingURL + "&tailcat_free_pair_address=tailcat%3Afree-pair"))
         await XCTAssertThrowsErrorAsync(try await fixture.controller.preparePairingURL(
-            url, appStore: fixture.store, profileTarget: .currentOrNew(displayName: nil), requiresManagedAuthorization: true
+            url, appStore: fixture.store, selection: .specified(.currentOrNew(displayName: nil)), requiresManagedAuthorization: true
         )) { error in
             XCTAssertEqual(error.localizedDescription, authorizer.error?.localizedDescription)
         }
@@ -987,7 +1013,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? TailcatPairingError, .managedConnectionRequired)
@@ -1028,7 +1054,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? TailcatPairingError, .pairNodeUnreachable(managed: false))
@@ -1065,7 +1091,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         }
         await fixture.runtime.waitForBlockedStart()
@@ -2138,6 +2164,70 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, restoredEndpoint)
     }
 
+    func testRuntimeAvailabilityWaitsForTailcatRouteAfterFailedForegroundRecovery() async throws {
+        let originalEndpoint = "http://127.0.0.1:49152"
+        let restoredEndpoint = "http://127.0.0.1:49153"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(originalEndpoint), .failure(.startFailed), .success(restoredEndpoint)],
+            localEndpointProbe: { _ in false }, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let appStore = fixture.store
+        let ready = await fixture.controller.prepareRoute(appStore: appStore)
+        XCTAssertTrue(ready)
+        let project = makeProject(id: "runtime-foreground")
+        let client = MockSessionStoreClient(projects: [project], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        var configurationReads = 0
+        client.runtimeConfigurationRefreshHandler = { configurationReads += 1 }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        store.sidebarProjects = [project]
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        let failedPathGeneration = store.networkPathGeneration
+        let recoveredDuringResume = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertFalse(recoveredDuringResume)
+        await store.resumeFromForeground(failedTailcatPathGeneration: failedPathGeneration)
+        XCTAssertFalse(store.isAppInBackground)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertNil(appStore.tailcatExperimentEndpoint)
+
+        let waiting = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertFalse(waiting.canCheck)
+        let blocked = await store.checkRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        guard case .cancelledOrStale = blocked else { return XCTFail("Expected the check to wait for the route") }
+        await store.refreshWorkspaceRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        await store.refreshAppServerModelOptions(expectedHostScope: waiting.hostScope, refreshRuntimeCapabilities: false)
+        let blockedRetry = await store.retryRuntimeAvailability("deepseek")
+        XCTAssertFalse(blockedRetry)
+        XCTAssertEqual(configurationReads, 0)
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
+
+        var publishedGenerations: [Int] = []
+        let publication = appStore.$connectionGeneration.sink { publishedGenerations.append($0) }
+        defer { publication.cancel() }
+        let recovered = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(appStore.tailcatExperimentEndpoint, restoredEndpoint)
+        XCTAssertEqual(publishedGenerations.last, appStore.connectionGeneration)
+        XCTAssertGreaterThan(publishedGenerations.count, 1)
+
+        let eligible = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertEqual(eligible.hostScope, waiting.hostScope)
+        XCTAssertNotEqual(eligible, waiting, "Installing the route must restart the sheet task without manual retry")
+        XCTAssertTrue(eligible.canCheck)
+        let checked = await store.checkRuntimeAvailability(expectedHostScope: eligible.hostScope, now: Date())
+        guard case .checked(let observation) = checked else { return XCTFail("Expected a check against the restored route") }
+        XCTAssertEqual(configurationReads, 1)
+        XCTAssertEqual(store.runtimeAvailability(since: observation)["deepseek"], true)
+        await store.refreshAppServerModelOptions(expectedHostScope: eligible.hostScope, refreshRuntimeCapabilities: false)
+        XCTAssertEqual(client.modelOptionsCallCount, 1)
+    }
+
     func testCredentialTerminationWinsOverLateSuccessfulStartupProbe() async throws {
         let gate = TailcatLocalProbeGate()
         let fixture = try makeControllerFixture(
@@ -2340,7 +2430,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = try await fixture.controller.preparePairingURL(
             url,
             appStore: fixture.store,
-            profileTarget: .currentOrNew(displayName: nil)
+            selection: .specified(.currentOrNew(displayName: nil))
         )
 
         XCTAssertEqual(prepared.activeEndpoint, "http://127.0.0.1:49154")
@@ -2374,7 +2464,7 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             try await fixture.controller.preparePairingURL(
                 url,
                 appStore: fixture.store,
-                profileTarget: .currentOrNew(displayName: nil)
+                selection: .specified(.currentOrNew(displayName: nil))
             )
         ) { error in
             XCTAssertEqual(error as? PairingLinkError, .missingTailcatAddress)
@@ -2384,6 +2474,24 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertEqual(currentEndpoint, "http://127.0.0.1:49154")
         XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49154")
         XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
+    }
+
+    /// 前台探活使用较短超时，避免久置后台后死等 10 秒才重建隧道（#1687）。
+    func testForegroundRecoveryUsesShortDiscoPingTimeout() async throws {
+        let fixture = try makeControllerFixture(startResults: [.success("http://127.0.0.1:49152")])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        fixture.controller.setAddress("tailcat:stable-peer")
+        let enabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(enabled)
+
+        let recovered = await fixture.controller.recoverRouteFromForeground(
+            appStore: fixture.store,
+            refreshPathDiagnosticAfterPreparation: false
+        )
+        XCTAssertTrue(recovered)
+        let timeouts = await fixture.runtime.recordedDiscoPingTimeouts()
+        XCTAssertEqual(timeouts.last, TailcatExperimentController.foregroundDiscoPingTimeoutSeconds)
+        XCTAssertLessThan(TailcatExperimentController.foregroundDiscoPingTimeoutSeconds, 10)
     }
 
 }

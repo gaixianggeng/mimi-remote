@@ -7,15 +7,42 @@ enum PairingLinkAttempt: Equatable {
     case failed(String)
 }
 
+/// 外部链接等待前台时可以被接替，已经获准准备连接的链接保留展示所有权。
+struct PairingLinkAttemptOwnership {
+    struct Feedback {
+        let connectionStatus: ConnectionStatus
+        let connectionError: String?
+        let route: ConnectionProfileRoute?
+        let onboardingError: MappedPairingError?
+        let reportedFailure: String?
+    }
+
+    let id = UUID()
+    let previousFeedback: Feedback
+    let activeProfileID: String?
+    let profiles: [ConnectionProfile]
+    let navigationRevision: UInt64
+
+    @MainActor
+    func isCurrent(in store: SessionStore) -> Bool {
+        store.activePairingLinkAttempt?.id == id
+            && store.notificationNavigation.navigationRevision == navigationRevision
+            && store.appStore.activeConnectionProfileID == activeProfileID
+            && store.appStore.matchesProfilesIgnoringHostPlatform(profiles)
+    }
+}
+
 /// 换电脑请求之间的取代关系（#801）。一台电脑握手慢时，用户可以改选或取消，
-/// 不必等它的预热时限耗尽；配对、改地址等其它连接变更仍然互斥。
+/// 不必等它的预热时限耗尽；显式配对、改地址等其它连接变更仍然互斥。
 struct ConnectionSwitchSupersession {
     /// 最新一次换电脑选择；排队中的旧选择被唤醒后发现自己不是最新就放弃。
     var latestRequestID: UUID?
-    /// 在途的连接变更是不是换电脑：只有换电脑可以被新的换电脑取代。
+    /// 在途的换电脑可被改选；外部配对由后续导航撤销。
     var inFlightIsSwitch = false
+    /// 仅通知发起的切机受通知导航归属约束。保留意图直到回滚和隧道清理完成。
+    var notificationIntent: UUID?
     /// 等在途变更回收的请求，变更结束时统一唤醒。
-    var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 }
 
 struct HostSwitchNotice: Equatable {
@@ -104,16 +131,36 @@ extension SessionStore {
 
     func resetConnectionForSettingsChange(clearData: Bool = false) {
         invalidatePreparedConnectionChange()
+        if let attemptID = activePairingLinkAttempt?.id {
+            activePairingLinkAttempt = nil
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: attemptID)?.resume()
+            if pairingLinkAttempt == .connecting {
+                pairingLinkAttempt = .idle
+            }
+        }
         hostSwitchNotice = nil
+        lastReportedPairingLinkFailure = nil
         lastPairingLinkRoute = nil
         lastPairingOnboardingError = nil
         connectionTermination = nil
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         disconnectWebSocket()
         activeWriterConflictLeases.removeAll()
-        clearAllWriterConflictForkState()
+        writerConflictRetryLease = nil
+        desktopQueueVerifiedHostScopes.removeAll()
+        let queues = desktopQueues
+        desktopRecovery = nil
+        desktopHandoffInFlight = nil
+        desktopProgressCheckIDs.removeAll()
+        desktopQueues.removeAll()
+        if !clearData {
+            restoreDesktopQueues(queues, from: appStore.activeHostScope)
+        }
         if clearData {
+            desktopOrigins.removeAll()
             stopNativeHarnessHostEvents()
             stopNativeHarnessDirectory()
             cancelMimiRelay()
@@ -122,7 +169,7 @@ extension SessionStore {
                     try queuedTurnStore.remove(profileID: profileID)
                     queuedTurnStorageErrorMessage = nil
                 } catch {
-                    reportQueuedTurnStorageError(error)
+                    reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_cleanup_failed"))
                 }
             }
             clearConnectionData()
@@ -176,7 +223,8 @@ extension SessionStore {
         try await performPreparedConnectionChange {
             try await self.appStore.prepareConnectionSettings(
                 endpoint: endpoint,
-                token: token
+                token: token,
+                selection: self.appStore.inAppPairingSelection()
             )
         }
     }
@@ -202,13 +250,14 @@ extension SessionStore {
         notificationIntent: UUID? = nil,
         onAttempt: ((HostSwitchPreviousHost?) -> Void)? = nil
     ) async throws -> Bool {
+        try Task.checkCancellation()
         if let notificationIntent {
             guard notificationNavigation.isCurrent(notificationIntent) else { throw CancellationError() }
         } else {
             notificationNavigation.userNavigated()
         }
         HostSwitchSignpost.event("host_switch_tap")
-        try await supersedeInFlightConnectionSwitch()
+        try await supersedeInFlightConnectionSwitch(notificationIntent: notificationIntent)
         var pendingTargetName: String?
         var pendingTargetRoute: ConnectionProfileRoute?
         var pendingPreviousHost: HostSwitchPreviousHost?
@@ -228,6 +277,7 @@ extension SessionStore {
         var committedActiveEndpoint: String?
         let didSwitch = try await performPreparedConnectionChange(
             switchTargetProfileID: id,
+            notificationIntent: notificationIntent,
             isNavigationCurrent: { notificationIntent.map(self.notificationNavigation.isCurrent) ?? true }
         ) {
             let prepared: PreparedConnectionSettings
@@ -312,18 +362,25 @@ extension SessionStore {
         )
     }
 
-    /// 新的换电脑选择取代在途的换电脑：旧候选在提交门前失效，等它回收后再开始，
-    /// 同一时刻仍只有一个 prepare 在改写连接状态。旧候选没提交，当前电脑的链路始终保留。
-    private func supersedeInFlightConnectionSwitch() async throws {
+    /// 改选会撤销旧切机。用户导航已撤销的外链也可能仍在释放隧道或回滚凭据，
+    /// 当前请求应等它退出，不能抢占提交槽，也不能因为这段清理丢掉用户的点击。
+    private func supersedeInFlightConnectionSwitch(notificationIntent: UUID?) async throws {
         let requestID = UUID()
+        if let previous = connectionSwitchSupersession.latestRequestID {
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: previous)?.resume()
+        }
         connectionSwitchSupersession.latestRequestID = requestID
-        while inFlightConnectionChangeGeneration != nil {
-            guard connectionSwitchSupersession.inFlightIsSwitch else {
+        while let generation = inFlightConnectionChangeGeneration {
+            if connectionSwitchSupersession.inFlightIsSwitch {
+                invalidatePreparedConnectionChange()
+            } else if generation != externalPairingPreparationGeneration || generation == connectionChangeGeneration {
                 throw ConnectionProfileError.operationInProgress
             }
-            invalidatePreparedConnectionChange()
-            await withCheckedContinuation { connectionSwitchSupersession.idleWaiters.append($0) }
-            guard connectionSwitchSupersession.latestRequestID == requestID, !Task.isCancelled else {
+            await waitForConnectionChange(generation, waiterID: requestID) {
+                self.connectionSwitchSupersession.latestRequestID == requestID
+            }
+            guard connectionSwitchSupersession.latestRequestID == requestID, !Task.isCancelled,
+                  notificationIntent.map(notificationNavigation.isCurrent) ?? true else {
                 throw CancellationError()
             }
         }
@@ -331,6 +388,9 @@ extension SessionStore {
 
     /// 菜单里的「取消切换」：撤销在途和排队中的换电脑，留在当前电脑。
     func cancelConnectionSwitch() {
+        if let requestID = connectionSwitchSupersession.latestRequestID {
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: requestID)?.resume()
+        }
         connectionSwitchSupersession.latestRequestID = nil
         guard inFlightConnectionChangeGeneration != nil,
               connectionSwitchSupersession.inFlightIsSwitch else { return }
@@ -338,26 +398,53 @@ extension SessionStore {
     }
 
     func deleteConnectionProfile(id: String) async throws {
-        try await appStore.deleteConnectionProfile(id: id)
-        try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
-        purgeConnectionProfileData(profileID: id)
-        // 删除重复 endpoint 的非当前 Profile 后，旧版 endpoint 数据可能刚刚变为唯一可归属。
-        // 立即重载本地 Store，避免必须切换 Mac 或手动刷新后才恢复最近工作区等偏好。
-        reloadRecentWorkspaces()
+        try await removePairedSource(id) {
+            try await appStore.deleteConnectionProfile(id: id)
+            try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
+            purgeConnectionProfileData(profileID: id)
+            // 删除重复 endpoint 的非当前 Profile 后，旧版数据可能刚刚变为唯一可归属。
+            reloadRecentWorkspaces()
+        }
     }
 
     /// 当前 Mac 与非当前 Mac 共用同一条清理路径。先完成 Keychain 提交，再退役连接和清理
     /// Profile namespace，确保 Keychain 失败时旧页面、Runtime 与本地数据都保持原样。
     func clearCurrentConnectionProfile() async throws {
-        let removedProfileID = appStore.activeHostScope.profileID
-        try await appStore.clearPairing()
-        try? tailcatExperimentController?.deleteProfileRoute(profileID: removedProfileID)
-        resetConnectionForSettingsChange(clearData: true)
-        purgeConnectionProfileData(profileID: removedProfileID)
+        let scope = appStore.activeHostScope
+        try await removePairedSource(scope.profileID) {
+            // 读取撤销凭据期间可能已经切机，不能删除刚刚切入的电脑。
+            guard appStore.activeHostScope == scope else { throw CancellationError() }
+            try await appStore.clearPairing()
+            // 撤票可能耗时数秒。先完成本地清理，避免回包后重置新工作台。
+            try? tailcatExperimentController?.deleteProfileRoute(profileID: scope.profileID)
+            resetConnectionForSettingsChange(clearData: true)
+            purgeConnectionProfileData(profileID: scope.profileID)
+        }
+    }
+
+    private func removePairedSource(_ id: String, commit: () async throws -> Void) async throws {
+        // 删除和配对都要跨 Keychain await 修改档案，必须共用提交槽。远端撤票不占用该槽。
+        let generation = try beginPreparedConnectionChange()
+        let store = pushRegistrationStore
+        var client: AgentAPIClient?
+        do {
+            defer { finishPreparedConnectionChange(generation) }
+            if let store {
+                store.prepareForRemoval(id)
+                client = try? await LockScreenApprovalRouting.maintenanceClient(profileID: id, appStore: appStore)
+            }
+            guard generation == connectionChangeGeneration, !Task.isCancelled else { throw CancellationError() }
+            try await commit()
+        } catch {
+            store?.cancelRemoval(id)
+            throw error
+        }
+        await store?.forgetSource(id, client: client)
     }
 
     private func purgeConnectionProfileData(profileID: String) {
         forgetInitialSessionLibrary(profileID: profileID)
+        pushRegistrationStore?.resultCache.remove(profileID: profileID)
         // Profile 已删除后不再保留事务锁；token 同时失效，迟到请求不会重新写回已清理的偏好。
         discardSessionArchiveMutationState(profileID: profileID)
         hostWarmSnapshotCache.remove(profileID: profileID)
@@ -378,7 +465,7 @@ extension SessionStore {
         } catch {
             // 档案凭据已经按 AppStore 的事务边界删除；本地队列清理失败不回滚凭据，
             // 只显式提示残留，避免界面误以为 Mac 连接仍然存在。
-            reportQueuedTurnStorageError(error)
+            reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_cleanup_failed"))
         }
     }
 
@@ -425,16 +512,42 @@ extension SessionStore {
         _ url: URL,
         foregroundWaitTimeoutNanoseconds: UInt64 = 5_000_000_000
     ) async {
+        if let generation = externalPairingPreparationGeneration,
+           generation == inFlightConnectionChangeGeneration,
+           generation == connectionChangeGeneration {
+            return
+        }
+        // 用户打开新的配对链接时撤销旧通知导航，不能等到配对完成才清掉此后点击的新通知。
+        if (try? AppStore.pairingTicket(from: url)) != nil || (try? AppStore.pairingCredentials(from: url)) != nil {
+            notificationNavigation.userNavigated()
+        }
         let reportsToFirstConnectionPage = appStore.activeConnectionProfile == nil
+        let previousAttempt = activePairingLinkAttempt
+        let previousFeedback = previousAttempt?.previousFeedback ?? pairingLinkFeedback()
+        let attempt = PairingLinkAttemptOwnership(
+            previousFeedback: previousFeedback, activeProfileID: appStore.activeConnectionProfileID,
+            profiles: appStore.connectionProfiles, navigationRevision: notificationNavigation.navigationRevision
+        )
+        activePairingLinkAttempt = attempt
+        if let previousAttempt {
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: previousAttempt.id)?.resume()
+        }
+        lastReportedPairingLinkFailure = nil
         lastPairingLinkRoute = ConnectionProfileRoute.fromPairingURL(url)
         lastPairingOnboardingError = nil
         if reportsToFirstConnectionPage {
             pairingLinkAttempt = .connecting
         }
         await waitForForegroundResumeIfNeeded(timeoutNanoseconds: foregroundWaitTimeoutNanoseconds)
-        let wasConfigured = appStore.isConfigured
+        guard activePairingLinkAttempt?.id == attempt.id else { return }
         do {
-            _ = try await applyPairingURL(url)
+            try await waitForRetiredPairingPreparation(waiterID: attempt.id) {
+                attempt.isCurrent(in: self)
+            }
+            let wasConfigured = appStore.isConfigured
+            _ = try await applyPairingURL(url, pairingLinkAttempt: attempt)
+            guard activePairingLinkAttempt?.id == attempt.id else { return }
+            activePairingLinkAttempt = nil
             lastPairingLinkRoute = nil
             lastPairingOnboardingError = nil
             if RelayServiceChoice.fromPairingURL(url) == .mimi {
@@ -445,41 +558,107 @@ extension SessionStore {
             }
             // 首次 URL 配对要覆盖 Tailscale / gateway 冷启动窗口；已有档案修复只做短等待。
             _ = await refreshAfterConnectionCommit(maxWait: wasConfigured ? 10 : 45)
-        } catch let pairingError as PairingOnboardingAPIError {
-            lastPairingOnboardingError = pairingError.mapped
-            let message = pairingError.userFacingMessage
-            // 401 短票等配对失败绝不破坏已连接的既有档案或触发凭据失效。
-            if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
+        } catch {
+            guard activePairingLinkAttempt?.id == attempt.id else { return }
+            activePairingLinkAttempt = nil
+            let pairingError = error as? PairingOnboardingAPIError
+            let feedbackIsCurrent = previousFeedback.connectionStatus == appStore.connectionStatus
+                && previousFeedback.connectionError == appStore.lastError
+            let staleRollback = (error as? HostCredentialRecoveryRequired) == .rollbackFailed && !feedbackIsCurrent
+            if staleRollback || (pairingError == nil && !isCredentialInvalidatingError(error)
+                && CodexAppServerConnection.isExplicitCancellation(error)) {
+                let feedback = feedbackIsCurrent ? previousFeedback : nil
+                lastReportedPairingLinkFailure = feedback?.reportedFailure
+                lastPairingLinkRoute = feedback?.route
+                lastPairingOnboardingError = feedback?.onboardingError
+                if reportsToFirstConnectionPage {
+                    pairingLinkAttempt = feedback?.reportedFailure.map(PairingLinkAttempt.failed) ?? .idle
+                }
+                return
+            }
+
+            lastPairingOnboardingError = pairingError?.mapped
+            let message = pairingError?.userFacingMessage ?? error.localizedDescription
+            // 候选失败只报告本次操作错误，不能改写当前电脑的连接结论或打断它仍在进行的预检。
+            if appStore.activeConnectionProfile == nil {
                 appStore.connectionStatus = .failed(message)
             }
             appStore.lastError = message
             if reportsToFirstConnectionPage {
+                lastReportedPairingLinkFailure = message
                 pairingLinkAttempt = .failed(message)
-            }
-        } catch {
-            lastPairingOnboardingError = nil
-            if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
-                appStore.connectionStatus = .failed(error.localizedDescription)
-            }
-            appStore.lastError = error.localizedDescription
-            if reportsToFirstConnectionPage {
-                pairingLinkAttempt = .failed(error.localizedDescription)
             }
         }
     }
 
-    @discardableResult
-    func applyPairingURL(_ url: URL) async throws -> Bool {
-        let changed = try await performPreparedConnectionChange {
-            if let controller = self.tailcatExperimentController,
-               try TailcatPairingLink.parse(url) != nil {
-                return try await controller.preparePairingURL(
-                    url,
-                    appStore: self.appStore,
-                    profileTarget: .currentOrNew(displayName: nil)
-                )
+    func waitForRetiredPairingPreparation(
+        waiterID: UUID = UUID(), isCurrent: () -> Bool
+    ) async throws {
+        // 旧通知可能已经开始切机。只等待已撤销的通知或外链清理，显式操作仍然互斥。
+        if let generation = inFlightConnectionChangeGeneration {
+            let retiredLink = generation == externalPairingPreparationGeneration
+                && generation != connectionChangeGeneration
+            let retiredNotification = connectionSwitchSupersession.notificationIntent.map {
+                !notificationNavigation.isCurrent($0)
+            } ?? false
+            if retiredNotification, generation == connectionChangeGeneration {
+                invalidatePreparedConnectionChange()
             }
-            return try await self.appStore.preparePairingURL(url)
+            if retiredLink || retiredNotification {
+                await waitForConnectionChange(generation, waiterID: waiterID, isCurrent: isCurrent)
+            }
+        }
+        try Task.checkCancellation()
+        guard isCurrent() else { throw CancellationError() }
+    }
+
+    private func waitForConnectionChange(
+        _ generation: Int, waiterID: UUID, isCurrent: () -> Bool
+    ) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled, isCurrent(),
+                      inFlightConnectionChangeGeneration == generation else {
+                    continuation.resume()
+                    return
+                }
+                connectionSwitchSupersession.idleWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.connectionSwitchSupersession.idleWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    private func pairingLinkFeedback() -> PairingLinkAttemptOwnership.Feedback {
+        PairingLinkAttemptOwnership.Feedback(
+            connectionStatus: appStore.connectionStatus,
+            connectionError: appStore.lastError,
+            route: lastPairingLinkRoute,
+            onboardingError: lastPairingOnboardingError,
+            // 首次配对页会消费失败事件。只重放已发布且仍有效的外部配对错误。
+            reportedFailure: lastReportedPairingLinkFailure == appStore.lastError ? lastReportedPairingLinkFailure : nil
+        )
+    }
+
+    @discardableResult
+    func applyPairingURL(_ url: URL, pairingLinkAttempt: PairingLinkAttemptOwnership? = nil) async throws -> Bool {
+        let changed = try await performPreparedConnectionChange(
+            isNavigationCurrent: { pairingLinkAttempt?.isCurrent(in: self) ?? true },
+            pairingLinkAttemptID: pairingLinkAttempt?.id
+        ) {
+            let link = try TailcatPairingLink.parse(url)
+            let selection: ConnectionProfileSelection = pairingLinkAttempt == nil
+                ? self.appStore.inAppPairingSelection(for: link)
+                : .externalPairing(expectedInstallationID: link?.managedMacInstallationID)
+            if link != nil {
+                guard let controller = self.tailcatExperimentController else {
+                    throw PairingLinkError.unsupportedURL
+                }
+                return try await controller.preparePairingURL(url, appStore: self.appStore, selection: selection)
+            }
+            return try await self.appStore.preparePairingURL(url, selection: selection)
         }
         if (try? TailcatPairingLink.parse(url)) != nil, let profileID = appStore.activeConnectionProfileID {
             // 旧二维码没有选择信息时清掉旧偏好，不能把新免费配对重新升级为 Mimi。
@@ -499,14 +678,14 @@ extension SessionStore {
         ) {
             try context?.checkCurrent(in: self.appStore)
             guard let controller = self.tailcatExperimentController,
-                  try TailcatPairingLink.parse(url) != nil else {
+                  let link = try TailcatPairingLink.parse(url) else {
                 throw ManagedConnectionDeviceStoreError.managedQRCodeRequired
             }
             return try await controller.preparePairingURL(
                 url,
                 appStore: self.appStore,
-                profileTarget: context.map { .existingProfile(id: $0.profile.id) }
-                    ?? .currentOrNew(displayName: nil),
+                selection: context.map { .specified(.existingProfile(id: $0.profile.id)) }
+                    ?? self.appStore.inAppPairingSelection(for: link),
                 requiresManagedAuthorization: true,
                 preservingEndpoint: context?.profile.endpoint
             )
@@ -521,10 +700,10 @@ extension SessionStore {
                 return try await controller.preparePairingURL(
                     url,
                     appStore: self.appStore,
-                    profileTarget: .newProfile(
+                    selection: .specified(.newProfile(
                         id: UUID().uuidString,
                         displayName: displayName
-                    )
+                    ))
                 )
             }
             return try await self.appStore.prepareNewPairingURL(url, displayName: displayName)
@@ -546,7 +725,7 @@ extension SessionStore {
             return try await controller.preparePairingURL(
                 url,
                 appStore: self.appStore,
-                profileTarget: .newProfile(id: UUID().uuidString, displayName: displayName),
+                selection: .specified(.newProfile(id: UUID().uuidString, displayName: displayName)),
                 requiresManagedAuthorization: true
             )
         }
@@ -557,19 +736,23 @@ extension SessionStore {
     @discardableResult
     func performPreparedConnectionChange(
         switchTargetProfileID: String? = nil,
+        notificationIntent: UUID? = nil,
         isNavigationCurrent: @escaping () -> Bool = { true },
+        pairingLinkAttemptID: UUID? = nil,
         _ prepare: @escaping () async throws -> PreparedConnectionSettings
     ) async throws -> Bool {
+        if let pairingLinkAttemptID, activePairingLinkAttempt?.id != pairingLinkAttemptID {
+            throw CancellationError()
+        }
         let operationGeneration = try beginPreparedConnectionChange(isSwitch: switchTargetProfileID != nil)
+        if pairingLinkAttemptID != nil {
+            externalPairingPreparationGeneration = operationGeneration
+        }
         if let switchTargetProfileID {
+            connectionSwitchSupersession.notificationIntent = notificationIntent
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
         }
-        let previousStatus = appStore.connectionStatus
-        let previousError = appStore.lastError
-        let previousDuration = appStore.lastConnectionTestDurationMillis
-        let previousReport = appStore.lastConnectionTestReport
-        let previousRecentReports = appStore.recentConnectionTestReports
         let previousSessionTermination = connectionTermination
         let previousAppTermination = appStore.connectionTermination
         var preparedCandidate: PreparedConnectionSettings?
@@ -589,7 +772,7 @@ extension SessionStore {
             try Task.checkCancellation()
             guard operationGeneration == connectionChangeGeneration,
                   inFlightConnectionChangeGeneration == operationGeneration,
-                  !isAppInBackground else {
+                  !isAppInBackground, isNavigationCurrent() else {
                 throw CancellationError()
             }
             try await tailcatExperimentController?.stagePreparedRouteIfNeeded(prepared, appStore: appStore)
@@ -609,23 +792,21 @@ extension SessionStore {
             if let preparedCandidate {
                 await preparedCandidate.hostContext?.discard()
             }
-            await tailcatExperimentController?.discardPreparedRouteIfNeeded(
+            try await tailcatExperimentController?.discardPreparedRouteIfNeeded(
                 preparedCandidate,
                 appStore: appStore
             )
-            // 失败时恢复验证前的展示状态，但若等待期间旧 WS 已进入鉴权终态，必须保留
-            // 新终态；否则一次失败的切换会把“访问码已失效”错误覆盖回已连接。
-            if connectionTermination == previousSessionTermination,
-               appStore.connectionTermination == previousAppTermination {
-                appStore.connectionStatus = previousStatus
-                appStore.lastError = previousError
-                appStore.lastConnectionTestDurationMillis = previousDuration
-                appStore.lastConnectionTestReport = previousReport
-                appStore.recentConnectionTestReports = previousRecentReports
-            }
-            // 被改选、取消或退后台撤销的候选，底层可能以 URLError.cancelled 等形式结束；
-            // 统一按取消上报，界面不把用户自己的改选显示成切换失败（#801）。
-            if Task.isCancelled || error is CancellationError || operationGeneration != connectionChangeGeneration {
+            let terminationChanged = connectionTermination != previousSessionTermination
+                || appStore.connectionTermination != previousAppTermination
+            // 验证候选不会发布原机的连接状态。失败时保留原机预检的最新结论，
+            // 即使回写相同的 .testing 也会增加版本号，阻止取消中的预检恢复状态。
+            // 回滚失败需要重新配对，不能被普通取消吞掉。外链仍由调用方按操作标识判断归属。
+            if case HostCredentialRecoveryRequired.rollbackFailed = error { throw error }
+            // 失效代次不能再上报；仍有效的外部配对由调用方区分取消与明确失败。
+            // 其它连接操作沿用现有退出行为（#801）。
+            if operationGeneration != connectionChangeGeneration
+                || (pairingLinkAttemptID != nil && (!isNavigationCurrent() || terminationChanged))
+                || (pairingLinkAttemptID == nil && (Task.isCancelled || error is CancellationError)) {
                 throw CancellationError()
             }
             throw error
@@ -654,8 +835,10 @@ extension SessionStore {
             setConnectionSwitchTargetProfileID(nil)
         }
         inFlightConnectionChangeGeneration = nil
+        externalPairingPreparationGeneration = nil
         connectionSwitchSupersession.inFlightIsSwitch = false
-        let waiters = connectionSwitchSupersession.idleWaiters
+        connectionSwitchSupersession.notificationIntent = nil
+        let waiters = connectionSwitchSupersession.idleWaiters.values
         connectionSwitchSupersession.idleWaiters.removeAll()
         waiters.forEach { $0.resume() }
     }
@@ -686,12 +869,18 @@ extension SessionStore {
             }
         }
         connectionTermination = nil
-        lastPairingLinkRoute = nil
-        lastPairingOnboardingError = nil
+        if activePairingLinkAttempt == nil {
+            lastReportedPairingLinkFailure = nil
+            lastPairingLinkRoute = nil
+            lastPairingOnboardingError = nil
+        }
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        clearResumingTurnWait()
+        historyConfirmedInProgressTurnIDBySessionID.removeAll()
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中
         // 未确认的本地发送标记为失败，不能误写到新主机的同名 session。
+        let previousQueues = desktopQueues
         disconnectWebSocket()
         if didChange {
             let activeProfileID = appStore.activeHostScope.profileID
@@ -699,7 +888,7 @@ extension SessionStore {
             // 延迟 delta/flush 自己捕获旧 ScopedSessionID，因此迟到结果不会写入新 Mac。
             conversationStore.activate(profileID: activeProfileID)
             logStore.activate(profileID: activeProfileID)
-            contextStore.activate(profileID: activeProfileID)
+            contextStore.activate(profileID: activeProfileID, installationID: appStore.activeHostScope.installationID)
             terminalStreamStore.removeAll(profileID: previousProfileID)
             Task {
                 await hostWarmSnapshotCache.store(previousWarmSnapshot)
@@ -719,10 +908,23 @@ extension SessionStore {
             reloadQueuedTurns()
         } else if appStore.activeHostScope != previousHostScope {
             // 相同设置重新提交也会发布新的 Host 代次。
+            prepareCodexSyncScope()
+            let restored = sessionsWithoutDesktopRunEvidence(sessions)
+            if restored != sessions { sessions = restored }
             resetThreadGoalOperations()
             if appServerModelRefreshLease?.hostScope == previousHostScope {
                 appServerModelRefreshLease = nil
             }
+        }
+        if didChange || appStore.activeHostScope != previousHostScope {
+            desktopRecovery = nil
+            desktopOrigins.removeAll()
+            desktopHandoffInFlight = nil
+            writerConflictRetryLease = nil
+            desktopQueueVerifiedHostScopes.removeAll()
+            desktopProgressCheckIDs.removeAll()
+            desktopQueues.removeAll()
+            restoreDesktopQueues(previousQueues, from: previousHostScope)
         }
         setErrorMessage(nil)
         setStatusMessage(nil)
@@ -741,7 +943,7 @@ extension SessionStore {
             }
             firstPageSessions.append(selectedSession)
         }
-        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
         return HostWarmSnapshot(
             profileID: profileID,
@@ -758,6 +960,15 @@ extension SessionStore {
         )
     }
 
+    // 旧代次的探测不能续期。保留回执和占用，等待新连接复核运行状态。
+    private func sessionsWithoutDesktopRunEvidence(_ rows: [AgentSession]) -> [AgentSession] {
+        var restored = rows
+        for index in restored.indices {
+            if case .running = restored[index].desktopTurn { restored[index].desktopTurn = .unknown }
+        }
+        return restored
+    }
+
     private func applyHostWarmSnapshot(_ snapshot: HostWarmSnapshot) {
         guard snapshot.profileID == appStore.activeHostScope.profileID else {
             return
@@ -765,7 +976,7 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
-        sessions = snapshot.sessions
+        sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

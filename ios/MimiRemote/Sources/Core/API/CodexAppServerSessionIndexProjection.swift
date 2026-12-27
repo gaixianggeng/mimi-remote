@@ -50,3 +50,91 @@ extension CodexAppServerSessionRuntime {
         }
     }
 }
+
+extension CodexAppServerSessionRuntime {
+    func setSessionIndexObserver(_ observer: (@Sendable (AgentSession) -> Void)?) {
+        sessionIndexObserver = observer
+    }
+
+    func setMemberIndexObserver(_ observer: (@Sendable (MemberIndexUpdate) -> Void)?) {
+        memberIndexObserver = observer
+        publishMemberQueues()
+    }
+
+    private func visibleMemberRoot(_ parent: SessionID) -> SessionID {
+        var root = parent
+        // Only confirmed acyclic spawn edges enter this table.
+        while let next = subagentParentByID[root] { root = next }
+        return root
+    }
+
+    func publishMemberQueues() {
+        guard let observer = memberIndexObserver else { return }
+        var queues: [SessionID: MemberQueueSummary] = [:]
+        for ticket in activeApprovalTickets.values {
+            guard let parent = ticket.approval.parentSessionID, ticket.memberID != nil else { continue }
+            let root = visibleMemberRoot(parent)
+            var item = queues[root] ?? .init()
+            item.approvals += 1
+            if root != parent { item.indirect += 1 }
+            if root == parent && ticket.order < (item.firstOrder ?? .max) {
+                item.firstTicket = ticket.id
+                item.firstOrder = ticket.order
+            }
+            queues[root] = item
+        }
+        for (key, request) in pendingUserInputRequestsByID {
+            if memberApprovalSource(request) != nil {
+                queues[key.sessionID, default: .init()].questions += 1
+            } else if let parent = subagentParentByID[key.sessionID] {
+                let root = visibleMemberRoot(parent)
+                queues[root, default: .init()].questions += 1
+                if root != parent { queues[root, default: .init()].indirect += 1 }
+            }
+        }
+        observer(.queues(runtimeProvider, queues))
+    }
+
+    func publishMemberActivity(_ event: AgentEvent, sessionID: SessionID) {
+        guard let observer = memberIndexObserver else { return }
+        var changes: [SessionID: MemberExecutionSignal] = [:]
+        let parent: SessionID
+        switch event {
+        case .sessionContext(let context, let metadata), .processItemCompleted(_, let context?, let metadata):
+            guard !context.subagents.isEmpty else { return }
+            parent = visibleMemberRoot(sessionID)
+            for member in context.subagents where member.parentThreadID == sessionID && !member.isHistory {
+                guard let id = CodexSubagentItemProjection.validID(member.id), id != sessionID,
+                      let status = member.status else { continue }
+                if runtimeProvider == "codex", subagentParentByID[id] != sessionID { continue }
+                let product = SubagentProductStatus.resolve(status: status)
+                guard product != .unknown, product != .awaitingInput, product != .awaitingApproval else { continue }
+                changes[id] = .init(status: product, run: member.executionID, turn: context.progressChanges.first?.turnID ?? metadata.turnID,
+                                    starts: member.startsExecution)
+            }
+        case .sessionStatus(let status, _):
+            guard let owner = subagentParentByID[sessionID], let status else { return }
+            let product = SubagentProductStatus.resolve(status: status)
+            guard product != .awaitingApproval, product != .awaitingInput else { return }
+            parent = visibleMemberRoot(owner)
+            changes[sessionID] = .init(status: product, starts: product == .running)
+        case .turnCompleted(let metadata):
+            guard let owner = subagentParentByID[sessionID],
+                  contextsBySessionID[sessionID]?.activeTurnID == nil
+                    || contextsBySessionID[sessionID]?.activeTurnID == metadata.turnID else { return }
+            parent = visibleMemberRoot(owner)
+            changes[sessionID] = .init(status: .unknown)
+        case .session(let child):
+            guard let owner = subagentParentByID[child.id],
+                  child.parentThreadID == nil || child.parentThreadID == owner else { return }
+            parent = visibleMemberRoot(owner)
+            let product = SubagentProductStatus.resolve(status: child.status)
+            guard product != .awaitingApproval, product != .awaitingInput else { return }
+            changes[child.id] = .init(status: product)
+        default: return
+        }
+        if !changes.isEmpty {
+            observer(.activity(.init(runtime: runtimeProvider, parent: parent), changes))
+        }
+    }
+}

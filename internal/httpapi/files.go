@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -54,14 +55,23 @@ type fileReadErrorResponse struct {
 	Action           string `json:"action,omitempty"`
 }
 
-type fileReadResponse struct {
+// 直接交给 encoding/json 写标准 Base64，避免先构造大字符串再做 JSON 转义扫描。
+type fileReadPayload struct {
 	Path              string `json:"path"`
 	Name              string `json:"name"`
 	ContentType       string `json:"content_type"`
 	Size              int64  `json:"size"`
-	ContentBase64     string `json:"content_base64"`
+	Content           []byte `json:"content_base64"`
 	OriginalByteCount int64  `json:"original_byte_count,omitempty"`
 	ContentVersion    string `json:"contentVersion,omitempty"`
+}
+
+// nil 切片会被编码为 null，空文件按既有协议必须是空字符串。
+func fileReadContent(data []byte) []byte {
+	if data == nil {
+		return []byte{}
+	}
+	return data
 }
 
 type fileReadResolvedPath struct {
@@ -107,7 +117,7 @@ func (r *Router) fileReadHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	path := strings.TrimSpace(payload.Path)
+	path := browserRequestPath(payload.Path)
 	if path == "" {
 		writeError(w, http.StatusBadRequest, "path 不能为空")
 		return
@@ -134,6 +144,16 @@ func (r *Router) fileReadHandler(w http.ResponseWriter, req *http.Request) {
 	maxBytes := filePreviewMaxBytes
 	if resolved.maxBytes > 0 && resolved.maxBytes < maxBytes {
 		maxBytes = resolved.maxBytes
+	}
+	if rawLimit := strings.TrimSpace(req.URL.Query().Get("max_bytes")); rawLimit != "" {
+		requestedMax, parseErr := strconv.ParseInt(rawLimit, 10, 64)
+		if parseErr != nil || requestedMax <= 0 {
+			writeError(w, http.StatusBadRequest, "max_bytes 必须是正整数")
+			return
+		}
+		if requestedMax < maxBytes {
+			maxBytes = requestedMax
+		}
 	}
 	if stat.Size() > maxBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "文件过大，暂不支持预览")
@@ -178,13 +198,13 @@ var errFilePathOutsideScope = errors.New("file path outside scope")
 var evalFileSymlinks = filepath.EvalSymlinks
 
 func (r *Router) resolveReadableFilePath(raw string) (fileReadResolvedPath, error) {
-	if scope, ok := r.gatewayScopeForPath(raw); ok {
+	if scope, ok := r.browserPathScope(raw); ok {
 		return fileReadResolvedPath{realPath: scope.realPath}, nil
 	}
 	// gateway resolver 使用 EvalSymlinks 验证边界。目标缺失或被 macOS 拒绝时，
 	// 仍需在既有授权根内保留原始错误，避免把 ENOENT/EPERM 误报为越界。
 	if r.filePathLexicallyInScope(raw) {
-		abs, err := filepath.Abs(strings.TrimSpace(raw))
+		abs, err := filepath.Abs(raw)
 		if err != nil {
 			return fileReadResolvedPath{}, errFilePathOutsideScope
 		}
@@ -192,6 +212,10 @@ func (r *Router) resolveReadableFilePath(raw string) (fileReadResolvedPath, erro
 			return fileReadResolvedPath{}, err
 		}
 		// 能成功解析却未通过 gateway 的路径可能经符号链接逃逸，必须继续拒绝。
+		return fileReadResolvedPath{}, errFilePathOutsideScope
+	}
+	// 下方特定来源的兼容逻辑可能清理空白。精确路径未命中时，不能尝试读取另一个文件。
+	if strings.TrimSpace(raw) != raw {
 		return fileReadResolvedPath{}, errFilePathOutsideScope
 	}
 	// iPad 只能拿到 Mac 上的文件路径，无法直接访问 Photos Library。
@@ -241,7 +265,7 @@ func (r *Router) resolveReadableFilePath(raw string) (fileReadResolvedPath, erro
 // canonical 化后的路径"两种写法，与 gateway 相同的三类授权根比较：项目、托管 worktree、
 // browse root（含其 canonical 目标，覆盖符号链接形式配置的根）。
 func (r *Router) filePathLexicallyInScope(raw string) bool {
-	abs, err := filepath.Abs(strings.TrimSpace(raw))
+	abs, err := filepath.Abs(raw)
 	if err != nil {
 		return false
 	}

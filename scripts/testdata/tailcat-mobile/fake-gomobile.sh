@@ -44,6 +44,8 @@ case "$command_name" in
       shift
     done
     [[ -n "$output" ]] || exit 64
+    mkdir -p "$output"
+    echo plist > "$output/Info.plist"
     for slice in ios-arm64 ios-arm64_x86_64-simulator; do
       framework="$output/$slice/TailcatMobile.framework"
       mkdir -p "$framework/Headers"

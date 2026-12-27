@@ -19,6 +19,14 @@ enum NotificationSessionTag {
         String(hexDigest(sessionSeed(threadID)).prefix(16)).uppercased()
     }
 
+    /// 同一个会话可能收到以 thread ID 或 resume ID 为依据的终态。
+    static func messageTags(id: String, resumeID: String?) -> Set<String> {
+        let aliases = [id, resumeID].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return Set(aliases.filter { !$0.isEmpty }).reduce(into: Set<String>()) {
+            $0.insert(messageTag(threadID: $1))
+        }
+    }
+
     /// 审批类事件的 `session_tag` 只有 4 位，且正好是 `messageTag` 的前缀。
     /// 缓存按 16 位键存储，4 位标签靠前缀匹配找回。
     static func approvalTag(threadID: String) -> String {
@@ -32,10 +40,9 @@ enum NotificationSessionTag {
         return String(hexDigest(value).prefix(4)).uppercased()
     }
 
-    /// 缓存键：`profileTag:messageTag`。冒号把两段定长十六进制分开，
-    /// 前缀匹配 4 位审批标签时不会跨档案误命中。
-    static func cacheKey(profileTag: String, sessionTag: String) -> String {
-        profileTag.lowercased() + ":" + sessionTag.uppercased()
+    /// 来源和运行时都参与查找。会话标签放在末尾，支持旧 Live Activity 的唯一后缀查找。
+    static func cacheKey(profileTag: String, runtime: String, sessionTag: String) -> String {
+        profileTag.lowercased() + ":" + runtime.lowercased() + ":" + sessionTag.uppercased()
     }
 
     private static func sessionSeed(_ threadID: String) -> String {

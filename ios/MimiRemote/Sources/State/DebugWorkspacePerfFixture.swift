@@ -43,6 +43,9 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
             options.harnessWakeupIntervalMilliseconds = parsed
         }
         options.clientConfig.harnessEnabled = options.harnessEnabled
+        if arguments.contains("--debug-perf-deepseek-only") {
+            options.clientConfig.runtimeProvidersOverride = ["deepseek"]
+        }
         if let rawDelay = value(named: "--debug-perf-page-delay-ms", in: arguments)
             ?? environment["MIMI_DEBUG_PERF_PAGE_DELAY_MS"],
            let parsed = Int(rawDelay), parsed >= 0 {
@@ -432,6 +435,9 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
         self.contextStore = contextStore
         self.isHarnessEnabled = options.harnessEnabled
         applySeed(pageState: options.pageState)
+        if ProcessInfo.processInfo.arguments.contains("--debug-perf-compare-library") {
+            compareOpenedLibraryProjection()
+        }
         if options.backgroundStreaming {
             setBackgroundStreaming(true)
         }
@@ -444,6 +450,62 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
         refreshSnapshot()
     }
 
+    /// 在同一台设备、同一进程交错测量旧的逐行查询和批量查询。只输出离线夹具的统计数字。
+    private func compareOpenedLibraryProjection() {
+        func report(_ text: String) {
+            print(text)
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent("mimi-library-probe.txt")
+            try? Data(text.utf8).write(to: output, options: .atomic)
+        }
+        report("library-probe started")
+        let store = SessionStore(
+            appStore: sessionStore.appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { [apiClient] in apiClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.recentWorkspaces = apiClient.seededWorkspaces
+        var rows = [AgentSession]()
+        for workspace in store.recentWorkspaces {
+            for runtime in ["codex", "claude"] {
+                let page = apiClient.syntheticSessions(for: workspace, runtimeProvider: runtime)
+                store.recordWorkspaceDirectorySessionPage(page, in: workspace, runtimeProvider: runtime, replacing: true)
+                rows.append(contentsOf: page)
+            }
+        }
+        store.sessions = rows
+        store.controlledGlobalSessionIDs = Set(rows.map(\.id))
+        var baseline = [Double]()
+        var batch = [Double]()
+        for round in 0..<13 {
+            // 两次计算使用同一目录顺序，分别令外层缓存失效，排除排序和热缓存命中。
+            let ordered = round.isMultiple(of: 2) ? apiClient.seededWorkspaces : Array(apiClient.seededWorkspaces.reversed())
+            var previous: [AgentSession]?
+            for useBatch in [round.isMultiple(of: 2), !round.isMultiple(of: 2)] {
+                store.recentWorkspaces = []
+                _ = store.openedWorkspaceSessionLibrarySessions
+                store.recentWorkspaces = ordered
+                _ = store.sessionLibrarySessions
+                let start = ProcessInfo.processInfo.systemUptime
+                let result = useBatch ? store.openedWorkspaceSessionLibrarySessions : store.cachedOpenedWorkspaceSessionLibrarySessions {
+                    store.sessionLibrarySessions.compactMap(store.sessionAlignedToOpenedWorkspace)
+                }
+                let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
+                guard result.count == rows.count, previous == nil || result == previous else {
+                    report("library-probe mismatch")
+                    return
+                }
+                previous = result
+                guard round > 0 else { continue }
+                if useBatch {
+                    batch.append(elapsed)
+                } else {
+                    baseline.append(elapsed)
+                }
+            }
+        }
+        report("library-probe rows=\(rows.count) reference_ms=\(baseline) batch_ms=\(batch)")
+    }
+
     deinit {
         let pending = actionCleanupLock.withLock { token -> WorkspaceSwipeSignpost.IntervalToken? in
             let copy = token
@@ -454,7 +516,9 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
     }
 
     func applySeed(pageState: WorkspaceSwipeSignpost.PageState) {
-        sessionStore.availableRuntimeProviders = apiClient.availableRuntimeProviders
+        if options.clientConfig.runtimeProvidersOverride == nil {
+            sessionStore.availableRuntimeProviders = apiClient.availableRuntimeProviders
+        }
         sessionStore.setProjectsIfChanged(apiClient.seededProjects)
         sessionStore.setRecentWorkspacesIfChanged(apiClient.seededWorkspaces)
         sessionStore.sessionListFirstPageCacheByKey.removeAll()
@@ -573,10 +637,12 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
 struct DebugWorkspacePerfFixtureView: View {
     @StateObject private var host: DebugWorkspacePerfFixtureHost
     @State private var showingInspector = false
-    @State private var restorationRoute: WorkbenchRestorationRoute = .workspaces
+    @State private var restorationRoute: WorkbenchRestorationRoute
 
     init(appStore: AppStore) {
         _host = StateObject(wrappedValue: DebugWorkspacePerfFixtureHost(appStore: appStore))
+        let opensSessions = ProcessInfo.processInfo.arguments.contains("--debug-open-sessions")
+        _restorationRoute = State(initialValue: opensSessions ? .sessions : .workspaces)
     }
 
     var body: some View {
@@ -590,7 +656,9 @@ struct DebugWorkspacePerfFixtureView: View {
             .environmentObject(host.conversationStore)
             .environmentObject(host.logStore)
             .environmentObject(host.contextStore)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 宽 iPad 默认显示侧栏。只有横滑用例请求模拟窄窗口，仍由真实容器宽度决定导航。
+            .frame(maxWidth: ProcessInfo.processInfo.arguments.contains("--debug-perf-narrow-workspace") ? 744 : .infinity,
+                   maxHeight: .infinity)
             .zIndex(0)
 
             probeOverlay

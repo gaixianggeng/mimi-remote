@@ -19,6 +19,7 @@ enum SessionActivityState: Equatable, Hashable {
         case mimi(hasActiveTurn: Bool)
         /// 电脑上的 Claude Code / Claude 桌面端正在处理；Mimi 只能旁观，等它空闲后才能接管。
         case computer(ClaudeSessionOwner)
+        case external
     }
 
     /// 本地草稿：还没发出第一条消息。
@@ -44,6 +45,7 @@ enum SessionActivityState: Equatable, Hashable {
 
     var isRunningOnComputer: Bool {
         if case .running(.computer) = self { return true }
+        if case .running(.external) = self { return true }
         return false
     }
 
@@ -77,6 +79,9 @@ extension AgentSession {
         }
         if isRunningOnComputer, let owner = claudeOwner {
             return .running(.computer(owner))
+        }
+        if writerHeldElsewhere == true && isExternallyRunningOnComputer {
+            return .running(.external)
         }
         if activeTurnID != nil {
             return .running(.mimi(hasActiveTurn: true))

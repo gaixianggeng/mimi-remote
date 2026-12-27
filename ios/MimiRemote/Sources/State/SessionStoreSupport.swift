@@ -136,6 +136,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
 }
 
 struct SessionListFirstPageResult {
+    var isStale = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
@@ -203,9 +204,9 @@ enum SessionListDiagnostics {
 }
 
 struct SessionListBudgetKey: Hashable {
-    let profileID: String
-    let connectionGeneration: Int
-    let cwd: String
+    let scope: HostScope
+    let runtime: String
+    let cwd: String?
 }
 
 struct SessionListFirstPageInFlight {
@@ -313,18 +314,6 @@ enum HistoryLoadQuality: Equatable {
     case summary
 }
 
-struct HistoryLoadSignature: Equatable {
-    let updatedAt: Date?
-    let revision: ModelRevision?
-    let lastSeq: EventSequence?
-
-    init(session: AgentSession) {
-        self.updatedAt = session.updatedAt
-        self.revision = session.revision
-        self.lastSeq = session.lastSeq
-    }
-}
-
 // 会话首屏历史按 session 维度复用，而不是按选中动作复用。
 // 用户来回切会话、前台恢复、手动刷新可能同时触发 before=nil 请求；
 // 这里保留一轮加载的 task 和 session 快照，用来避免同一个大 session 反复请求。
@@ -349,6 +338,9 @@ struct HistoryLoadJob {
     var requiresForegroundReporting: Bool
     var foregroundSuccessStatusMessage: String?
     var foregroundSelectionLease: SessionSelectionLease?
+    /// 在途期间发生过连接级 A2UI 失效时置位：保留传输重试完成机会，但不写回已加载签名，
+    /// 避免旧连接断线前已返回的响应阻止后续重连补拉。
+    var invalidatedA2UIReuse: Bool = false
 }
 
 struct ProjectSessionListSnapshot: Equatable {
@@ -571,6 +563,7 @@ struct SessionHistoryReadState: Codable, Equatable {
     var completionObservedAt: Date?
     var observedRunning = false
     var pendingTurnID: TurnID?
+    var pendingExternalTurn: Bool?
 
     var isUnread: Bool {
         guard let latestCompletion else {
@@ -1160,7 +1153,8 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         route: SessionNotificationRoute
     ) async throws {
 		guard MessageNotificationPreferences.isEnabled(in: defaults) else { return }
-		// 自动事件只读取权限；首次授权由前台连接流程负责。
+		guard notification.kind != .approval else { return }
+		// 自动事件只读取权限，首次授权由用户主动触发。
         let granted = try await authorization.authorize(requestIfNeeded: false)
         guard granted, MessageNotificationPreferences.isEnabled(in: defaults) else {
             return
@@ -1169,7 +1163,7 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         let content = UNMutableNotificationContent()
         content.title = notification.title
         content.body = notification.body
-        content.sound = .default
+        content.sound = notification.kind == .failed ? .default : nil
         content.userInfo = notification.notificationUserInfo(route: route)
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
@@ -1873,12 +1867,20 @@ extension SessionStore {
         }
     }
 
-    func sessionPreparedForStorage(_ incoming: AgentSession) -> AgentSession {
+    func sessionPreparedForStorage(_ incoming: AgentSession, commitCodexState: Bool = true,
+                                   previousCodexRow: AgentSession? = nil) -> AgentSession {
         // SSH 与 Windows 主机的列表不带占用字段（nil 表示不知道），未解除的 writer 拒绝不能被它冲掉。
         // 网关明确回 false 时以网关为准。
         var incoming = sessionPreservingHarnessModel(incoming)
-        if incoming.writerHeldElsewhere == nil, hasActiveWriterConflict(sessionID: incoming.id) {
-            incoming.writerHeldElsewhere = true
+        if incoming.writerHeldElsewhere == nil {
+            if sessionsByID[incoming.id]?.writerHeldElsewhere == false {
+                incoming.writerHeldElsewhere = false
+            } else if hasActiveWriterConflict(sessionID: incoming.id) {
+                incoming.writerHeldElsewhere = true
+            }
+        }
+        if commitCodexState {
+            reconcileCodexState(&incoming, after: previousCodexRow ?? sessionsByID[incoming.id])
         }
         if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
             incoming.externalSyncState = nil

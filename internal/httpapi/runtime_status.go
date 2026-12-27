@@ -450,6 +450,31 @@ type runtimeProbeWorkers struct {
 	wg    sync.WaitGroup
 }
 
+type runtimeProbeObservation struct {
+	index  int
+	status runtimeAccountStatus
+	timely bool
+}
+
+func (w *runtimeProbeWorkers) startMemberProbe(ctx context.Context, index int, member runtimeMemberProbe, results chan<- runtimeProbeObservation) bool {
+	// A probe owns its slot until it finishes, even if its caller timed out.
+	slot := &w.slots[index]
+	if !slot.TryLock() {
+		return false
+	}
+	w.wg.Go(func() {
+		probeCtx, cancel := context.WithTimeout(ctx, member.timeout)
+		status := member.probe(probeCtx)
+		deadline, _ := probeCtx.Deadline()
+		timely := probeCtx.Err() == nil && time.Now().Before(deadline)
+		// A consumer may immediately refresh again after receiving this result.
+		cancel()
+		slot.Unlock()
+		results <- runtimeProbeObservation{index, status, timely}
+	})
+	return true
+}
+
 func (r *Router) refreshRuntimeStatus(ctx context.Context) runtimeStatusResponse {
 	probes := map[string]runtimeMemberProbe{
 		"codex":    {codexRuntimeProbeTimeout, r.probeCodexRuntime},
@@ -461,35 +486,18 @@ func (r *Router) refreshRuntimeStatus(ctx context.Context) runtimeStatusResponse
 }
 
 func (w *runtimeProbeWorkers) collect(ctx context.Context, response runtimeStatusResponse, probes map[string]runtimeMemberProbe) runtimeStatusResponse {
-	type observation struct {
-		index  int
-		status runtimeAccountStatus
-		timely bool
-	}
-	results := make(chan observation, len(response.Runtimes))
+	results := make(chan runtimeProbeObservation, len(response.Runtimes))
 	pending := 0
 	for i, row := range response.Runtimes {
 		if !row.Enabled {
 			continue
 		}
 		response.Runtimes[i].Reason = "probe_timeout"
-		// Older work owns its slot until it exits, even if its caller timed out.
-		slot := &w.slots[i]
-		if !slot.TryLock() {
-			continue
+		if w.startMemberProbe(ctx, i, probes[row.ID], results) {
+			pending++
 		}
-		member := probes[row.ID]
-		pending++
-		w.wg.Go(func() {
-			defer slot.Unlock()
-			probeCtx, cancel := context.WithTimeout(ctx, member.timeout)
-			defer cancel()
-			status := member.probe(probeCtx)
-			deadline, _ := probeCtx.Deadline()
-			results <- observation{i, status, probeCtx.Err() == nil && time.Now().Before(deadline)}
-		})
 	}
-	apply := func(o observation) {
+	apply := func(o runtimeProbeObservation) {
 		if o.timely {
 			response.Runtimes[o.index] = o.status
 			response.timelyRows = true
@@ -1002,6 +1010,8 @@ type runtimeWebSocketRPC struct {
 	// 状态探针需要保留通知供后续消费；handoff 只轮询单个 thread，丢弃其他
 	// thread 的广播可避免长时间等待用户输入时无界积累内存。
 	dropNotifications bool
+	// 只读终态核对不拥有上游反向请求，连拒绝也不能代替原会话回复。
+	ignoreServerRequests bool
 }
 
 type runtimeWebSocketFrame struct {
@@ -1055,6 +1065,9 @@ func (c *runtimeWebSocketRPC) call(ctx context.Context, method string, params an
 			// 因此不能处理服务端 request；返回标准错误后继续等待原调用的响应，
 			// 避免相同 id 的服务端 request 被误判成成功 response。
 			if runtimeRPCFrameHasID(frame.ID) {
+				if c.ignoreServerRequests {
+					continue
+				}
 				if err := c.write(ctx, map[string]any{
 					"id": frame.ID,
 					"error": map[string]any{

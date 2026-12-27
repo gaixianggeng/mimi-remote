@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
@@ -5,6 +6,11 @@ private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
+    @Entry var compactWorkspaceWidth: CGFloat? = nil
+    @Entry var workspaceSessionRowsCovered = false
+    @Entry var workspaceSessionPageSelected = true
+
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
         set { self[WorkspaceOpenAllSessionsKey.self] = newValue }
@@ -31,11 +37,13 @@ enum WorkspaceDetailRowDensityPolicy {
 
     static func resolved(
         measuredPrefersTable: Bool?,
+        initialWidth: CGFloat? = nil,
         hasCompactTabBar: Bool,
         dynamicTypeSize: DynamicTypeSize
     ) -> SessionIndexRowDensity {
-        SessionIndexRowDensity.resolved(
-            prefersTable: measuredPrefersTable ?? !hasCompactTabBar,
+        let initialTable = initialWidth.flatMap { Self.measuredPrefersTable(forContainerWidth: $0) }
+        return SessionIndexRowDensity.resolved(
+            prefersTable: measuredPrefersTable ?? initialTable ?? !hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
         )
     }
@@ -60,6 +68,8 @@ struct WorkspaceDetailTimeBucket: Hashable {
 }
 
 struct WorkspaceDetailGroupingSnapshot {
+    // 缓存命中沿用同一版。跨过 12 小时边界、成员归属或未读变化都会重建快照。
+    let revision = UUID()
     let sections: [SessionFamilySection<WorkspaceSessionGroup>]
     let sectionCountsByGroup: [WorkspaceSessionGroup: Int]
     let identityFallback: SessionIndexRowIdentityFallback
@@ -115,6 +125,7 @@ final class WorkspaceDetailGroupingCache {
     private struct Entry {
         let sessions: [AgentSession]
         let sessionsBaseAddress: UnsafeRawPointer?
+        let members: MemberActivityGroups
         let pinnedSessionIDs: Set<SessionID>
         let unreadHistorySessionIDs: Set<SessionID>
         let attentionTimeBucket: WorkspaceDetailTimeBucket
@@ -157,7 +168,8 @@ final class WorkspaceDetailGroupingCache {
         attentionNow: Date,
         boundaryNow: Date,
         calendar: Calendar,
-        timeZone: TimeZone
+        timeZone: TimeZone,
+        members: MemberActivityGroups = .init()
     ) -> WorkspaceDetailGroupingSnapshot {
         let attentionBucket = WorkspaceDetailTimeBucket(
             date: attentionNow,
@@ -173,6 +185,7 @@ final class WorkspaceDetailGroupingCache {
 
         if let entry = cachedEntry,
            entry.attentionTimeBucket == attentionBucket,
+           entry.members == members,
            entry.boundaryTimeBucket == boundaryBucket,
            entry.attentionValidityWindow.contains(attentionNow),
            entry.boundaryValidityWindow.contains(boundaryNow),
@@ -190,7 +203,7 @@ final class WorkspaceDetailGroupingCache {
 
         missCount &+= 1
         let grouped = Dictionary(grouping: recentSessions) { session in
-            WorkspaceSessionGroup.of(session, now: attentionNow)
+            WorkspaceSessionGroup.of(session, now: attentionNow, members: members)
         }
         let sections = SessionHierarchy.sectionedFamilies(
             WorkspaceSessionGroup.orderedPopulatedGroups(from: Set(grouped.keys))
@@ -202,7 +215,7 @@ final class WorkspaceDetailGroupingCache {
             let group = section.key
             sectionCountsByGroup[group] = section.families
                 .flatMap(\.members)
-                .filter { WorkspaceSessionGroup.of($0, now: attentionNow) == group }
+                .filter { WorkspaceSessionGroup.of($0, now: attentionNow, members: members) == group }
                 .count
         }
         let identityFallback = SessionListPresentation.workspaceIdentityFallback(among: recentSessions)
@@ -239,6 +252,7 @@ final class WorkspaceDetailGroupingCache {
         cachedEntry = Entry(
             sessions: retainedSessions,
             sessionsBaseAddress: Self.bufferAddress(of: retainedSessions),
+            members: members,
             pinnedSessionIDs: pinnedSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionTimeBucket: attentionBucket,
@@ -275,6 +289,47 @@ final class WorkspaceDetailGroupingCache {
     }
 }
 
+/// 翻页时父级的选择、请求状态和工具栏可以连续变化。列表只依赖分组、布局与页内状态；
+/// 直接观察 Store，置顶、归档、前台活动与菜单即使不改变分组也会更新。
+private struct WorkspaceSessionSections<Content: View>: View, Equatable {
+    struct Input: Equatable {
+        let revision: UUID
+        let storeID: ObjectIdentifier
+        let host: HostScope
+        let scope: WorkspaceSessionBrowseScope
+        let density: SessionIndexRowDensity
+        let tokens: ThemeTokens
+        let actionFontSize: CGFloat
+        let calendar: Calendar
+        let locale: Locale
+        let timeZone: TimeZone
+        let canLoadMore: Bool
+        let isLoadingMore: Bool
+    }
+
+    @Environment(\.workspaceSessionRowsCovered) private var covered
+    @ObservedObject var store: SessionStore
+    @ObservedObject var appStore: AppStore
+    @ObservedObject var themeStore: ThemeStore
+    let input: Input
+    @ViewBuilder let content: () -> Content
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.input == rhs.input
+    }
+
+    var body: some View {
+        // Store 的独立发布也要遵循详情覆盖时冻结列表、返回时恢复刷新的规则。
+        SessionListRenderBoundary(store: store, scope: input.host, covered: covered, content: content)
+            .equatable()
+    }
+}
+
+private enum WorkspaceSessionListAction {
+    case open(AgentSession)
+    case loadMore
+}
+
 struct WorkspaceDetailView<StatusLine: View>: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -286,17 +341,23 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.timeZone) private var timeZone
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.workspaceSessionRowsCovered) private var workspaceSessionRowsCovered
+    @Environment(\.workspaceSessionPageSelected) private var workspaceSessionPageSelected
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
-    /// 容器实测宽表档位；首帧未测到前按 `hasCompactTabBar` 种子回退，跨过 600pt 阈值才更新。
+    /// 容器有实测值后优先使用，跨过 600pt 阈值才更新。
     @State private var measuredPrefersTableDensity: Bool?
     @State private var groupingCache = WorkspaceDetailGroupingCache()
+    // 复用分组视图时，由外层页面用当前的导航和分页回调处理点击。
+    @State private var listActions = PassthroughSubject<WorkspaceSessionListAction, Never>()
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -309,7 +370,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let canLoadMoreSessions: Bool
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
-    let availableRuntimeProviders: Set<String>
+    let confirmedRuntimeProviders: Set<String>
     var runtimeDiagnostic: RuntimeChannelDiagnostic? = nil
     var mergedCompleteness: WorkspaceMergedCompleteness? = nil
     var mergedPartialNotice: WorkspaceMergedPartialNotice? = nil
@@ -322,28 +383,46 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let onOpenSession: (AgentSession) -> Void
     var bottomContentMargin: CGFloat? = nil
 
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
-            explicitMargin: bottomContentMargin,
-            hasCompactTabBar: hasCompactTabBar,
-            hasBottomTabBar: hasBottomTabBar,
-            environmentClearance: bottomChromeClearance,
-            includesFloatingActionButtonAllowance: true
-        )
-
         // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
         // 阈值由 SessionIndexRowDensity 单独持有，并通过 `.onGeometryChange` 仅在跨阈值时更新，
         // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
         let rowDensity = WorkspaceDetailRowDensityPolicy.resolved(
             measuredPrefersTable: measuredPrefersTableDensity,
+            initialWidth: measuredPrefersTableDensity == nil ? compactWorkspaceWidth : nil,
             hasCompactTabBar: hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
         )
 
+        // 方案 B 紧凑单画布由底部三段浮栏统一承载新建入口，彻底隐藏旧右下角浮起 `+` 按钮。
+        let showsFloatingNewSessionButton = !hasBottomTabBar && !isCompactSingleCanvasEmbedded
+        let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
+            isFloating: showsFloatingNewSessionButton,
+            density: rowDensity,
+            insets: fabInsets
+        )
+        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
+            explicitMargin: bottomContentMargin,
+            hasCompactTabBar: hasCompactTabBar,
+            hasBottomTabBar: hasBottomTabBar,
+            environmentClearance: bottomChromeClearance,
+            includesFloatingActionButtonAllowance: showsFloatingNewSessionButton && fabClearance == 0
+        )
+
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
+                // 详情覆盖时保留滚动容器与上次呈现。返回时用最新的分组、未读和分页状态重建。
+                SessionListRenderBoundary(
+                    store: sessionStore,
+                    scope: sessionStore.appStore.activeHostScope,
+                    covered: workspaceSessionRowsCovered
+                ) {
+                    recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
+                }
+                .equatable()
             }
             .padding(
                 .horizontal,
@@ -351,13 +430,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     ? WorkbenchPageLayout.compactPadding
                     : WorkbenchPageLayout.regularPadding
             )
-            // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
+            // 手机顶部项目条与 Runtime 筛选器属于同一组，紧凑单画布在移除旧顶栏后留出 10pt 呼吸间距确保零裁切。
             // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
-            .padding(.top, hasCompactTabBar ? 8 : 16)
+            .padding(.top, isCompactSingleCanvasEmbedded ? 10 : (hasCompactTabBar ? 8 : 16))
             .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(SessionListScrollModifier(
+            store: sessionStore,
+            isCompact: isCompactSingleCanvasEmbedded,
+            isVisible: workspaceSessionPageSelected && !workspaceSessionRowsCovered
+        ))
         .onGeometryChange(for: Bool?.self) { proxy in
             WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
         } action: { newPrefersTable in
@@ -365,22 +450,45 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             measuredPrefersTableDensity = newPrefersTable
         }
         // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
-        // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
+        // 紧凑单画布由外层 `.safeAreaInset(edge: .bottom)` 承接三段浮栏，此处只留常规呼吸边距。
         .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
         .scrollIndicators(.hidden)
-        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
-        // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
-        .workbenchClearBottomScrollEdge()
+        .padding(.bottom, fabClearance)
+        .background(
+            tokens.workbenchCanvasBackground.ignoresSafeArea(
+                edges: isCompactSingleCanvasEmbedded ? .bottom : .all
+            )
+        )
+        // 底部浮起的按钮与三段玻璃浮栏自己就是玻璃，关掉全宽柔化边缘避免雾带；
+        // 紧凑单画布同步关掉顶部自动 edge effect，防止首行助手筛选条顶部被遮挡裁切。
+        .workbenchCompactSingleCanvasScrollEdges(isEmbedded: isCompactSingleCanvasEmbedded)
         // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
-        // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-        // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
-        //
-        // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
+        // 宽屏 iPad 保留右下角浮起新建按钮；紧凑单画布已收拢到底部三段浮栏。
         .overlay(alignment: .bottomTrailing) {
-            if !hasBottomTabBar {
+            if showsFloatingNewSessionButton {
                 newSessionButton(tokens: tokens)
                     .padding(fabInsets)
+            }
+        }
+        .onReceive(listActions) { action in
+            switch action {
+            case .open(let session):
+                if isCompactSingleCanvasEmbedded {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
+                }
+                onOpenSession(session)
+            case .loadMore:
+                guard !isLoadingMoreSessions else { return }
+                isLoadingMoreSessions = true
+                Task {
+                    await onLoadMoreSessions()
+                    isLoadingMoreSessions = false
+                }
             }
         }
         .sessionActionSheets(
@@ -403,7 +511,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         )
         .map { [$0.addingTimeInterval(1)] } ?? []
         return TimelineView(.explicit(refreshDates)) { _ in
-            recentSessionsSectionContent(rowDensity: rowDensity, tokens: tokens, now: Date())
+            recentSessionsSectionContent(
+                rowDensity: rowDensity,
+                tokens: tokens,
+                now: Date()
+            )
         }
     }
 
@@ -422,7 +534,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             attentionNow: now,
             boundaryNow: currentDate(),
             calendar: calendar,
-            timeZone: timeZone
+            timeZone: timeZone,
+            members: sessionStore.appStore.memberIndex.groups
         )
         let sections = grouping.sections
         WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
@@ -430,6 +543,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
                 recentSessionsHeader(tokens: tokens)
+                    .padding(.leading, rowDensity.horizontalPadding - SessionIndexRowDensity.compact.horizontalPadding)
             }
 
             // 工作区状态紧贴第一条会话行，与列表共用左右内边距：
@@ -439,21 +553,13 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(.bottom, 2)
             }
 
-            if browseScope.singleRuntimeChoice == .codex, let openAllSessions {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(L10n.text("ui.workspace_current_directory_sessions"))
-                        .foregroundStyle(tokens.secondaryText)
-                        .accessibilityIdentifier("workspace.currentDirectorySessions")
-                    Button(action: openAllSessions) {
-                        Text(L10n.text("ui.view_all_sessions"))
-                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(tokens.accent)
-                    .accessibilityIdentifier("workspace.viewAllSessions")
-                }
-                .font(themeStore.uiFont(.caption))
+            if CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: browseScope.singleRuntimeChoice == .codex,
+                hasOpenAllSessionsAction: openAllSessions != nil,
+                isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded
+            ), let openAllSessions {
+                WorkspaceDirectoryScopeRow(isPad: isPad, openAllSessions: openAllSessions)
+                    .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
@@ -535,17 +641,37 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 ContentUnavailableView(L10n.text("ui.no_sessions_yet"), systemImage: "bubble.left.and.bubble.right", description: Text(L10n.text("ui.after_a_new_session_is_created_in_this")))
                     .frame(maxWidth: .infinity, minHeight: 150)
             } else {
-                groupedSessionSections(
-                    grouping: grouping,
-                    rowDensity: rowDensity,
-                    tokens: tokens
-                )
+                WorkspaceSessionSections(
+                    store: sessionStore,
+                    appStore: sessionStore.appStore,
+                    themeStore: themeStore,
+                    input: .init(
+                        revision: grouping.revision,
+                        storeID: ObjectIdentifier(sessionStore),
+                        host: sessionStore.appStore.activeHostScope,
+                        scope: browseScope,
+                        density: rowDensity,
+                        tokens: tokens,
+                        actionFontSize: compactActionFontSize,
+                        calendar: calendar,
+                        locale: locale,
+                        timeZone: timeZone,
+                        canLoadMore: canLoadMoreSessions,
+                        isLoadingMore: isLoadingMoreSessions
+                    )
+                ) {
+                    groupedSessionSections(
+                        grouping: grouping,
+                        rowDensity: rowDensity,
+                        tokens: tokens
+                    )
+                }
+                .equatable()
             }
         }
     }
 
-    /// 需要处理 / 正在运行 / 最近会话三段保留标题与计数；12 小时边界再把「最近会话」
-    /// 拆成前后两小节。分段全部由小节标题和留白表达，没有卡片参与。
+    /// iPad 通过行尾日期区分会话时间，保留状态分组，近期会话连续排列。
     /// 分段本身取代了原来那条“运行中 · 刚刚活跃”摘要——它只描述第一条，却读起来像在描述整个列表。
     @ViewBuilder
     private func groupedSessionSections(
@@ -567,18 +693,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             ForEach(sections) { section in
                 let group = section.key
                 if showsSectionHeaders {
-                    // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
-                    sectionHeader(
-                        group,
-                        count: grouping.sectionCountsByGroup[group] ?? 0,
-                        rowDensity: rowDensity,
-                        tokens: tokens
-                    )
-                    .padding(
-                        .top,
-                        group == firstSectionKey ? 0 : WorkspaceSessionRowMetrics.sectionBoundarySpacing
-                    )
-                    .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+                    // 计数只由 VoiceOver 朗读，随家族一起带进来的父子不计入。
+                    let count = grouping.sectionCountsByGroup[group] ?? 0
+                    sectionHeader(group.title, rowDensity: rowDensity, isFirst: group == firstSectionKey)
+                        .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
                 }
                 sessionGroupBody(
                     group,
@@ -594,20 +712,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func sectionHeader(
-        _ group: WorkspaceSessionGroup,
-        count: Int,
+        _ title: String,
         rowDensity: SessionIndexRowDensity,
-        tokens: ThemeTokens
+        isFirst: Bool = false
     ) -> some View {
-        // 分区标题与会话 tab、设置页同一套排版（#563）。计数只是当前已展开窗口的数量，
-        // 行尾一排数字会把列表读成仪表盘；数量改由 VoiceOver 朗读。
-        Text(group.title)
+        Text(title)
             .pageSectionHeaderStyle()
             .frame(maxWidth: .infinity, alignment: .leading)
-            // 小节标题对齐前导图标左缘。
-            .padding(.horizontal, rowDensity.horizontalPadding)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
+            .padding(WorkspaceSessionRowMetrics.sectionHeaderInsets(
+                rowDensity: rowDensity,
+                showsRuntime: true,
+                isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                isFirst: isFirst
+            ))
             .accessibilityAddTraits(.isHeader)
     }
 
@@ -623,7 +740,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ) -> some View {
         // 分界线的意义是「上面是新的、下面是旧的」。最新一条就已超过 12 小时时上半边是空的，
         // 它会退化成悬在列表顶部的标题，被读成整段列表的名字；此时不再分界。
-        if let firstStaleIndex,
+        if !isPad, let firstStaleIndex,
            WorkspaceSessionAgeBoundary.showsBoundary(firstStaleIndex: firstStaleIndex) {
             let currentFamilies = Array(families.prefix(firstStaleIndex))
             let staleFamilies = Array(families.dropFirst(firstStaleIndex))
@@ -643,7 +760,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 )
             }
 
-            staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
+            sectionHeader(L10n.text("ui.twelve_hours_ago"), rowDensity: rowDensity)
 
             sessionRowsContent(
                 families: staleFamilies,
@@ -675,13 +792,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let hierarchyGuideX = browseScope.isAll
-            ? rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2
-            : rowDensity.horizontalPadding + 4
-        let hierarchyContentInset = browseScope.isAll
-            ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-            : rowDensity.horizontalPadding
-
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
@@ -691,11 +801,9 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
 
             Button {
-                onOpenSession(session)
+                listActions.send(.open(session))
             } label: {
-                // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
-                // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
-                // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
+                // 每条会话统一显示专属数学几何线框图标；单助手筛选时隐藏尾部重复的助手标签，给标题留出更多宽度。
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
@@ -707,12 +815,15 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isUnread: isUnread,
                     density: rowDensity,
                     identityFallback: identityFallback,
-                    leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
-                    showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: browseScope.isAll,
+                    showsSessionPreview: isPad && rowDensity == .table,
+                    showsWorkspacePin: true,
                     currentDate: currentDate,
                     calendar: calendar,
                     locale: locale,
-                    timeZone: timeZone
+                    timeZone: timeZone,
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }
@@ -733,12 +844,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 onAction: handleSessionRowAction
             )
             .accessibilityIdentifier("workspace.session.\(session.id)")
-            .sessionHierarchyRow(
-                row,
-                expansion: sessionStore.sessionHierarchyExpansion,
-                guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset
-            )
+            .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, density: rowDensity)
         }
 
         // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
@@ -759,12 +865,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
     private func loadMoreButton(tokens: ThemeTokens) -> some View {
         Button {
-            guard !isLoadingMoreSessions else { return }
-            isLoadingMoreSessions = true
-            Task {
-                await onLoadMoreSessions()
-                isLoadingMoreSessions = false
-            }
+            listActions.send(.loadMore)
         } label: {
             HStack(spacing: 7) {
                 if isLoadingMoreSessions {
@@ -800,7 +901,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         HStack(spacing: 12) {
             WorkspaceRuntimePopoverPicker(
                 browseScope: $browseScope,
-                availableRuntimeProviders: availableRuntimeProviders,
+                availableRuntimeProviders: confirmedRuntimeProviders,
                 onRetryUnavailable: onRetryUnavailable
             )
 
@@ -829,7 +930,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             sessionStatus: session.status,
             isUnread: isUnread,
             showsNeutralHistoryStatus: false,
-            runtime: browseScope.isAll ? SessionRuntimePresentation(session: session).title : nil,
+            runtime: browseScope.isAll ? SessionRuntimePresentation.listAccessibilityTitle(for: session) : nil,
             identity: identity
         )
     }
@@ -846,10 +947,9 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private var orderedAvailableCreationRuntimes: [WorkspaceSessionRuntimeChoice] {
-        guard mergedCompleteness != .allUnavailable else { return [] }
         let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
-        let available = WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: availableRuntimeProviders,
+        let available = WorkspaceSessionRuntimeChoice.confirmedAvailable(
+            runtimeProviders: confirmedRuntimeProviders,
             enabledRuntimes: enabledSet
         )
         guard available.contains(preferredRuntime) else { return available }
@@ -896,13 +996,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .disabled(
-                (runtimeDiagnostic != nil && availableRuntimeProviders.isEmpty)
-                    || !selectedRuntime.isAvailable(
-                        in: availableRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-            )
+            .disabled(!enabledSet.contains(selectedRuntime) || !confirmedRuntimeProviders.contains(selectedRuntime.runtimeProvider))
             .shadow(
                 color: isFloating ? tokens.primaryActionShadow : .clear,
                 radius: isFloating ? 12 : 0,
@@ -968,23 +1062,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         }
     }
 
-    /// 与 `sectionHeader` 同一档字号与墨色；差别只在它不带计数。
-    /// 上方留白比行距大一档，这段留白就是分组边界本身，不需要再画线。
-    private func staleBoundaryHeader(
-        rowDensity: SessionIndexRowDensity,
-        tokens: ThemeTokens
-    ) -> some View {
-        Text(L10n.text("ui.twelve_hours_ago"))
-            .pageSectionHeaderStyle()
-            .padding(.horizontal, rowDensity.horizontalPadding)
-            .padding(.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
-            .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(L10n.text("ui.twelve_hours_ago"))
-    }
-
     private func recentSessionPlaceholders(
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
@@ -995,11 +1072,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 HStack {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 210, height: 12)
+                        .frame(maxWidth: 210)
+                        .frame(height: ConversationMetrics.bodySize)
                     Spacer(minLength: 8)
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 36, height: 9)
+                        .frame(width: 36, height: ConversationMetrics.metadataSize)
                 }
                 .padding(.horizontal, rowDensity.horizontalPadding)
                 .frame(minHeight: SessionIndexRow.libraryRowMinimumHeight)
@@ -1072,6 +1150,58 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .strokeBorder(tokens.warning.opacity(0.35), lineWidth: 1)
         }
         .accessibilityIdentifier("workspace.runtimeDiagnosticBanner")
+    }
+}
+
+private struct WorkspaceDirectoryScopeRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption) private var captionSize: CGFloat = 12
+
+    let isPad: Bool
+    let openAllSessions: () -> Void
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let scope = Text(isPad
+            ? L10n.text("ui.workspace_current_directory_inline")
+            : L10n.text("ui.workspace_current_directory_sessions"))
+            .foregroundStyle(tokens.secondaryText)
+            .accessibilityIdentifier("workspace.currentDirectorySessions")
+        let link = Button(action: openAllSessions) {
+            HStack(spacing: 3) {
+                Text(L10n.text("ui.view_all_sessions"))
+                if isPad {
+                    Image(systemName: "chevron.forward")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tokens.accent)
+        .accessibilityIdentifier("workspace.viewAllSessions")
+
+        ViewThatFits(in: .horizontal) {
+            if isPad {
+                HStack(spacing: 8) {
+                    scope
+                    Text(verbatim: "·")
+                        .foregroundStyle(tokens.secondaryText)
+                        .accessibilityHidden(true)
+                    link
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                scope
+                link
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(isPad ? themeStore.uiFont(size: captionSize) : themeStore.uiFont(.caption))
     }
 }
 
@@ -1149,7 +1279,7 @@ struct WorkspaceMergedDetailPageView: View {
             canLoadMoreSessions: projection.canLoadMore,
             browseScope: $browseScope,
             preferredRuntime: preferredRuntime,
-            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+            confirmedRuntimeProviders: sessionStore.confirmedRuntimeProviders,
             mergedCompleteness: projection.completeness,
             mergedPartialNotice: projection.partialNotice,
             hasAttemptedLoad: didObserveLoading,

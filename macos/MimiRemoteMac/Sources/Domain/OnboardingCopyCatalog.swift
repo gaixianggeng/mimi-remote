@@ -219,11 +219,11 @@ enum OnboardingCopyCatalog {
                 .init(when: .init(step: .assistantAgy), fix: .openURL(.agy)),
               ]),
         entry("runtime_probe_failed", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: [.error], pair: [.error],
-              message: "{title}：未能确认助手状态。请重新检查。", variants: always(.retry)),
+              message: "{title}：未能确认代理状态。请重新检查。", variants: always(.retry)),
         entry("runtime_unsupported_platform", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: [.optional], pair: [.optional],
-              message: "{title}：当前平台尚不支持此助手，可以跳过。", variants: always(.skip)),
+              message: "{title}：当前平台尚不支持此代理，可以跳过。", variants: always(.skip)),
         entry("assistant_disabled", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: optAction, pair: optAction,
-              message: "{title}：已检测到可用助手。需要使用时可启用。", variants: [
+              message: "{title}：已检测到可用代理。需要使用时可启用。", variants: [
                 .init(when: .init(step: .assistantCodex), fix: .runFix(.enableCodex)),
                 .init(when: .init(step: .assistantClaude), fix: .runFix(.enableClaude)),
                 .init(when: .init(step: .assistantAgy), fix: .runFix(.enableAgy)),
@@ -237,7 +237,7 @@ enum OnboardingCopyCatalog {
         entry("deepseek_no_models", steps: [.assistantDeepSeek], setup: [.error], pair: [.error],
               message: "DeepSeek Harness 暂无可用模型。请添加模型后重新检查。", variants: always(.retry)),
         entry("no_enabled_assistant", steps: [.assistantAny], surfaces: surfCheckCLIHTTP, setup: [.actionNeeded], pair: [.actionNeeded],
-              message: "请启用至少一个可用助手，然后重新配对。", variants: always(.openURL(.guide))),
+              message: "请启用至少一个可用代理，然后继续配对。", variants: always(.openURL(.guide))),
         entry("workspace_confirmation_required", steps: [.workspaceRoot], surfaces: surfCheckCLIHTTP, setup: [.actionNeeded], pair: [.actionNeeded],
               message: "请先在电脑上确认要与手机共享的代码目录。", variants: always(.choosePath(.workspaceRoot))),
         entry("workspace_not_found", steps: [.workspaceRoot], setup: [.error], pair: [.error],

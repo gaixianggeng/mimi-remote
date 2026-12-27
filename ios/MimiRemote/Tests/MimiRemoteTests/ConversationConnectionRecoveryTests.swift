@@ -265,7 +265,7 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(appStore.requiresRePairing)
     }
 
-    func testActiveWriterConflictStopsReconnectAndShowsSharedSetupGuidance() async throws {
+    func testActiveWriterConflictStopsReconnectWithoutShowingAnError() async throws {
         let project = makeProject(id: "proj_active_writer_conflict")
         let running = makeSession(
             id: "sess_active_writer_conflict",
@@ -309,7 +309,7 @@ extension ConversationDataFlowTests {
             store.errorMessage,
             L10n.text("ui.codex_active_writer_conflict")
         )
-        XCTAssertFalse(store.errorMessage?.contains("-32600") == true)
+        XCTAssertNil(store.visibleConversationError)
         XCTAssertTrue(store.selectedSessionHasActiveWriterConflict)
         XCTAssertFalse(store.canSendInSelectedSession)
         XCTAssertEqual(store.sessionsByID[running.id]?.writerHeldElsewhere, true, "明确的拒绝要立刻反映到会话行")
@@ -344,7 +344,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.sessionsByID[running.id]?.writerHeldElsewhere, false, "取得 writer 后不能继续显示占用")
     }
 
-    func testActiveWriterSendFailureShowsDesktopSyncGuidance() async throws {
+    func testActiveWriterSendFailureSwitchesToDesktopWithoutSetupGuidance() async throws {
         let project = makeProject(id: "proj_active_writer_send_failure")
         let running = makeSession(
             id: "sess_active_writer_send_failure",
@@ -387,7 +387,7 @@ extension ConversationDataFlowTests {
             store.errorMessage,
             L10n.text("ui.codex_active_writer_conflict")
         )
-        XCTAssertFalse(store.errorMessage?.contains("-32600") == true)
+        XCTAssertNil(store.visibleConversationError)
         XCTAssertTrue(store.selectedSessionHasActiveWriterConflict)
         XCTAssertFalse(store.canSendInSelectedSession)
     }
@@ -823,6 +823,8 @@ extension ConversationDataFlowTests {
             webSocketFactory: { socket }
         )
         store.selectedProjectID = project.id
+        // 隔离独立的会话库索引，只有两次显式刷新可以占用慢响应。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         await store.refreshAll(autoAttach: false)
         await store.selectSession(first)
 
@@ -832,6 +834,7 @@ extension ConversationDataFlowTests {
         client.releaseBlockedSessionListRefresh()
         await refreshTask.value
 
+        XCTAssertEqual(client.sessionsPageCallCount, 2)
         XCTAssertEqual(store.selectedProjectID, project.id)
         XCTAssertEqual(store.selectedSessionID, second.id)
         XCTAssertEqual(store.connectedSessionID, second.id)
@@ -869,6 +872,8 @@ extension ConversationDataFlowTests {
             webSocketFactory: { MockWebSocketClient() }
         )
         store.selectedProjectID = firstProject.id
+        // 避免第二个项目的后台索引抢先触发旧项目的阻塞点。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         await store.refreshAll(autoAttach: false)
         _ = store.ensureWorkspace(for: secondProject)
         store.upsert(second)
@@ -880,6 +885,7 @@ extension ConversationDataFlowTests {
         client.releaseBlockedSessionListRefresh()
         await refreshTask.value
 
+        XCTAssertEqual(client.sessionsPageCallCount, 2)
         XCTAssertEqual(store.selectedProjectID, secondProject.id)
         XCTAssertEqual(store.selectedSessionID, second.id)
         XCTAssertEqual(store.connectedSessionID, second.id)

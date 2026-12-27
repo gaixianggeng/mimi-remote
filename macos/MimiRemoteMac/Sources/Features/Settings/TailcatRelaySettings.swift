@@ -22,7 +22,7 @@ enum TailcatRelayMode: String, CaseIterable, Identifiable {
 /// 只有会影响正在使用的手机时才确认一次；只有自建地址需要多填一步。
 struct TailcatRelayPicker: View {
     let store: HostStore
-    /// 配对窗口里说明文字放在二维码上方，这里只留控件和结果。
+    /// 配对弹窗使用紧凑的中转设置，独立设置页保留完整说明。
     var showsCaption = true
     @Binding var isApplying: Bool
     /// 更换成功后的下一步由宿主决定：配对窗口就地刷新二维码，设置页打开配对窗口。
@@ -40,32 +40,20 @@ struct TailcatRelayPicker: View {
             changeAddressButton
             statusLine
         } else {
-            // 配对窗口里放在二维码下方的配置卡片中，左标题右菜单，展开选项时不遮挡顶部图标。
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text("中转服务")
-                        .font(.subheadline.weight(.medium))
-                    Spacer(minLength: 8)
-                    changeAddressButton
-                        .controlSize(.small)
+                HStack {
+                    Text("中转服务").font(.headline)
+                    Spacer(minLength: 6)
                     picker
                         .labelsHidden()
-                        .controlSize(.small)
                         .fixedSize()
                 }
                 Text(TailcatRelayPresentation.pairingCaption(mode: currentMode, derpMapURL: store.tailcatDERPMapURL))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.callout)
+                    .foregroundStyle(.primary.opacity(0.8))
                     .fixedSize(horizontal: false, vertical: true)
+                changeAddressButton.controlSize(.small)
                 statusLine
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             }
         }
     }
@@ -225,7 +213,7 @@ enum TailcatRelayPresentation {
         }
     }
 
-    static let mimiPairingNote = "已开通的手机直接用上 Mimi 中转，没开通的先走免费线路。"
+    static let mimiPairingNote = "未开通 Mimi 中转的设备会使用免费线路。"
 
     static func pairingCaption(mode: TailcatRelayMode, derpMapURL: String) -> String {
         switch mode {
@@ -271,7 +259,6 @@ enum TailcatRelayPresentation {
 struct TailcatRelaySettings: View {
     let store: HostStore
 
-    @Environment(\.openWindow) private var openWindow
     @State private var confirmsTailcatReset = false
     @State private var isApplyingRelay = false
 
@@ -294,10 +281,6 @@ struct TailcatRelaySettings: View {
     }
 
     private func showPairing() async {
-        store.preferredPairingTransport = .tailcat
-        openWindow(id: AppWindow.pairing.rawValue)
-        DispatchQueue.main.async {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-        }
+        store.presentPairing(.tailcat)
     }
 }

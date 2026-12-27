@@ -1,10 +1,11 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import { notificationFrame, type OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type { AcpAvailableCommand, AcpSessionOpenResult } from "../acp/types.ts";
-import type { PersistedToolMapping } from "../agy/overlay.ts";
+import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { unavailableAgyRateLimits } from "../agy/rateLimits.ts";
 import type { OwnTurnTranscriptWatermark, TranscriptActivityInfo, TranscriptSnapshotResult, TranscriptTurnSnapshot } from "../agy/transcript.ts";
 import { desktopOwnerSummary } from "../handlers/threads.ts";
@@ -23,11 +24,13 @@ interface PendingRequest {
 }
 
 export interface ManagerOptions {
+  swarmRoster?: RuntimeHost["swarmRoster"];
   acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient(client: AcpClient, appDataDirName?: string): void;
   retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   onSessionOpen?: (openResult: AcpSessionOpenResult) => void;
   onAvailableCommands?: (cwd: string, commands: AcpAvailableCommand[]) => void;
   onOwnTurnWatermark?: (threadId: string, watermark: OwnTurnTranscriptWatermark | null) => void;
@@ -37,6 +40,12 @@ export interface ManagerOptions {
       preview?: string;
       updatedAt?: number;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      steerIdentityUpdate?: {
+        attemptId: string;
+        turnId: string;
+        afterPersistedTurnCount: number;
+        entry: SteerIdentityRecord;
+      };
       turnAttemptUpdate?: {
         attemptId: string;
         turnId: string;
@@ -52,6 +61,8 @@ export interface ManagerOptions {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
+        steerIdentities?: SteerIdentityRecord[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -69,6 +80,8 @@ export interface ManagerOptions {
       startedAtMs?: number;
     },
   ) => Promise<{ turnId: string; attemptId: string }>;
+  projectReplay?: RuntimeHost["projectReplay"];
+  historyForResume?: RuntimeHost["historyForResume"];
   existingTurnCount?: RuntimeHost["existingTurnCount"];
   existingTurnInfo?: RuntimeHost["existingTurnInfo"];
   hasCustomTitle?: (threadId: string) => boolean;
@@ -97,6 +110,7 @@ export class ThreadManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.host = {
+      swarmRoster: options.swarmRoster,
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,
@@ -104,6 +118,7 @@ export class ThreadManager {
       retireClient: options.retireClient,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+      ...(options.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: options.steerHandoffTimeoutMs } : {}),
       onSessionOpen: options.onSessionOpen,
       onAvailableCommands: options.onAvailableCommands,
       onTitleUpdated: (threadId, title) => {
@@ -114,6 +129,8 @@ export class ThreadManager {
       onOwnTurnWatermark: options.onOwnTurnWatermark,
       onTurnPersisted: options.onTurnPersisted,
       reserveTurnAttempt: options.reserveTurnAttempt,
+      projectReplay: options.projectReplay,
+      historyForResume: options.historyForResume,
       existingTurnCount: options.existingTurnCount,
       existingTurnInfo: options.existingTurnInfo,
       recordTurnClientId: (turnId, clientId) => this.recordTurnClientId(turnId, clientId),

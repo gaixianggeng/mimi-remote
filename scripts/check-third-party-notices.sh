@@ -113,6 +113,9 @@ validate_swift_license_checksum() {
 
   # 摘要由 Package.resolved 对应 revision 的上游 LICENSE/NOTICE 生成，防止正文被误删或截断。
   case "$identity|$version" in
+    "a2ui|bce719f454de76b5d2c9108f2eb76b180088e9ce") expected="8b96ac72466fcf3c30e9c4a8abc2483c31c480f4e0ab4604c89575947d414fd4" ;;
+    "swift-collections|1.7.8") expected="2245a990b635558be210fb3eb4f8a6f7a49aebc0fefbf5859146a65ddc7ddcf3" ;;
+    "swift-json-schema|0.13.2") expected="3a66852d46f64c4216e8c02e0bf20391d9488d89cfa7408626cb773d2cfff31e" ;;
     "swift-markdown|0.8.0") expected="a287d3f38552a2b7c9264319761b03d49e1ab1c5c11ebbe4ed68328b45555e88" ;;
     "swift-markdown NOTICE|0.8.0") expected="d111b6caf5376721efa735dc47069c2fc9b245ecbc3c7ada8c59d6c823141e30" ;;
     "swift-cmark|0.8.0") expected="883fd19b75bad9ff8b1ef0ce3e98e909b46cced8f85f2b06c6fc5b655014fa4e" ;;

@@ -5,7 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { serveConnection } from "@mimi/appserver-kit/server/connection.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
-import { inspectTranscriptActivity, type OwnTurnTranscriptWatermark } from "../src/agy/transcript.ts";
+import { inspectTranscriptActivity, readTranscriptTurns, type OwnTurnTranscriptWatermark } from "../src/agy/transcript.ts";
 import { createApp } from "../src/app.ts";
 import { FakeAgyWorld } from "./support/fake-agy.ts";
 
@@ -38,13 +38,16 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
     return filePath;
   }
 
-  async function createHarness(world: FakeAgyWorld, options?: { externalWritePollMs?: number }) {
+  async function createHarness(world: FakeAgyWorld, options?: {
+    externalWritePollMs?: number;
+    spawnTransport?: FakeAgyWorld["spawnTransport"];
+  }) {
     const app = createApp({
       stateDir,
       log: () => {},
       agyExecutable: () => "/usr/local/bin/fake-agy",
       probeAgy: async () => ({ version: "1.5.14" }),
-      spawnTransport: world.spawnTransport,
+      spawnTransport: options?.spawnTransport ?? world.spawnTransport,
       env: () => ({ HOME: fakeHome }),
       ...(options?.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
     });
@@ -123,6 +126,35 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
     }
     throw new Error(`timed out waiting for ${count} completed+idle notifications`);
   }
+
+  test("an interrupted planner without a reply is idle even without a local settlement watermark", async () => {
+    const session = "external-interrupt";
+    const env = { HOME: fakeHome };
+    const input = { type: "USER_INPUT", status: "DONE", content: "example" };
+    const inspect = (pid: number | null = null) => inspectTranscriptActivity(session, "cli", env, {
+      findExternalHolderPid: async () => pid,
+    });
+
+    for (const status of ["CANCELED", "CANCELLED", "INTERRUPTED"]) {
+      const cancelled = { type: "PLANNER_RESPONSE", status };
+      const file = await writeTranscript(session, [input, cancelled, { type: "CHECKPOINT" }]);
+      const info = await inspect();
+      expect(info?.externallyBusy).toBe(false);
+      const turns = await readTranscriptTurns(session, workspaceDir, file, false, info?.externallyBusy);
+      expect(turns.at(-1)?.status).toBe("interrupted");
+      expect((await inspect(42))?.externallyBusy).toBe(true);
+
+      await writeTranscript(session, [input, cancelled, input]);
+      expect((await inspect())?.externallyBusy).toBe(true);
+    }
+
+    // A cancelled tool does not by itself terminate the turn.
+    const call = { type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command" }] };
+    await writeTranscript(session, [input, call, { type: "GENERIC", status: "CANCELED" }]);
+    expect((await inspect())?.externallyBusy).toBe(true);
+    await writeTranscript(session, [input, { ...call, status: "CANCELED" }]);
+    expect((await inspect())?.externallyBusy).toBe(true);
+  });
 
   test("unit: inspectTranscriptActivity suppresses unfinished tail steps matching own settled watermark, including RUNNING tools", async () => {
     const cases: Array<{ label: string; steps: Record<string, unknown>[] }> = [
@@ -486,7 +518,10 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
     }
   });
 
-  test("e2e: external write conflict during active turn clears watermark and still reports desktop-running", async () => {
+  test.each(["responsive", "stalled"])("external write conflict settles a %s ACP and reports desktop ownership", async (mode) => {
+    let cancelled = false;
+    const closing = Promise.withResolvers<void>();
+    const lateReply = Promise.withResolvers<void>();
     const sessionId = "gh1175-conflict-e2e";
     await writeFile(path.join(fakeHome, ".gemini", "antigravity-cli", "conversations", `${sessionId}.db`), "db");
     await writeTranscript(sessionId, [
@@ -507,7 +542,7 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
           replayUpdates: [],
         },
       ],
-      onPrompt: async ({ signal }) => {
+      onPrompt: async ({ signal, emitUpdate }) => {
         // Simulate external Desktop writing a different USER_INPUT while phone turn is active.
         await writeTranscript(sessionId, [
           { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nbase\n</USER_REQUEST>" },
@@ -518,11 +553,32 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
           if (signal.aborted) return resolve();
           signal.addEventListener("abort", () => resolve(), { once: true });
         });
+        cancelled = true;
+        if (mode === "stalled") {
+          emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "still streaming" } });
+          await closing.promise;
+          lateReply.resolve();
+          return { stopReason: "end_turn" };
+        }
         return { stopReason: "cancelled" };
       },
     });
 
-    const harness = await createHarness(world, { externalWritePollMs: 25 });
+    const harness = await createHarness(world, {
+      externalWritePollMs: 25,
+      spawnTransport: (options) => {
+        const transport = world.spawnTransport(options);
+        return {
+          ...transport,
+          async close() {
+            // Let the cancelled ACP reply after the runtime has released its lease.
+            closing.resolve();
+            await Bun.sleep(0);
+            await transport.close();
+          },
+        };
+      },
+    });
     try {
       await harness.rpc("turn/start", {
         threadId: sessionId,
@@ -531,7 +587,7 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
       });
 
       // Wait until conflict detection cancels the turn and emits desktop-owned status.
-      for (let i = 0; i < 150; i += 1) {
+      for (let i = 0; i < 300; i += 1) {
         const ownedNotice = harness.notifications.find(
           (n) =>
             n.method === "thread/status/changed"
@@ -542,6 +598,17 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
         await new Promise((r) => setTimeout(r, 15));
       }
 
+      expect(cancelled).toBe(true);
+      if (mode === "stalled") {
+        expect(harness.app.manager.get(sessionId)?.hasLiveProcess()).toBe(false);
+        await lateReply.promise;
+        await Bun.sleep(0);
+      }
+      expect(harness.notifications.filter((n) => n.method === "turn/completed")).toMatchObject([
+        { params: { turn: { status: "failed", error: { message: expect.stringContaining("Another Antigravity process") } } } },
+      ]);
+      expect(harness.app.manager.get(sessionId)?.activeTurnId).toBeUndefined();
+
       const readRes = await harness.rpc<{ thread: { canAcceptDirectInput: boolean; claudeOwner?: { status?: string } } }>(
         "thread/read",
         { threadId: sessionId },
@@ -551,7 +618,7 @@ describe("gh-1175: own-turn settlement watermark prevents false desktop-running 
     } finally {
       await harness.close();
     }
-  });
+  }, 8_000);
 
   test("e2e: external USER_INPUT written between last conflict poll and final afterInspection is NOT absorbed into own watermark", async () => {
     const sessionId = "gh1175-late-external-race";

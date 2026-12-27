@@ -54,9 +54,7 @@ struct FileReferencePreviewStrip: View {
                 if group.containsImages {
                     imageGroup(group.references)
                 } else {
-                    ForEach(group.references) { reference in
-                        documentButton(reference)
-                    }
+                    documentCapsuleRow(group.references)
                 }
             }
 
@@ -68,6 +66,22 @@ struct FileReferencePreviewStrip: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func documentCapsuleRow(_ documents: [ConversationFileReference]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(documents) { reference in
+                    FileReferenceCapsuleButton(
+                        reference: reference,
+                        isLoading: previewingPath == reference.path,
+                        isDisabled: previewingPath != nil,
+                        action: { onPreview(reference) }
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: availableWidth, alignment: .leading)
     }
 
     @ViewBuilder
@@ -95,6 +109,7 @@ struct FileReferencePreviewStrip: View {
                 maxHeight: isSingle ? 240 : 148,
                 showsCaption: false,
                 fillsAvailableWidth: !isSingle,
+                contentAlignment: isSingle ? .leading : .topLeading,
                 contentSizedMaxWidth: isSingle ? min(availableWidth, 360) : nil,
                 galleryPresentationOverride: imageGallery.presentation(forFilePath: reference.path)
             )
@@ -116,51 +131,10 @@ struct FileReferencePreviewStrip: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(verbatim: reference.name))
     }
-
-    private func documentButton(_ reference: ConversationFileReference) -> some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        return Button {
-            onPreview(reference)
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: reference.documentSymbol)
-                    .font(themeStore.uiFont(.body, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .frame(width: 30, height: 30)
-                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityHidden(true)
-                Text(verbatim: reference.name)
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if previewingPath == reference.path {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(themeStore.uiFont(.caption2, weight: .semibold))
-                        .foregroundStyle(tokens.secondaryText)
-                        .accessibilityHidden(true)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 44)
-            .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(tokens.border, lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .frame(maxWidth: 420, alignment: .leading)
-        .buttonStyle(.plain)
-        .disabled(previewingPath != nil)
-        .accessibilityLabel(L10n.format("ui.preview_value", reference.name))
-    }
 }
 
 struct SystemNotice: View {
+    @ScaledMetric(relativeTo: .footnote) private var noticeSize: CGFloat = 14
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let message: ConversationMessage
@@ -168,8 +142,8 @@ struct SystemNotice: View {
 
     var body: some View {
         noticeSurface
-            .contentShape(.interaction, Capsule())
-            .contentShape(.contextMenuPreview, Capsule())
+            .contentShape(.interaction, RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
             .messageContextMenu(for: message)
             .frame(maxWidth: layout.systemMaxWidth)
     }
@@ -177,22 +151,22 @@ struct SystemNotice: View {
     private var noticeSurface: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return ZStack(alignment: .bottomTrailing) {
+        return VStack(alignment: .trailing, spacing: 3) {
             Text(message.content)
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
+                .font(themeStore.uiFont(size: noticeSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 14)
             MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(tokens.systemBubble, in: Capsule())
+        .background(tokens.systemBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
 struct RuntimeSummaryCard: View {
+    var typography = ConversationTypography()
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -242,6 +216,13 @@ struct RuntimeSummaryCard: View {
             activityContent(payload)
         } else if message.kind == .plan {
             planMarkdownContent
+        } else if message.kind == .error {
+            RuntimeErrorCardContent(
+                content: message.content,
+                font: themeStore.uiFont(.caption),
+                foreground: tokens.secondaryText
+            )
+            .id(message.renderFingerprint)
         } else if message.kind == .reasoningSummary || message.kind == .commandSummary || message.kind == .fileChangeSummary {
             ConversationFoldableOutputView(
                 text: message.content,
@@ -256,7 +237,7 @@ struct RuntimeSummaryCard: View {
             Text(message.content)
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(tokens.secondaryText)
-                .lineLimit(message.kind == .error ? nil : 3)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -397,7 +378,7 @@ struct RuntimeSummaryCard: View {
         let style = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale * 0.94,
+            fontScale: typography.scale(preference: themeStore.fontScale) * 0.94,
             tokens: tokens
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)
@@ -454,13 +435,11 @@ struct RuntimeSummaryCard: View {
                 return L10n.text("ui.waiting_for_approval")
             }
         case .userInput:
-            if message.content.hasPrefix(L10n.text("ui.additional_information_skipped")) || message.content.hasPrefix(L10n.text("ui.boot_input_skipped")) {
-                return L10n.text("ui.supplementary_information_skipped")
+            switch message.timelineUserInputOutcome {
+            case .skipped: return L10n.text("ui.supplementary_information_skipped")
+            case .submitted: return L10n.text("ui.additional_information_has_been_submitted")
+            case nil: return L10n.text("ui.waiting_for_additional_information")
             }
-            if message.content.hasPrefix(L10n.text("ui.additional_information_has_been_submitted")) || message.content.hasPrefix(L10n.text("ui.boot_input_submitted")) {
-                return L10n.text("ui.additional_information_has_been_submitted")
-            }
-            return L10n.text("ui.waiting_for_additional_information")
         case .questionReply:
             return L10n.text("ui.question_reply_label")
         case .error:
@@ -594,6 +573,31 @@ struct RuntimeSummaryCard: View {
 
     private var tokens: ThemeTokens {
         themeStore.tokens(for: colorScheme)
+    }
+}
+
+private struct RuntimeErrorCardContent: View {
+    let content: String
+    let font: Font
+    let foreground: Color
+    @State private var showsDetail = false
+
+    var body: some View {
+        let presentation = UserFacingError(runtimeFailureMessage: content)
+        let hasTechnicalDetail = presentation.technicalDetail != nil
+        VStack(alignment: .leading, spacing: 4) {
+            Text(hasTechnicalDetail ? presentation.message : content)
+                .font(font)
+                .foregroundStyle(foreground)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+            if hasTechnicalDetail {
+                TechnicalDetailToggle(isExpanded: $showsDetail)
+                if showsDetail {
+                    TechnicalDetailPanel(detail: content)
+                }
+            }
+        }
     }
 }
 
@@ -742,7 +746,19 @@ extension View {
     }
 }
 
+private struct ConversationTimestampPlacementKey: EnvironmentKey {
+    static let defaultValue = ConversationTimestampPlacement.inline
+}
+
+extension EnvironmentValues {
+    var conversationTimestampPlacement: ConversationTimestampPlacement {
+        get { self[ConversationTimestampPlacementKey.self] }
+        set { self[ConversationTimestampPlacementKey.self] = newValue }
+    }
+}
+
 struct MessageTimestampCaption: View {
+    @ScaledMetric(relativeTo: .caption) private var timestampSize: CGFloat = 12
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let text: String
@@ -752,11 +768,12 @@ struct MessageTimestampCaption: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        // 估算时间不使用 warning 色，改用 tertiaryText，并在可见文字前加“~ ”；
-        // VoiceOver 仍通过完整本地化文案明确朗读“估算”，不依赖颜色或符号猜测。
-        Text(isFallback ? "~ \(text)" : text)
-            .font(themeStore.uiFont(.caption2, weight: .medium))
-            .foregroundStyle(isFallback ? tokens.tertiaryText : (foreground ?? tokens.tertiaryText))
+        // 估算时间不再在可见文字前拼“~ ”，避免与发送状态混淆；
+        // 视觉上保持柔和的 tertiaryText，VoiceOver 仍通过完整本地化文案明确朗读“估算”。
+        Text(text)
+            .font(themeStore.uiFont(size: timestampSize))
+            .monospacedDigit()
+            .foregroundStyle(isFallback ? tokens.conversationTertiaryText : (foreground ?? tokens.conversationTertiaryText))
             .lineLimit(1)
             .minimumScaleFactor(0.88)
             .accessibilityLabel(isFallback ? L10n.format("ui.message_time_full_estimate_value", text) : L10n.format("ui.message_time_value", text))
@@ -766,8 +783,12 @@ struct MessageTimestampCaption: View {
 }
 
 extension ConversationMessage {
+    var displayTimestamp: Date {
+        role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt
+    }
+
     var displayTimestampText: String {
-        Self.compactTime(role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt)
+        Self.compactTime(displayTimestamp)
     }
 
     var timestampCaptionText: String {
@@ -1188,6 +1209,7 @@ struct ConversationFoldableOutputView: View {
     var italic: Bool = false
     var selectable: Bool = false
     var accessibilityIDPrefix: String = "conversation.foldableOutput"
+    var onQuote: ((String, Bool) -> Void)? = nil
     @State private var isExpanded = false
 
     var body: some View {
@@ -1196,6 +1218,16 @@ struct ConversationFoldableOutputView: View {
         VStack(alignment: .leading, spacing: 4) {
             outputText(displayed)
 
+            if let onQuote {
+                Button { onQuote(displayed, folded.isFoldable && !isExpanded) } label: {
+                    Label(L10n.text("ui.output_quote"), systemImage: "quote.opening")
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote)
+                .accessibilityIdentifier("conversation.output.quote")
+            }
             if folded.isFoldable {
                 ConversationFoldToggleButton(
                     isExpanded: isExpanded,

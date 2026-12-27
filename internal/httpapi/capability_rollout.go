@@ -52,7 +52,28 @@ func newCapabilityRegistry(cfg config.Config, fileUploads *fileUploadStore) capa
 		codexRemoteFullAccess.Reason = capabilityReasonDisabledByLocalConfig
 	}
 
-	statuses := []protocolcontract.CapabilityStatus{fileUpload, codexRemoteFullAccess}
+	artifacts := protocolcontract.CapabilityStatus{
+		Name: htmlArtifactCapability, State: capabilityStateEnabled, Reason: capabilityReasonAvailable,
+	}
+	if cfg.Capabilities.IsDisabled(htmlArtifactCapability) {
+		artifacts.State = capabilityStateLocallyDisabled
+		artifacts.Reason = capabilityReasonDisabledByLocalConfig
+	} else if !htmlHomeAvailable(cfg) {
+		artifacts.State = capabilityStateDependencyUnavailable
+		artifacts.Reason = capabilityReasonStorageUnavailable
+	}
+
+	a2uiArtifacts := protocolcontract.CapabilityStatus{
+		Name: a2uiArtifactCapability, State: capabilityStateEnabled, Reason: capabilityReasonAvailable,
+	}
+	if cfg.Capabilities.IsDisabled(a2uiArtifactCapability) {
+		a2uiArtifacts.State = capabilityStateLocallyDisabled
+		a2uiArtifacts.Reason = capabilityReasonDisabledByLocalConfig
+	} else if !a2uiArtifactAvailable(cfg) {
+		a2uiArtifacts.State = capabilityStateDependencyUnavailable
+		a2uiArtifacts.Reason = capabilityReasonStorageUnavailable
+	}
+	statuses := []protocolcontract.CapabilityStatus{fileUpload, codexRemoteFullAccess, artifacts, a2uiArtifacts}
 	for _, status := range statuses {
 		log.Printf(
 			"capability decision name=%s state=%s reason=%s",
@@ -66,6 +87,8 @@ func newCapabilityRegistry(cfg config.Config, fileUploads *fileUploadStore) capa
 		byName: map[string]protocolcontract.CapabilityStatus{
 			fileUpload.Name:            fileUpload,
 			codexRemoteFullAccess.Name: codexRemoteFullAccess,
+			artifacts.Name:             artifacts,
+			a2uiArtifacts.Name:         a2uiArtifacts,
 		},
 	}
 }

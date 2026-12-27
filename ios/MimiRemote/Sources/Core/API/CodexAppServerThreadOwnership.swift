@@ -27,11 +27,11 @@ extension CodexAppServerSessionRuntime {
     ) -> (createdAt: Date?, parentThreadID: String?, isSubagent: Bool?) {
         let createdAt = cached?.createdAt
             ?? firstDate(in: thread, keys: ["createdAt", "created_at"])
-        let parentThreadID = nonEmpty(
-            cached?.parentThreadID,
-            thread["parentThreadId"]?.stringValue,
-            thread["parent_thread_id"]?.stringValue
-        )
+        let spawn = CodexSubagentItemProjection.spawnSource(thread)
+        let parent = thread["parentThreadId"]?.stringValue ?? thread["parent_thread_id"]?.stringValue
+            ?? spawn["parent_thread_id"]?.stringValue ?? spawn["parentThreadId"]?.stringValue
+        let parentThreadID = parent == thread["id"]?.stringValue ? nil
+            : CodexSubagentItemProjection.validID(parent ?? cached?.parentThreadID)
         let hasSubagentIdentity = parentThreadID != nil
             || cached?.isSubagent == true
             || hasSubagentSource(in: thread)

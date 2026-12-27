@@ -1,1 +1,1 @@
-Connect to your own development environment, continue sessions, review changes, and confirm restricted actions.
+Follow four compatible coding assistants, review progress and diffs, and confirm actions on your own computer. Free local networking, plus optional Mimi Relay.

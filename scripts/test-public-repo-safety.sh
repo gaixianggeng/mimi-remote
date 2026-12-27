@@ -39,6 +39,8 @@ create_repository() {
   cp scripts/check-public-repo-safety.sh "$repository/scripts/"
   chmod +x "$repository/scripts/check-public-repo-safety.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-brand-identity.sh"
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-agent-rules.sh"
+  printf '#!/usr/bin/env bash\nset -euo pipefail\necho source-size-verified\n' > "$repository/scripts/check-source-size.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-pr-gate.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n[[ -z "${THIRD_PARTY_MARKER:-}" ]] || : > "$THIRD_PARTY_MARKER"\n' \
     > "$repository/scripts/check-third-party-notices.sh"
@@ -75,6 +77,7 @@ ordinary_output="$(cd "$repository" && THIRD_PARTY_MARKER="$third_party_marker" 
 [[ ! -e "$third_party_marker" ]] \
   || fail "普通源码 PR 不应执行第三方许可检查。"
 assert_contains "$ordinary_output" "PR 新增提交已扫描，third_party=false"
+assert_contains "$ordinary_output" "source-size-verified"
 
 git -C "$repository" switch -q -c intermediate-secret "$base_sha"
 printf -v fake_secret 'github_pat_%040d' 0
@@ -82,7 +85,7 @@ printf '%s\n' "$fake_secret" > "$repository/leaked-token.txt"
 printf 'placeholder\n' > "$repository/release-signing.p8"
 git -C "$repository" add leaked-token.txt release-signing.p8
 git -C "$repository" commit -q -m add-sensitive-material
-rm "$repository/leaked-token.txt" "$repository/release-signing.p8"
+rm -f -- "$repository/leaked-token.txt" "$repository/release-signing.p8"
 git -C "$repository" add -u
 git -C "$repository" commit -q -m remove-sensitive-material
 secret_head="$(git -C "$repository" rev-parse HEAD)"
@@ -167,7 +170,7 @@ printf -v old_secret 'github_pat_%040d' 1
 printf '%s\n' "$old_secret" > "$old_history_repository/old-token.txt"
 git -C "$old_history_repository" add old-token.txt
 git -C "$old_history_repository" commit -q -m old-sensitive-material
-rm "$old_history_repository/old-token.txt"
+rm -f -- "$old_history_repository/old-token.txt"
 git -C "$old_history_repository" add -u
 git -C "$old_history_repository" commit -q -m remove-old-sensitive-material
 old_base="$(git -C "$old_history_repository" rev-parse HEAD)"
@@ -202,7 +205,7 @@ git -C "$shared_repository" add .
 git -C "$shared_repository" commit -q -m shared-sensitive-history
 shared_commit="$(git -C "$shared_repository" rev-parse HEAD)"
 git -C "$shared_repository" branch historical-only "$shared_commit"
-rm "$shared_repository/visible-script.txt" "$shared_repository/nested/second-script.txt" \
+rm -f -- "$shared_repository/visible-script.txt" "$shared_repository/nested/second-script.txt" \
   "$shared_repository/nested/removed.p8" "$shared_repository/binary.dat"
 cp scripts/check-public-repo-safety.sh "$shared_repository/scripts/check-public-repo-safety.sh"
 git -C "$shared_repository" add -A
@@ -249,7 +252,8 @@ git -C "$missing_repository" add missing.txt
 git -C "$missing_repository" commit -q -m missing-blob
 missing_blob="$(git -C "$missing_repository" rev-parse HEAD:missing.txt)"
 [[ "$missing_blob" =~ ^[0-9a-f]{40}$ ]] || fail "Unexpected fixture object ID."
-rm "$missing_repository/.git/objects/${missing_blob:0:2}/${missing_blob:2}"
+# Git 松散对象默认权限为 0444，在交互式/PTY 终端下必须加 -f，避免 rm 阻塞等待确认。
+rm -f -- "$missing_repository/.git/objects/${missing_blob:0:2}/${missing_blob:2}"
 if (cd "$missing_repository" && bash ./scripts/check-public-repo-safety.sh --full-history) \
   >"$test_root/missing-blob.output" 2>&1; then
   fail "Full history must fail closed when a reachable blob is missing."

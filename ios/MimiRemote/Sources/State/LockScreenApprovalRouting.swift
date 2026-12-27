@@ -22,10 +22,11 @@ enum LockScreenApprovalRouting {
 		for notification: LockScreenApprovalNotification,
 		profiles: [ConnectionProfile]
 	) -> String? {
-		profiles.first { profile in
+        let matches = profiles.filter { profile in
 			guard let installationID = profile.installationID else { return false }
 			return profileTag(installationID: installationID) == notification.profileID
-		}?.id
+        }
+        return matches.count == 1 ? matches[0].id : nil
 	}
 
 	static func sourceClient(
@@ -35,6 +36,12 @@ enum LockScreenApprovalRouting {
         recoverRouteFromBackground: Bool = true,
         navigationIntent: UUID? = nil
 	) async throws -> (profileID: String, client: AgentAPIClient) {
+        if let navigationIntent {
+            // 直连通知在切机前就要读取来源凭据，必须等已撤销的外链完成回滚。
+            try await sessionStore.waitForRetiredPairingPreparation {
+                sessionStore.notificationNavigation.isCurrent(navigationIntent)
+            }
+        }
 		guard let profileID = localProfileID(
 			for: notification,
 			profiles: appStore.connectionProfiles

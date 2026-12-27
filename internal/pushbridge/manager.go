@@ -44,6 +44,7 @@ type Manager struct {
 	pendingInFlight    map[string]chan struct{}
 	resolvedDispatched map[string]struct{}
 	resolvedOrder      []string
+	stats              deliveryStats
 }
 
 type Options struct {
@@ -86,7 +87,13 @@ func NewManager(options Options) *Manager {
 	engine := newLiveActivityEngine(options.ActivityTicketStore, manager.hostTag)
 	engine.send = client.NotifyLiveActivity
 	engine.dispatch = func(delivery func(context.Context)) { manager.Dispatch(delivery, PushDispatchTimeout) }
-	engine.deviceActive = manager.deviceActive
+	engine.deviceActive = func(id string) bool {
+		if !manager.Enabled() {
+			return false
+		}
+		device, ok := manager.devices.Get(id)
+		return ok && !device.Paused && !device.TerminalOnly
+	}
 	engine.enabled = manager.Enabled
 	engine.lifecycle = &manager.deviceLifecycle
 	manager.liveActivities = engine
@@ -123,7 +130,12 @@ var retireDeviceAfterRemove func()
 func (m *Manager) RegisterDevice(device Device) (Device, error) {
 	m.deviceLifecycle.Lock()
 	defer m.deviceLifecycle.Unlock()
-	return m.devices.Register(device)
+	registered, err := m.devices.Register(device)
+	if err == nil && registered.TerminalOnly {
+		// 从旧版升级时，已经登记的活动票据和未决审批也要停止。
+		m.clearDeviceActions(device.ID)
+	}
+	return registered, err
 }
 
 // RetireDevice 注销设备并撤销它的句柄和活动票据。三步在同一临界区内完成。
@@ -142,18 +154,6 @@ func (m *Manager) RetireDevice(deviceID string) error {
 	}
 	m.liveActivities.RemoveDevice(deviceID)
 	return nil
-}
-
-// retireDeviceIfTicket 只在本地登记仍是投递所用票据时退役设备。
-func (m *Manager) retireDeviceIfTicket(deviceID string, ticket string) {
-	m.deviceLifecycle.Lock()
-	defer m.deviceLifecycle.Unlock()
-	if _, removed, err := m.devices.RemoveIfTicket(deviceID, ticket); err != nil {
-		log.Printf("push bridge 删除失效设备失败 err=%v", err)
-	} else if removed {
-		m.actions.RevokeDevice(deviceID)
-		m.liveActivities.RemoveDevice(deviceID)
-	}
 }
 
 func (m *Manager) LiveActivities() *LiveActivityEngine {
@@ -202,7 +202,12 @@ func (m *Manager) PreparePending(request ApprovalRequest) (Action, PreparedDeliv
 		// 未登记的审批方法不推送：宁可少一条提醒，也不把未知语义推上锁屏。
 		return Action{}, nil, false
 	}
-	devices := m.devices.Active()
+	var devices []Device
+	for _, device := range m.devices.Active() {
+		if !device.TerminalOnly {
+			devices = append(devices, device)
+		}
+	}
 	if len(devices) == 0 {
 		return Action{}, nil, false
 	}
@@ -436,11 +441,21 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 		deliveries.Add(1)
 		go func() {
 			defer deliveries.Done()
+			// 仅沿同一连续订阅刷新票据。退役后同 ID 重建的登记不能接收旧通知。
+			current, ok := m.devices.Get(device.ID)
+			if !ok || current.Paused || current.SubscriptionID != device.SubscriptionID ||
+				!current.RegisteredAt.Equal(device.RegisteredAt) ||
+				(current.TerminalOnly && (!device.TerminalOnly || !isTerminalEvent(event))) ||
+				(action.Runtime == RuntimeDeepSeek && !current.SupportsDeepSeekMessages) ||
+				(event == EventHolderWaiting && !current.SupportsHolderWaiting) {
+				m.stats.count("subscription_changed")
+				return
+			}
 			deviceCtx, cancel := context.WithTimeout(ctx, providerTimeout)
 			defer cancel()
 			notification := Notification{
 				Event:        event,
-				Ticket:       device.Ticket,
+				Ticket:       current.Ticket,
 				ActionID:     action.ID,
 				DeviceID:     device.ID,
 				ProfileID:    m.profile,
@@ -450,14 +465,8 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 				SessionTag:   notificationSessionTag(event, action.ThreadID),
 				ExpiresAt:    expiresAt,
 			}
-			if err := m.notifyer(deviceCtx, notification); err != nil {
-				if errors.Is(err, ErrDeviceUnregistered) {
-					m.retireDeviceIfTicket(device.ID, device.Ticket)
-					return
-				}
-				// 推送失败绝不阻塞 runtime，也不重试：前台链路仍然可用。
-				log.Printf("push bridge 投递失败 event=%s err=%v", event, err)
-			}
+			m.stats.count("requested")
+			m.recordDelivery(current, m.notifyer(deviceCtx, notification))
 		}()
 	}
 	deliveries.Wait()

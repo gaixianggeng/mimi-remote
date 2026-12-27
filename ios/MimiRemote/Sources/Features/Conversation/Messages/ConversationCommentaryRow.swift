@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ConversationCommentaryRow: View {
+    var typography = ConversationTypography()
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
 
@@ -26,11 +27,16 @@ struct ConversationCommentaryRow: View {
         let style = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
-            tokens: tokens
+            fontScale: typography.scale(preference: themeStore.fontScale),
+            tokens: tokens,
+            isCommentary: true
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)
-        return MessageMarkdownBody(blocks: plan.blocks, style: style)
+        return MessageMarkdownBody(
+            blocks: plan.blocks,
+            style: style,
+            isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
+        )
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }

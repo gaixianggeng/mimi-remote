@@ -3,6 +3,14 @@ import Foundation
 import Network
 import UserNotifications
 
+/// 会话与本地草稿发送前的前置阻断原因，统一驱动输入区禁用态与草稿内联引导。
+enum ConversationSendBlocker: Equatable {
+    case noConfiguredHost
+    case hostDisconnected(message: String?)
+    case missingDraftWorkspace
+    case unavailableDraftRuntime(runtimeProvider: String, message: String)
+}
+
 extension SessionStore {
     var filteredSessions: [AgentSession] {
         let base: [AgentSession]
@@ -27,7 +35,35 @@ extension SessionStore {
     /// 具体工作区和侧栏使用目录查询确认过的投影；全部会话保留受控全局发现的结果。
     var openedWorkspaceSessionLibrarySessions: [AgentSession] {
         cachedOpenedWorkspaceSessionLibrarySessions {
-            sessionLibrarySessions.compactMap(sessionAlignedToOpenedWorkspace)
+            let rows = sessionLibrarySessions
+            guard rows.count > 1 else { return rows.compactMap(sessionAlignedToOpenedWorkspace) }
+            var lookup = DirectorySessionLookup()
+            return rows.compactMap { item in
+                lookup.workspace(for: item, in: self).map { session(item, in: $0) }
+            }
+        }
+    }
+
+    /// 仅在一次同步投影内复用。目录键仍按当前主机、路径和运行时查证，下一批重新读取。
+    struct DirectorySessionLookup {
+        private typealias Directory = (workspace: AgentWorkspace, ids: Set<SessionID>)
+        private var directoriesByRuntime: [String: [Directory]] = [:]
+
+        @MainActor
+        mutating func workspace(for item: AgentSession, in store: SessionStore) -> AgentWorkspace? {
+            guard store.controlledGlobalSessionIDs.contains(item.id) else {
+                return store.recentWorkspaces.first { $0.id == item.projectID }
+            }
+            let runtime = SessionStore.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
+            if directoriesByRuntime[runtime] == nil {
+                // 保持最近工作区顺序，复用现有集合。搜索只返回少数结果时也不遍历全部会话 ID。
+                directoriesByRuntime[runtime] = store.recentWorkspaces.compactMap { workspace in
+                    let key = store.workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime)
+                    guard let ids = store.workspaceDirectorySessionIDsByKey[key], !ids.isEmpty else { return nil }
+                    return (workspace, ids)
+                }
+            }
+            return directoriesByRuntime[runtime]?.first { $0.ids.contains(item.id) }?.workspace
         }
     }
 
@@ -184,13 +220,119 @@ extension SessionStore {
         guard !isProtocolReadOnlySession(session) else {
             return false
         }
-        guard !hasActiveWriterConflict(sessionID: session.id) else {
+        guard !hasActiveWriterConflict(sessionID: session.id), !awaitingDesktopRecovery(session.id) else {
             return false
         }
         guard session.isRunning else {
             return true
         }
         return controlState(for: session).isControllable
+    }
+
+    var isMissingTailcatEndpoint: Bool {
+        appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil
+    }
+
+    /// 本地代理端点丢失后，之前验证过的连接不能再作为「已连接」展示。
+    var connectionStatusForDisplay: ConnectionStatus {
+        let status = appStore.connectionStatus
+        guard isMissingTailcatEndpoint else { return status }
+        if isEstablishingConnection || status == .testing { return .testing }
+        if case .failed = status { return status }
+        return .failed(L10n.text("ui.connection_failed"))
+    }
+
+    /// 当前主机是否处于明确离线、凭据失效、终止或连接失败状态（启动预热窗口内不误报）。
+    var isHostDisconnectedForSending: Bool {
+        if isNetworkUnavailable
+            || connectionTermination != nil
+            || appStore.connectionTermination != nil
+            || appStore.requiresRePairing {
+            return true
+        }
+        if case .failed = appStore.connectionStatus, !isEstablishingConnection {
+            return true
+        }
+        if isMissingTailcatEndpoint, !isEstablishingConnection {
+            return true
+        }
+        return false
+    }
+
+    var hostDisconnectedMessageForSending: String? {
+        if let termination = appStore.connectionTermination ?? connectionTermination {
+            return termination.message
+        }
+        if appStore.requiresRePairing {
+            return L10n.text("ui.access_code_verification_failed_please_pair_again_in")
+        }
+        if isNetworkUnavailable {
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        if case .failed(let message) = appStore.connectionStatus, !isEstablishingConnection {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L10n.text("ui.connection_failed") : UserFacingError(rawMessage: trimmed).message
+        }
+        if isMissingTailcatEndpoint, !isEstablishingConnection {
+            return L10n.text("ui.connection_failed")
+        }
+        return nil
+    }
+
+    func localDraftHasValidWorkspace(_ session: AgentSession) -> Bool {
+        guard session.isLocalDraft else { return true }
+        let projectID = session.projectID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !projectID.isEmpty, !unavailableWorkspaceIDs.contains(projectID) else {
+            return false
+        }
+        if workspacesByID[projectID] != nil
+            || sidebarProjectsByID[projectID] != nil
+            || projectsByID[projectID] != nil {
+            return true
+        }
+        return !session.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func localDraftRuntimeProvider(_ session: AgentSession) -> String {
+        let explicit = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !explicit.isEmpty {
+            return Self.normalizedRuntimeProvider(explicit)
+        }
+        return "codex"
+    }
+
+    func isLocalDraftRuntimeConfirmedUnavailable(_ session: AgentSession) -> Bool {
+        guard session.isLocalDraft else { return false }
+        return confirmedUnavailableRuntimeProviders.contains(localDraftRuntimeProvider(session))
+    }
+
+    func sendBlocker(for session: AgentSession?) -> ConversationSendBlocker? {
+        if appStore.hasNoConfiguredHost {
+            return .noConfiguredHost
+        }
+        if isHostDisconnectedForSending {
+            return .hostDisconnected(message: hostDisconnectedMessageForSending)
+        }
+        if let session, session.isLocalDraft {
+            if !localDraftHasValidWorkspace(session) {
+                return .missingDraftWorkspace
+            }
+            if isLocalDraftRuntimeConfirmedUnavailable(session) {
+                let provider = localDraftRuntimeProvider(session)
+                return .unavailableDraftRuntime(
+                    runtimeProvider: provider,
+                    message: LocalDraftRuntimeAvailability.unavailableMessage(
+                        for: provider,
+                        diagnosticsByProvider: runtimeChannelDiagnosticsByProvider
+                    )
+                )
+            }
+        }
+        return nil
+    }
+
+    var selectedSendBlocker: ConversationSendBlocker? {
+        sendBlocker(for: selectedSession)
     }
 
     var selectedQuotaNotice: CodexQuotaNotice? {
@@ -268,6 +410,13 @@ extension SessionStore {
         return L10n.text("ui.this_session_is_running_on_other_clients_the")
     }
 
+    /// 顶部横幅和空时间线共用判断，避免把电脑执行误报为历史加载失败。
+    var visibleConversationError: String? {
+        if errorMessageOrigin == .writerConflict { return nil }
+        if errorMessageOrigin == .connectionProbe && isEstablishingConnection { return nil }
+        return errorMessage
+    }
+
     var selectedSessionHasActiveWriterConflict: Bool {
         guard let selectedSessionID else {
             return false
@@ -286,24 +435,23 @@ extension SessionStore {
         let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID)
         if hasConflict {
             activeWriterConflictLeases.insert(lease)
-            // 每次明确的 writer 拒绝都代表远端状态可能已经变化。清掉旧边界，
-            // 让冲突卡重新读取最近的精简 Turn 摘要，不能复用上一次重试前的结果。
-            writerConflictForkAvailabilityByLease.removeValue(forKey: lease)
-            writerConflictForkErrorByLease.removeValue(forKey: lease)
-            writerConflictForkPreparationRevision &+= 1
         } else {
             activeWriterConflictLeases.remove(lease)
-            writerConflictForkAvailabilityByLease.removeValue(forKey: lease)
-            writerConflictForkErrorByLease.removeValue(forKey: lease)
-            writerConflictForkPreparationRevision &+= 1
+            if writerConflictRetryLease == lease {
+                writerConflictRetryLease = nil
+            }
+            releaseDesktopQueue(for: lease)
         }
     }
 
     var selectedSessionAllowsTakeOver: Bool {
-        guard let session = selectedSession else {
-            return false
-        }
-        return !isProtocolReadOnlySession(session)
+        guard let session = selectedSession else { return false }
+        return offersSessionTakeover(session)
+    }
+
+    func offersSessionTakeover(_ session: AgentSession) -> Bool {
+        if supportsCodexThreadManagement(session) { return canRequestCodexTakeover(session) }
+        return session.isRunning && !isProtocolReadOnlySession(session)
     }
 
     func isProtocolReadOnlySession(_ session: AgentSession) -> Bool {

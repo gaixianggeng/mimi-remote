@@ -26,6 +26,7 @@ enum ConversationTimelineItem: Identifiable, Equatable {
     case processGroup(ConversationProcessGroup)
     case processMessage(ConversationMessage)
     case fileChanges(ConversationFileChanges)
+    case progress(TurnID)
 
     var id: String {
         switch self {
@@ -37,9 +38,29 @@ enum ConversationTimelineItem: Identifiable, Equatable {
             return group.id
         case .processMessage(let message):
             return "message:\(message.id.uuidString)"
+        case .progress(let turn): return "progress:\(turn)"
         case .fileChanges(let changes):
             return changes.id
         }
+    }
+
+    var turnID: TurnID? {
+        switch self {
+        case .message(let message), .activity(let message), .processMessage(let message): message.turnID
+        case .processGroup(let group): group.turnID
+        case .progress(let turn): turn
+        case .fileChanges: nil
+        }
+    }
+
+    func startsNewTurn(after previous: Self) -> Bool {
+        if let turnID, !turnID.isEmpty, let previousID = previous.turnID, !previousID.isEmpty {
+            return turnID != previousID
+        }
+        // 旧记录或本地发送中的消息可能没有轮次 ID。引导、插入和问答仍属于当前轮。
+        guard case .message(let message) = self else { return false }
+        return message.role == .user && message.kind == .message
+            && message.userDelivery != .guided && message.userDelivery != .injected
     }
 
     var isProcessStep: Bool {
@@ -53,6 +74,17 @@ enum ConversationTimelineItem: Identifiable, Equatable {
         if case .activity = self { true } else { false }
     }
 
+    /// 只在显示层合并相邻的两个入口。展开后恢复独立文件行，保留过程行的原始消息锚点。
+    static func pairedChanges(
+        after index: Int, in rows: [Self]
+    ) -> ConversationFileChanges? {
+        guard rows.indices.contains(index), rows.indices.contains(index + 1),
+              case .processGroup(let group) = rows[index], !group.isExpanded,
+              case .fileChanges(let changes) = rows[index + 1],
+              !changes.messageIDs.isEmpty, group.fileMessageIDs == changes.messageIDs else { return nil }
+        return changes
+    }
+
     static func activityID(for message: ConversationMessage) -> String {
         "activity:\(message.id.uuidString)"
     }
@@ -64,7 +96,7 @@ enum ConversationTimelineItem: Identifiable, Equatable {
             return [message.id]
         case .processGroup(let group):
             return group.isExpanded ? [] : group.messages.map(\.id)
-        case .fileChanges:
+        case .fileChanges, .progress:
             return []
         }
     }
@@ -93,6 +125,7 @@ struct ConversationProcessGroup: Identifiable, Equatable {
     let lifecycle: ConversationTurnLifecycle
     let isExpanded: Bool
     let failedCount: Int
+    let fileMessageIDs: [UUID]
 
     init(messages: [ConversationMessage], lifecycle: ConversationTurnLifecycle, isExpanded: Bool) {
         self.messages = messages
@@ -101,13 +134,13 @@ struct ConversationProcessGroup: Identifiable, Equatable {
         // 消息集合在快照内不可变。只在投影时统计一次，避免行相等性比较和
         // 标题绘制反复扫描已折叠的大量工具消息。
         failedCount = messages.count { $0.activityPayload?.isFailure == true }
+        fileMessageIDs = messages.compactMap { message in
+            message.kind == .fileChangeSummary || message.activityPayload?.category == .editFile ? message.id : nil
+        }
     }
 
     var id: String { "process:\(messages[0].id.uuidString)" }
     var turnID: TurnID? { messages.first?.turnID }
-    var fileMessageIDs: [UUID] {
-        messages.filter { $0.kind == .fileChangeSummary || $0.activityPayload?.category == .editFile }.map(\.id)
-    }
     var title: String {
         switch lifecycle {
         case .failed: L10n.text("ui.process_failed")
@@ -169,8 +202,83 @@ struct ConversationTimestampFormatContext: Equatable {
 }
 
 /// 在跨自然日或对话间隔较长时生成极简居中时间分隔文案，不改动消息分组和快照行结构。
+enum ConversationTimestampPlacement: Hashable {
+    case inline
+    case repeated
+    case movedToFiles
+    case fileCaption(text: String, isFallback: Bool, details: String)
+
+    func showsInline(voiceOver: Bool) -> Bool {
+        switch self {
+        case .inline: true
+        case .repeated: voiceOver
+        case .movedToFiles, .fileCaption: false
+        }
+    }
+}
+
 enum ConversationTimestampSeparatorPolicy {
     static let minimumGap: TimeInterval = 10 * 60
+
+    /// 文件、过程及下一步提示都可能排在正文之后。每次构建列表只定位一次。
+    static func lastReplyIndex(in rows: [ConversationTimelineItem]) -> Int? {
+        rows.lastIndex { row in
+            guard case .message(let message) = row else { return false }
+            return message.role == .assistant && message.kind == .message && message.activityPayload == nil
+        }
+    }
+
+    static func placement(
+        at index: Int, in rows: [ConversationTimelineItem], lastReplyIndex: Int?,
+        hasSeparator: Bool, calendar: Calendar
+    ) -> ConversationTimestampPlacement {
+        if let reply = lastReplyIndex {
+            // 只把紧邻回复的文件行作为时间落点，不能从工具消息推断完成时间。
+            if index == reply {
+                if rows.indices.contains(reply + 1), case .fileChanges = rows[reply + 1] {
+                    return .movedToFiles
+                }
+                return .inline
+            }
+            if index == reply + 1, case .fileChanges = rows[index], case .message(let message) = rows[reply] {
+                return .fileCaption(
+                    text: message.displayTimestampText, isFallback: message.isTimestampFallback,
+                    details: message.timestampCaptionText
+                )
+            }
+        }
+        return repeatsCaption(at: index, in: rows, hasSeparator: hasSeparator, calendar: calendar)
+            ? .repeated : .inline
+    }
+
+    // 相邻正文的时间精度为分钟。跳过工具行，保留估算时间及跨分钟的进度。
+    static func repeatsCaption(
+        at index: Int,
+        in rows: [ConversationTimelineItem],
+        hasSeparator: Bool,
+        calendar: Calendar
+    ) -> Bool {
+        guard case .message(let message) = rows[index],
+              message.kind == .message, !message.isTimestampFallback else { return false }
+        if hasSeparator {
+            return calendar.isDate(message.displayTimestamp, equalTo: message.createdAt, toGranularity: .minute)
+        }
+        // 同分钟内的回复从增量切换到最终正文时，不应突然少掉一行时间。
+        // 仍在发送的用户消息、已跨分钟的增量保留各自的时间说明。
+        if message.sendStatus == .sending {
+            guard message.role == .assistant else { return false }
+            if let updated = message.updatedAt,
+               !calendar.isDate(updated, equalTo: message.createdAt, toGranularity: .minute) {
+                return false
+            }
+        }
+        for row in rows[..<index].reversed() {
+            guard case .message(let previous) = row, previous.kind != .commentary else { continue }
+            return previous.kind == .message && !previous.isTimestampFallback
+                && calendar.isDate(message.displayTimestamp, equalTo: previous.displayTimestamp, toGranularity: .minute)
+        }
+        return false
+    }
 
     static func separatorLabels(
         for items: [ConversationTimelineItem],

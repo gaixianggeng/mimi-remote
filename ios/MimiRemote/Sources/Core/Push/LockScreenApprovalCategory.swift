@@ -33,7 +33,7 @@ enum LockScreenApprovalCategory {
             identifier: identifier,
             actions: [allow, deny, makeDetailsAction()],
             intentIdentifiers: [],
-            options: [.hiddenPreviewsShowTitle]
+            options: []
         )
     }
 
@@ -42,7 +42,7 @@ enum LockScreenApprovalCategory {
             identifier: detailsIdentifier,
             actions: [makeDetailsAction()],
             intentIdentifiers: [],
-            options: [.hiddenPreviewsShowTitle]
+            options: []
         )
     }
 

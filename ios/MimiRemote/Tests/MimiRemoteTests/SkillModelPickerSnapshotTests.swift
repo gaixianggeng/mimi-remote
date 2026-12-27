@@ -286,6 +286,36 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertEqual(ModelReasoningGridCatalog.effortTitle(.ultra), "Ultra")
     }
 
+    func testAccessibilityListTracksSelectedModelOutsideFirstThreeRows() {
+        let fourth = CodexAppServerModelOption(
+            id: "other", title: "Other", supportedReasoningEfforts: ["medium", "high"]
+        )
+        let catalog = codex56SnapshotModels + [fourth]
+        let grid = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: catalog)
+        let selection = ModelReasoningGridSelection(option: fourth, effort: .medium)
+        XCTAssertFalse(grid.models.contains { $0.id == fourth.id })
+        XCTAssertEqual(grid.listModel(for: selection, options: catalog)?.id, fourth.id)
+        XCTAssertNil(grid.listModel(for: selection, options: codex56SnapshotModels))
+    }
+
+    func testPhoneGridFitsFourEffortsAndPreservesExtraColumns() {
+        let codex = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: codex56SnapshotModels)
+        let claude = ModelReasoningGridCatalog.layout(runtimeProvider: "claude", options: claudeCatalogSnapshotModels)
+        for grid in [codex, claude] {
+            XCTAssertEqual(grid.modelRowCount, 3)
+            XCTAssertEqual(grid.effortColumnCount, 4)
+            XCTAssertEqual(grid.minimumGridWidth, 320)
+        }
+
+        let model = CodexAppServerModelOption(
+            id: "five-efforts", title: "Five efforts", runtimeProvider: "agy",
+            supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"]
+        )
+        let widerGrid = ModelReasoningGridCatalog.layout(runtimeProvider: "agy", options: [model])
+        XCTAssertEqual(widerGrid.effortColumnCount, 5)
+        XCTAssertEqual(widerGrid.minimumGridWidth, 364)
+    }
+
     func testModelPickerContentHeightTracksVisibleModelRows() {
         let oneModel = [
             CodexAppServerModelOption(id: "model-1", title: "Model 1")
@@ -334,6 +364,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let defaults = UserDefaults(suiteName: "SkillModelPickerSnapshotTests.\(UUID().uuidString)")!
         let themeStore = ThemeStore(defaults: defaults)
         themeStore.mode = .dark
+        let tokens = themeStore.tokens(for: .dark)
 
         let skills = [
             SkillCapability(
@@ -387,8 +418,16 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     SkillAttachmentToken(metadata: SkillVisualMetadata(capability: skills[1]), onOpen: {}, onRemove: {})
                 }
 
-                SkillInvocationCard(metadata: selectedSkill, sendStatus: .confirmed)
-                    .frame(width: 410)
+                SkillInvocationCard(
+                    metadata: selectedSkill,
+                    sendStatus: .confirmed,
+                    usesUserBubbleContrast: tokens.resolvedScheme == .dark
+                )
+                .symbolEffectsRemoved()
+                .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
+                .background(tokens.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(width: 410)
             }
 
             ModelReasoningGridPicker(
@@ -408,19 +447,18 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
             )
         }
         .padding(28)
+        .tint(tokens.accent)
         .environmentObject(themeStore)
         .environment(\.colorScheme, .dark)
+        .environment(\.dynamicTypeSize, .large)
         .frame(width: 1024, height: 760, alignment: .topLeading)
-        .background(themeStore.tokens(for: .dark).background)
+        .background(tokens.background)
+        .transaction { $0.disablesAnimations = true }
 
-        // Skill 选择器本次新增了完整多选和“完成”交互，旧图片基线已经不再表达
-        // 当前组件结构。这里保留 iPad 大画布的构建/布局回归，避免无模拟器环境下
-        // 提交一个缺失或过期的图片基线；交互由真机 UI 用例覆盖。
-        let host = UIHostingController(rootView: view)
-        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 760)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        XCTAssertGreaterThan(host.sizeThatFits(in: CGSize(width: 1024, height: 760)).height, 0)
+        assertSnapshot(
+            of: view,
+            as: .image(precision: 0.98, layout: .fixed(width: 1024, height: 760))
+        )
     }
 
     func testCompactModelGridLightFastModeOff() throws {
@@ -638,40 +676,41 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     func testComposerModelTriggerFastIndicator() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
-        let defaults = UserDefaults(suiteName: "SkillModelPickerSnapshotTests.\(UUID().uuidString)")!
+        let suite = "SkillModelPickerSnapshotTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         let themeStore = ThemeStore(defaults: defaults)
         themeStore.mode = .light
+        let option = codex56SnapshotModels[0]
+        let effort = ModelReasoningGridCatalog.effortTitle(.xhigh, kind: .codex)
 
+        func showsFastIndicator(_ selectedServiceTier: String?) -> Bool {
+            let tier = ModelReasoningGridCatalog.effectiveServiceTier(
+                selectedServiceTier: selectedServiceTier, option: option, kind: .codex
+            )
+            return ModelReasoningGridCatalog.isAcceleratedServiceTier(tier)
+        }
+
+        let standard = showsFastIndicator(nil)
+        let priority = showsFastIndicator("priority")
+        XCTAssertFalse(standard)
+        XCTAssertTrue(priority)
         let view = HStack(spacing: 18) {
-            ComposerToolbarControlLabel(
-                title: "GPT-5.6 Sol · xhigh",
-                systemImage: "cpu",
-                trailingSystemImage: nil,
-                isSelected: false,
-                tint: nil,
-                titleMaxWidth: 150,
-                accessibilityLabel: "切换模型与推理强度"
-            )
-
-            ComposerToolbarControlLabel(
-                title: "GPT-5.6 Sol · xhigh",
-                systemImage: "cpu",
-                trailingSystemImage: "bolt.fill",
-                isSelected: false,
-                tint: nil,
-                titleMaxWidth: 150,
-                accessibilityLabel: "切换模型与推理强度，快速"
-            )
+            ComposerModelCapsule(title: option.title, effort: effort, showsFastIndicator: standard)
+            ComposerModelCapsule(title: option.title, effort: effort, showsFastIndicator: priority)
         }
         .padding(28)
         .environmentObject(themeStore)
         .environment(\.colorScheme, .light)
+        .environment(\.dynamicTypeSize, .large)
         .frame(width: 520, height: 120)
-        .background(themeStore.tokens(for: .light).background)
+        .background(themeStore.tokens(for: .light).inputBackground)
 
+        // 右侧胶囊的闪电只占几个点，整张画布的容差足以掩盖它消失。
         assertSnapshot(
             of: view,
             as: .image(precision: 0.98, layout: .fixed(width: 520, height: 120))
+                .checkingRegions([CGRect(x: 420, y: 48, width: 24, height: 24)])
         )
     }
 
@@ -1684,11 +1723,9 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let beforeImage = renderWindowImage(window, scale: 1)
         let triggerFrame = triggerBridge.triggerFrameInGlobal
         exportDebugImageIfRequested(beforeImage, name: "\(label)-before")
-        // 从同一窗口内真实渲染的 Composer 输入卡采样实际底色：避开模型按钮本身，取输入卡内侧空白处。
-        let composerCardSamplePoint = CGPoint(
-            x: min(max(triggerFrame.maxX + 24, 36), windowSize.width - 36),
-            y: min(max(triggerFrame.midY, 20), windowSize.height - 24)
-        )
+        // 36pt 胶囊在 44pt 触区内居中。取下方透明触区的中点，避开卡片的高对比度边框。
+        let composerCardSamplePoint = CGPoint(x: triggerFrame.midX, y: triggerFrame.maxY - 2)
+        XCTAssertTrue(window.bounds.contains(composerCardSamplePoint), label)
         let actualComposerCardRGB = try XCTUnwrap(sampleRGB(in: beforeImage, at: composerCardSamplePoint))
 
         // 真实激活 `composer.model` 打开模型切换面板。

@@ -3,27 +3,52 @@ import SwiftUI
 /// 列表展示只冻结会话所属分区和顺序；行内容始终从最新业务模型读取。
 /// 这样状态可以原位更新，同时避免滚动中的跨 Section 删除和插入抢走 viewport。
 struct SessionListMembership: Equatable {
+    var attentionIDs: [SessionID]
     var activeIDs: [SessionID]
     var historyIDs: [SessionID]
 
-    static let empty = SessionListMembership(activeIDs: [], historyIDs: [])
+    static let empty = SessionListMembership(attentionIDs: [], activeIDs: [], historyIDs: [])
 
-    init(activeIDs: [SessionID], historyIDs: [SessionID]) {
+    init(attentionIDs: [SessionID] = [], activeIDs: [SessionID], historyIDs: [SessionID]) {
+        self.attentionIDs = attentionIDs
         self.activeIDs = activeIDs
         self.historyIDs = historyIDs
     }
 
-    init(sessions: [AgentSession]) {
-        activeIDs = sessions.filter(\.isRunning).map(\.id)
-        historyIDs = sessions.filter { !$0.isRunning }.map(\.id)
+    init(
+        sessions: [AgentSession],
+        now: Date = Date(),
+        members: MemberActivityGroups = .init()
+    ) {
+        var attention: [SessionID] = []
+        var active: [SessionID] = []
+        var history: [SessionID] = []
+        var seenIDs: Set<SessionID> = []
+        // 按「待你处理 → 进行中 → 其余（置顶/日期分桶）」分类，并与工作区/侧栏共用同一套判定。
+        for session in sessions where seenIDs.insert(session.id).inserted {
+            if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
+                attention.append(session.id)
+            } else {
+                let state = session.activityState
+                if state.isRunning || state == .draft || members[session] == .working {
+                    active.append(session.id)
+                } else {
+                    history.append(session.id)
+                }
+            }
+        }
+        attentionIDs = attention
+        activeIDs = active
+        historyIDs = history
     }
 
     var allIDs: Set<SessionID> {
-        Set(activeIDs).union(historyIDs)
+        Set(attentionIDs).union(activeIDs).union(historyIDs)
     }
 
     func retainingIDs(in latestIDs: Set<SessionID>) -> Self {
         SessionListMembership(
+            attentionIDs: attentionIDs.filter(latestIDs.contains),
             activeIDs: activeIDs.filter(latestIDs.contains),
             historyIDs: historyIDs.filter(latestIDs.contains)
         )
@@ -36,6 +61,8 @@ struct SessionListLifecycleContext: Equatable {
     let workspaceID: String
     let statusFilterID: String
     let searchQuery: String
+    var runtimeFilter: WorkspaceSessionBrowseScope = .all
+    var directoryRuntimes: [WorkspaceSessionRuntimeChoice]? = nil
 }
 
 enum SessionLifecyclePhase: Equatable {
@@ -216,54 +243,103 @@ struct SessionLifecycleTransitionResult {
     let failedSessionIDs: [SessionID]
 }
 
-/// 侧边栏只需要一个短暂完成高亮；跟踪器复用列表已经验证过的生命周期信号，
-/// Profile 切换时重新建基线，避免同 ID 在另一台主机上产生伪高亮。
+struct SessionSidebarLifecycleInput: Equatable {
+    let usesCompactNavigation: Bool
+    let hostScope: HostScope
+    let observations: [SessionLifecycleObservation]
+}
+
+/// 侧栏复用会话列表的完成信号。换主机代次或恢复宽屏时，先用当前会话状态建立基线。
 @MainActor
 final class SessionSidebarHighlightCoordinator: ObservableObject {
+    typealias ExpiryScheduler = (@escaping @MainActor () -> Void) -> (() -> Void)
+
     @Published private(set) var highlightedSessionID: SessionID?
 
-    private var profileID: String?
+    private let scheduleExpiry: ExpiryScheduler
+    private var hostScope: HostScope?
     private var tracker = SessionLifecycleFeedbackTracker()
     private var highlightRevision: UInt = 0
+    private var cancelHighlightExpiry: (() -> Void)?
 
-    func observe(profileID: String, observations: [SessionLifecycleObservation]) {
-        guard self.profileID == profileID else {
-            self.profileID = profileID
-            tracker.reset(with: observations)
+    init(scheduleExpiry: @escaping ExpiryScheduler = { expire in
+        let task = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(1400))
+            } catch {
+                return
+            }
+            expire()
+        }
+        return { task.cancel() }
+    }) {
+        self.scheduleExpiry = scheduleExpiry
+    }
+
+    func isHighlighted(_ sessionID: SessionID, in hostScope: HostScope) -> Bool {
+        self.hostScope == hostScope && highlightedSessionID == sessionID
+    }
+
+    func synchronize(_ input: SessionSidebarLifecycleInput) {
+        if input.usesCompactNavigation {
+            guard hostScope != nil else { return }
+            hostScope = nil
+            tracker = SessionLifecycleFeedbackTracker()
             clearHighlight()
             return
         }
 
-        let result = tracker.observeTransitions(observations)
+        guard hostScope == input.hostScope else {
+            hostScope = input.hostScope
+            tracker.reset(with: input.observations)
+            clearHighlight()
+            return
+        }
+
+        let result = tracker.observeTransitions(input.observations)
         guard let sessionID = result.completedSessionIDs.last else { return }
 
-        highlightRevision &+= 1
+        invalidateExpiry()
         let revision = highlightRevision
         highlightedSessionID = sessionID
-
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_400_000_000)
-            guard revision == highlightRevision else { return }
-            highlightedSessionID = nil
+        cancelHighlightExpiry = scheduleExpiry { [weak self] in
+            guard let self, revision == self.highlightRevision else { return }
+            self.cancelHighlightExpiry = nil
+            self.highlightedSessionID = nil
         }
     }
 
     private func clearHighlight() {
+        invalidateExpiry()
+        if highlightedSessionID != nil {
+            highlightedSessionID = nil
+        }
+    }
+
+    private func invalidateExpiry() {
         highlightRevision &+= 1
-        highlightedSessionID = nil
+        cancelHighlightExpiry?()
+        cancelHighlightExpiry = nil
     }
 }
 
 @MainActor
 final class SessionListLifecycleCoordinator: ObservableObject {
     @Published private(set) var membership: SessionListMembership = .empty
-    @Published private(set) var isUserScrolling = false
+    // 手势阶段只决定下次分组提交的时机与动画，不单独触发整张列表重绘。
+    private(set) var isUserScrolling = false
+    /// 失败会话跨过 12h 窗口时由视图定时任务递增，在不撑大 `SessionListView` 值结构的前提下触发重算。
+    @Published private(set) var attentionExpiryTick: UInt64 = 0
 
     private(set) var pendingMembership: SessionListMembership?
     private(set) var hasObservedInput = false
 
     private var context: SessionListLifecycleContext?
     private var feedbackTracker = SessionLifecycleFeedbackTracker()
+
+    func bumpAttentionExpiryTick() {
+        attentionExpiryTick &+= 1
+    }
 
     /// 合并最新展示快照并返回本批次唯一的 Haptic；失败与完成同批时失败优先。
     func observe(_ input: SessionListLifecycleInput) -> MimiHapticEvent? {
@@ -333,5 +409,38 @@ final class SessionListLifecycleCoordinator: ObservableObject {
             return
         }
         membership = nextMembership
+    }
+}
+
+/// 只在滚动阶段变化时登记。横向分页会保留相邻页面，旧页的退出不能释放新页的登记。
+struct SessionListScrollModifier: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var owner = UUID()
+    let store: SessionStore
+    let isCompact: Bool
+    let isVisible: Bool
+    var onPhaseChange: (ScrollPhase) -> Void = { _ in }
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollPhaseChange { _, phase in
+                guard isVisible, scenePhase == .active else { return }
+                onPhaseChange(phase)
+                if isCompact {
+                    let scrolling = SessionListLifecycleCoordinator.shouldSuspendRegroup(for: phase)
+                    store.setSessionListScrollActive(scrolling, owner: owner)
+                }
+            }
+            .onChange(of: isVisible && scenePhase == .active) { _, visible in
+                if !visible { endScroll() }
+            }
+            .onChange(of: isCompact) { _, _ in endScroll() }
+            .onChange(of: store.appStore.activeHostScope) { _, _ in endScroll() }
+            .onDisappear { endScroll() }
+    }
+
+    private func endScroll() {
+        onPhaseChange(.idle)
+        store.setSessionListScrollActive(false, owner: owner)
     }
 }

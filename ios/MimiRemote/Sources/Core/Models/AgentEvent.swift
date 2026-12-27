@@ -82,54 +82,6 @@ enum AgentEvent {
 }
 
 extension AgentEvent {
-    func withReplayBoundarySequence(_ sequence: UInt64?, epoch: UInt64?) -> AgentEvent {
-        guard let sequence else { return self }
-        switch self {
-        case .session, .promptSuggestion, .unknown:
-            return self
-        case .sessionRow(let row, let metadata):
-            return .sessionRow(row, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .sessionStatus(let status, let metadata):
-            return .sessionStatus(status, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .sessionContext(let context, let metadata):
-            return .sessionContext(context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .permissionProfileUpdated(let profile, let metadata):
-            return .permissionProfileUpdated(profile, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .collaborationModeUpdated(let mode, let metadata):
-            return .collaborationModeUpdated(mode, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .goalUpdated(let goal, let metadata):
-            return .goalUpdated(goal, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .goalCleared(let metadata):
-            return .goalCleared(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .turnStarted(let metadata):
-            return .turnStarted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .assistantDelta(let delta, let metadata):
-            return .assistantDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .messageCompleted(let message, let metadata):
-            return .messageCompleted(message, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .processItemCompleted(let message, let context, let metadata):
-            return .processItemCompleted(message, context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .logDelta(let delta, let metadata):
-            return .logDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .diffUpdated(let diff, let metadata):
-            return .diffUpdated(diff, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .approvalRequest(let request, let metadata):
-            return .approvalRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .approvalResolved(let metadata):
-            return .approvalResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .userInputRequest(let request, let metadata):
-            return .userInputRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .userInputResolved(let metadata, let skipped):
-            return .userInputResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch), skipped: skipped)
-        case .turnCompleted(let metadata):
-            return .turnCompleted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .warning(let warning, let metadata):
-            return .warning(warning, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .error(let error, let metadata):
-            return .error(error, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        }
-    }
-
     var contiguousPayloadByteCount: Int? {
         switch self {
         case .assistantDelta(let delta, _):
@@ -164,6 +116,7 @@ extension AgentEvent {
             where previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && Self.sameItem(previousMetadata, nextMetadata):
             return .messageCompleted(nextMessage, nextMetadata)
@@ -209,6 +162,28 @@ final class CodexAppServerEventMailbox: @unchecked Sendable {
         }
         lock.unlock()
         waitingConsumer?.resume(returning: event)
+    }
+
+    /// 首次迭代前取走建连期间已经排队的内容，后续事件仍由同一消费者按序读取。
+    func takeOpeningEvents() -> [AgentEvent] {
+        var events: [AgentEvent] = []
+        lock.withLock {
+            precondition(pendingHead == 0 && waiter == nil)
+            swap(&events, &pendingEvents)
+        }
+        // 与 next() 一样，在交付前合并相邻的分层 chunk。移出锁后原地压实，
+        // 不让大量积压事件阻塞新事件入队或为整批事件分配第二份空间。
+        var count = 0
+        for index in events.indices {
+            if count > 0, let merged = events[count - 1].mergingContiguous(with: events[index]) {
+                events[count - 1] = merged
+            } else {
+                if count != index { events[count] = events[index] }
+                count += 1
+            }
+        }
+        events.removeLast(events.count - count)
+        return events
     }
 
     func next() async -> AgentEvent? {
@@ -373,6 +348,10 @@ struct CodexAppServerEventStream: AsyncSequence, Sendable {
 
     func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(lease: lease)
+    }
+
+    func takeOpeningEvents() -> [AgentEvent] {
+        lease.mailbox.takeOpeningEvents()
     }
 
     func cancel() {
@@ -691,11 +670,13 @@ struct CodexAppServerEventProjector {
         self.sequenceClock = sequenceClock
     }
 
-    mutating func project(_ notification: CodexAppServerNotification) -> AgentEvent? {
+    mutating func project(_ notification: CodexAppServerNotification, runtimeProvider: String? = nil) -> AgentEvent? {
         let params = notification.params?.objectValue ?? [:]
         let metadata = makeMetadata(from: params)
 
         switch notification.method {
+        case "thread/claudeProgress/updated":
+            return ClaudeProgressProjection.event(params, metadata: metadata)
         case "_mimi/turn/promptSuggestion":
             guard let suggestion = AgentPromptSuggestion(params: params),
                   metadata.sessionID != nil, metadata.turnID != nil else { return nil }
@@ -782,6 +763,11 @@ struct CodexAppServerEventProjector {
                 ?? startedProcessItemEvent(params: params, metadata: metadata)
                 ?? itemContextEvent(params: params, metadata: metadata)
         case "item/completed":
+            if runtimeProvider == "agy", CodexSubagentItemProjection.validID(metadata.turnID) != nil,
+               let item = params["item"]?.objectValue, let plan = TurnPlanSnapshot.agyItem(item) {
+                return systemNoticeEvent(text: plan.plainText, itemID: "turn-plan", kind: .plan,
+                                         metadata: metadata, turnPlan: plan)
+            }
             let event = completedUserMessageEvent(params: params, metadata: metadata)
                 ?? completedAgentMessageEvent(params: params, metadata: metadata)
                 ?? completedImageItemEvent(params: params, metadata: metadata)
@@ -821,13 +807,18 @@ struct CodexAppServerEventProjector {
             let payload = errorPayload(from: params, fallback: "app-server warning")
             // 兼容尚未升级的 Claude bridge：allowed_warning 只表示接近额度阈值，
             // 账号快照会单独更新用量，不应再生成红色时间线故障卡。
-            guard !isNonBlockingClaudeRateLimitWarning(payload) else {
+            guard !payload.isNonBlockingClaudeRateLimitWarning else {
                 return nil
             }
             return .warning(payload, metadata)
         case "error":
+            let payload = errorPayload(from: params, fallback: "app-server error")
+            if params["willRetry"]?.boolValue == true {
+                // app-server 会在同一回合自动重试，保留流式缓冲和等待中的交互。
+                return .warning(payload, metadata)
+            }
             clearStreamedText(sessionID: metadata.sessionID, turnID: metadata.turnID)
-            return .error(errorPayload(from: params, fallback: "app-server error"), metadata)
+            return .error(payload, metadata)
         default:
             return nil
         }
@@ -1101,26 +1092,13 @@ struct CodexAppServerEventProjector {
         params: [String: CodexAppServerJSONValue],
         metadata: AgentEventMetadata
     ) -> AgentEvent? {
-        let steps = (params["plan"]?.arrayValue ?? []).compactMap { value -> String? in
-            guard let object = value.objectValue,
-                  let step = firstString(in: object, keys: ["step"]),
-                  !step.isEmpty else {
-                return nil
-            }
-            let marker: String
-            switch firstString(in: object, keys: ["status"]) {
-            case "completed": marker = "✓"
-            case "inProgress": marker = "→"
-            default: marker = "·"
-            }
-            return "\(marker) \(step)"
-        }
         let explanation = firstString(in: params, keys: ["explanation"])
-        let text = ([explanation].compactMap { $0 } + steps).joined(separator: "\n")
-        guard !text.isEmpty else {
-            return nil
-        }
-        return systemNoticeEvent(text: text, itemID: "turn-plan", kind: .plan, metadata: metadata)
+        let plan = TurnPlanSnapshot.parse(params["plan"], explanation: explanation)
+        let text = plan?.plainText ?? explanation ?? ""
+        let hasTurn = CodexSubagentItemProjection.validID(metadata.turnID) != nil
+        guard !text.isEmpty || (hasTurn && plan != nil) else { return nil }
+        return systemNoticeEvent(text: text, itemID: "turn-plan", kind: .plan,
+                                 metadata: metadata, turnPlan: hasTurn ? plan : nil)
     }
 
     private mutating func streamedSystemMessageEvent(
@@ -1208,11 +1186,12 @@ struct CodexAppServerEventProjector {
         itemID: String,
         kind: MessageKind,
         metadata: AgentEventMetadata,
-        activityPayload: ConversationActivityPayload? = nil
+        activityPayload: ConversationActivityPayload? = nil,
+        turnPlan: TurnPlanSnapshot? = nil
     ) -> AgentEvent {
         let projectedMetadata = metadataWithItemID(itemID, metadata: metadata)
         let messageID = projectedMetadata.messageID ?? itemID
-        let message = AgentMessage(
+        var message = AgentMessage(
             id: messageID,
             sessionID: projectedMetadata.sessionID ?? "",
             turnID: projectedMetadata.turnID,
@@ -1226,6 +1205,7 @@ struct CodexAppServerEventProjector {
             revision: projectedMetadata.revision ?? 0,
             sendStatus: .confirmed
         )
+        message.turnPlan = turnPlan
         return .messageCompleted(message, projectedMetadata)
     }
 
@@ -1396,6 +1376,7 @@ struct CodexAppServerEventProjector {
                 "mcpToolCall",
                 "dynamicToolCall",
                 "collabAgentToolCall",
+                "subAgentActivity",
                 "webSearch",
               ].contains(type)
         else {
@@ -1455,35 +1436,7 @@ struct CodexAppServerEventProjector {
         from item: [String: CodexAppServerJSONValue],
         parentThreadID: SessionID?
     ) -> [SessionContextSubagent] {
-        guard firstString(in: item, keys: ["type"]) == "collabAgentToolCall",
-              let parentThreadID,
-              !parentThreadID.isEmpty
-        else {
-            return []
-        }
-        let receiverThreadIDs = item["receiverThreadIds"]?.arrayValue?
-            .compactMap(\.stringValue)
-            .filter { rawID in
-                !rawID.isEmpty
-                    && rawID == rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            ?? []
-        let agentStates = item["agentsStates"]?.objectValue ?? [:]
-        return Array(Set(receiverThreadIDs)).sorted().map { childThreadID in
-            let state = agentStates[childThreadID]?.objectValue
-            return SessionContextSubagent(
-                id: childThreadID,
-                parentThreadID: parentThreadID,
-                sessionID: firstString(in: state ?? [:], keys: ["sessionId"]),
-                nickname: firstString(in: item, keys: ["agentNickname", "nickname", "tool"]),
-                role: firstString(in: item, keys: ["agentRole", "role"]),
-                status: firstString(in: state ?? [:], keys: ["status"])
-                    ?? agentStates[childThreadID]?.stringValue
-                    ?? firstString(in: item, keys: ["status"]),
-                statusMessage: firstString(in: state ?? [:], keys: ["message"]),
-                canAcceptDirectInput: state?["canAcceptDirectInput"]?.boolValue
-            )
-        }
+        CodexSubagentItemProjection.contextSubagents(from: item, parentThreadID: parentThreadID)
     }
 
     private func contextTask(
@@ -1526,6 +1479,7 @@ struct CodexAppServerEventProjector {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = firstString(in: item, keys: ["tool", "agentNickname", "nickname"]) ?? L10n.text("ui.sub_agent")
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: firstString(in: item, keys: ["agentRole", "role"]), status: status)
         default:
@@ -1615,13 +1569,6 @@ struct CodexAppServerEventProjector {
                 ?? nestedString(in: params, key: "error", nestedKey: "code"),
             retryable: params["retryable"]?.boolValue ?? params["willRetry"]?.boolValue
         )
-    }
-
-    private func isNonBlockingClaudeRateLimitWarning(_ payload: AgentErrorPayload) -> Bool {
-        payload.message
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .hasPrefix("claude rate-limit status: allowed_warning")
     }
 
     private func appServerMessageID(turnID: TurnID?, itemID: AgentItemID?) -> MessageID? {

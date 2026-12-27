@@ -128,67 +128,41 @@ func TestLoadInstallationIDForServeIsStableAndFailsClosed(t *testing.T) {
 	}
 }
 
-func TestRestartNoPairDoesNotPrintLongLivedCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "restart", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("restart --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在重启 Mimi Remote 助手") {
-		t.Fatalf("安全重启仍应输出进度：%q", stdout)
-	}
-	for _, forbidden := range []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("restart --no-pair 泄漏长期凭据或二维码 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
-	}
-}
-
-func TestStartNoPairDoesNotPrintLongLivedCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "start", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("start --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在启动 Mimi Remote 后台服务") {
-		t.Fatalf("安全启动仍应输出进度：%q", stdout)
-	}
-	for _, forbidden := range []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("start --no-pair 泄漏长期凭据或二维码 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
-	}
-}
-
-func TestUpNoPairDoesNotPrintConnectionCredentials(t *testing.T) {
-	fixture := prepareMainLegacyConfigFixture(t)
-	prepareBrewSideEffectProbe(t)
-	stdout, stderr, err := captureMainCommandOutput(t, func() error {
-		return run([]string{"agentd", "up", "--wait", "0", "--no-pair"})
-	})
-	if err != nil {
-		t.Fatalf("up --no-pair 失败：%v stderr=%s", err, stderr)
-	}
-	if !strings.Contains(stdout, "正在准备 Mimi Remote 助手") || !strings.Contains(stdout, "常用命令") {
-		t.Fatalf("安全启动仍应输出进度和后续命令：%q", stdout)
-	}
-	for _, forbidden := range []string{
-		fixture.token,
-		"127.0.0.1:8787",
-		"Token：",
-		"访问码：",
-		"mimiremote://",
-		serveConnectionQRHeading,
+func TestNoPairDoesNotPrintConnectionCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		command   string
+		want      []string
+		forbidden []string
+	}{
+		{command: "restart", want: []string{"正在重启 Mimi Remote 助手"}},
+		{command: "start", want: []string{"正在启动 Mimi Remote 后台服务"}},
+		{
+			command:   "up",
+			want:      []string{"正在准备 Mimi Remote 助手", "常用命令"},
+			forbidden: []string{"127.0.0.1:8787", "mimiremote://"},
+		},
 	} {
-		if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
-			t.Fatalf("up --no-pair 泄漏连接信息 %q：stdout=%q stderr=%q", forbidden, stdout, stderr)
-		}
+		t.Run(tc.command, func(t *testing.T) {
+			fixture := prepareMainLegacyConfigFixture(t)
+			prepareBrewSideEffectProbe(t)
+			stdout, stderr, err := captureMainCommandOutput(t, func() error {
+				return run([]string{"agentd", tc.command, "--wait", "0", "--no-pair"})
+			})
+			if err != nil {
+				t.Fatalf("%s --no-pair 失败：%v stderr=%s", tc.command, err, stderr)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("输出缺少 %q：%q", want, stdout)
+				}
+			}
+			credentials := []string{fixture.token, "Token：", "访问码：", serveConnectionQRHeading}
+			for _, forbidden := range append(credentials, tc.forbidden...) {
+				if strings.Contains(stdout, forbidden) || strings.Contains(stderr, forbidden) {
+					t.Errorf("%s --no-pair 泄漏连接信息 %q", tc.command, forbidden)
+				}
+			}
+		})
 	}
 }
 
@@ -1106,17 +1080,21 @@ func TestAgentStatusTextSeparatesProcessAndCodexAndRedactsToken(t *testing.T) {
 	}
 }
 
-func TestStatusRuntimeEnrichmentRequiresJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--runtime"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("status --runtime 必须拒绝无 JSON 的调用：%v", err)
-	}
-}
-
-func TestStatusRuntimeRefreshRequiresRuntimeJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--json", "--runtime-refresh"})
-	if err == nil || !strings.Contains(err.Error(), "--runtime --json") {
-		t.Fatalf("status --runtime-refresh 必须要求 --runtime --json：%v", err)
+func TestStatusRejectsMissingRequiredFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--runtime"}, "--json"},
+		{[]string{"--json", "--runtime-refresh"}, "--runtime --json"},
+		{[]string{"--network-policy"}, "--json"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			err := runStatus(append([]string{"status"}, tc.args...))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("status %v 必须要求 %s：%v", tc.args, tc.want, err)
+			}
+		})
 	}
 }
 
@@ -1143,19 +1121,16 @@ func TestAttachRuntimeStatusPropagatesOnlyForcedRefreshFailure(t *testing.T) {
 	}
 }
 
-func TestStatusNetworkPolicyInspectionRequiresJSON(t *testing.T) {
-	err := runStatus([]string{"status", "--network-policy"})
-	if err == nil || !strings.Contains(err.Error(), "--json") {
-		t.Fatalf("status --network-policy 必须拒绝无 JSON 的调用：%v", err)
-	}
-}
-
 func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		installFakeWindowsCommands(t)
 	}
 	clearAgentdEnvForMainTest(t)
 	const token = "status-runtime-opt-in-token-0123456789"
+	previousVersion := version
+	version = "2.1.0"
+	t.Cleanup(func() { version = previousVersion })
+	var readyReply atomic.Value
 	var runtimeRequests atomic.Int32
 	var runtimeRefreshRequests atomic.Int32
 	var runtimeFailure atomic.Int32
@@ -1166,6 +1141,10 @@ func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 		case "/api/readyz":
 			if req.Header.Get("Authorization") != "Bearer "+token {
 				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if reply, _ := readyReply.Load().(string); reply != "" {
+				_, _ = io.WriteString(w, reply)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(doctor.Results{
@@ -1275,6 +1254,56 @@ func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("forced runtime failure mode %d = %v, want substring %q", mode, err, want)
 		}
+	}
+	for _, tc := range []struct {
+		name, reply, reason, serverVersion string
+	}{
+		{"incompatible_readyz_version", `{"ok":true,"version":"2.0.0"}`, "运行中的 agentd 版本", "2.0.0"},
+		{"malformed_readyz_reply", `{`, "readyz 响应不是有效 JSON", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readyReply.Store(tc.reply)
+			base := []string{"agentd", "status", "--config", configPath, "--json"}
+			var stdout, stderr bytes.Buffer
+			if code := commandExit(base, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("普通状态应成功输出 JSON，退出码 %d", code)
+			}
+			var status struct {
+				ServiceOK     *bool  `json:"service_ok"`
+				ServiceError  string `json:"service_error"`
+				ServerVersion string `json:"server_version"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.ServiceOK == nil || *status.ServiceOK || status.ServerVersion != tc.serverVersion ||
+				!strings.Contains(status.ServiceError, tc.reason) || strings.Contains(status.ServiceError, "Homebrew") {
+				t.Fatalf("普通状态必须保留就绪和版本字段及安全原因：%+v", status)
+			}
+			stdout.Reset()
+			args := append(base, "--runtime", "--runtime-refresh")
+			if code := commandExit(args, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+				t.Fatalf("强制刷新失败应保持退出码 1 和空 stdout，实际为 %d / %d 字节", code, stdout.Len())
+			}
+			message := stderr.String()
+			if !strings.Contains(message, tc.reason) {
+				t.Errorf("强制刷新错误缺少就绪失败原因 %q", tc.reason)
+			}
+			for _, wrong := range []string{"Homebrew", "agentd restart", "agentd logs"} {
+				if strings.Contains(message, wrong) {
+					t.Errorf("强制刷新错误仍包含指向其他实例的 %q", wrong)
+				}
+			}
+			if strings.Contains(message, token) {
+				t.Error("强制刷新错误不得泄露服务凭据")
+			}
+			err := runStatusWithWriters(args[1:], io.Discard, io.Discard)
+			var diagnostic *onboardingCommandError
+			if !errors.As(err, &diagnostic) || diagnostic.code != "service_version_mismatch" ||
+				diagnostic.step != "service_daemon" || !diagnostic.configured {
+				t.Error("强制刷新错误必须保留就绪诊断类型")
+			}
+		})
 	}
 	server.Close()
 	if _, _, err := captureMainCommandOutput(t, func() error {

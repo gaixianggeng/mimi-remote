@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -5,6 +6,66 @@ import XCTest
 /// 会话通道连上就是「已连接」，首页线路行只写直连/中转和延迟。
 @MainActor
 final class ConnectionStatusReconciliationTests: XCTestCase {
+    func testComputerVersionOnlyDisplaysMatchingHostAndNonemptyVersion() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        func displayed(_ version: String, host: String?) async -> String? {
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: version, installationID: host)
+            }
+            return draft.displayedComputerVersion(in: store)
+        }
+
+        let reported = await displayed(" 1.1.20+mac.53 ", host: "HOST-A")
+        XCTAssertEqual(reported, "1.1.20+mac.53")
+        for (version, host) in [("1.1.19", "host-b"), ("1.1.19", nil), ("  ", "host-a")] {
+            let ignored = await displayed(version, host: host)
+            XCTAssertNil(ignored)
+        }
+        await draft.refreshComputerVersion(in: store) {
+            try JSONDecoder().decode(VersionResponse.self, from: Data(#"{"name":"agentd","installation_id":"host-a"}"#.utf8))
+        }
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+    }
+
+    func testComputerVersionDropsPreviousHostAndItsLateResponse() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        let first = VersionResponse(name: "agentd", version: "1.0", installationID: "host-a")
+        await draft.refreshComputerVersion(in: store) { first }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "1.0")
+
+        // 在 A 的版本请求返回前切到 B，并先收到 B 的响应。
+        await draft.refreshComputerVersion(in: store) {
+            try await self.connectComputer("host-b", port: 8788, in: store)
+            XCTAssertNil(draft.displayedComputerVersion(in: store))
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: "2.0", installationID: "host-b")
+            }
+            return first
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "2.0")
+        try await connectComputer("host-c", port: 8789, in: store)
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        await draft.refreshComputerVersion(in: store) {
+            VersionResponse(name: "agentd", version: "3.0", installationID: "host-c")
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "3.0")
+        store.markCredentialsInvalid()
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+    }
+
+    private func connectComputer(_ id: String, port: Int, in store: AppStore) async throws {
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:\(port)", token: UUID().uuidString,
+            profileTarget: .newProfile(id: id, displayName: id), installationID: id
+        ))
+    }
+
     func testDeviceStatusTracksStartupAndForegroundWithoutADeadline() throws {
         let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -34,6 +95,18 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.settled).status, .testing, "只要实际的启动重试还在运行，就继续显示连接中")
         XCTAssertNotNil(card(.settled).pendingRouteTitle)
         app.markLiveConnectionEstablished()
+        let tokens = ThemeStore(defaults: defaults).tokens(for: .light)
+        for phase in [DeviceConnectionPhase.startup, .settled, .restoringRoute] {
+            let presentation = card(phase)
+            let summary = CompactMeHeroStatusSummary.resolve(
+                sessionStore: store, presentation: presentation, probeDetail: "51 ms"
+            )
+            XCTAssertEqual(summary.isConnecting, phase == .restoringRoute)
+            XCTAssertEqual(presentation.dotColor(tokens: tokens), phase == .restoringRoute ? tokens.warning : tokens.success)
+            if phase != .restoringRoute {
+                XCTAssertEqual(summary.text, "\(L10n.text("ui.connected")) · 51 ms")
+            }
+        }
         XCTAssertTrue(card(.startup).status.isConnected, "首屏数据加载中也立即显示已验证的成功")
         XCTAssertNil(card(.startup).pendingRouteTitle)
         XCTAssertEqual(card(.restoringRoute).status, .testing, "回前台选路期间不采用后台前的连接结论")
@@ -50,6 +123,46 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.startup).title, ConnectionTerminationStatus.credentialsInvalid.title)
         XCTAssertEqual(card(.startup).terminalExplanation, ConnectionTerminationStatus.credentialsInvalid.message)
         XCTAssertEqual(card(.startup).blockingDiagnosis?.steps, [])
+    }
+
+    func testFailedSwitchCannotRestoreTestingOverCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        let original = app.activeHostScope
+        for finishesDuringSwitch in [true, false] {
+            app.connectionStatus = .testing
+            let revision = app.connectionStatusRevision
+            do {
+                _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                    if finishesDuringSwitch { app.markLiveConnectionEstablished() }
+                    throw URLError(.cannotConnectToHost)
+                }
+                XCTFail("意外切换到不可达的电脑")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .cannotConnectToHost)
+            }
+            XCTAssertNil(store.connectionSwitchTargetProfileID)
+            XCTAssertEqual(app.activeHostScope, original)
+            XCTAssertEqual(app.connectionStatus.isConnected, finishesDuringSwitch)
+            XCTAssertEqual(app.connectionStatusRevision, revision + (finishesDuringSwitch ? 1 : 0))
+        }
+    }
+
+    func testFailedSwitchKeepsNewFailureFromCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        app.markLiveConnectionEstablished()
+        let rejection = AgentAPIError.credentialsInvalid(status: 401).localizedDescription
+        do {
+            _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                app.connectionStatus = .failed(rejection)
+                app.lastError = rejection
+                throw URLError(.timedOut)
+            }
+            XCTFail("意外切换到不可达的电脑")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(app.connectionStatus, .failed(rejection))
+        XCTAssertEqual(app.lastError, rejection)
     }
 
     func testLiveConnectionCannotOverrideFailedInstallationVerification() async throws {
@@ -138,6 +251,61 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(draft.isProbingRoute)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
+    }
+
+    func testMissingTailcatEndpointOverridesStaleConnectedStatusAfterWarmUp() throws {
+        let (app, store) = try makeLANDeviceStores()
+        let suite = "TailcatStatusTheme.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let colors = ThemeStore(defaults: defaults).tokens(for: .light)
+        let connected = app.connectionStatus
+        let warmUp = store.beginConnectionWarmUp()
+        app.setTailcatExperimentModeEnabled(true)
+        func presentation() -> DeviceConnectionPresentation {
+            DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled)
+        }
+        func summary() -> CompactMeHeroStatusSummary {
+            .resolve(sessionStore: store, presentation: presentation(), probeDetail: "14 ms")
+        }
+        func showsWarningDot() -> Bool {
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: app.hasNoConfiguredHost,
+                connectionStatus: app.connectionStatus,
+                isEstablishingConnection: store.isEstablishingConnection,
+                isNetworkUnavailable: store.isNetworkUnavailable,
+                hasConnectionTermination: app.connectionTermination != nil || store.connectionTermination != nil,
+                requiresRePairing: app.requiresRePairing,
+                isMissingTailcatEndpoint: store.isMissingTailcatEndpoint
+            )
+        }
+
+        XCTAssertTrue(store.isMissingTailcatEndpoint)
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+
+        store.endConnectionWarmUp(warmUp)
+        XCTAssertTrue(connected.isConnected)
+        XCTAssertEqual(app.connectionStatus, connected)
+        XCTAssertTrue(showsWarningDot())
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertEqual(summary().text, L10n.text("ui.connection_interrupted"))
+        XCTAssertTrue(summary().isWarning)
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.warning)
+        XCTAssertFalse(DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled).status.isConnected)
+
+        app.connectionStatus = .testing
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+
+        app.setTailcatExperimentEndpoint("http://localhost:8787")
+        app.connectionStatus = connected
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+        XCTAssertFalse(summary().isWarning)
+        XCTAssertEqual(summary().text, "\(L10n.text("ui.connected")) · 14 ms")
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.success)
     }
 
     func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {
@@ -379,19 +547,276 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    func testCancelledIPFallbackPreservesConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testCancelledIPFallbackPreservesConfiguredDNSInstallationMismatch() async throws {
+        let fixture = try makeConfiguredDNSPreflight(
+            versionProbe: { endpoint, _, _ in
+                VersionResponse(
+                    name: "agentd", version: "test",
+                    installationID: endpoint == Self.savedDirectEndpoint ? "test-installation" : "other-installation"
+                )
+            },
+            probe: { endpoint, _, _ in
+                if endpoint == Self.savedDirectEndpoint {
+                    throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+                }
+            }
+        )
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Saved phone host")
+        XCTAssertFalse(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertEqual(fixture.store.lastError, mismatch.localizedDescription)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testFirstConfiguredProbeCancellationKeepsPreviousStateWithoutIPFallback() async throws {
+        let fixture = try makeConfiguredDNSPreflight { _, _, _ in
+            throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+        }
+        fixture.store.connectionStatus = .failed("previous error")
+        fixture.store.lastError = "previous error"
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed("previous error"))
+        XCTAssertEqual(fixture.store.lastError, "previous error")
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterNewLiveConnection() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        fixture.store.markLiveConnectionEstablished()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterHostReplacement() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        let replacementEndpoint = "http://100.64.0.2:8787"
+        _ = try await fixture.store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: replacementEndpoint, token: "replacement-token",
+            profileTarget: .newProfile(id: "replacement", displayName: "Replacement")
+        ))
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.activeConnectionProfileID, "replacement")
+        XCTAssertEqual(fixture.store.connectionEndpoint, replacementEndpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testSuccessfulIPFallbackCanRecoverFromConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint != Self.savedDirectEndpoint {
+                throw AgentAPIError.credentialsInvalid(
+                    status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+                )
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedDirectEndpoint)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationPreservesCurrentDNSCredentialRejection() async throws {
+        let dns = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { _, token, _ in
+            _ = await dns.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await dns.waitForProbe()
+        preflight.cancel()
+        await dns.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testPreflightTaskCancellationKeepsDNSRejectionWhenIPFailsTransiently() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.timedOut)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        preflight.cancel()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationIgnoresUnrelatedLoopbackCredentialRejection() async throws {
+        let loopback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { _, token, _ in
+            _ = await loopback.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        fixture.store.connectionStatus = .connected("previous route")
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await loopback.waitForProbe()
+        preflight.cancel()
+        await loopback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.connectionStatus, .connected("previous route"))
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint])
+    }
+
+    func testWrappedCancellationFromOptionalLoopbackDoesNotBlockSavedDNS() async throws {
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { endpoint, _, _ in
+            if endpoint == Self.optionalLoopbackEndpoint {
+                throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedPreflightEndpoints[0])
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint, Self.savedPreflightEndpoints[0]])
+    }
+
+    private static let optionalLoopbackEndpoint = "http://127.0.0.1:8787"
+    private static let savedDirectEndpoint = "http://100.64.0.1:8787"
+    private static let savedPreflightEndpoints = ["http://saved-host.fixture.ts.net:8787", savedDirectEndpoint]
+
+    private func makeConfiguredDNSPreflight(
+        prefersLocalConnection: Bool = false,
+        versionProbe: ConnectionRouteVersionProbe? = nil,
+        probe: @escaping ConnectionRouteProbe
+    ) throws -> (store: AppStore, recorder: ConnectionRouteProbeRecorder) {
+        let suite = "DNSPreflight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "saved-host", displayName: "Saved phone host", endpoint: Self.savedDirectEndpoint,
+            tailscaleDNSName: "saved-host.fixture.ts.net", lastSuccessfulAt: nil, installationID: "test-installation"
+        )
+        XCTAssertEqual(profile.connectionCandidates, Self.savedPreflightEndpoints)
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("fixture-token", profileID: profile.id)
+        let recorder = ConnectionRouteProbeRecorder()
+        let store = AppStore(
+            defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: prefersLocalConnection,
+            localAgentProbe: { _, _ in },
+            routeProbe: { endpoint, token, timeout in
+                await recorder.record(endpoint)
+                try await probe(endpoint, token, timeout)
+            },
+            routeVersionProbe: versionProbe
+        )
+        XCTAssertEqual(store.authenticatedCredentialFingerprint, connectionCredentialFingerprint("fixture-token"))
+        return (store, recorder)
+    }
+
     func testCancelledAutomaticConnectionTestKeepsConnectedStatus() async throws {
         let store = makeIsolatedAppStore()
         store.endpoint = "http://100.64.0.1:8787"
         store.token = "test-token"
         store.connectionStatus = .connected("Tailscale")
+        let previousReport = ConnectionTestReport(
+            startedAt: .distantPast,
+            totalMillis: 45,
+            stages: [.init(kind: .health, durationMillis: 45, status: .succeeded)]
+        )
+        store.lastConnectionTestReport = previousReport
+        store.lastConnectionTestDurationMillis = previousReport.totalMillis
+        store.recentConnectionTestReports = [previousReport]
 
-        // 任务先取消再执行：URLSession 会以 cancelled 结束，不能被当成连接失败发布。
         let connectionTest = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
         connectionTest.cancel()
-        await connectionTest.value
+        guard case .cancelled = await connectionTest.value else {
+            return XCTFail("未开始的测速应返回取消")
+        }
 
         XCTAssertEqual(store.connectionStatus, .connected("Tailscale"))
         XCTAssertNil(store.lastError)
+        XCTAssertEqual(store.lastConnectionTestReport, previousReport)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, previousReport.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [previousReport])
     }
 
     func testLiveWebSocketConnectionPromotesStaleFailedStatus() async throws {
@@ -650,6 +1075,139 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(
             ConnectionRouteFormatting.briefSummary(failed),
             L10n.text("ui.route_probe_failed")
+        )
+    }
+
+    func testConnectionRouteSummaryMergesMethodAndCompactProbeDetail() {
+        let lanTitle = L10n.text("ui.local_network")
+        let builtInTitle = L10n.text("ui.relay_builtin")
+        let mimiTitle = L10n.text("ui.managed_subscription_title")
+
+        // 未探测时仅展示连接方式本身。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(methodTitle: "Tailscale"),
+            "Tailscale"
+        )
+        // 连接中拼接等待文案，不展示过期的探测明细。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                pendingTitle: L10n.text("ui.waiting"),
+                probeDetail: "\(L10n.text("ui.route_path_direct")) 14 ms"
+            ),
+            "Tailscale · \(L10n.text("ui.waiting"))"
+        )
+
+        let directTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .direct,
+            relayRegion: nil,
+            httpMillis: 14,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(directTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_direct")) 14 ms"
+        )
+
+        let relayTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .derp,
+            relayRegion: "sha",
+            httpMillis: 61,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(relayTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_relay")) 61 ms"
+        )
+
+        let lanProbe = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: 12,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(lanProbe)
+            ),
+            "\(lanTitle) · 12 ms"
+        )
+
+        let emptySuccessLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: true
+        )
+        XCTAssertNil(ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN))
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN)
+            ),
+            lanTitle
+        )
+
+        let failedLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: false
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(failedLAN)
+            ),
+            "\(lanTitle) · \(L10n.text("ui.route_probe_failed"))"
+        )
+
+        let tailcatDirect = makeDiagnostic(path: "direct", latencyMillis: 8, requestLatencyMillis: 40)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatDirect)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) 8 ms"
+        )
+
+        let mimiRelay = makeDiagnostic(path: "derp", latencyMillis: 42, derpRegionCode: "sha", requestLatencyMillis: 180)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: mimiTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(mimiRelay)
+            ),
+            "\(mimiTitle) · \(L10n.text("ui.route_path_relay")) 42 ms"
+        )
+
+        let tailcatHTTPFailed = makeDiagnostic(path: "direct", latencyMillis: 8, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatHTTPFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) · \(L10n.text("ui.tailcat_request_failed"))"
+        )
+
+        let tailcatFailed = makeDiagnostic(path: "failed", succeeded: false, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_probe_failed"))"
         )
     }
 

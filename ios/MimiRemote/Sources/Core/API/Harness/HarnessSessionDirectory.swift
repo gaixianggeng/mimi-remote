@@ -86,17 +86,33 @@ enum HarnessSessionDirectoryDecoding {
             throw HarnessTransportError.malformedResponse("session/list result is missing items")
         }
         var sessions: [AgentSession] = []
-        var seen: Set<SessionID> = []
+        struct Identity: Equatable {
+            let parent: String?
+            let child: Bool
+            let cwd: String?
+        }
+        var seen: [SessionID: Identity] = [:]
+        var conflicts = Set<SessionID>()
         var rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:]
         for item in items {
             let session = try session(from: item, runtimeProvider: runtimeProvider, workspace: workspace)
             // 同 ID 重复出现（夹具里就有）只保留第一条：上游按 updatedAt 倒序，首条最新。
-            if seen.insert(session.id).inserted {
+            let identity = Identity(parent: item["parentSessionId"]?.stringValue, child: session.isSubagentThread,
+                                    cwd: item["cwd"]?.stringValue)
+            if session.id != item["sessionId"]?.stringValue || session.parentThreadID != identity.parent
+                || session.parentThreadID == session.id || (seen[session.id].map { $0 != identity } ?? false) {
+                conflicts.insert(session.id)
+            }
+            if seen.updateValue(identity, forKey: session.id) == nil {
                 sessions.append(session)
                 if let updatedAtMs = item["updatedAt"]?.intValue, updatedAtMs > 0 {
                     rawSortEvidenceBySessionID[session.id] = .epochMs(Int64(updatedAtMs))
                 }
             }
+        }
+        if !conflicts.isEmpty {
+            sessions.removeAll { conflicts.contains($0.id) }
+            for id in conflicts { rawSortEvidenceBySessionID[id] = nil }
         }
         return SessionsPage(
             sessions: sessions,
@@ -247,7 +263,7 @@ enum HarnessSessionDirectoryDecoding {
             // 绝不能拿全局结果直接当成某个工作区成员。
             projectID: workspace?.id ?? "",
             project: workspace?.name ?? "",
-            dir: cwd ?? workspace?.path ?? "",
+            dir: cwd ?? "",
             title: title ?? "",
             // 与既有列表语义对齐：running 才是可继续的活动会话，其余按历史条目处理。
             status: running ? "running" : "history",

@@ -547,6 +547,144 @@ final class HarnessTransportTests: XCTestCase {
         }
     }
 
+    func testSessionScopeSharesLatestRevisionAcrossPOSTAndWebSockets() async throws {
+        HarnessRPCStubURLProtocol.reset()
+        HarnessRPCStubURLProtocol.responder = { _ in (200, Data(#"{"ok":true}"#.utf8)) }
+        let session = HarnessTransportSession.make(protocolClasses: [HarnessRPCStubURLProtocol.self])
+        defer {
+            session.invalidateAndCancel()
+            HarnessRPCStubURLProtocol.reset()
+        }
+        let token = UUID().uuidString
+        let client = AgentAPIClient(endpoint: "http://127.0.0.1:8787", token: token, session: session)
+        let initial = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["codex", "claude"], selection: "all"
+        ))
+        let latest = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["agy", "deepseek"], selection: "deepseek"
+        ))
+        XCTAssertGreaterThan(initial.revision, 0)
+        XCTAssertGreaterThan(latest.revision, initial.revision)
+        let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:8787/api/app-server/ws?runtime=agy"))
+        let gateway = URLSessionCodexAppServerTransport.makeConnectRequest(url: url, token: token)
+        let harness = URLSessionHarnessStreamTransport(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.test")), token: token
+        ).makeConnectRequest()
+        let expected = #"{"enabled":["agy","deepseek"],"revision":\#(latest.revision),"selection":"deepseek"}"#
+        for request in [gateway, harness] {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mimi-Session-Scope"), expected)
+        }
+
+        try await client.sendSessionScope(initial)
+        try await client.sendSessionScope(latest)
+        let requests = HarnessRPCStubURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 1)
+        let post = try XCTUnwrap(requests.first)
+        XCTAssertEqual(post.url?.path, "/api/client/session-scope")
+        XCTAssertEqual(post.httpMethod, "POST")
+        XCTAssertEqual(post.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        XCTAssertEqual(post.httpBody, Data(expected.utf8))
+        for name in ["X-Mimi-Client-Instance", "X-Mimi-Client-Platform"] {
+            XCTAssertEqual(try XCTUnwrap(post.value(forHTTPHeaderField: name)), gateway.value(forHTTPHeaderField: name))
+        }
+    }
+
+    @MainActor
+    func testSessionScopeRetriesTransientErrorsOnlyForCurrentHost() async throws {
+        HarnessRPCStubURLProtocol.reset()
+        let session = HarnessTransportSession.make(protocolClasses: [HarnessRPCStubURLProtocol.self])
+        defer {
+            session.invalidateAndCancel()
+            HarnessRPCStubURLProtocol.reset()
+        }
+        let token = UUID().uuidString
+        let client = AgentAPIClient(endpoint: "http://127.0.0.1:8787", token: token, session: session)
+        let scope = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["codex"], selection: "codex"
+        ))
+        XCTAssertEqual(MimiClientPresence.rememberScope(token: token, enabled: ["codex"], selection: "codex"), scope)
+        HarnessRPCStubURLProtocol.responder = { _ in
+            if HarnessRPCStubURLProtocol.recordedRequests().count == 1 { return (503, Data()) }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        await MimiClientPresence.synchronize(scope) { client }
+        let requests = HarnessRPCStubURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.httpBody, requests.last?.httpBody)
+
+        HarnessRPCStubURLProtocol.reset()
+        HarnessRPCStubURLProtocol.responder = { _ in (502, Data()) }
+        await MimiClientPresence.synchronize(scope) {
+            HarnessRPCStubURLProtocol.recordedRequests().isEmpty ? client : nil
+        }
+        XCTAssertEqual(HarnessRPCStubURLProtocol.recordedRequests().count, 1)
+        for status in [401, 403, 404] {
+            HarnessRPCStubURLProtocol.reset()
+            HarnessRPCStubURLProtocol.responder = { _ in (status, Data()) }
+            await MimiClientPresence.synchronize(scope) { client }
+            XCTAssertEqual(HarnessRPCStubURLProtocol.recordedRequests().count, 1)
+        }
+    }
+
+    func testSessionScopeIsolatedByHostAndRejectsDisabledSelection() throws {
+        let first = UUID().uuidString
+        let second = UUID().uuidString
+        let original = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: first, enabled: ["codex", "claude"], selection: "all"
+        ))
+        XCTAssertEqual(original.selection, "all")
+        XCTAssertNil(MimiClientPresence.snapshot(token: second)?.scope)
+        XCTAssertNil(MimiClientPresence.rememberScope(token: first, enabled: ["codex"], selection: "agy"))
+        XCTAssertNil(MimiClientPresence.rememberScope(token: first, enabled: [], selection: "all"))
+        let other = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: second, enabled: ["agy"], selection: "agy"
+        ))
+        XCTAssertEqual(MimiClientPresence.snapshot(token: first)?.scope, original)
+        XCTAssertEqual(MimiClientPresence.snapshot(token: second)?.scope, other)
+    }
+
+    func testWebSocketPresenceGroupsRuntimesAndReconnectsPerHost() throws {
+        let token = "pairing-token-fixture"
+        let gateway = try XCTUnwrap(URL(string: "ws://127.0.0.1:8787/api/app-server/ws?runtime=claude"))
+        let codex = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: token)
+        let reconnect = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: token)
+        let harness = URLSessionHarnessStreamTransport(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.test")), token: token
+        ).makeConnectRequest()
+        let other = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: "other-host")
+        let field = "X-Mimi-Client-Instance"
+        let platformField = "X-Mimi-Client-Platform"
+        let instance = try XCTUnwrap(codex.value(forHTTPHeaderField: field))
+        let platform = try XCTUnwrap(codex.value(forHTTPHeaderField: platformField))
+        XCTAssertNotNil(UUID(uuidString: instance))
+        XCTAssertTrue(["iphone", "ipad", "mac"].contains(platform))
+        XCTAssertEqual(reconnect.value(forHTTPHeaderField: field), instance)
+        XCTAssertEqual(harness.value(forHTTPHeaderField: field), instance)
+        XCTAssertEqual(harness.value(forHTTPHeaderField: platformField), platform)
+        XCTAssertNotEqual(try XCTUnwrap(other.value(forHTTPHeaderField: field)), instance)
+        XCTAssertEqual(codex.url, gateway)
+        XCTAssertEqual(codex.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        XCTAssertEqual(
+            codex.value(forHTTPHeaderField: MimiProtocolContract.clientRevisionHeader),
+            String(MimiProtocolContract.currentRevision)
+        )
+    }
+
+    func testWebSocketPresenceOmitsHeadersOutsideAuthenticatedMimiChannels() throws {
+        for (address, token) in [
+            ("ws://127.0.0.1:8787/api/app-server/ws", ""),
+            ("ws://127.0.0.1:8787/api/harness/rpc", "fixture"),
+            ("ws://public.example.test/api/app-server/ws", "fixture"),
+            ("wss://user@public.example.test/api/app-server/ws", "fixture")
+        ] {
+            let request = URLSessionCodexAppServerTransport.makeConnectRequest(
+                url: try XCTUnwrap(URL(string: address)), token: token
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Instance"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Platform"))
+        }
+    }
+
     /// 流通道的握手请求同样只打原生路径，且不带 Cookie。
     func testStreamConnectRequestTargetsNativePathOnly() throws {
         let transport = URLSessionHarnessStreamTransport(

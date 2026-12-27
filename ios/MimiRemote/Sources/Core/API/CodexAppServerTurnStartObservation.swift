@@ -29,7 +29,9 @@ extension CodexAppServerSessionRuntime {
         if notification.method == "thread/closed" {
             observation.threadClosed = true
         } else if let turnID = completedTurnID(from: params) {
-            observation.terminalTurnIDs.insert(turnID)
+            let turn = params["turn"]?.objectValue ?? params
+            // Older bridges may report a terminal event without its outcome.
+            observation.terminalStatusByTurnID[turnID] = turn["status"]?.stringValue ?? "unknown"
         } else {
             // 旧 bridge 可能不带 turn ID。此时不能把当前 active turn 当作旧 turn；
             // 先关联唯一正在等待 ACK 的请求，待 ACK 返回 ID 后再完成精确对账。
@@ -53,7 +55,7 @@ extension CodexAppServerSessionRuntime {
         guard let turnID else {
             return false
         }
-        return observation.terminalTurnIDs.contains(turnID)
+        return observation.terminalStatusByTurnID[turnID] != nil
     }
 
     func responseTurnIsTerminal(_ turn: [String: CodexAppServerJSONValue]?) -> Bool {

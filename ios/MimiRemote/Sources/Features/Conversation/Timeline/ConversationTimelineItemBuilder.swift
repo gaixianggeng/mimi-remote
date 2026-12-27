@@ -115,13 +115,11 @@ struct ConversationTimelineItemBuilder {
     }
 
     private static func isResolvedInteractionMessage(_ message: ConversationMessage) -> Bool {
-        let content = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
         switch message.kind {
         case .approval:
             return message.approvalOutcome != .pending
         case .userInput:
-            return content.hasPrefix(L10n.text("ui.additional_information_has_been_submitted")) || content.hasPrefix(L10n.text("ui.boot_input_submitted")) ||
-                content.hasPrefix(L10n.text("ui.additional_information_skipped")) || content.hasPrefix(L10n.text("ui.boot_input_skipped"))
+            return message.timelineUserInputOutcome != nil
         default: return false
         }
     }
@@ -211,5 +209,26 @@ struct ConversationTimelineItemBuilder {
 private extension Collection {
     subscript(safe index: Index) -> Element? {
         indices.contains(index) ? self[index] : nil
+    }
+}
+
+extension ConversationMessage {
+    enum TimelineUserInputOutcome { case submitted, skipped }
+
+    /// 旧版历史只保存当时语言的状态文案。只影响展示，不能据此提交、跳过或恢复请求。
+    var timelineUserInputOutcome: TimelineUserInputOutcome? {
+        guard kind == .userInput else { return nil }
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            if text.hasPrefix(L10n.text("ui.additional_information_has_been_submitted", language: language))
+                || text.hasPrefix(L10n.text("ui.boot_input_submitted", language: language)) {
+                return .submitted
+            }
+            if text.hasPrefix(L10n.text("ui.additional_information_skipped", language: language))
+                || text.hasPrefix(L10n.text("ui.boot_input_skipped", language: language)) {
+                return .skipped
+            }
+        }
+        return nil
     }
 }

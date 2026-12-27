@@ -70,6 +70,8 @@ struct HarnessCreatedSession: Equatable {
 }
 
 protocol HarnessSessionClient: AnyObject {
+    @MainActor func makeMemberReader() -> HarnessMemberReader?
+
     /// 该 runtime 的事件客户端。事件包装器面向既有 `SessionWebSocketClient` 协议，
     /// 因此不再要求所有实现都是 `CodexAppServerSessionWebSocketClient`。
     func makeEventClient(sessionID: SessionID) -> any SessionWebSocketClient
@@ -185,8 +187,19 @@ protocol HarnessSessionClient: AnyObject {
     @MainActor
     func hostPendingInteractions() -> [HarnessInteractionStore.PendingInteraction]
 
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>)
+
     /// 主机或凭据退役时关闭本客户端唯一的 runtime。
     func shutdownForHostSwitch() async
+}
+
+extension HarnessSessionClient {
+    @MainActor func makeMemberReader() -> HarnessMemberReader? { nil }
+
+    // Test clients without a host interaction store have nothing to retire.
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>) {}
 }
 
 /// 原生客户端工厂接缝。
@@ -206,6 +219,8 @@ enum HarnessNativeUnavailableError: Error, LocalizedError, Equatable {
     case notImplemented(operation: String)
     /// Harness 不支持该操作，必须显式拒绝而不是降级成普通请求。
     case unsupported(operation: String)
+    /// 完整宿主配置表明原生目录通道未启用或不可用。
+    case directoryNotConfigured
     /// 宿主声明了 DeepSeek，但没有当前 App 所需的原生协议能力。
     case agentdUpgradeRequired
 
@@ -217,6 +232,8 @@ enum HarnessNativeUnavailableError: Error, LocalizedError, Equatable {
             return L10n.format("harness.native_not_implemented", operation)
         case .unsupported(let operation):
             return L10n.format("harness.native_unsupported", operation)
+        case .directoryNotConfigured:
+            return L10n.text("ui.runtime_diagnostic_channel_unavailable_message")
         case .agentdUpgradeRequired:
             return L10n.text("harness.agentd_upgrade_required")
         }
@@ -246,6 +263,11 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     let token: String
     /// RPC、follow、宿主事件和应答共用这一份 runtime；不另建第二套连接管理器。
     private let runtime: HarnessSessionRuntime
+
+    @MainActor func makeMemberReader() -> HarnessMemberReader? {
+        HarnessMemberReader(runtime: runtime)
+    }
+
     /// 提交编排缓存。每建一个事件客户端都新建控制器会让"上一次提交尚未确认"
     /// 这条判断失效——状态机必须跨事件客户端存活。
     private var cachedSubmissionController: HarnessSubmissionController?
@@ -271,6 +293,8 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         /// 由 API client 在观察**开始时**分配，不使用页面自己的局部 generation。
         /// 不同页面实例都会从 1 起步，直接比较它们会把新旧关系判断反。
         let contextID: UInt64
+        var progress: [HarnessProgressFact] = []
+        var teamHistory: HarnessTeamHistory?
     }
     private var baselineBySessionID: [SessionID: SnapshotBaseline] = [:]
     private var newestSnapshotContextBySessionID: [SessionID: UInt64] = [:]
@@ -370,7 +394,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             beginObservation = nil
             reportCursor = nil
         }
-        return HarnessSessionWebSocketClient(
+        let client = HarnessSessionWebSocketClient(
             endpoint: endpoint,
             token: token,
             sessionID: sessionID,
@@ -411,6 +435,14 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
                 self?.rememberCoveredDurableSequence(seq, for: sessionID)
             }
         )
+        if establishesHistoryBaseline {
+            client.reportProgress = { [weak self] id, contextID, facts in
+                guard let self, self.baselineBySessionID[id]?.contextID == contextID else { return }
+                self.baselineBySessionID[id]?.progress = facts
+                self.baselineBySessionID[id]?.teamHistory = HarnessTeamHistory(baseline: facts)
+            }
+        }
+        return client
     }
 
     /// 宿主级交互事件的出口与 pending 变化通知。
@@ -432,9 +464,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             self?.hostEventSink?(event)
             self?.hostChangeSink?()
         }
-        observer.onStatus = { status in
-            guard case .failed(let message) = status else { return }
-            failed?(message)
+        observer.onStatus = { [weak self] status in
+            if case .connected = status { self?.hostChangeSink?() }
+            if case .failed(let message) = status { failed?(message) }
         }
         observer.onInteractionRejected = { [weak self] sessionID, eventID, outcome, message in
             // 先刷新（底层 pending 已变化），再把**结论与原因**一起交给上层——
@@ -454,6 +486,11 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     @MainActor
     func stopHostEvents() async {
         await cachedHostObserver?.stop()
+    }
+
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>) {
+        for id in members { interactionStore().forgetSession(id) }
     }
 
     /// 当前宿主级 pending 交互（含用户从未打开过的会话）。
@@ -636,8 +673,27 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         for event in page.records {
             _ = reconcileCommittedEvent(event, sessionID: sessionID)
         }
+        var progress = SessionContextSnapshot(sessionID: sessionID)
+        var scan = HarnessProgressScan()
+        let records = page.records
+        let ascending = zip(records, records.dropFirst()).allSatisfy { ($0.seq ?? 0) <= ($1.seq ?? 0) }
+        let ordered = ascending ? records : records.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
+        let progressTurns = HarnessProgressScan.progressTurns(in: ordered)
+        for raw in ordered {
+            let event = scan.accept(raw, progressTurns: progressTurns)
+            if let fact = HarnessProgressFact.event(
+                event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
+            ) { progress.harnessFacts.append(fact) }
+        }
+        if decodedCursor == nil { progress.harnessFacts += baseline.progress }
+        // Never join pages from different authoritative openings. A full
+        // follow may already have supplied the location with the snapshot.
+        if baselineBySessionID[sessionID]?.contextID == baseline.contextID,
+           let location = baselineBySessionID[sessionID]?.teamHistory?.prepend(ordered, parent: sessionID) {
+            progress.harnessFacts.append(location)
+        }
         let projected = HarnessHistoryProjection.messages(
-            from: page.records,
+            from: ordered,
             sessionID: sessionID,
             assistantMessageID: { [weak self] event in
                 guard let self, let seq = event.seq else { return nil }
@@ -657,6 +713,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             messages: messages,
             previousCursor: page.hasMore ? nextCursor : nil,
             hasMoreBefore: page.hasMore && nextCursor != nil,
+            context: progress.harnessFacts.isEmpty ? nil : progress,
             // 这里只返回事实，Store 应用该页后才可用它抑制 opening 历史回放。
             snapshotSeq: page.records.compactMap(\.seq).max().map(EventSequence.init),
             // 原生路径不做"缩略/完整"两种装载策略：每页就是上游给的那么多条。

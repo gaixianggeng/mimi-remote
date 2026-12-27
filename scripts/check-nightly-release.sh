@@ -227,19 +227,20 @@ fail_check("Nightly What to Test 生成器不存在") unless File.file?(generato
 generator = File.read(generator_path)
 
 nightly_triggers = triggers(nightly, nightly_path)
-fail_check("Nightly 只能由 schedule 和 workflow_dispatch 触发") unless
-  nightly_triggers.keys.sort == %w[schedule workflow_dispatch]
-fail_check("Nightly 必须有 UTC 18:30 schedule") unless
-  Array(nightly_triggers["schedule"]).any? { |entry| entry["cron"] == "30 18 * * *" }
+fail_check("Studio 负责定时发布，GitHub Nightly 只允许手动触发") unless
+  nightly_triggers.keys == %w[workflow_dispatch]
 dispatch = nightly_triggers["workflow_dispatch"]
+fail_check("手动接管需确认 Studio 已暂停") unless
+  dispatch.dig("inputs", "studio_paused", "type") == "boolean" &&
+  dispatch.dig("inputs", "studio_paused", "default") == false
 fail_check("Nightly 必须支持 force_publish bool dispatch") unless
   dispatch.is_a?(Hash) && dispatch.dig("inputs", "force_publish", "type") == "boolean" &&
   dispatch.dig("inputs", "force_publish", "default") == false
 fail_check("Nightly 权限必须只有 contents:read 和 actions:read") unless
   nightly["permissions"] == { "contents" => "read", "actions" => "read" }
 concurrency = nightly.fetch("concurrency")
-fail_check("Nightly concurrency group 必须是固定值") unless
-  concurrency["group"].is_a?(String) && !concurrency["group"].include?("${{")
+fail_check("Nightly 必须在计划前取得手动 main 发布使用的固定锁") unless
+  concurrency["group"] == "ios-ci-release-refs/heads/main"
 fail_check("Nightly 必须保留 cancel-in-progress:false") unless concurrency["cancel-in-progress"] == false
 
 nightly_jobs = nightly.fetch("jobs")
@@ -253,6 +254,9 @@ fail_check("Nightly trust gate 必须先于去重 API") unless trust_index < ded
 pretrust = steps(plan).take(trust_index)
 fail_check("Nightly trust gate 前不得读取 Secrets") if pretrust.any? { |item| item.to_s.include?("secrets.") }
 trust_run = steps(plan).fetch(trust_index).fetch("run")
+fail_check("手动接管需检查 Studio 状态") unless
+  steps(plan).fetch(trust_index).dig("env", "STUDIO_PAUSED") == '${{ inputs.studio_paused }}' &&
+  trust_run.include?('[[ "$STUDIO_PAUSED" == "true" ]] ||')
 [
   'gaixianggeng/mimi-remote', 'refs/heads/main', 'GITHUB_SHA',
   'git rev-parse HEAD', '+refs/heads/main:refs/remotes/origin/main',
@@ -392,13 +396,18 @@ fail_check("ios-ci workflow_dispatch.inputs.publish_app_store 默认值必须显
 fail_check("ios-ci workflow_call 不得声明必填发布 secrets") if
   call["secrets"].is_a?(Hash) && call["secrets"].values.any? { |cfg| cfg.is_a?(Hash) && cfg["required"] == true }
 ios_jobs = ios.fetch("jobs")
-%w[conversation-regressions image-recovery-ui-regressions].each do |regression_job_id|
+fail_check("仅 PR 可由全量任务核对核心结果") unless
+  ios_jobs.dig("conversation-regressions", "if") == "needs.apple-route.outputs.route == 'hosted' && (github.event_name != 'pull_request' || !inputs.core_in_full)"
+fail_check("托管预检须按 Studio 证明分流") unless
+  ios_jobs.dig("ios-preflight", "if") == "needs.apple-route.outputs.route == 'hosted'"
+%w[ios-static ios-preflight conversation-regressions image-recovery-ui-regressions].each do |regression_job_id|
   regression_job = ios_jobs.fetch(regression_job_id)
   checkout = steps(regression_job).find { |item| item["uses"].to_s.start_with?("actions/checkout@") }
   fail_check("#{regression_job_id} 必须 checkout immutable source_ref") unless checkout && checkout.dig("with", "ref").to_s.include?("inputs.source_ref")
 end
-%w[conversation-regressions image-recovery-ui-regressions tailcat-integration].each do |regression_job_id|
-  ios_jobs.fetch(regression_job_id)
+%w[ios-preflight conversation-regressions image-recovery-ui-regressions tailcat-integration].each do |regression_job_id|
+  expected = regression_job_id == "tailcat-integration" ? "ios-static" : %w[ios-static apple-route]
+  fail_check("#{regression_job_id} 必须等待 iOS 静态门禁") unless ios_jobs.fetch(regression_job_id)["needs"] == expected
 end
 assert_only_allowed_environment_jobs("iOS CI", ios_jobs, ["app-store-release"])
 app = ios_jobs.fetch("app-store-release")
@@ -407,7 +416,7 @@ assert_constant_environment(
   "ios-testflight-release",
   "app-store-release 必须精确绑定 ios-testflight-release Environment"
 )
-fail_check("signed app-store-release 必须等待 conversation-regressions 与 image-recovery-ui-regressions") unless Array(app["needs"]).sort == %w[conversation-regressions image-recovery-ui-regressions]
+fail_check("signed app-store-release 必须等待 iOS 前置、核心和 UI 检查") unless Array(app["needs"]).sort == %w[conversation-regressions image-recovery-ui-regressions ios-preflight]
 raw_condition = app["if"]
 fail_check("app-store-release 必须声明字符串形式发布条件 if") unless raw_condition.is_a?(String)
 condition = raw_condition.gsub(/\s+/, " ").strip
@@ -424,7 +433,9 @@ trust_run = trust.fetch("run")
   'gaixianggeng/mimi-remote', 'refs/heads/main',
   'GITHUB_SHA', 'CANDIDATE_SOURCE_REF', '^[0-9a-f]{40}$',
   'git rev-parse HEAD', '+refs/heads/main:refs/remotes/origin/main',
-  'head_sha', 'main_sha', '"$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF"'
+  '"$head_sha" == "$GITHUB_SHA"', '"$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF"',
+  'git rev-parse refs/remotes/origin/main',
+  'git merge-base --is-ancestor "$CANDIDATE_SOURCE_REF" "$main_sha"'
 ].each { |needle| fail_check("iOS trust gate 缺少 #{needle}") unless trust_run.include?(needle) }
 upload = app.dig("env", "IOS_TESTFLIGHT_UPLOAD").to_s
 fail_check("iOS upload 必须严格使用 1/0 二选一") unless upload.include?("'1'") && upload.include?("'0'") && app.dig("env", "IOS_TESTFLIGHT_VALIDATE").to_s == "0"
@@ -432,7 +443,7 @@ ios_concurrency = ios.fetch("concurrency")
 concurrency_group = ios_concurrency.fetch("group").to_s.gsub(/\s+/, "")
 cancel_expression = ios_concurrency.fetch("cancel-in-progress").to_s.gsub(/\s+/, "")
 expected_release_predicate = "(inputs.publish_internal_testflight||(github.event_name=='workflow_dispatch'&&inputs.publish_app_store))"
-expected_group = 'ios-ci-${{' + expected_release_predicate + "&&'release'||'regression'" + '}}-${{github.ref}}'
+expected_group = "ios-ci-${{inputs.publish_internal_testflight&&'nightly-run'||(github.event_name=='workflow_dispatch'&&inputs.publish_app_store)&&'release'||'regression'}}-${{github.ref}}"
 expected_cancel_expression = '${{!' + expected_release_predicate + '}}'
 fail_check("iOS CI 必须把 TestFlight release 与普通 regression concurrency group 分开") unless
   concurrency_group == expected_group
@@ -694,6 +705,8 @@ RUBY
 }
 
 self_test() {
+  python3 -I -B "$ROOT_DIR/scripts/ios_testflight_nightly_test.py"
+  ruby "$ROOT_DIR/scripts/ios_testflight_distribution_test.rb"
   local test_root
   test_root="$(mktemp -d "${TMPDIR:-/tmp}/mimi-nightly-release-self-test.XXXXXX")"
   trap 'rm -rf "$test_root"' RETURN
@@ -704,6 +717,62 @@ self_test() {
   cp "$ROOT_DIR/scripts/generate-nightly-what-to-test.rb" "$test_root/scripts/"
   MIMI_NIGHTLY_RELEASE_ROOT="$test_root" "$0" --check >/dev/null
   ruby "$test_root/scripts/generate-nightly-what-to-test.rb" --self-test >/dev/null
+
+  # 在临时 Git 仓库执行真实签名前守卫，无需签名或上传。
+  ruby - "$test_root/.github/workflows/ios-ci.yml" "$test_root" <<'RUBY'
+require "open3"
+require "yaml"
+
+workflow_path, test_root = ARGV
+release = YAML.safe_load(File.read(workflow_path), aliases: true).fetch("jobs").fetch("app-store-release")
+guard = release.fetch("steps").find { |item| item["name"] == "Trust gate before App Store signing" }.fetch("run")
+origin = File.join(test_root, "source-origin")
+checkout = File.join(test_root, "source-checkout")
+
+git = lambda do |directory, *args|
+  output, status = Open3.capture2e(
+    "git", "-C", directory, "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args
+  )
+  abort "iOS trust gate fixture: git #{args.first} failed" unless status.success?
+  output.strip
+end
+
+git.call(test_root, "init", "-q", "-b", "main", origin)
+git.call(origin, "commit", "-qm", "base", "--allow-empty")
+base = git.call(origin, "rev-parse", "HEAD")
+git.call(origin, "commit", "-qm", "candidate", "--allow-empty")
+candidate = git.call(origin, "rev-parse", "HEAD")
+git.call(test_root, "clone", "-q", origin, checkout)
+git.call(checkout, "checkout", "--detach", candidate)
+
+event = {
+  "GITHUB_REPOSITORY" => "gaixianggeng/mimi-remote", "GITHUB_REF" => "refs/heads/main",
+  "GITHUB_SHA" => candidate, "CANDIDATE_SOURCE_REF" => candidate
+}
+check_guard = lambda do |name, expected_error = nil, overrides = {}|
+  output, status = Open3.capture2e(event.merge(overrides), "bash", "-c", guard, chdir: checkout)
+  passed = expected_error ? !status.success? && output.include?(expected_error) : status.success?
+  abort "iOS trust gate 行为回归失败：#{name}" unless passed
+end
+
+check_guard.call("候选是 main 尖端")
+git.call(origin, "commit", "-qm", "advance main", "--allow-empty")
+check_guard.call("main 快进后仍接受原候选")
+check_guard.call("其他仓库", "只允许在官方仓库", "GITHUB_REPOSITORY" => "example/fork")
+check_guard.call("其他分支", "只允许从 refs/heads/main", "GITHUB_REF" => "refs/heads/topic")
+check_guard.call("无效事件 SHA", "需要 40 位 immutable event SHA", "GITHUB_SHA" => "main")
+check_guard.call("无效候选 SHA", "source_ref 必须是 40 位", "CANDIDATE_SOURCE_REF" => "main")
+check_guard.call("候选与事件不符", "必须与事件提交一致", "CANDIDATE_SOURCE_REF" => base)
+check_guard.call("checkout 与事件不符", "必须与事件提交一致", "GITHUB_SHA" => base, "CANDIDATE_SOURCE_REF" => base)
+
+# checkout 仍缓存包含候选的 origin/main。守卫必须 fetch 后发现候选已不可达。
+git.call(origin, "checkout", "--detach", base)
+git.call(origin, "commit", "-qm", "replace main", "--allow-empty")
+git.call(origin, "branch", "-f", "main", "HEAD")
+check_guard.call("候选已不在 main 历史中", "不在当前 origin/main 历史中")
+puts "iOS trust gate 行为回归通过：main 快进、来源绑定和不可达提交。"
+RUBY
 
   # 执行真实 plan shell 并替换 Actions API，验证去重结果而不触发签名或上传。
   ruby - "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root" <<'RUBY'
@@ -831,7 +900,7 @@ RUBY
     fi
   }
 
-  ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("30 18 * * *", "00 00 * * *"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"
+  ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("on:\n", "on:\n  schedule:\n    - cron: \"30 18 * * *\"\n"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"
   expect_failure
   cp "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root/.github/workflows/nightly.yml"
   ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("actions: read", "actions: write"); File.write(p, s)' "$test_root/.github/workflows/nightly.yml"
@@ -853,6 +922,7 @@ RUBY
     expect_failure "$expected_error"
     cp "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root/.github/workflows/nightly.yml"
   }
+  mutate_nightly 'group: ios-ci-release-refs/heads/main' 'group: nightly-without-manual-lock'
   mutate_nightly 'artifact["name"] == "nightly-testflight-#{sha}"' 'artifact["name"]'
   mutate_nightly 'if [[ "$should_publish" == "true" ]]; then' 'if true; then'
   mutate_nightly 'run["head_sha"] == ENV.fetch("SOURCE_SHA")' 'true'
@@ -922,7 +992,7 @@ RUBY
   mutate_ios $'      (github.event_name == \'workflow_dispatch\' && inputs.publish_app_store) ||\n      inputs.publish_internal_testflight' $'      (github.event_name == \'workflow_dispatch\' && inputs.publish_app_store) ||\n      inputs.publish_internal_testflight || github.event_name == \'push\'' 'app-store-release 发布条件必须精确保持为'
   mutate_ios $'      publish_internal_testflight:\n        description: "由 Nightly reusable workflow 上传 Internal TestFlight"\n        required: false\n        default: false\n        type: boolean' $'      publish_internal_testflight:\n        description: "由 Nightly reusable workflow 上传 Internal TestFlight"\n        required: false\n        default: true\n        type: boolean' 'ios-ci publish_internal_testflight 默认值必须显式为 false'
   mutate_ios $'      publish_internal_testflight:\n        description: "由 Nightly reusable workflow 上传 Internal TestFlight"\n        required: false\n        default: false\n        type: boolean' $'      publish_internal_testflight:\n        description: "由 Nightly reusable workflow 上传 Internal TestFlight"\n        required: false\n        type: boolean' 'ios-ci publish_internal_testflight 默认值必须显式为 false'
-  mutate_ios $'      publish_app_store:\n        description: "在稳定 macOS 26 runner 上归档并上传 Internal TestFlight（不提交 App Store 审核）"\n        required: true\n        default: false\n        type: boolean' $'      publish_app_store:\n        description: "在稳定 macOS 26 runner 上归档并上传 Internal TestFlight（不提交 App Store 审核）"\n        required: true\n        default: true\n        type: boolean' 'ios-ci workflow_dispatch.inputs.publish_app_store 默认值必须显式为 false'
+  mutate_ios $'      publish_app_store:\n        description: "在 xcode-27 runner 上用 Xcode 27.3 归档并上传 Internal TestFlight（不提交 App Store 审核）"\n        required: true\n        default: false\n        type: boolean' $'      publish_app_store:\n        description: "在 xcode-27 runner 上用 Xcode 27.3 归档并上传 Internal TestFlight（不提交 App Store 审核）"\n        required: true\n        default: true\n        type: boolean' 'ios-ci workflow_dispatch.inputs.publish_app_store 默认值必须显式为 false'
 
   mutate_pr_gate() {
     local old_value="$1"
@@ -938,10 +1008,10 @@ RUBY
     expect_failure "$expected_error"
     cp "$ROOT_DIR/.github/workflows/pr-gate.yml" "$test_root/.github/workflows/pr-gate.yml"
   }
-  mutate_pr_gate $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: true' 'PR Gate ios 调用 ios-ci 不得启用 publish_internal_testflight'
-  mutate_pr_gate $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_app_store: true' 'PR Gate ios 调用 ios-ci 不得启用 publish_app_store'
-  mutate_pr_gate $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      PUBLISH_INTERNAL_TESTFLIGHT: true' 'PR Gate ios 调用 ios-ci 不得启用 PUBLISH_INTERNAL_TESTFLIGHT'
-  mutate_pr_gate $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: "false"' 'PR Gate ios 调用 ios-ci 不得启用 publish_internal_testflight'
+  mutate_pr_gate $'    uses: ./.github/workflows/ios-ci.yml\n    with:' $'    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: true' 'PR Gate ios 调用 ios-ci 不得启用 publish_internal_testflight'
+  mutate_pr_gate $'    uses: ./.github/workflows/ios-ci.yml\n    with:' $'    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_app_store: true' 'PR Gate ios 调用 ios-ci 不得启用 publish_app_store'
+  mutate_pr_gate $'    uses: ./.github/workflows/ios-ci.yml\n    with:' $'    uses: ./.github/workflows/ios-ci.yml\n    with:\n      PUBLISH_INTERNAL_TESTFLIGHT: true' 'PR Gate ios 调用 ios-ci 不得启用 PUBLISH_INTERNAL_TESTFLIGHT'
+  mutate_pr_gate $'    uses: ./.github/workflows/ios-ci.yml\n    with:' $'    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: "false"' 'PR Gate ios 调用 ios-ci 不得启用 publish_internal_testflight'
   mutate_pr_gate $'\n  rust:\n' $'\n  rogue-ios-publish:\n    needs: scope\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: true\n\n  rust:\n' 'PR Gate rogue-ios-publish 调用 ios-ci 不得启用 publish_internal_testflight'
   mutate_pr_gate '    name: Detect change scope' $'    name: Detect change scope\n    environment: ios-testflight-release' 'PR Gate scope 不得绑定 ios-testflight-release 或其他 Environment'
 
@@ -1038,7 +1108,7 @@ YAML
   }
   expect_pass_mutation '.github/workflows/nightly.yml' '    environment: ios-testflight-release' $'    environment:\n      name: ios-testflight-release'
   expect_pass_mutation '.github/workflows/ios-ci.yml' '    environment: ios-testflight-release' $'    environment:\n      name: IOS-TESTFLIGHT-RELEASE'
-  expect_pass_mutation '.github/workflows/pr-gate.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml' $'  ios:\n    name: iOS\n    needs: scope\n    if: needs.scope.outputs.ios == \'true\'\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: false'
+  expect_pass_mutation '.github/workflows/pr-gate.yml' $'    uses: ./.github/workflows/ios-ci.yml\n    with:' $'    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: false'
   expect_pass_mutation '.github/workflows/pr-metadata.yml' $'jobs:\n  metadata:\n' $'jobs:\n  ios-regression-only:\n    uses: ./.github/workflows/ios-ci.yml\n\n  metadata:\n'
   expect_pass_mutation '.github/workflows/pr-metadata.yml' $'jobs:\n  metadata:\n' $'jobs:\n  ios-regression-explicit-false:\n    uses: ./.github/workflows/ios-ci.yml\n    with:\n      publish_internal_testflight: false\n\n  metadata:\n'
   ruby -e 'p = ARGV.fetch(0); s = File.read(p).sub("name: Release", "name: release-validation drift"); File.write(p, s)' "$test_root/.github/workflows/release.yml"

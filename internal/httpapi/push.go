@@ -105,6 +105,7 @@ type pushDeviceRegisterRequest struct {
 	Ticket                string `json:"ticket"`
 	ExpiresAt             string `json:"expires_at"`
 	Platform              string `json:"platform,omitempty"`
+	TerminalOnly          bool   `json:"terminal_only,omitempty"`
 	SupportsHolderWaiting bool   `json:"supports_holder_waiting,omitempty"`
 	// 能解码 runtime=deepseek 回复提醒的 App 才声明；旧版 App 不会收到 DeepSeek 推送。
 	SupportsDeepSeekMessages bool `json:"supports_deepseek_messages,omitempty"`
@@ -136,22 +137,16 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "expires_at 必须是 RFC3339")
 		return
 	}
-	device, err := r.push.RegisterDevice(pushbridge.Device{
-		ID:                       strings.TrimSpace(body.DeviceID),
-		Ticket:                   strings.TrimSpace(body.Ticket),
-		Platform:                 strings.TrimSpace(body.Platform),
-		SupportsHolderWaiting:    body.SupportsHolderWaiting,
-		SupportsDeepSeekMessages: body.SupportsDeepSeekMessages,
-		ExpiresAt:                expiry,
-	})
+	device, err := r.push.RegisterDevice(body.device(expiry))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeRegistrationError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_id":                  device.ID,
 		"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
 		"needs_refresh":              device.NeedsRefresh(time.Now()),
+		"terminal_only":              device.TerminalOnly,
 		"supports_holder_waiting":    device.SupportsHolderWaiting,
 		"supports_deepseek_messages": device.SupportsDeepSeekMessages,
 	})
@@ -169,7 +164,7 @@ func (r *Router) pushUnregisterDevice(w http.ResponseWriter, req *http.Request) 
 	}
 	// 关闭提醒或删除档案时，句柄与活动票据随设备一起注销，不再启动或更新 Live Activity。
 	if err := r.push.RetireDevice(deviceID); err != nil {
-		writeError(w, http.StatusInternalServerError, "删除设备失败")
+		writeRegistrationError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true})
@@ -184,32 +179,27 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"enabled": false, "provider_configured": false})
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	devices := []map[string]any{}
-	for _, device := range r.push.Devices().Active() {
-		liveActivityStart, liveActivityUpdate := r.push.LiveActivities().TicketStatus(device.ID)
-		devices = append(devices, map[string]any{
-			"device_id":                  device.ID,
-			"platform":                   device.Platform,
-			"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
-			"needs_refresh":              device.NeedsRefresh(time.Now()),
-			"supports_holder_waiting":    device.SupportsHolderWaiting,
-			"supports_deepseek_messages": device.SupportsDeepSeekMessages,
-			"live_activity_start":        liveActivityStart,
-			"live_activity_update":       liveActivityUpdate,
-		})
+	for _, device := range r.push.Devices().LegacyStatus() {
+		devices = append(devices, r.registrationStatus(device))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":             r.push.Enabled(),
-		"provider_configured": r.push.Client().Configured(),
-		"provider_url":        r.cfg.Push.ProviderURL,
-		"environment":         r.push.Environment(),
-		"profile_id":          r.push.ProfileID(),
-		"actionable_kinds":    []string{pushbridge.KindCommand, pushbridge.KindPatch},
-		"devices":             devices,
+		"enabled":                  r.push.Enabled(),
+		"provider_configured":      r.push.Client().Configured(),
+		"provider_url":             r.cfg.Push.ProviderURL,
+		"environment":              r.push.Environment(),
+		"profile_id":               r.push.ProfileID(),
+		"supports_terminal_only":   true,
+		"supports_registration_v2": true,
+		"delivery_stats":           r.push.DeliveryStats(),
+		"actionable_kinds":         []string{pushbridge.KindCommand, pushbridge.KindPatch},
+		"devices":                  devices,
 		// 支持 /api/push/live-activities 的 agentd 才回报；旧版缺字段时 App 不登记活动票据。
 		"live_activity": true,
 		// host_tag 与活动 attributes.hostTag 一致，App 据此把活动归到正确的 Mac。
-		"host_tag": r.push.HostTag(),
+		"host_tag":          r.push.HostTag(),
+		"codex_observation": r.codexObservationStatus(),
 	})
 }
 
@@ -233,7 +223,8 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 	}
 	actionID := strings.TrimSpace(req.URL.Query().Get("action_id"))
 	deviceID := strings.TrimSpace(req.URL.Query().Get("device_id"))
-	record, outcome := r.push.LocateRoute(actionID, deviceID)
+	w.Header().Set("Cache-Control", "no-store")
+	record, outcome := r.push.LocateRouteForTicket(actionID, deviceID, req.Header.Get(pushTicketHeader))
 	switch outcome {
 	case pushbridge.OutcomeProceed:
 	case pushbridge.OutcomeForbidden:
@@ -250,7 +241,8 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 			return
 		}
 		record, ok = locateRecordFromAction(action, deviceID)
-		if !ok {
+		device, active := r.push.Devices().Get(deviceID)
+		if !ok || !active || device.Paused || device.Version != 0 || device.TerminalOnly {
 			writeError(w, http.StatusForbidden, "设备无权查看该通知")
 			return
 		}
@@ -263,7 +255,12 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 			state = string(action.State)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	authorized := r.restoreGatewayThreadAuthorization(record)
+	if record.Protected && !authorized {
+		writeError(w, http.StatusForbidden, "会话不在授权范围内")
+		return
+	}
+	response := map[string]any{
 		"runtime":           record.Runtime,
 		"thread_id":         record.ThreadID,
 		"project_id":        record.ProjectID,
@@ -271,8 +268,14 @@ func (r *Router) pushActionRouteHandler(w http.ResponseWriter, req *http.Request
 		"cwd":               record.CWD,
 		"kind":              record.Kind,
 		"state":             state,
-		"thread_authorized": r.restoreGatewayThreadAuthorization(record),
-	})
+		"thread_authorized": authorized,
+	}
+	if record.Protected && req.URL.Query().Get("include_result") == "1" {
+		if preview, ok := r.notificationResult(record); ok {
+			response["result_preview"] = preview
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func locateRecordFromAction(action pushbridge.Action, deviceID string) (pushbridge.LocateRecord, bool) {
@@ -517,7 +520,7 @@ func newPushManager(cfg pushManagerConfig) *pushbridge.Manager {
 	}
 	store, err := pushbridge.NewDeviceStore(cfg.DeviceStorePath)
 	if err != nil {
-		log.Printf("push device store 不可用，锁屏审批提醒保持关闭 err=%v", err)
+		log.Printf("push device store 不可用，锁屏审批提醒保持关闭")
 		return nil
 	}
 	var routes *pushbridge.RouteStore

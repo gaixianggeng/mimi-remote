@@ -188,6 +188,8 @@ if [[ -z "$cargo_binary" ]]; then
   exit 1
 fi
 
+bridge_stage="$(mktemp -d "${TARGET_BUILD_DIR%/}/mimi-claude-bridge.XXXXXX")"
+trap 'rm -rf -- "$bridge_stage"' EXIT
 bridge_outputs=()
 for architecture in "${architectures[@]}"; do
   case "$architecture" in
@@ -196,34 +198,18 @@ for architecture in "${architectures[@]}"; do
   esac
   # target-dir 按 profile/target 分开，Cargo 的增量产物可以跨 build phase 复用。
   rust_target_dir="$cache_root/rust/$rust_profile/$rust_target"
-  mkdir -p "$rust_target_dir"
-  cargo_args=(
-    build
-    --locked
-    --manifest-path "$project_root/Cargo.toml"
-    --package alleycat-claude-bridge
-    --bin alleycat-claude-bridge
-    --target "$rust_target"
-    --target-dir "$rust_target_dir"
-  )
-  if [[ "$rust_profile" == "release" ]]; then
-    cargo_args+=(--release)
-  fi
-  bridge_binary="$rust_target_dir/$rust_target/$rust_profile/alleycat-claude-bridge"
+  bridge_binary="$bridge_stage/$rust_target"
   rust_started_at=$SECONDS
   log "构建 Claude bridge：arch=${architecture} target=${rust_target} profile=${rust_profile} target-dir=${rust_target_dir}"
-  # Drop MACOSX_DEPLOYMENT_TARGET for this build. Xcode sets it for the Swift
-  # target, and cargo applies it to host artifacts too — which breaks the
-  # proc-macro crates rustc has to load at compile time (`can't find crate for
-  # tokio_macros`). The bridge's own deployment floor comes from the target
-  # triple, so nothing is lost by unsetting it here.
-  if ! env -u MACOSX_DEPLOYMENT_TARGET "$cargo_binary" "${cargo_args[@]}"; then
+  # 先在共享 target 锁内复制每个切片，再合成或写入此构建的 App。
+  if ! bash "$project_root/scripts/development-cache-lock.sh" "$rust_target_dir.lock" -- \
+    python3 "$SRCROOT/Scripts/build-embedded-claude-bridge.py" \
+      "$project_root" "$cargo_binary" "$rust_target" "$rust_profile" "$rust_target_dir" \
+      "$bridge_binary" "$bridge_stage/inputs"; then
     echo "Mimi Remote Mac 构建失败：无法为 $rust_target 构建 Claude bridge。" >&2
     echo "缺少目标时先安装：rustup target add $rust_target" >&2
     exit 1
   fi
-  [[ -x "$bridge_binary" ]] \
-    || { echo "Mimi Remote Mac 构建失败：Cargo 未产出 $bridge_binary。" >&2; exit 1; }
   log "Claude bridge 构建完成：arch=${architecture} elapsed=$((SECONDS - rust_started_at))s"
   bridge_outputs+=("$bridge_binary")
 done

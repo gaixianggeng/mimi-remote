@@ -16,7 +16,12 @@ done
 
 for script_path in \
   scripts/ci-pr-scope.sh \
+  scripts/ci-ios-cache-keys.sh \
+  scripts/ci-apple-go.sh \
+  scripts/ci-apple-go-format.sh \
   scripts/check-docs-static.sh \
+  scripts/check-agent-rules.sh \
+  scripts/test-check-agent-rules.sh \
   scripts/check-critical-regressions.sh \
   scripts/check-ios-test-selectors.sh \
   scripts/test-ios-test-inventory.sh \
@@ -37,6 +42,9 @@ done
 bash ./scripts/test-verify-change.sh
 bash ./scripts/test-ios-test-inventory.sh
 python3 ./scripts/test-conversation-results.py
+for suite in scripts/test-ci-apple-*.py scripts/test-ci-main.py scripts/test-ci-queue.py; do
+  python3 -B "$suite"
+done
 bash ./scripts/check-critical-regressions.sh
 bash ./scripts/check-nightly-release.sh
 bash ./scripts/check-release-source.sh --self-test
@@ -71,11 +79,21 @@ assert_scope() {
     || fail "${case_name} 的 Docs/static 分类错误。"
 }
 
+# 从 checkout 对应的 Git 对象生成缓存键。
+GITHUB_OUTPUT="$test_root/cache-keys" bash ./scripts/ci-ios-cache-keys.sh
+grep -Fxq "tailcat_source=$(git rev-parse HEAD:experiments/tailcat)-$(git rev-parse HEAD:scripts/build-tailcat-mobile.sh)" \
+  "$test_root/cache-keys" || fail "Tailcat 缓存必须绑定模块树和构建器。"
+grep -Fxq "spm=$(git rev-parse HEAD:ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved)" \
+  "$test_root/cache-keys" || fail "SPM 缓存必须绑定 Package.resolved。"
+
 assert_scope go_only true false false false false internal/httpapi/router.go
 assert_scope darwin_only true false false false false internal/appserver/front_door_darwin.go
 assert_scope go_testdata_only true false false false false internal/appserver/testdata/protocol_samples.jsonl
 snapshot_readme=internal/httpapi/testdata/codex-protocol/README.md
 assert_scope codex_snapshot_docs false false false false true "$snapshot_readme"
+assert_scope agent_rules_docs false false false false true AGENTS.md scripts/check-agent-rules.sh scripts/test-check-agent-rules.sh
+assert_scope agent_skills_docs false false false false true .agents/skills/verify/SKILL.md .agents/skills/verify/references/go-agentd.md
+assert_scope agent_skills_non_md false false false false false .agents/skills/verify/scripts/helper.sh
 assert_scope codex_snapshot_docs_with_go true false false false true \
   "$snapshot_readme" internal/doctor/file_access_test.go
 assert_scope windows_go_only true false false false false internal/config/path_case_windows.go
@@ -111,7 +129,7 @@ assert_scope mimi_contract_generator true true false false false internal/protoc
 assert_scope mimi_contract_checker true false false false false scripts/check-mimi-protocol-contract.sh
 assert_scope critical_runner true true false false false scripts/test-conversation-regressions.sh
 assert_scope critical_result_policy true true false false false scripts/test-conversation-results.py
-assert_scope critical_checker true true false false false scripts/check-critical-regressions.sh
+assert_scope critical_checker false false false false false scripts/check-critical-regressions.sh
 assert_scope ios_test_inventory false true false false false scripts/ios-test-inventory.py
 assert_scope ios_test_selector_checker false true false false false scripts/check-ios-test-selectors.sh
 assert_scope ios_test_inventory_selftest false true false false false scripts/test-ios-test-inventory.sh
@@ -134,16 +152,99 @@ assert_scope ios_localization_selftest false true false false false scripts/test
 assert_scope tailcat_source false true false false false experiments/tailcat/mobile/tailcatmobile/tailcatmobile.go
 assert_scope tailcat_builder false true false false false scripts/build-tailcat-mobile.sh
 assert_scope tailcat_fixture false true false false false scripts/testdata/tailcat-mobile/fake-go.sh
+for page in web/privacy/index.html web/terms/index.html web/index.html web/sitemap.xml; do
+  assert_scope website false false false false true "$page"
+done
+assert_scope cache_lock false false false true false scripts/development-cache-lock.sh
+assert_scope snapshot false true false false false ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/A/test.1.png
+assert_scope full_workflow false true false false false .github/workflows/ios-full-tests.yml
+assert_scope linux_fixture false false false false false scripts/testdata/linux-tailcat/packaged_test.go.in
+assert_scope desktop_helper false true false false false experiments/tailcat/internal/privatefile/access_windows_test.go
+assert_scope ios_cache false true false false false scripts/ci-ios-cache-keys.sh
+assert_scope ios_setup false true false false false .github/actions/setup-ios-simulator/action.yml
+assert_scope desktop_only false false false false false .github/workflows/tailcat-desktop.yml
+assert_scope pairing false false false false false scripts/test-linux-tailcat-package.sh
+for name in snapshot full_workflow ios_cache ios_setup ios_full_suite_runner ios_nightly_classes ios_quarantine ios_test_inventory; do
+  grep -Fqx 'ios_full=true' "$test_root/$name.output" || fail "$name 未触发 iOS 全量。"
+done
+for name in ios_only website tailcat_source; do
+  grep -Fqx 'ios_full=false' "$test_root/$name.output" || fail "$name 意外触发 iOS 全量。"
+done
+for name in tailcat_source desktop_helper linux_fixture desktop_only pairing; do
+  grep -Fqx 'tailcat=true' "$test_root/$name.output" || fail "$name 未触发 Tailcat 桌面检查。"
+done
+grep -Fqx 'tailcat=false' "$test_root/ios_only.output" || fail "普通 iOS 改动不应触发桌面检查。"
 assert_scope docs_only false false false false true CONTRIBUTING.md
 assert_scope config_example false false false false true config.example.json
-assert_scope workflow true true true true true .github/workflows/pr-gate.yml
+assert_scope source_size_only false false false false false scripts/check-source-size.sh
+assert_scope ios_with_size false true false false false scripts/check-source-size.sh ios/MimiRemote/Sources/App/App.swift
+assert_scope go_with_size true false false false false scripts/check-source-size.sh internal/httpapi/router.go
+assert_scope studio_format true false false false false scripts/ci-apple-go-format.sh
+assert_scope studio_linux_control true false false false false scripts/ci-apple-go.sh
+assert_scope apple_control false false false false false scripts/ci-apple-proof.py
+assert_scope apple_submit false false false false false scripts/ci-apple-submit.py scripts/ci-apple-daily-full.py scripts/ci-apple-hook.py
+assert_scope apple_tests false false false false false scripts/test-ci-apple-trial.py
+assert_scope workflow false false false false false .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh
+assert_scope main_control false false false false false .github/workflows/main-ci.yml scripts/ci-main.py
+assert_scope go_workflow true false false false false .github/workflows/go-ci.yml
+assert_scope mac_workflow false false false true false .github/workflows/macos-ci.yml
+assert_scope ios_workflow false true false false false .github/workflows/ios-ci.yml
+assert_scope rust_workflow false false true false false .github/workflows/claude-bridge-ci.yml
+assert_scope docs_workflow false false false false true .github/workflows/docs-ci.yml
+assert_scope darwin_workflow false false false false false .github/workflows/darwin-go.yml
+assert_scope unknown_workflow true true true true true .github/workflows/new.yml
+assert_scope shared_action true true true true true .github/actions/example/action.yml
+assert_scope mixed_control true true false false false scripts/check-pr-gate.sh internal/httpapi/router.go ios/MimiRemote/project.yml
+assert_scope docs_push false false false false true README.md README.zh-CN.md docs/example.md
+assert_scope release_workflow true false true true false .github/workflows/release.yml
+assert_scope go_workflow_only true false false false false .github/workflows/go-ci.yml
+assert_scope ios_workflow_only false true false false false .github/workflows/ios-ci.yml
+
+assert_tailcat_integration() {
+  local expected="$1"
+  shift
+  local paths="$test_root/tailcat-integration.paths"
+  printf '%s\0' "$@" > "$paths"
+  local result
+  result="$(bash ./scripts/ci-pr-scope.sh --paths-file "$paths")"
+  printf '%s\n' "$result" | grep -Fqx "tailcat_integration=$expected" \
+    || fail "Tailcat integration scope 分类错误：$*（$result）。"
+}
+assert_tailcat_integration false ios/MimiRemote/Sources/App/MimiRemoteApp.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/FooTests.swift
+assert_tailcat_integration false ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/A/test.png
+assert_tailcat_integration false README.md docs/support.md
+assert_tailcat_integration false internal/httpapi/router.go
+assert_tailcat_integration false contracts/mimi-protocol/fixtures/version-current.json
+assert_tailcat_integration true experiments/tailcat/mobile/tailcatmobile/tailcatmobile.go
+assert_tailcat_integration true scripts/build-tailcat-mobile.sh
+assert_tailcat_integration true scripts/test-tailcat-mobile-build.sh
+assert_tailcat_integration true scripts/ios-tailcat-cache-key.sh
+assert_tailcat_integration true scripts/ci-ios-cache-keys.sh
+assert_tailcat_integration true scripts/ios-build-evidence.sh
+assert_tailcat_integration true scripts/ios-dev.sh
+assert_tailcat_integration true scripts/ios_testflight_ci.sh
+assert_tailcat_integration true scripts/ios_testflight_nightly.py
+assert_tailcat_integration true scripts/testdata/tailcat-mobile/fake-go.sh
+assert_tailcat_integration true .github/actions/setup-ios-simulator/action.yml
+assert_tailcat_integration true .github/workflows/ios-ci.yml
+assert_tailcat_integration true .github/workflows/ios-full-tests.yml
+assert_tailcat_integration true .github/workflows/tailcat-desktop.yml
+assert_tailcat_integration true .github/workflows/release.yml
+assert_tailcat_integration true .github/workflows/nightly.yml
+assert_tailcat_integration true .github/workflows/new.yml
+assert_tailcat_integration true .goreleaser.yml
+assert_tailcat_integration true scripts/test-linux-tailcat-package.sh
+assert_tailcat_integration true scripts/testdata/linux-tailcat/packaged_test.go.in
+assert_tailcat_integration true ios/MimiRemote/Sources/App/MimiRemoteApp.swift scripts/build-tailcat-mobile.sh
 for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
   file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
   mux_carrier_fixture host_cli_contract host_cli_contract_ndjson phase0_accepted_fixture \
-  phase0_malformed_fixture history_sync_regression workflow; do
+  phase0_malformed_fixture history_sync_regression darwin_workflow unknown_workflow shared_action mixed_control; do
   grep -Fqx 'darwin_go=true' "$test_root/${case_name}.output" || fail "$case_name 缺少 Darwin Go。"
 done
-for case_name in windows_go_only docs_only codex_snapshot_docs tailcat_source ios_only; do
+for case_name in windows_go_only docs_only codex_snapshot_docs tailcat_source ios_only workflow apple_control \
+  main_control apple_tests studio_linux_control go_workflow mac_workflow ios_workflow rust_workflow docs_workflow; do
   grep -Fqx 'darwin_go=false' "$test_root/${case_name}.output" || fail "$case_name 不需要 Darwin Go。"
 done
 assert_scope mixed true true true false true \
@@ -169,6 +270,9 @@ assert_windows_scope true scripts/publish-windows-client.ps1
 assert_windows_scope true scripts/copy-windows-client-notices.ps1
 assert_windows_scope true contracts/host-cli/relay-cases.json
 assert_windows_scope false internal/httpapi/router.go
+assert_windows_scope true .github/workflows/windows-ci.yml
+assert_windows_scope true .github/workflows/new.yml
+assert_windows_scope false .github/workflows/go-ci.yml scripts/ci-apple-go.sh .github/workflows/pr-gate.yml
 
 # 用固定的包清单验证选包逻辑，让门禁自检无需下载 Go 依赖。
 mkdir "$test_root/bin"
@@ -178,7 +282,21 @@ set -euo pipefail
 case "$*" in
   'list -m') echo example.invalid/mimi ;;
   'list -f '*)
-    cat <<'EOF'
+    if [[ "${GOOS:-}" == windows ]]; then
+      cat <<'EOF'
+example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|example.invalid/mimi/internal/config
+example.invalid/mimi/cmd/mimi-remote-tray||
+example.invalid/mimi/internal/appserver||
+example.invalid/mimi/internal/config||
+example.invalid/mimi/internal/doctor||
+example.invalid/mimi/internal/harnessclient||
+example.invalid/mimi/internal/httpapi||
+example.invalid/mimi/internal/tailscaleinfo||
+example.invalid/mimi/internal/windowslan||
+example.invalid/mimi/internal/winjob||
+EOF
+    else
+      cat <<'EOF'
 example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|
 example.invalid/mimi/cmd/mimi-remote-tray||
 example.invalid/mimi/internal/appserver||
@@ -187,6 +305,7 @@ example.invalid/mimi/internal/harnessclient||
 example.invalid/mimi/internal/httpapi||
 example.invalid/mimi/internal/tailscaleinfo||
 EOF
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -241,9 +360,85 @@ all_darwin_packages=(
   example.invalid/mimi/internal/httpapi
   example.invalid/mimi/internal/tailscaleinfo
 )
-for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh; do
+for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh \
+  scripts/ci-apple-proof.py scripts/test-ci-apple-trial.py; do
   assert_darwin_plan "${all_darwin_packages[*]}" "$gate_path"
 done
+
+assert_windows_plan() {
+  local expected="$1"
+  shift
+  if [[ "$expected" == full ]]; then
+    expected='go test ./... -count=1'
+  elif [[ -n "$expected" ]]; then
+    expected="go test -count=1 $expected"
+  else
+    expected='No affected packages build on Windows.'
+  fi
+  local result
+  result="$(printf '%s\0' "$@" | PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan)"
+  [[ "$result" == "$expected" ]] || fail "Windows Go 选包错误：$*（$result）。"
+}
+
+assert_windows_plan 'example.invalid/mimi/internal/appserver' \
+  internal/appserver/testdata/protocol_samples.jsonl
+assert_windows_plan 'example.invalid/mimi/internal/appserver example.invalid/mimi/internal/doctor' \
+  internal/appserver/testdata/protocol_samples.jsonl internal/doctor/file_access_test.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/httpapi' \
+  cmd/agentd/preflight.go
+assert_windows_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/appserver example.invalid/mimi/internal/httpapi' \
+  internal/appserver/front_door_windows.go
+assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray' \
+  cmd/mimi-remote-tray/tailcat_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/windowslan' \
+  internal/windowslan/peer_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/winjob' \
+  internal/winjob/job_windows.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/runtime_status_preflight_contract_test.go
+assert_windows_plan 'example.invalid/mimi/internal/httpapi' \
+  internal/httpapi/testdata/faketailcat/main.go
+assert_windows_plan '' internal/httpapi/testdata/codex-protocol/README.md
+for path in \
+  cmd/mimi-remote-tray/terminal_render_linux.go \
+  cmd/mimi-remote-tray/locale_linux_test.go \
+  internal/appserver/front_door_darwin.go \
+  cmd/agentd/codex_front_darwin_test.go \
+  cmd/agentd/serve_signals_unix.go \
+  packaging/windows/mimi-remote.ico \
+  scripts/generate-app-icons.sh \
+  ios/MimiRemote/Sources/App/MimiRemoteApp.swift \
+  docs/support.md \
+  windows/src/MimiRemote.AgentHost/Program.cs; do
+  assert_windows_plan '' "$path"
+done
+for fixture_path in \
+  contracts/file-references/detector-cases.json \
+  contracts/mimi-protocol/fixtures/version-current.json \
+  contracts/mimi-protocol/fixtures/client-matrix.json \
+  contracts/mimi-protocol/fixtures/critical-journey.json \
+  contracts/mimi-protocol/fixtures/file-upload-preview.json \
+  scripts/testdata/all-runtimes-phase0/accepted/codex-recency-at-null.json \
+  scripts/testdata/all-runtimes-phase0/malformed/missing-next-cursor-key.json; do
+  assert_windows_plan 'example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi' \
+  contracts/harness-native/fixtures/stream/mux-carrier.json
+for fixture_path in contracts/host-cli/relay-cases.json \
+  contracts/host-cli/preflight-progress-slow-assistant.ndjson; do
+  assert_windows_plan 'example.invalid/mimi/cmd/mimi-remote-tray example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_windows_plan 'example.invalid/mimi/internal/tailscaleinfo' scripts/history-sync-regression.sh
+for full_path in go.mod go.sum .github/workflows/go-ci.yml \
+  .github/actions/setup-ios-simulator/action.yml scripts/ci-pr-scope.sh \
+  scripts/check-pr-gate.sh scripts/test-darwin-go.py scripts/test-windows-go.py \
+  scripts/ci-apple-trial.py scripts/unknown-helper.sh assets/example.bin; do
+  assert_windows_plan full "$full_path"
+done
+assert_windows_plan full go.mod internal/httpapi/router_test.go
+all_windows_plan="$(PATH="$test_root/bin:$PATH" python3 scripts/test-windows-go.py --plan --all)"
+[[ "$all_windows_plan" == 'go test ./... -count=1' ]] \
+  || fail "Windows Go --all 必须回退全量（$all_windows_plan）。"
 
 ruby <<'RUBY'
 require "open3"
@@ -553,6 +748,8 @@ expected_calls = {
   "repository-safety" => "./.github/workflows/public-repo-safety.yml",
   "go" => "./.github/workflows/go-ci.yml",
   "ios" => "./.github/workflows/ios-ci.yml",
+  "ios-full" => "./.github/workflows/ios-full-tests.yml",
+  "tailcat" => "./.github/workflows/tailcat-desktop.yml",
   "rust" => "./.github/workflows/claude-bridge-ci.yml",
   "macos" => "./.github/workflows/macos-ci.yml",
   "windows" => "./.github/workflows/windows-ci.yml",
@@ -564,7 +761,8 @@ scope_checkout = Array(scope_job["steps"]).find { |step| step["name"] == "Checko
 unless scope_checkout&.dig("with", "fetch-depth") == 0
   check_fail("Change scope 必须保留 fetch-depth: 0。")
 end
-expected_scope_outputs = %w[go darwin_go ios rust macos windows docs]
+expected_scope_outputs = %w[go darwin_go ios ios_full tailcat tailcat_integration rust macos windows docs]
+expected_scope_jobs = expected_scope_outputs - %w[tailcat_integration]
 unless scope_job.fetch("outputs").keys.sort == expected_scope_outputs.sort
   check_fail("Change scope 输出集合不完整。")
 end
@@ -652,14 +850,15 @@ end
 
 final_gate = jobs.fetch("gate")
 darwin_job = jobs.fetch("darwin-go")
-unless darwin_job["runs-on"] == "macos-26" && darwin_job["needs"] == "scope" &&
+darwin_test = load_workflow(".github/workflows/darwin-go.yml").fetch("jobs").fetch("test")
+unless darwin_job["uses"] == "./.github/workflows/darwin-go.yml" && darwin_job["needs"] == "scope" &&
        darwin_job["if"] == "needs.scope.outputs.darwin_go == 'true'" &&
-       darwin_job.fetch("steps").any? { |step| step["run"].to_s.include?("python3 scripts/test-darwin-go.py") }
+       darwin_test.fetch("steps").any? { |step| step["run"].to_s.include?("python3 scripts/test-darwin-go.py") }
   check_fail("Darwin Go 必须按受影响路径在 macOS 上运行后端测试。")
 end
 check_fail("最终 check 名称必须为 PR Gate。") unless final_gate["name"] == "PR Gate"
 assert_no_if_or_continue_on_error(final_gate, "最终聚合 job", allow_if: "always()")
-expected_needs = %w[scope codex-protocol repository-safety go darwin-go ios rust macos windows docs]
+expected_needs = %w[scope codex-protocol repository-safety go darwin-go ios ios-full tailcat rust macos windows docs]
 unless Array(final_gate["needs"]).sort == expected_needs.sort
   check_fail("最终聚合 job 的 needs 不完整。")
 end
@@ -729,6 +928,24 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
     end
   end
 
+  expected_scope_jobs.each do |scope|
+    job_id = scope.tr("_", "-")
+    unless jobs.dig(job_id, "if") == "needs.scope.outputs.#{scope} == 'true'" &&
+           gate_env["#{scope.upcase}_REQUIRED"] == "${{ needs.scope.outputs.#{scope} }}" &&
+           gate_env["#{scope.upcase}_RESULT"] == "${{ needs.#{job_id}.result }}"
+      check_fail("#{scope} 任务条件和聚合输入必须一致。")
+    end
+    [["", "skipped"], ["typo", "skipped"], ["true", "cancelled"], ["true", "skipped"], ["true", ""], ["true", "failure"]].each do |flag, result|
+      _, _, status = run_gate_step.call("#{scope.upcase}_REQUIRED" => flag, "#{scope.upcase}_RESULT" => result)
+      check_fail("#{scope} 不应接受 #{flag.inspect} 和 #{result}。") if status.success?
+    end
+  end
+
+  _, _, status = run_gate_step.call("IOS_REQUIRED" => "false", "IOS_RESULT" => "skipped")
+  check_fail("不能有 Full 却漏掉 iOS UI 和前置检查。") if status.success?
+  _, _, status = run_gate_step.call("IOS_FULL_REQUIRED" => "false", "IOS_FULL_RESULT" => "skipped")
+  check_fail("普通 PR 不应要求全量。") unless status.success?
+
   stdout, _stderr, status = run_gate_step.call("DARWIN_GO_RESULT" => "failure")
   if status.success? || !stdout.include?("Darwin Go")
     abort("PR Gate 自检失败：Darwin 后端检查失败时必须阻止合并并指出 Darwin Go。")
@@ -739,16 +956,10 @@ end
 
 macos_path = ".github/workflows/macos-ci.yml"
 macos_workflow = load_workflow(macos_path)
-macos_triggers = triggers(macos_workflow, macos_path)
-macos_push_paths = Array(macos_triggers.dig("push", "paths"))
-unless macos_push_paths.include?("macos/MimiRemoteMac/**") &&
-       macos_push_paths.include?("scripts/test-macos-app.sh") &&
-       macos_push_paths.include?("scripts/build-macos-installer.sh") &&
-       macos_push_paths.include?("scripts/check-macos-installer.sh") &&
-       macos_push_paths.include?("scripts/test-macos-installer-signing.sh")
-  abort("PR Gate 自检失败：Mac App CI 的 main push paths 与 PR scope 不一致。")
-end
 macos_job = macos_workflow.fetch("jobs").fetch("build-and-test")
+cache_test = macos_job.fetch("steps").find { |step| step["run"] == "bash ./scripts/test-development-cache.sh" }
+check_fail("Mac App 必须验证共享缓存锁。") unless cache_test
+assert_no_if_or_continue_on_error(cache_test, "Mac App 缓存自测")
 unless macos_job["runs-on"] == "macos-26" && macos_job["timeout-minutes"] == 15
   abort("PR Gate 自检失败：Mac App CI 必须使用 macOS 26 runner 和 15 分钟超时。")
 end
@@ -765,9 +976,15 @@ if macos_test_script.match?(/^\s*-quiet\s*$/)
   abort("PR Gate 自检失败：Mac App 编译测试入口不得隐藏 Xcode 阶段日志。")
 end
 embed_script = File.read("macos/MimiRemoteMac/Scripts/embed-agentd.sh")
-%w[MACOS_EMBED_CACHE_DIR --target-dir --locked --release].each do |fragment|
+%w[MACOS_EMBED_CACHE_DIR development-cache-lock.sh build-embedded-claude-bridge.py].each do |fragment|
   unless embed_script.include?(fragment)
     abort("PR Gate 自检失败：Mac App 内嵌构建脚本缺少 #{fragment}。")
+  end
+end
+embed_bridge_builder = File.read("macos/MimiRemoteMac/Scripts/build-embedded-claude-bridge.py")
+%w[--target-dir --locked --release].each do |fragment|
+  unless embed_bridge_builder.include?(fragment)
+    abort("PR Gate 自检失败：Mac App 的内嵌 Claude bridge 构建缺少 #{fragment}。")
   end
 end
 unless macos_workflow.to_s.include?("MACOS_EMBED_CACHE_DIR")
@@ -776,20 +993,13 @@ end
 
 docs_path = ".github/workflows/docs-ci.yml"
 docs_workflow = load_workflow(docs_path)
-docs_triggers = triggers(docs_workflow, docs_path)
-docs_push_paths = Array(docs_triggers.dig("push", "paths"))
-%w[README.md README.zh-CN.md CONTRIBUTING.md docs/** scripts/check-docs-static.sh].each do |required_path|
-  unless docs_push_paths.include?(required_path)
-    abort("PR Gate 自检失败：Docs CI main push paths 缺少 #{required_path}。")
-  end
-end
 docs_job = docs_workflow.fetch("jobs").fetch("verify")
 unless docs_job["runs-on"] == "ubuntu-latest" && docs_job["timeout-minutes"] == 5 &&
        docs_job.to_s.include?("bash ./scripts/check-docs-static.sh")
   abort("PR Gate 自检失败：Docs CI 必须使用轻量 Ubuntu 静态入口。")
 end
 docs_script = File.read("scripts/check-docs-static.sh")
-%w[check-packaging.sh check-app-store-metadata.sh check-nightly-release.sh].each do |required_check|
+%w[check-packaging.sh check-app-store-metadata.sh check-nightly-release.sh test-check-agent-rules.sh].each do |required_check|
   unless docs_script.include?(required_check)
     abort("PR Gate 自检失败：文档静态入口缺少 #{required_check}。")
   end
@@ -798,30 +1008,165 @@ if docs_script.match?(/\b(?:go test|cargo test|xcodebuild|ios-dev\.sh)\b/)
   abort("PR Gate 自检失败：文档静态入口不得启动语言构建或 Simulator。")
 end
 
+tailcat_path = ".github/workflows/tailcat-desktop.yml"
+desktop = load_workflow(tailcat_path)
+tailcat = desktop.fetch("jobs").fetch("native")
+matrix = %q!${{ fromJSON(needs.apple-route.outputs.route == 'studio' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-26","windows-latest"]') }}!
+unless desktop.dig("jobs", "apple-route", "with", "lane") == "tailcat" &&
+       tailcat["needs"] == "apple-route" && tailcat.dig("strategy", "matrix", "os") == matrix &&
+       tailcat["runs-on"] == "${{ matrix.os }}" && !tailcat["if"] && !tailcat["continue-on-error"]
+  check_fail("仅 Studio 已验证 Mac 时才可从 Tailcat 矩阵省略 macOS。")
+end
+["go test -count=1 ./internal/privatefile", "go build -trimpath ./cmd/mimi-tailcat-experiment"].each do |cmd|
+  native_step = tailcat.fetch("steps").find { |step| step["run"] == cmd }
+  check_fail("缺少 Tailcat 原生检查 #{cmd}") unless native_step && native_step["working-directory"] == "experiments/tailcat"
+  assert_no_if_or_continue_on_error(native_step, cmd)
+end
+pairing = tailcat.fetch("steps").find { |step| step["name"] == "Smoke test local pairing" }
+unless pairing && pairing["shell"] == "bash" && pairing["if"] == "runner.os == 'Linux'" &&
+       !pairing["continue-on-error"] &&
+       pairing["run"].include?("GOFLAGS=-json bash ./scripts/test-linux-tailcat-package.sh") &&
+       pairing["run"].include?('jq -es') &&
+       pairing["run"].include?('.Test == "TestPackagedTailcatStartsAndPairs" and .Action == "pass"') &&
+       pairing["run"].include?("length == 1")
+  check_fail("Linux 配对测试必须证明目标用例恰好通过一次。")
+end
+
+docs_path = ".github/workflows/docs-ci.yml"
+docs_workflow = load_workflow(docs_path)
+docs_triggers = triggers(docs_workflow, docs_path)
+docs_push_paths = Array(docs_triggers.dig("push", "paths"))
 go_workflow = load_workflow(".github/workflows/go-ci.yml")
+go_route = go_workflow.fetch("jobs").fetch("go-route")
+unless go_route["uses"] == "./.github/workflows/apple-route.yml" && go_route["with"] == {"lane" => "linux_go"}
+  check_fail("Go 仅能复用受信基线验证的 Linux Go 记录。")
+end
+assert_no_if_or_continue_on_error(go_route, "Go 分流")
+hosted_go = "needs.go-route.outputs.route != 'studio'"
+%w[verify verify-windows].each do |name|
+  job = go_workflow.fetch("jobs").fetch(name)
+  check_fail("Go 检查必须依赖分流结果。") unless job["needs"] == "go-route"
+  assert_no_if_or_continue_on_error(job, name)
+end
 windows_go_steps = go_workflow.fetch("jobs").fetch("verify-windows").fetch("steps")
 # pwsh 步骤以最后一个原生命令的退出码结束，每条独立检查必须单独返回结果。
 required_windows_commands = [
   "go mod tidy",
   "git diff --exit-code -- go.mod go.sum",
   "go vet ./...",
-  "go test ./... -count=1",
   /\Ago build [^\n;&|]+ \.\/cmd\/agentd\z/,
   /\Ago build [^\n;&|]+ \.\/cmd\/mimi-remote-tray\z/,
 ]
 required_windows_commands.each do |command|
   step = windows_go_steps.find { |entry| command === entry["run"].to_s.strip }
   check_fail("Windows Go CI 缺少独立步骤 #{command}。") unless step
-  assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}")
+  native = command == "go vet ./..."
+  assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}", allow_if: native ? nil : hosted_go)
 end
+windows_test = windows_go_steps.find { |entry| entry["name"] == "Test" }
+unless windows_test && windows_test["shell"] == "bash" &&
+       windows_test["run"].is_a?(String) &&
+       windows_test["run"].include?("scripts/test-windows-go.py") &&
+       windows_test["run"].include?("git diff --name-only -z --no-renames") &&
+       windows_test["run"].include?("--all") &&
+       windows_test["run"].include?("pull_request|push")
+  check_fail("Windows Go CI 的 Test 必须按变更路径选择 Windows 包并保留全量回退。")
+end
+assert_no_if_or_continue_on_error(windows_test, "Windows Go CI Test")
+windows_policy = windows_go_steps.find { |entry| entry["name"] == "Check Windows packaging policy" }
+unless windows_policy && windows_policy["run"].to_s.strip == "./scripts/test-windows-install.ps1"
+  check_fail("Windows Go CI 必须始终运行打包策略检查。")
+end
+assert_no_if_or_continue_on_error(windows_policy, "Windows Go CI Check Windows packaging policy")
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
-[go_workflow, ios_workflow].each do |workflow|
-  push_paths = Array(triggers(workflow, "language workflow").dig("push", "paths"))
-  if push_paths.any? { |path| path == "README.md" || path == "README.zh-CN.md" || path.start_with?("docs/") }
-    abort("PR Gate 自检失败：Go/iOS main push 不得再由纯文档路径触发。")
+ios_triggers = triggers(ios_workflow, ".github/workflows/ios-ci.yml")
+tailcat_input = ios_triggers.dig("workflow_call", "inputs", "tailcat_integration")
+unless tailcat_input.is_a?(Hash) && tailcat_input["type"] == "string" && tailcat_input["default"] == "true"
+  check_fail("iOS CI 必须声明 fail-closed 的 tailcat_integration 输入。")
+end
+full_path = ".github/workflows/ios-full-tests.yml"
+full = load_workflow(full_path)
+full_events = triggers(full, full_path)
+full_job = full.dig("jobs", "full-xctest")
+full_steps = full_job.fetch("steps")
+suite = full_steps.find { |step| step["id"] == "suite" }
+projection = full_steps.find { |step| step["name"] == "Require first-pass PR core results" }
+unless jobs.dig("ios", "with", "core_in_full") == "${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}" &&
+       jobs.dig("ios", "with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}" &&
+       full_job["if"] == "needs.apple-route.outputs.route == 'hosted'" && !full_job["continue-on-error"] && suite && !suite["if"] && !suite["continue-on-error"] &&
+       suite["run"].include?("--record-failed-snapshots") && projection &&
+       full_steps.index(projection) > full_steps.index(suite) && projection["if"] == "github.event_name == 'pull_request'" &&
+       projection["shell"] == "bash" && !projection["continue-on-error"] &&
+       projection["run"].include?('verify-pr core "$dir/tests.json" --from-full')
+  check_fail("只有同时核对全量和核心首轮结果的 PR 才能省去重复核心运行。")
+end
+check_fail("全量测试必须由 PR Gate 唯一调用，并保留手动触发；每日定时由 Studio LaunchAgent 承担。") unless
+  full_events.keys.sort == %w[workflow_call workflow_dispatch]
+setup = load_workflow(".github/actions/setup-ios-simulator/action.yml")
+setup.dig("runs", "steps").each do |item|
+  next unless item.key?("uses")
+  check_fail("iOS 初始化 Action 必须固定完整 SHA。") unless item["uses"].match?(/@[0-9a-f]{40}\z/)
+end
+restores = setup.dig("runs", "steps").select { |s| s.key?("uses") }
+unless restores.size == 2 && restores.all? { |s| s["uses"].start_with?("actions/cache/restore@") }
+  check_fail("模拟器准备阶段只能恢复 Tailcat 和 Xcode 缓存。")
+end
+tailcat_restore = restores.find { |s| s["id"] == "tailcat" }
+unless tailcat_restore && tailcat_restore.dig("with", "restore-keys").include?("tailcat-mobile-v1-")
+  check_fail("需兼容已有的 main 框架缓存。")
+end
+writers = []
+[ios_workflow, full].each do |workflow|
+  workflow.fetch("jobs").each do |job_name, job|
+    Array(job["steps"]).each do |step|
+      next unless step["uses"].to_s.match?(%r{\Aactions/cache(/save)?@})
+      unless job_name == "conversation-regressions" && step["uses"].start_with?("actions/cache/save@") &&
+             step["if"].to_s.start_with?("github.event_name == 'push' && github.ref == 'refs/heads/main' && ")
+        check_fail("仅 main push 的核心回归可写入模拟器缓存。")
+      end
+      writers << step.dig("with", "key")
+    end
   end
 end
+unless writers.sort == %w[derived-key tailcat-key].map { |k| "${{ steps.ios-derived-cache.outputs.#{k} }}" }
+  check_fail("必须按原始缓存键分别预热 Tailcat、Xcode。")
+end
+
+main_path = ".github/workflows/main-ci.yml"
+main = load_workflow(main_path)
+unless triggers(main, main_path) == {"push" => {"branches" => ["main"]}}
+  check_fail("Main CI 必须覆盖所有 main push。")
+end
+main_scope = main.fetch("jobs").fetch("scope")
+assert_no_if_or_continue_on_error(main_scope, "Main CI scope")
+unless main_scope["permissions"] == {"contents" => "read", "actions" => "read", "statuses" => "read", "pull-requests" => "read"} &&
+       main_scope.dig("steps", 0, "with") == {"fetch-depth" => 0, "persist-credentials" => false} &&
+       main_scope.dig("steps", 1) == {"id" => "scope", "env" => {"GH_TOKEN" => "${{ github.token }}"}, "run" => "python3 -I -B scripts/ci-main.py"}
+  check_fail("Main CI 必须核对合并双亲、树和 PR 结果。")
+end
+unless main_scope.dig("outputs", "tailcat_integration") == "${{ steps.scope.outputs.tailcat_integration }}" &&
+       main.fetch("jobs").fetch("ios").dig("with", "tailcat_integration") == "${{ needs.scope.outputs.tailcat_integration }}"
+  check_fail("Main CI 必须把 Tailcat 集成范围传给 iOS 工作流。")
+end
+expected_calls.each do |job_id, workflow_path|
+  called = triggers(load_workflow(workflow_path), workflow_path)
+  if job_id == "repository-safety"
+    check_fail("完整历史安全门必须独立执行。") unless called["push"] == {"branches" => ["main"]}
+    next
+  end
+  check_fail("#{workflow_path} 不应重复监听 push。") if called.key?("push")
+  next if %w[ios-full tailcat].include?(job_id) # PR-only like Darwin Go
+  key = job_id == "codex-protocol" ? "protocol" : job_id
+  job = main.fetch("jobs").fetch(key)
+  assert_no_if_or_continue_on_error(job, key, allow_if: "needs.scope.outputs.#{key} != 'false'")
+  unless job["needs"] == "scope" && job["uses"] == workflow_path &&
+         main_scope.dig("outputs", key) == "${{ steps.scope.outputs.#{key} }}"
+    check_fail("Main CI #{key} 必须复用 PR 的工作流并核验对应结果。")
+  end
+end
+check_fail("公开仓库门禁必须检查源码行数。") unless
+  File.readlines("scripts/check-public-repo-safety.sh", chomp: true).include?("bash ./scripts/check-source-size.sh")
 
 safety_path = ".github/workflows/public-repo-safety.yml"
 safety_workflow = load_workflow(safety_path)

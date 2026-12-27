@@ -39,8 +39,8 @@ final class NotificationTitleCacheTests: XCTestCase {
         XCTAssertEqual(profileTag.count, 16)
         XCTAssertEqual(profileTag, profileTag.lowercased())
         XCTAssertEqual(
-            NotificationSessionTag.cacheKey(profileTag: profileTag.uppercased(), sessionTag: "9e61bad1e6c4ddaf"),
-            profileTag + ":9E61BAD1E6C4DDAF"
+            NotificationSessionTag.cacheKey(profileTag: profileTag.uppercased(), runtime: "codex", sessionTag: "9e61bad1e6c4ddaf"),
+            profileTag + ":codex:9E61BAD1E6C4DDAF"
         )
     }
 
@@ -49,7 +49,7 @@ final class NotificationTitleCacheTests: XCTestCase {
     func testRoundTripPreservesEntriesAndProfileCount() throws {
         let entries = [
             key("p1", "thread-1"): entry(title: "重构登录页", project: "mimi-remote"),
-            key("p1", "thread-2"): entry(title: "Fix CI", project: "agentd", runtime: "claude", hostName: "Studio"),
+            key("p1", "thread-2", runtime: "claude"): entry(title: "Fix CI", project: "agentd", runtime: "claude", hostName: "Studio"),
         ]
         try NotificationTitleCache.write(entries: entries, profileCount: 2, fileURL: fileURL)
 
@@ -125,16 +125,16 @@ final class NotificationTitleCacheTests: XCTestCase {
             entries: [key("p1", "thread-1"): entry(title: "重构登录页")]
         )
         let tag = NotificationSessionTag.messageTag(threadID: "thread-1")
-        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), sessionTag: tag)?.title, "重构登录页")
+        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: tag)?.title, "重构登录页")
         XCTAssertEqual(
-            cache.entry(profileTag: profileTag("p1").uppercased(), sessionTag: tag.lowercased())?.title,
+            cache.entry(profileTag: profileTag("p1").uppercased(), runtime: "codex", sessionTag: tag.lowercased())?.title,
             "重构登录页",
             "大小写差异不应影响命中"
         )
-        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), sessionTag: NotificationSessionTag.messageTag(threadID: "thread-9")))
-        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), sessionTag: String(tag.prefix(8))), "既不是 16 位也不是 4 位的标签不匹配")
-        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), sessionTag: ""))
-        XCTAssertNil(cache.entry(profileTag: "", sessionTag: tag))
+        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: NotificationSessionTag.messageTag(threadID: "thread-9")))
+        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: String(tag.prefix(8))), "既不是 16 位也不是 4 位的标签不匹配")
+        XCTAssertNil(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: ""))
+        XCTAssertNil(cache.entry(profileTag: "", runtime: "codex", sessionTag: tag))
     }
 
     func testPrefixLookupRequiresUniqueMatchWithinProfile() {
@@ -148,7 +148,7 @@ final class NotificationTitleCacheTests: XCTestCase {
             entries: [key("p1", "thread-1"): entry(title: "唯一命中")]
         )
         XCTAssertEqual(
-            unique.entry(profileTag: profileTag("p1"), sessionTag: NotificationSessionTag.approvalTag(threadID: "thread-1"))?.title,
+            unique.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: NotificationSessionTag.approvalTag(threadID: "thread-1"))?.title,
             "唯一命中"
         )
 
@@ -156,14 +156,14 @@ final class NotificationTitleCacheTests: XCTestCase {
             profileCount: 1,
             entries: [
                 key("p1", "thread-1"): entry(title: "A"),
-                NotificationSessionTag.cacheKey(profileTag: profileTag("p1"), sessionTag: colliding): entry(title: "B"),
+                NotificationSessionTag.cacheKey(profileTag: profileTag("p1"), runtime: "codex", sessionTag: colliding): entry(title: "B"),
             ]
         )
         XCTAssertNil(
-            ambiguous.entry(profileTag: profileTag("p1"), sessionTag: String(tag1.prefix(4))),
+            ambiguous.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: String(tag1.prefix(4))),
             "同一档案下多条命中时必须放弃改写，不能猜"
         )
-        XCTAssertEqual(ambiguous.entry(profileTag: profileTag("p1"), sessionTag: tag1)?.title, "A", "16 位仍能精确命中")
+        XCTAssertEqual(ambiguous.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: tag1)?.title, "A", "16 位仍能精确命中")
     }
 
     func testLookupIsScopedToProfile() {
@@ -175,13 +175,13 @@ final class NotificationTitleCacheTests: XCTestCase {
             ]
         )
         let tag = NotificationSessionTag.messageTag(threadID: "thread-1")
-        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), sessionTag: tag)?.title, "Mac A")
-        XCTAssertEqual(cache.entry(profileTag: profileTag("p2"), sessionTag: tag)?.title, "Mac B")
-        XCTAssertNil(cache.entry(profileTag: profileTag("p3"), sessionTag: tag))
+        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: tag)?.title, "Mac A")
+        XCTAssertEqual(cache.entry(profileTag: profileTag("p2"), runtime: "codex", sessionTag: tag)?.title, "Mac B")
+        XCTAssertNil(cache.entry(profileTag: profileTag("p3"), runtime: "codex", sessionTag: tag))
         // 前缀匹配同样按档案隔离：p1 与 p2 各自只有一条，不算歧义。
         let short = String(tag.prefix(4))
-        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), sessionTag: short)?.title, "Mac A")
-        XCTAssertEqual(cache.entry(profileTag: profileTag("p2"), sessionTag: short)?.title, "Mac B")
+        XCTAssertEqual(cache.entry(profileTag: profileTag("p1"), runtime: "codex", sessionTag: short)?.title, "Mac A")
+        XCTAssertEqual(cache.entry(profileTag: profileTag("p2"), runtime: "codex", sessionTag: short)?.title, "Mac B")
     }
 
     func testEntrySanitizesFreeText() {
@@ -205,6 +205,7 @@ final class NotificationTitleCacheTests: XCTestCase {
             makeSession(id: "thread-1", title: "重构登录页", resumeID: "resume-1"),
             makeSession(id: "thread-2", title: "   ", resumeID: nil),
             makeSession(id: "draft-1", title: "草稿", resumeID: nil, source: "local", status: "draft"),
+            makeSession(id: "pending", title: "占位", resumeID: nil, source: "local", status: "running"),
             makeSession(id: "thread-3", title: "Claude 任务", resumeID: "thread-3", runtimeProvider: "claude"),
             makeSession(id: "session-4", title: "DeepSeek 任务", resumeID: nil, runtimeProvider: "deepseek"),
         ]
@@ -212,30 +213,180 @@ final class NotificationTitleCacheTests: XCTestCase {
         let entries = NotificationTitleCacheWriter.entries(sessions: sessions, profileTag: tag, hostName: "Studio")
 
         XCTAssertEqual(entries.count, 4, "thread-1 按 id 与 resumeID 各登记一次，thread-3 的 resumeID 与 id 相同只登记一次")
-        XCTAssertEqual(entries[key("p1", "session-4")]?.runtime, "deepseek")
+        XCTAssertEqual(entries[key("p1", "session-4", runtime: "deepseek")]?.runtime, "deepseek")
         XCTAssertEqual(entries[key("p1", "thread-1")]?.title, "重构登录页")
         XCTAssertEqual(entries[key("p1", "resume-1")]?.title, "重构登录页")
         XCTAssertEqual(entries[key("p1", "thread-1")]?.runtime, "codex")
         XCTAssertEqual(entries[key("p1", "thread-1")]?.hostName, "Studio")
         XCTAssertEqual(entries[key("p1", "thread-1")]?.project, "Mimi Demo")
-        XCTAssertEqual(entries[key("p1", "thread-3")]?.runtime, "claude")
+        XCTAssertEqual(entries[key("p1", "thread-3", runtime: "claude")]?.runtime, "claude")
         XCTAssertNil(entries[key("p1", "thread-2")])
         XCTAssertNil(entries[key("p1", "draft-1")])
+        XCTAssertNil(entries[key("p1", "pending")])
         for value in entries.values {
             XCTAssertFalse(value.project.contains("/private/"), "缓存里不能出现工作目录路径")
         }
     }
 
-    func testWriterMergeReplacesOwnProfileAndKeepsOthers() {
-        let existing = [
-            key("p1", "thread-old"): entry(title: "旧会话"),
-            key("p2", "thread-x"): entry(title: "另一台 Mac"),
+    private var profiles: [ConnectionProfile] {
+        [
+            ConnectionProfile(id: "a", displayName: "Studio", endpoint: "https://a.invalid", lastSuccessfulAt: nil, installationID: "p1"),
+            ConnectionProfile(id: "b", displayName: "Laptop", endpoint: "https://b.invalid", lastSuccessfulAt: nil, installationID: "p2")
         ]
-        let fresh = [key("p1", "thread-new"): entry(title: "新会话")]
-        let merged = NotificationTitleCacheWriter.merge(existing: existing, fresh: fresh, profileTag: profileTag("p1"))
-        XCTAssertNil(merged[key("p1", "thread-old")], "当前档案的旧条目整体替换")
-        XCTAssertEqual(merged[key("p1", "thread-new")]?.title, "新会话")
-        XCTAssertEqual(merged[key("p2", "thread-x")]?.title, "另一台 Mac", "其它档案的条目保留")
+    }
+
+    private func lookup(_ host: String, _ thread: String = "shared", runtime: String = "codex") -> NotificationTitleCache.Lookup {
+        NotificationTitleCache.lookup(
+            profileTag: profileTag(host),
+            runtime: runtime,
+            sessionTag: NotificationSessionTag.messageTag(threadID: thread),
+            fileURL: fileURL
+        )
+    }
+
+    @MainActor
+    func testWriterPreservesPartialPagesAndUnrelatedHostsButPurgesRevokedHost() {
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL, debounceInterval: 0)
+        let old = makeSession(id: "shared", title: "First", resumeID: nil)
+        let next = makeSession(id: "fresh", title: "Second", resumeID: nil)
+        let other = makeSession(id: "shared", title: "Other", resumeID: nil)
+        writer.synchronize(sessions: [old], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.synchronize(sessions: [next], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.synchronize(sessions: [other], profiles: profiles, activeProfileID: "b", isEnabled: true)
+        writer.synchronize(sessions: [], profiles: profiles, activeProfileID: nil, isEnabled: true)
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p1").entry?.title, "First")
+        XCTAssertEqual(lookup("p1", "fresh").entry?.title, "Second")
+        XCTAssertEqual(lookup("p2").entry?.title, "Other")
+        XCTAssertTrue(lookup("p2").showsHostName)
+        writer.synchronize(
+            sessions: [other], profiles: [profiles[0]], activeProfileID: "b", isEnabled: true, registeredIDs: ["a", "b"]
+        )
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p2").entry?.title, "Other", "档案暂时缺席不抹掉旧页")
+        writer.synchronize(sessions: [old], profiles: profiles, activeProfileID: "a", isEnabled: true, registeredIDs: ["b"])
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p1").outcome, .sourceUnknown)
+        XCTAssertNil(NotificationTitleCache.load(fileURL: fileURL).entries[key("p1", "shared")])
+        XCTAssertEqual(lookup("p2").entry?.title, "Other")
+        XCTAssertFalse(lookup("p2").showsHostName)
+    }
+
+    @MainActor
+    func testSourceIndexSurvivesTitleLossAndRebuildsBothIndependentFiles() throws {
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL, debounceInterval: 0)
+        let rows = [makeSession(id: "shared", title: "First", resumeID: nil)]
+        let sourceURL = fileURL.deletingLastPathComponent().appendingPathComponent(NotificationTitleCache.sourcesFileName)
+        func refresh() {
+            writer.synchronize(sessions: rows, profiles: profiles, activeProfileID: "a", isEnabled: true)
+            writer.waitForPendingWrites()
+        }
+        refresh()
+        XCTAssertEqual(lookup("p2").outcome, .titleUnknown)
+        XCTAssertEqual(lookup("p2").hostName, "Laptop", "从未访问的第二台电脑也要显示来源")
+        try FileManager.default.removeItem(at: fileURL)
+        XCTAssertEqual(lookup("p1").outcome, .titleMissing)
+        XCTAssertEqual(lookup("p1").hostName, "Studio")
+        refresh()
+        XCTAssertEqual(lookup("p1").entry?.title, "First", "即使内存快照没有改变也必须重写")
+        try Data("broken".utf8).write(to: fileURL)
+        XCTAssertEqual(lookup("p1").outcome, .titleCorrupt)
+        XCTAssertEqual(lookup("p1").hostName, "Studio")
+        refresh()
+        XCTAssertEqual(lookup("p1").entry?.title, "First")
+        try FileManager.default.removeItem(at: sourceURL)
+        XCTAssertEqual(lookup("p1").outcome, .sourceMissing)
+        XCTAssertNil(lookup("p1").entry, "孤立标题不应显示")
+        refresh()
+        XCTAssertEqual(lookup("p1").hostName, "Studio")
+        try Data("broken".utf8).write(to: sourceURL)
+        XCTAssertEqual(lookup("p1").outcome, .sourceCorrupt)
+        XCTAssertNil(lookup("p1").entry)
+        refresh()
+        XCTAssertEqual(lookup("p1").outcome, .hit)
+        let encoded = try String(contentsOf: sourceURL, encoding: .utf8)
+        for raw in ["First", "shared", "p1", "a.invalid"] {
+            XCTAssertFalse(encoded.contains(raw))
+        }
+    }
+
+    @MainActor
+    func testMigrationImportsOnlyRegisteredUniqueKnownRuntimeEntriesAndRemovesV1() throws {
+        let legacy = fileURL.deletingLastPathComponent().appendingPathComponent(NotificationTitleCache.legacyFileName)
+        let oldKey = profileTag("p1") + ":" + NotificationSessionTag.messageTag(threadID: "shared")
+        let collision = profileTag("p1") + ":" + NotificationSessionTag.messageTag(threadID: "ambiguous")
+        let unknown = profileTag("p2") + ":" + NotificationSessionTag.messageTag(threadID: "shared")
+        let invalid = profileTag("p1") + ":" + NotificationSessionTag.messageTag(threadID: "invalid")
+        try NotificationTitleCache.write(entries: [
+            oldKey: entry(title: "Previous", runtime: "claude"),
+            collision: entry(title: "A"),
+            collision.lowercased(): entry(title: "B"),
+            unknown: entry(title: "Unpaired"),
+            invalid: entry(title: "Unsupported", runtime: "unknown")
+        ], fileURL: legacy)
+        var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: legacy)) as? [String: Any])
+        payload["schemaVersion"] = 1
+        try JSONSerialization.data(withJSONObject: payload).write(to: legacy)
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL)
+        writer.synchronize(sessions: [], profiles: profiles, activeProfileID: nil, isEnabled: true, registeredIDs: ["a"])
+        writer.waitForPendingWrites()
+        XCTAssertEqual(NotificationTitleCache.load(fileURL: fileURL).schemaVersion, 2)
+        XCTAssertEqual(NotificationTitleCache.load(fileURL: fileURL).entries.count, 1)
+        XCTAssertEqual(lookup("p1", runtime: "claude").entry?.title, "Previous")
+        XCTAssertNil(lookup("p1").entry)
+        XCTAssertNil(lookup("p1", "ambiguous").entry)
+        XCTAssertNil(lookup("p2").entry)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    @MainActor
+    func testRuntimeAndAliasSeparationIncludingConflictingIdentifiers() {
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL, debounceInterval: 0)
+        let a = makeSession(id: "shared", title: "A", resumeID: "resume")
+        let b = makeSession(id: "shared", title: "B", resumeID: "resume", runtimeProvider: "claude")
+        let c = makeSession(id: "conflict", title: "C", resumeID: "resume")
+        writer.synchronize(sessions: [a, b], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p1").entry?.title, "A")
+        XCTAssertEqual(lookup("p1", runtime: "claude").entry?.title, "B")
+        XCTAssertEqual(lookup("p1", "resume").entry?.title, "A")
+        XCTAssertEqual(lookup("p1", "resume", runtime: "claude").entry?.title, "B")
+        XCTAssertNil(lookup("p1", runtime: "deepseek").entry)
+        writer.synchronize(sessions: [a, b, c], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.waitForPendingWrites()
+        XCTAssertNil(lookup("p1", "resume").entry)
+        XCTAssertEqual(lookup("p1", "resume", runtime: "claude").entry?.title, "B")
+    }
+
+    @MainActor
+    func testFreshAliasTitleRenameAndDisableBypassThrottle() {
+        let queue = DispatchQueue(label: "cache-test")
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL, debounceInterval: 60, queue: queue)
+        var sources = profiles
+        let draft = makeSession(id: "draft", title: "Draft", resumeID: nil, source: "local", status: "draft")
+        writer.synchronize(sessions: [draft], profiles: sources, activeProfileID: "a", isEnabled: true)
+        let task = makeSession(id: "shared", title: "First", resumeID: "resume")
+        writer.synchronize(sessions: [task], profiles: sources, activeProfileID: "a", isEnabled: true)
+        queue.sync {}
+        XCTAssertEqual(lookup("p1", "resume").entry?.title, "First")
+        let renamed = makeSession(id: "shared", title: "Renamed", resumeID: "resume")
+        sources[0].displayName = "New Computer"
+        writer.synchronize(sessions: [renamed], profiles: sources, activeProfileID: "a", isEnabled: true)
+        queue.sync {}
+        XCTAssertEqual(lookup("p1").entry?.title, "Renamed")
+        XCTAssertEqual(lookup("p1").hostName, "New Computer")
+        writer.synchronize(sessions: [renamed], profiles: sources, activeProfileID: "a", isEnabled: true)
+        writer.synchronize(sessions: [], profiles: sources, activeProfileID: nil, isEnabled: false)
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p1").outcome, .sourceMissing, "未执行的旧写入不得复活已清空的来源")
+        XCTAssertEqual(NotificationTitleCache.load(fileURL: fileURL), .empty)
+    }
+
+    func testStatisticsUseOnlyFixedOutcomes() {
+        for result in [NotificationTitleCache.Lookup.Outcome.titleUnknown, .sourceUnknown, .titleUnknown] {
+            NotificationTitleCache.Statistics.record(result, fileURL: fileURL)
+        }
+        XCTAssertEqual(NotificationTitleCache.Statistics.counts(fileURL: fileURL), [.titleUnknown: 2, .sourceUnknown: 1])
     }
 
     @MainActor
@@ -252,7 +403,7 @@ final class NotificationTitleCacheTests: XCTestCase {
         var loaded = NotificationTitleCache.load(fileURL: fileURL)
         let expectedTag = NotificationSessionTag.profileTag(installationID: "installation-1")
         XCTAssertEqual(
-            loaded.entry(profileTag: expectedTag, sessionTag: NotificationSessionTag.messageTag(threadID: "thread-1"))?.title,
+            loaded.entry(profileTag: expectedTag, runtime: "codex", sessionTag: NotificationSessionTag.messageTag(threadID: "thread-1"))?.title,
             "重构登录页"
         )
         XCTAssertEqual(loaded.profileCount, 2)
@@ -280,9 +431,10 @@ final class NotificationTitleCacheTests: XCTestCase {
         NotificationSessionTag.profileTag(installationID: installationID)
     }
 
-    private func key(_ installationID: String, _ threadID: String) -> String {
+    private func key(_ installationID: String, _ threadID: String, runtime: String = "codex") -> String {
         NotificationSessionTag.cacheKey(
             profileTag: profileTag(installationID),
+            runtime: runtime,
             sessionTag: NotificationSessionTag.messageTag(threadID: threadID)
         )
     }
@@ -357,20 +509,13 @@ final class NotificationTitleCacheTests: XCTestCase {
         XCTAssertEqual(coherence.profileDidPublish("mac-b"), required)
     }
 
+    @MainActor
     func testMergeWithEmptyFreshKeepsExistingTitles() {
-        let entry = NotificationTitleCache.Entry(
-            title: "修复通知",
-            project: "mimi",
-            runtime: "codex",
-            hostName: "Mac",
-            updatedAt: Date(timeIntervalSince1970: 1)
-        )
-        let existing = ["aaaaaaaaaaaaaaaa:0123456789ABCDEF": entry]
-        let merged = NotificationTitleCacheWriter.merge(
-            existing: existing,
-            fresh: [:],
-            profileTag: "aaaaaaaaaaaaaaaa"
-        )
-        XCTAssertEqual(merged, existing)
+        let writer = NotificationTitleCacheWriter(fileURL: fileURL, debounceInterval: 0)
+        let session = makeSession(id: "shared", title: "A", resumeID: nil)
+        writer.synchronize(sessions: [session], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.synchronize(sessions: [], profiles: profiles, activeProfileID: "a", isEnabled: true)
+        writer.waitForPendingWrites()
+        XCTAssertEqual(lookup("p1").entry?.title, "A")
     }
 }

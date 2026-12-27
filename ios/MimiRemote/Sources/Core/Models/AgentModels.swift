@@ -117,6 +117,17 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// Codex 会话的 writer 被电脑上另一个 Codex 进程占着（通常是普通 Desktop “This Mac”）。只说明
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
+    // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
+    var codexStateConnection: UUID?
+    var codexStateConnectionCreatedAt: UInt64?
+    var codexReceipt: CodexReadReceipt?
+    // 补页期间随已返回的行传递，只有实际落库时才按通知处理。不会写入历史或跨连接复用。
+    var codexPageNotices: [CodexReadReceipt] = []
+    // 同一次补页中被后页覆盖的版本，只用于识别重播，不作为当前回执。
+    var codexPageReplacedRevisions: [String] = []
+    // 同版手动未读在连续补页中首次出现的记录。只用于判断本次停留，入库后清空。
+    var codexPageFirstManual: CodexReadReceipt?
+    var desktopTurn: CodexDesktopTurn?
     /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
     var externalSyncState: ExternalSessionSyncState? = nil
     /// Claude 桌面版"主会话派生会话"的父会话线程 ID，只用于列表分组展示。
@@ -610,6 +621,11 @@ extension AgentSession {
             return foregroundActivity.displayStatus
         }
         switch state {
+        case .running(.external):
+            return AgentSessionDisplayStatus(
+                title: L10n.text("ui.running_on_computer"), systemImage: "desktopcomputer",
+                tone: .active, showsSpinner: true, staysVisibleInList: true
+            )
         case .running(.computer):
             // 电脑上的 Claude Code / 桌面端在跑：是进行中，但不由这里驱动，文字点明在哪跑。
             return AgentSessionDisplayStatus(title: L10n.text("ui.running_on_computer"), systemImage: "desktopcomputer", tone: .active, showsSpinner: true)
@@ -625,7 +641,7 @@ extension AgentSession {
 
         // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。
         // 服务端确认 rollout 正在写入（busy）或等待确认（waiting）时分层展示；静态占锁仍只说“已在电脑打开”，绝不假转圈。
-        if writerHeldElsewhere == true {
+        if isExternallyHeldOnComputer {
             if let reason = externalWaitingReason {
                 return AgentSessionDisplayStatus(
                     title: reason.title,
@@ -645,7 +661,7 @@ extension AgentSession {
                 )
             }
             return AgentSessionDisplayStatus(
-                title: L10n.text("ui.session_open_on_computer"),
+                title: L10n.text(desktopTurn == .unknown ? "ui.computer_status_unknown" : "ui.session_open_on_computer"),
                 systemImage: "desktopcomputer",
                 tone: .neutral,
                 showsSpinner: false,
@@ -1167,7 +1183,14 @@ enum ConversationImageItemProjection {
             source = result.flatMap(supportedImageSource) ?? firstNonEmptyPath(in: item, keys: ["savedPath", "saved_path"])
         case "imageView":
             title = L10n.text("ui.screenshot")
-            source = firstNonEmptyPath(in: item, keys: ["path"])
+            let path = firstNonEmptyPath(in: item, keys: ["path"])
+            if let media = item["historyMediaUrl"]?.stringValue, media.hasPrefix("agentd-history-media://") {
+                // 片段仅供客户端在短期缓存失效时回退，不能拼进历史媒体的请求 ID。
+                let fallback = path?.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+                source = media + (fallback.map { "#path=" + $0 } ?? "")
+            } else {
+                source = path
+            }
         default:
             return nil
         }
@@ -1501,7 +1524,8 @@ enum ConversationFileReferenceDetector {
         .union(CharacterSet(charactersIn: "`\"'“”‘’([{<：:，,;；"))
     private static let candidateStopCharacters = CharacterSet.newlines
         .union(.controlCharacters)
-        .union(CharacterSet(charactersIn: "`\"'“”‘’<>"))
+        .union(CharacterSet(charactersIn: "`\"'“”‘’<>[]{}"))
+        .union(CharacterSet(charactersIn: "\u{FF0C}\u{3002}\u{FF01}\u{FF1F}\u{FF1B}\u{FF1A}\u{3001}\u{FF08}\u{FF09}\u{3010}\u{3011}\u{300A}\u{300B}"))
     private static let extensionTerminatorCharacters = CharacterSet.whitespacesAndNewlines
         .union(.controlCharacters)
         .union(CharacterSet(charactersIn: "`\"'“”‘’()[]{}<>,;:.!?。！？、，；："))
@@ -1517,6 +1541,11 @@ enum ConversationFileReferenceDetector {
     static func isImagePath(_ path: String) -> Bool {
         let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
         return imageExtensions.contains(ext)
+    }
+
+    static func isPreviewablePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return previewExtensions.contains(ext)
     }
 
     private static func references(
@@ -1573,6 +1602,10 @@ enum ConversationFileReferenceDetector {
         start: String.Index,
         allowedExtensions: [String]
     ) -> (value: String, end: String.Index)? {
+        var enclosingParenDepth = 0
+        if start > text.startIndex, text[text.index(before: start)] == "(" {
+            enclosingParenDepth = 1
+        }
         var index = start
         while index < text.endIndex {
             if index != start, isPathStart(in: text, at: index) {
@@ -1582,6 +1615,17 @@ enum ConversationFileReferenceDetector {
             let character = text[index]
             if characterBelongsToSet(character, candidateStopCharacters) {
                 return nil
+            }
+
+            if enclosingParenDepth > 0 {
+                if character == "(" {
+                    enclosingParenDepth += 1
+                } else if character == ")" {
+                    enclosingParenDepth -= 1
+                    if enclosingParenDepth == 0 {
+                        return nil
+                    }
+                }
             }
 
             if character == "." {
@@ -1594,11 +1638,30 @@ enum ConversationFileReferenceDetector {
                     }
                     return (String(text[start..<extensionEnd]), extensionEnd)
                 }
+                if isNonPreviewExtensionTerminated(in: text, at: extensionStart) {
+                    return nil
+                }
             }
 
             index = text.index(after: index)
         }
         return nil
+    }
+
+    /// 非预览后缀（如 .ts/.swift/.go）后紧跟空白、逗号或分号时中止候选路径，
+    /// 避免跨过正文连接词把后续 .md/.txt 拼接进来。
+    private static func isNonPreviewExtensionTerminated(in text: String, at extensionStart: String.Index) -> Bool {
+        var end = extensionStart
+        var count = 0
+        while end < text.endIndex, count < 10 {
+            let ch = text[end]
+            guard ch.isASCII, ch.isLetter else { break }
+            end = text.index(after: end)
+            count += 1
+        }
+        guard count > 0, end < text.endIndex else { return false }
+        let next = text[end]
+        return next == "," || next == ";" || characterBelongsToSet(next, .whitespacesAndNewlines)
     }
 
     private static func isPathStart(in text: String, at index: String.Index) -> Bool {
@@ -1704,6 +1767,8 @@ struct ConversationMessage: Identifiable, Hashable {
     var kind: MessageKind
     var content: String {
         didSet {
+            // 快照副本仍可能展示旧正文。替换缓存，不能清空副本共享的那一份。
+            timelineTextCache = TimelineTextCache()
             if let appendedContentForFingerprint {
                 updateRenderFingerprint(appending: appendedContentForFingerprint)
             } else {
@@ -1727,6 +1792,38 @@ struct ConversationMessage: Identifiable, Hashable {
     private(set) var contentDigest: UInt64
     private(set) var contentByteCount: Int
     private var appendedContentForFingerprint: String?
+
+    // 只在时间线首次估高时扫描正文。流式片段可能与前文合成一个字符或跨段组成图片标记。
+    @MainActor
+    private final class TimelineTextCache {
+        nonisolated init() {}
+        var metrics: (approxLines: Int, hasImageMarker: Bool)?
+    }
+
+    private var timelineTextCache = TimelineTextCache()
+
+#if DEBUG
+    @MainActor var hasCachedTimelineTextMetricsForTesting: Bool { timelineTextCache.metrics != nil }
+#endif
+
+    @MainActor
+    var timelineTextMetrics: (approxLines: Int, hasImageMarker: Bool) {
+        if let metrics = timelineTextCache.metrics { return metrics }
+        // 估高在第 36 行封顶。按 Character 判断换行，图片标记仍需检查全文。
+        let columns = 24
+        let maxLines = 36
+        let lastLineStart = (maxLines - 1) * columns + 1
+        let lines: Int
+        if contentByteCount >= lastLineStart,
+           content.index(content.startIndex, offsetBy: lastLineStart, limitedBy: content.endIndex) != nil {
+            lines = maxLines
+        } else {
+            lines = max(1, (content.count + columns - 1) / columns)
+        }
+        let metrics = (lines, content.contains("![") || content.contains("agentd-history-media://"))
+        timelineTextCache.metrics = metrics
+        return metrics
+    }
 
     var renderFingerprint: ConversationMessageRenderFingerprint {
         ConversationMessageRenderFingerprint(
@@ -1920,6 +2017,8 @@ enum MessageSendStatus: String, Codable, Hashable {
 
 enum UserMessageDelivery: String, Codable, Hashable {
     case queued
+    // 跨进程发送的本地占位只能由同 client ID 的服务端消息确认。
+    case desktopQueued
     case guided
     case injected
 }
@@ -1988,6 +2087,7 @@ struct ConversationActivityPayload: Codable, Hashable {
     let cwd: String?
     let toolName: String?
     let filePaths: [String]
+    let fileChanges: [ConversationFileChangeEntry]
     let exitCode: Int?
     let outputPreview: String?
     let outputDigest: UInt64?
@@ -2008,6 +2108,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         case cwd
         case toolName = "tool_name"
         case filePaths = "file_paths"
+        case fileChanges = "file_changes"
         case exitCode = "exit_code"
         case outputPreview = "output_preview"
         case outputDigest = "output_digest"
@@ -2029,6 +2130,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         cwd: String? = nil,
         toolName: String? = nil,
         filePaths: [String] = [],
+        fileChanges: [ConversationFileChangeEntry] = [],
         exitCode: Int? = nil,
         outputPreview: String? = nil,
         outputDigest: UInt64? = nil,
@@ -2048,6 +2150,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         self.cwd = cwd
         self.toolName = toolName
         self.filePaths = filePaths
+        self.fileChanges = fileChanges
         self.exitCode = exitCode
         self.outputPreview = outputPreview
         self.outputDigest = outputDigest
@@ -2070,6 +2173,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         toolName = try container.decodeIfPresent(String.self, forKey: .toolName)
         filePaths = try container.decodeIfPresent([String].self, forKey: .filePaths) ?? []
+        fileChanges = try container.decodeIfPresent([ConversationFileChangeEntry].self, forKey: .fileChanges) ?? []
         exitCode = try container.decodeIfPresent(Int.self, forKey: .exitCode)
         outputPreview = try container.decodeIfPresent(String.self, forKey: .outputPreview)
         outputDigest = try container.decodeIfPresent(UInt64.self, forKey: .outputDigest)
@@ -2139,6 +2243,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         case "fileChange":
             let changes = item["changes"]?.arrayValue?.compactMap(\.objectValue) ?? []
             let filePaths = Self.filePaths(from: changes)
+            let fileChanges = ConversationFileChangeEntry.entries(from: changes)
             let status = Self.firstString(in: item, keys: ["status"])?.trimmedNonEmpty ?? "modified"
             let summary = filePaths.first.map(Self.shortPath) ?? L10n.text("ui.workspace")
             let title = filePaths.count > 1 ? L10n.plural("ui.files_modified_count", count: filePaths.count) : L10n.format("ui.modify_value", summary)
@@ -2149,6 +2254,7 @@ struct ConversationActivityPayload: Codable, Hashable {
                 subtitle: status,
                 status: status,
                 filePaths: filePaths,
+                fileChanges: fileChanges,
                 outputPreview: (historyOutputPreview ?? output).map { Self.truncatedText($0, limit: Self.outputPreviewLimit) },
                 outputDigest: historyOutputID.map(Self.stableDigest) ?? output.map(Self.stableDigest),
                 outputByteCount: historyOutputByteCount ?? output?.utf8.count,
@@ -2332,6 +2438,7 @@ struct ConversationActivityPayload: Codable, Hashable {
             && lhs.cwd == rhs.cwd
             && lhs.toolName == rhs.toolName
             && lhs.filePaths == rhs.filePaths
+            && lhs.fileChanges == rhs.fileChanges
             && lhs.exitCode == rhs.exitCode
             && lhs.outputDigest == rhs.outputDigest
             && lhs.outputByteCount == rhs.outputByteCount
@@ -2351,6 +2458,7 @@ struct ConversationActivityPayload: Codable, Hashable {
         hasher.combine(cwd)
         hasher.combine(toolName)
         hasher.combine(filePaths)
+        hasher.combine(fileChanges)
         hasher.combine(exitCode)
         hasher.combine(outputDigest)
         hasher.combine(outputByteCount)

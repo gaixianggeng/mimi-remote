@@ -28,6 +28,44 @@ struct ManagedConnectionProduct: Identifiable, Equatable, Sendable {
     let displayPeriod: String
     let isEligibleForTrial: Bool
     let displayTrialPeriod: String?
+    /// 不从带币种符号和分隔符的本地化展示文案反推金额或周期。
+    var billing: Billing? = nil
+
+    struct Billing: Equatable, Sendable {
+        let price: Decimal
+        let priceFormatStyle: Decimal.FormatStyle.Currency
+        let unit: Product.SubscriptionPeriod.Unit
+        let value: Int
+
+        func matchesPeriod(for productID: String) -> Bool {
+            guard value == 1 else { return false }
+            return (productID == ManagedConnectionProductID.monthly && unit == .month)
+                || (productID == ManagedConnectionProductID.annual && unit == .year)
+        }
+    }
+
+    func annualSavings(comparedTo monthly: ManagedConnectionProduct) -> String? {
+        guard id == ManagedConnectionProductID.annual,
+              monthly.id == ManagedConnectionProductID.monthly,
+              let year = billing, year.matchesPeriod(for: id),
+              let month = monthly.billing, month.matchesPeriod(for: monthly.id),
+              year.price > 0, month.price > 0,
+              !year.priceFormatStyle.currencyCode.isEmpty,
+              year.priceFormatStyle.currencyCode == month.priceFormatStyle.currencyCode else { return nil }
+        let savings = month.price * 12 - year.price
+        guard savings > 0 else { return nil }
+        return year.priceFormatStyle.format(savings)
+    }
+}
+
+private extension Product {
+    var managedConnectionBilling: ManagedConnectionProduct.Billing? {
+        guard let period = subscription?.subscriptionPeriod else { return nil }
+        let billing = ManagedConnectionProduct.Billing(
+            price: price, priceFormatStyle: priceFormatStyle, unit: period.unit, value: period.value
+        )
+        return billing.matchesPeriod(for: id) ? billing : nil
+    }
 }
 
 struct ManagedConnectionTransactionEvidence: Equatable, Sendable {
@@ -49,6 +87,10 @@ enum ManagedConnectionCurrentEntitlementOutcome: Equatable, Sendable {
     case unverified
 }
 
+enum ManagedConnectionLapse: Sendable {
+    case expired, revoked
+}
+
 enum ManagedConnectionTransactionUpdate: Equatable, Sendable {
     case verified(ManagedConnectionTransactionEvidence)
     case unverified
@@ -59,8 +101,9 @@ protocol ManagedConnectionStoreKitClient: Sendable {
     func storefrontUpdates() -> AsyncStream<Void>
     /// 当前 App Store 地区的 ISO 3166-1 alpha-3 代码，例如 CHN；读不到时为 nil。
     func storefrontCountryCode() async -> String?
-    func purchase(productID: String) async throws -> ManagedConnectionPurchaseOutcome
+    func purchase(productID: String, expected: ManagedConnectionProduct?) async throws -> ManagedConnectionPurchaseOutcome
     func currentEntitlement(productID: String) async -> ManagedConnectionCurrentEntitlementOutcome
+    func latestLapse() async -> ManagedConnectionLapse?
     func transactionUpdates() -> AsyncStream<ManagedConnectionTransactionUpdate>
     func signedAppTransaction() async throws -> String
     func finish(transactionID: UInt64) async
@@ -75,35 +118,31 @@ actor LiveManagedConnectionStoreKitClient: ManagedConnectionStoreKitClient {
 
         var result: [ManagedConnectionProduct] = []
         for product in products {
-            guard let subscription = product.subscription else { continue }
-            let eligible = await subscription.isEligibleForIntroOffer
-            let freeTrialOffer = subscription.introductoryOffer.flatMap { offer in
-                ManagedConnectionTrialEligibility.isFreeTrial(
-                    eligible: eligible,
-                    paymentMode: offer.paymentMode
-                ) ? offer : nil
-            }
-            let trialPeriod = freeTrialOffer.map {
-                Self.displayPeriod($0.period, product: product)
-            }
-            result.append(
-                ManagedConnectionProduct(
-                    id: product.id,
-                    displayName: product.displayName,
-                    displayPrice: product.displayPrice,
-                    // 两个商品均按单月或单年计费；计费行只显示单位，试用期仍保留完整时长。
-                    displayPeriod: subscription.subscriptionPeriod.unit.formatted(
-                        product.subscriptionPeriodUnitFormatStyle
-                    ),
-                    isEligibleForTrial: eligible && freeTrialOffer != nil,
-                    displayTrialPeriod: trialPeriod
-                )
-            )
+            if let offer = await offer(for: product) { result.append(offer) }
         }
         return result.sorted { lhs, rhs in
             ManagedConnectionProductID.all.firstIndex(of: lhs.id) ?? .max
                 < ManagedConnectionProductID.all.firstIndex(of: rhs.id) ?? .max
         }
+    }
+
+    private func offer(for product: Product) async -> ManagedConnectionProduct? {
+        guard let subscription = product.subscription,
+              let billing = product.managedConnectionBilling else { return nil }
+        let eligible = await subscription.isEligibleForIntroOffer
+        let trial = subscription.introductoryOffer.flatMap { offer in
+            ManagedConnectionTrialEligibility.isFreeTrial(eligible: eligible, paymentMode: offer.paymentMode)
+                ? Self.displayPeriod(offer.period, product: product) : nil
+        }
+        return ManagedConnectionProduct(
+            id: product.id,
+            displayName: product.displayName,
+            displayPrice: product.displayPrice,
+            displayPeriod: billing.unit.formatted(product.subscriptionPeriodUnitFormatStyle),
+            isEligibleForTrial: trial != nil,
+            displayTrialPeriod: trial,
+            billing: billing
+        )
     }
 
     nonisolated func storefrontUpdates() -> AsyncStream<Void> {
@@ -125,11 +164,16 @@ actor LiveManagedConnectionStoreKitClient: ManagedConnectionStoreKitClient {
         await Storefront.current?.countryCode
     }
 
-    func purchase(productID: String) async throws -> ManagedConnectionPurchaseOutcome {
-        guard let product = try await Product.products(for: [productID]).first else {
+    func purchase(productID: String, expected: ManagedConnectionProduct?) async throws -> ManagedConnectionPurchaseOutcome {
+        guard let product = try await Product.products(for: [productID]).first,
+              product.id == productID, product.managedConnectionBilling != nil else {
             throw ManagedConnectionStoreKitError.productUnavailable
         }
 
+        // 页面打开后商店地区、价格或试用资格可能改变。让用户看过新报价再确认。
+        guard let expected, await offer(for: product) == expected else {
+            throw ManagedConnectionStoreKitError.offerChanged
+        }
         switch try await product.purchase() {
         case .success(let verification):
             return purchaseOutcome(from: verification)
@@ -166,6 +210,22 @@ actor LiveManagedConnectionStoreKitClient: ManagedConnectionStoreKitClient {
             return .none
         }
         return currentOutcome(from: verification)
+    }
+
+    /// 当前权益列表为空时，只用 Apple 验证过的最近记录解释上次订阅如何结束。
+    /// 历史交易不会授予访问权限，也不会触发 finish 或自动购买。
+    func latestLapse() async -> ManagedConnectionLapse? {
+        var latest: Transaction?
+        for id in ManagedConnectionProductID.all {
+            guard case .verified(let transaction) = await Transaction.latest(for: id),
+                  transaction.productID == id, !transaction.isUpgraded else { continue }
+            if let latest, latest.purchaseDate >= transaction.purchaseDate { continue }
+            latest = transaction
+        }
+        guard let latest else { return nil }
+        if latest.revocationDate != nil { return .revoked }
+        if let expiry = latest.expirationDate, expiry <= Date() { return .expired }
+        return nil
     }
 
     nonisolated func transactionUpdates() -> AsyncStream<ManagedConnectionTransactionUpdate> {
@@ -269,10 +329,13 @@ enum ManagedConnectionTrialEligibility {
 
 enum ManagedConnectionStoreKitError: LocalizedError {
     case productUnavailable
+    case offerChanged
     case unverifiedAppTransaction
 
     var errorDescription: String? {
         switch self {
+        case .offerChanged:
+            return L10n.text("ui.relay_offer_changed")
         case .productUnavailable:
             return L10n.text("ui.managed_subscription_product_unavailable")
         case .unverifiedAppTransaction:

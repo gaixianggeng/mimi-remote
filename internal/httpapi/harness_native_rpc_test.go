@@ -38,6 +38,8 @@ type harnessNativeSpy struct {
 	listErr   error
 	searchErr error
 	rawErr    error
+	// rawErrByMethod 只让指定的上游方法失败，用于验证 0.3 → 旧版方法的 404 回退。
+	rawErrByMethod map[string]error
 
 	listCalls   int
 	searchCalls int
@@ -72,6 +74,9 @@ func (s *harnessNativeSpy) CallRaw(_ context.Context, method string, args any) (
 	s.rawCalls++
 	s.rawMethods = append(s.rawMethods, method)
 	s.rawArgs = append(s.rawArgs, args)
+	if err := s.rawErrByMethod[method]; err != nil {
+		return nil, err
+	}
 	if s.rawErr != nil {
 		return nil, s.rawErr
 	}
@@ -241,6 +246,40 @@ func TestHarnessNativeListWithCWDScopesResults(t *testing.T) {
 	}
 }
 
+func TestHarnessNativeListDropsConflictsBeforeFilteringByWorkspace(t *testing.T) {
+	spy := &harnessNativeSpy{}
+	router, authorized, unauthorized := harnessNativeFixture(t, spy)
+	appendRow := func(id, cwd, parent string) {
+		row := harnessNativeSession(id, cwd, 10, false)
+		row.ParentSessionID = parent
+		spy.sessions = append(spy.sessions, row)
+	}
+	appendRow("root", authorized, "")
+	appendRow("outside", authorized, "root")
+	appendRow("outside", unauthorized, "root")
+	appendRow("unknown", "", "root")
+	appendRow("unknown", authorized, "root")
+	appendRow("ambiguous", authorized, "root")
+	appendRow("ambiguous", authorized, "other")
+	appendRow("self", authorized, "self")
+	appendRow(" child ", authorized, "root")
+	appendRow("valid", authorized, "root")
+	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"list","method":"session/list"}`, nil)
+	envelope := decodeHarnessNativeEnvelope(t, recorder)
+	var value harnessNativeListValue
+	if err := json.Unmarshal(envelope.Result.Value, &value); err != nil {
+		t.Fatal(err)
+	}
+	if len(value.Items) != 2 {
+		t.Fatalf("expected exactly parent and authorized child, got %d", len(value.Items))
+	}
+	for _, item := range value.Items {
+		if item.SessionID != "root" && item.SessionID != "valid" {
+			t.Fatal("conflicting entry survived directory filtering")
+		}
+	}
+}
+
 func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	spy := &harnessNativeSpy{}
 	router, authorized, _ := harnessNativeFixture(t, spy)
@@ -248,6 +287,7 @@ func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"sessionId":"child","parentSessionId":"parent","origin":"subagent","cwd":`+strconv.Quote(authorized)+`}`), &child); err != nil {
 		t.Fatal(err)
 	}
+	child.Projections = &harnessclient.SessionProjectionHints{Values: harnessclient.SessionProjectionValue{Title: "private"}}
 	spy.sessions = []harnessclient.SessionSummary{child}
 
 	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"child-list","method":"session/list"}`, nil)
@@ -256,7 +296,7 @@ func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	if err := json.Unmarshal(envelope.Result.Value, &value); err != nil {
 		t.Fatal(err)
 	}
-	if len(value.Items) != 1 || value.Items[0].ParentSessionID != "parent" || value.Items[0].Origin != "subagent" {
+	if len(value.Items) != 1 || value.Items[0].ParentSessionID != "parent" || value.Items[0].Origin != "subagent" || value.Items[0].Projections != nil {
 		t.Fatalf("子会话身份必须经原生列表保留，得到 %+v", value.Items)
 	}
 }
@@ -466,6 +506,26 @@ func TestHarnessNativeModelCatalogRelaysNativeValue(t *testing.T) {
 	}
 }
 
+// DSH 0.3 改名 models/catalog；若对端仍是旧版（新方法 404），中继回退旧方法。
+func TestHarnessNativeModelCatalogFallsBackToLegacyMethod(t *testing.T) {
+	spy := &harnessNativeSpy{
+		rawValue: json.RawMessage(`{"groups":[{"id":"legacy","models":[{"id":"m"}]}]}`),
+		rawErrByMethod: map[string]error{
+			harnessclient.MethodModelsCatalog: harnessclient.ErrMethodNotFound,
+		},
+	}
+	router, _, _ := harnessNativeFixture(t, spy)
+
+	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"r7-legacy","method":"session/modelCatalog"}`, nil)
+	envelope := decodeHarnessNativeEnvelope(t, recorder)
+	if !envelope.Result.OK {
+		t.Fatalf("旧版 Harness 回调应成功：%s", recorder.Body.String())
+	}
+	if len(spy.rawMethods) != 2 || spy.rawMethods[0] != harnessclient.MethodModelsCatalog || spy.rawMethods[1] != harnessclient.MethodSessionModelCatalog {
+		t.Fatalf("404 回退顺序不符：%v", spy.rawMethods)
+	}
+}
+
 // --- 负向：本地拒绝且不触达 Harness ---
 
 // 未开放的方法必须被拒且不触达上游。
@@ -577,7 +637,7 @@ func TestHarnessNativeRejectsInvalidCursorWithoutTouchingHarness(t *testing.T) {
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"session","sessionId":"s1"},"throughSeq":-1}}}`,
 		// 缺目标会话
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"session"},"throughSeq":1}}}`,
-		// subagent 形态首版不开放
+		// 子地址不能伪装成普通会话
 		`{"rpcId":"r13","method":"session/page","args":{"request":{"address":{"kind":"subagent","sessionId":"s1"},"throughSeq":1}}}`,
 	} {
 		spy := &harnessNativeSpy{}
@@ -801,7 +861,7 @@ func TestHarnessNativeRelayNeverReturnsUpstreamCredentials(t *testing.T) {
 		w.Header().Set("Location", "/")
 		w.WriteHeader(http.StatusSeeOther)
 	})
-	mux.HandleFunc("/api/session/modelCatalog", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/models/catalog", func(w http.ResponseWriter, r *http.Request) {
 		// 先证明中继确实带着换来的 Cookie 到了上游。缺了这一步，"没有泄露"可能
 		// 只是因为压根没认证成功——那样的绿灯毫无意义。
 		cookie, err := r.Cookie("harness_session")

@@ -208,6 +208,26 @@ run_capabilities_json_tests() {
     | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json claude 0.3.0 >"$log_file" 2>&1 \
     || fail "Go SimpleFold 字段匹配不一致：$(<"$log_file")"
 
+  local kind runtime minimum
+  for kind in agy claude; do
+    runtime=agy
+    if [[ "$kind" == claude ]]; then
+      runtime=claudeCode
+    fi
+    for minimum in 'v09223372036854775807.9223372036854775807.9223372036854775807' '0.0.0000000000000000000001'; do
+      printf '{"version":"0.1.0","methods":["turn/start"],"%s":{"minimumVersion":"%s"}}' "$runtime" "$minimum" \
+        | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json "$kind" 0.1.0 >"$log_file" 2>&1 \
+        || fail "可比较的 ${runtime}.minimumVersion 被误拒：$(<"$log_file")"
+    done
+    for minimum in '9223372036854775808.0.0' '1.09223372036854775808.0' 'v1.2.9223372036854775808' '1.2.10000000000000000000'; do
+      if printf '{"version":"0.1.0","methods":["turn/start"],"%s":{"minimumVersion":"%s"}}' "$runtime" "$minimum" \
+        | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json "$kind" 0.1.0 >"$log_file" 2>&1; then
+        fail "放行了超出 agentd 范围的 ${runtime}.minimumVersion（${minimum}）。"
+      fi
+      grep -Fq "${runtime}.minimumVersion 的数字段超出" "$log_file" || fail "未指出最低版本越界：$(<"$log_file")"
+    done
+  done
+
   local replacement_methods
   for replacement_methods in '[]' '["initialize"]'; do
     if printf '{"version":"0.1.0","methods":["turn/start"],"Methods":%s,"agy":{"minimumVersion":"1.5.0"}}' "$replacement_methods" \
@@ -571,6 +591,40 @@ run_fixed_entry_path_tests() {
   assert_fast_entries_reject "$linked_app" '固定入口的父目录'
 }
 
+run_literal_identifier_tests() {
+  local app="$TEMP_DIR/LiteralIdentifier.app"
+  local helper="$app/Contents/Resources/helper-signed"
+  local identifier='org.example.with\slash'
+
+  run_logged "复制单行 identifier 测试 App" ditto "$1" "$app"
+  run_logged "签入含反斜杠的单行 identifier" \
+    codesign --force --sign - --identifier "$identifier" --options runtime --timestamp=none "$helper"
+  run_logged "重封含反斜杠 identifier 的 App" codesign --force --sign - --options runtime --timestamp=none "$app"
+  run_logged "检查反斜杠签名样例完整性" codesign --verify --deep --strict "$app"
+  run_logged "checker 接受合法单行 identifier" \
+    bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-app-macho-signatures "$app"
+  run_logged "builder 接受合法单行 identifier" \
+    bash "$ROOT_DIR/scripts/build-macos-installer.sh" --verify-only --snapshot "$app"
+
+  # 相同首行后追加换行，防止按文本首行比较时误放行。
+  run_logged "签入含反斜杠的多行 identifier" \
+    codesign --force --sign - --identifier "$identifier"$'\nextra' --options runtime --timestamp=none "$helper"
+  run_logged "重封多行标识符样例" codesign --force --sign - --options runtime --timestamp=none "$app"
+  run_logged "检查多行签名样例完整性" codesign --verify --deep --strict "$app"
+  assert_fast_entries_reject "$app" 'helper-signed（'
+
+  # 两个切片分别签入不同标识符，逐切片读取必须准确，跨切片比较仍须拒绝。
+  local arch
+  for arch in arm64 x86_64; do
+    run_logged "拆出 $arch 切片" lipo "$helper" -thin "$arch" -output "$TEMP_DIR/literal-$arch"
+    run_logged "为 $arch 签入独立标识符" codesign --force --sign - \
+      --identifier "$identifier.$arch" --options runtime --timestamp=none "$TEMP_DIR/literal-$arch"
+  done
+  run_logged "合并标识符不同的切片" lipo -create "$TEMP_DIR/literal-arm64" "$TEMP_DIR/literal-x86_64" -output "$helper"
+  run_logged "重封切片标识符不同的 App" codesign --force --sign - --options runtime --timestamp=none "$app"
+  assert_fast_entries_reject "$app" "切片（$identifier."
+}
+
 run_multiline_signing_tests() {
   local valid_app="$1" sample="$2"
   local app="$TEMP_DIR/MultilineIdentifier.app"
@@ -703,10 +757,189 @@ STUB
   [[ "$(ls -A "$output")" == "Mimi Remote Mac.app" ]] || fail "复制失败后残留暂存 App。"
 }
 
+run_dmg_read_consistency_tests() {
+  python3 - "$ROOT_DIR/scripts/check-macos-installer.sh" "$TEMP_DIR" <<'PY'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+
+checker, scratch = sys.argv[1], Path(sys.argv[2])
+fixtures = scratch / "read-consistency-fixtures"
+fixtures.mkdir()
+output = scratch / "read-consistency-output"
+output.mkdir()
+alias = scratch / "read-consistency-alias"
+alias.symlink_to(output, target_is_directory=True)
+dmg = output / "Mimi-Remote-Mac.dmg"
+sha = dmg.with_suffix(".dmg.sha256")
+content = b"new DMG fixture\n"
+
+# 在内核确认读锁被发布者阻塞后通知测试进程提交 SHA，避免靠 sleep 碰并发窗口。
+(fixtures / "sitecustomize.py").write_text("""\
+import fcntl
+import os
+
+flock = fcntl.flock
+
+def observe_lock(fd, operation):
+    if operation == fcntl.LOCK_SH and os.getenv("TEST_DMG_WRITER_ACTIVE"):
+        try:
+            flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.write(2, b"reader waiting for writer\\n")
+        else:
+            raise AssertionError("reader did not lock the output directory")
+    flock(fd, operation)
+
+fcntl.flock = observe_lock
+""")
+hdiutil = fixtures / "hdiutil"
+hdiutil.write_text("""\
+#!/usr/bin/env python3
+import errno
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+step = sys.argv[1]
+assert step in {"verify", "attach"}, sys.argv
+path = Path(sys.argv[-1])
+assert path == Path(os.environ["TEST_DMG_PATH"]), path
+print(f"hdiutil {step}", file=sys.stderr, flush=True)
+try:
+    assert not os.path.samestat(os.fstat(9), path.parent.stat()), f"{step} inherited the output lock"
+except OSError as exc:
+    assert exc.errno == errno.EBADF, exc
+directory = os.open(path.parent, os.O_RDONLY)
+try:
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("checker did not retain its read lock")
+finally:
+    os.close(directory)
+sys.exit(79 if step == "attach" else 0)
+""")
+hdiutil.chmod(0o755)
+
+env = dict(os.environ, PATH=f"{fixtures}{os.pathsep}{os.environ['PATH']}",
+           PYTHONPATH=str(fixtures), TEST_DMG_PATH=str(dmg.resolve()))
+command = ["bash", checker, str(alias / dmg.name)]
+
+def publish_sha(data):
+    staged = output / "staged.sha256"
+    staged.write_text(f"{hashlib.sha256(data).hexdigest()}  {dmg.name}\n")
+    staged.replace(sha)
+
+def check_writing(previous_sha, new_sha, *, before_dmg=False):
+    writer = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        if before_dmg:
+            dmg.unlink()
+        else:
+            dmg.write_bytes(content)
+        sha.unlink(missing_ok=True)
+        if previous_sha is not None:
+            publish_sha(previous_sha)
+        with subprocess.Popen(command, env=dict(env, TEST_DMG_WRITER_ACTIVE="1"),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as reader:
+            try:
+                with selectors.DefaultSelector() as events:
+                    events.register(reader.stderr, selectors.EVENT_READ)
+                    assert events.select(10), "checker 未进入 DMG 检查"
+                    first = reader.stderr.readline().strip()
+                assert first == "reader waiting for writer", f"checker 在 SHA 提交前读取了镜像：{first}"
+                if before_dmg:
+                    dmg.write_bytes(content)
+                publish_sha(new_sha)
+            finally:
+                fcntl.flock(writer, fcntl.LOCK_UN)
+            try:
+                stderr = reader.communicate(timeout=10)[1]
+            except subprocess.TimeoutExpired:
+                reader.kill()
+                reader.communicate()
+                raise
+            return reader.returncode, stderr
+    finally:
+        os.close(writer)
+
+status, stderr = check_writing(b"old DMG fixture\n", content)
+assert (status, stderr) == (79, "hdiutil verify\nhdiutil attach\n"), (status, stderr)
+
+# 首次发布在校验开始前没有 sidecar，但读者必须读取最终提交的 SHA 并拒绝真实的不匹配。
+status, stderr = check_writing(None, b"wrong DMG fixture\n")
+assert status == 1 and "checksum did NOT match" in stderr and "hdiutil attach" not in stderr, (status, stderr)
+
+status, stderr = check_writing(None, content, before_dmg=True)
+assert (status, stderr) == (79, "hdiutil verify\nhdiutil attach\n"), (status, stderr)
+
+# 从其他位置单独取得、没有 sidecar 的 DMG 仍可走到挂载。
+sha.unlink()
+standalone = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+assert (standalone.returncode, standalone.stderr) == (79, "hdiutil verify\nhdiutil attach\n"), standalone
+directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+finally:
+    os.close(directory)
+
+# SIGKILL 可以在 DMG rename 后留下已就绪的事务。由发布器恢复，检查器只能报出未提交。
+journal = output / f".{dmg.name}.transaction"
+journal.mkdir()
+ready = journal / "ready"
+ready.write_bytes(b"mimi-macos-dmg-publication-v1\n")
+new_sha = journal / "new.sha256"
+new_sha.write_bytes(b"staged SHA fixture\n")
+for with_sha in (False, True):
+    if with_sha:
+        publish_sha(content)
+    abandoned = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+    assert abandoned.returncode == 1 and "尚未提交" in abandoned.stderr, abandoned
+    assert "hdiutil verify" not in abandoned.stderr, abandoned
+    assert dmg.read_bytes() == content and new_sha.read_bytes() == b"staged SHA fixture\n"
+    assert ready.read_bytes() == b"mimi-macos-dmg-publication-v1\n" and sha.exists() == with_sha
+
+# 文件别名会把镜像读取指向另一个目录，而使用别名目录的锁和 sidecar。
+file_alias = scratch.resolve() / "Mimi-File-Alias.dmg"
+file_alias.symlink_to(dmg)
+linked = subprocess.run(["bash", checker, str(file_alias)], env=dict(env, TEST_DMG_PATH=str(file_alias)),
+                        capture_output=True, text=True, timeout=10)
+
+# 发布目录可读，恢复目录只有所有者能够进入。没有 SHA 时也不得把它当作独立 DMG。
+if os.geteuid() != 0:
+    sha.unlink()
+    journal.chmod(0)
+    try:
+        assert not os.access(journal, os.X_OK), journal
+        inaccessible = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+    finally:
+        journal.chmod(0o700)
+    assert inaccessible.returncode == 1 and "无法访问发布恢复目录" in inaccessible.stderr, (inaccessible, linked)
+    assert not inaccessible.stdout and "hdiutil verify" not in inaccessible.stderr, inaccessible
+assert linked.returncode == 1 and "请使用实际镜像路径" in linked.stderr, linked
+assert "hdiutil verify" not in linked.stderr, linked
+
+dmg.unlink()
+missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+assert missing.returncode == 2 and "用法" in missing.stderr, missing
+PY
+  echo "Mac DMG 校验器共享发布锁与 SHA 并发读取自测通过。"
+}
+
 run_macos_codesign_tests() {
   if [[ "$(uname -s)" != "Darwin" ]]; then
     fail "真实 codesign 行为测试只能在 macOS (Darwin) 上运行；非 macOS 环境请传 --static-only。"
   fi
+  run_dmg_read_consistency_tests
   for command_name in chmod codesign cp ditto file hdiutil lipo ln mktemp plutil python3 xcrun; do
     command -v "$command_name" >/dev/null 2>&1 || fail "缺少 macOS 测试命令 ${command_name}。"
   done
@@ -732,6 +965,7 @@ run_macos_codesign_tests() {
   baseline_summary="$(cat "$test_log")"
   bash "$ROOT_DIR/scripts/build-macos-installer.sh" --verify-only --snapshot "$app_dir" >"$test_log" 2>&1 \
     || fail "合法签名的测试 App 未通过 builder 封包前校验：$(<"$test_log")"
+  run_literal_identifier_tests "$app_dir"
   run_multiline_signing_tests "$app_dir" "$sample_universal"
 
   # 2. P2-4：目录符号链接指向 .app 与真实路径等价（并抗 CDPATH 污染）。
@@ -1561,7 +1795,13 @@ XCODE_STUB
   grep -Eq 'not signed at all|DMG 镜像' "$test_log" \
     || fail "未签名 DMG 在 --require-developer-id 下的报错不准确：$(<"$test_log")"
 
-  run_logged "给测试 DMG 签入 ad-hoc 签名" codesign --force --sign - "$dmg_unsigned_path"
+  run_logged "给测试 DMG 签入 ad-hoc 签名" \
+    codesign --force --sign - --identifier 'org.example.dmg\slash' "$dmg_unsigned_path"
+  (
+    source "$ROOT_DIR/scripts/macos-installer-signing.sh"
+    dmg_details="$(read_codesign_details "$dmg_unsigned_path" "测试 DMG")"
+    verify_codesign_identifier "$dmg_unsigned_path" "测试 DMG" "$dmg_details" "" >/dev/null
+  )
   : > "$requirement_log"
   if PATH="$fake_bin_dir:$PATH" TEST_REAL_DEVELOPER_ID_REQUIREMENT=1 TEST_REQUIREMENT_LOG="$requirement_log" \
     bash "$ROOT_DIR/scripts/check-macos-installer.sh" --require-developer-id "$dmg_unsigned_path" >"$test_log" 2>&1; then

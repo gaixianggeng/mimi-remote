@@ -109,12 +109,13 @@ export function createApp(options: AppOptions): App {
   const overlay = new Overlay(path.join(stateDir, "overlay.json"), legacyIndex);
   const desktopSpawns = new DesktopSpawnIndex();
   const catalog = new Catalog({ sessions, transcripts, activity, directories, overlay, desktopSpawns });
-  const history = new HistoryStore({ sessions, transcripts, overlay });
   const claudeExecutable = options.claudeExecutable ?? defaultClaudeExecutable;
   const claudeCode = new ClaudeCodeVersionGate(claudeExecutable, options.probeClaudeCode);
-  const manager = new ThreadManager({
+  const manager: ThreadManager = new ThreadManager({
+    previousTasks: id => history.previousTasks(id),
     claudeExecutable,
     promptSuggestionsSupported: () => claudeCode.supportsPromptSuggestions,
+    deliveryOptions: () => claudeCode.deliveryOptions(),
     log: options.log,
     ...(options.startQuery ? { startQuery: options.startQuery } : {}),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
@@ -152,6 +153,7 @@ export function createApp(options: AppOptions): App {
       return ms === undefined ? undefined : Math.floor(ms / 1000);
     },
   });
+  const history: HistoryStore = new HistoryStore({ sessions, transcripts, overlay, progress: id => manager.get(id)?.progress });
   const holders = () => manager.holders();
   const activeTurnId = (threadId: string) => manager.get(threadId)?.activeTurnId;
   const threads = createThreadHandlers(catalog, history, {
@@ -167,11 +169,12 @@ export function createApp(options: AppOptions): App {
     async (threadId) => isHolderWorking((await holders()).get(threadId)),
   );
   const turns = createTurnHandlers({ manager, catalog, sessions, holders, claudeCode, overlay });
-  const models = new ModelCatalog({ discover: options.discoverModels ?? sdkModelDiscovery(claudeExecutable), log: options.log });
+  const deliveryOptions = () => claudeCode.deliveryOptions();
+  const models = new ModelCatalog({ discover: options.discoverModels ?? sdkModelDiscovery(claudeExecutable, deliveryOptions), log: options.log });
   const account = createAccountHandlers(models, () => manager.observedRateLimits ?? unavailableRateLimits());
   const commands = createCommandHandlers(
     new CommandCatalog({
-      discover: options.discoverCommands ?? sdkCommandDiscovery(claudeExecutable),
+      discover: options.discoverCommands ?? sdkCommandDiscovery(claudeExecutable, undefined, undefined, deliveryOptions),
       live: (cwd, loadsSettings) => manager.liveCommands(cwd, loadsSettings),
       terminal: () => manager.terminalCommands,
       log: options.log,

@@ -7,22 +7,28 @@ cd "$ROOT_DIR"
 usage() {
   cat <<'EOF'
 用法：
-  bash ./scripts/test-conversation-regressions.sh [--ios-only] [--result-dir <目录>]
+  bash ./scripts/test-conversation-regressions.sh [--ios-only [--core-only]] [--result-dir <目录>]
 
 默认执行 Go 与 iOS 关键链路回归。--ios-only 供已经由独立 Go 验证覆盖的
 iOS CI / full 验证使用，只跳过 Go 阶段，不改变任何 XCTest selector。
 
+--core-only 仅与 --ios-only 配合，CI 将桌面排队回归交给并行的 UI 任务。
 默认成功后仅清理本次自动创建的临时结果目录；失败或取消时保留并输出位置。
 --result-dir 将 core.xcresult 保存到指定目录，无论结果如何都保留，不覆盖已有结果包。
 EOF
 }
 
 ios_only=false
+core_only=false
 result_dir=""
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --ios-only)
       ios_only=true
+      shift
+      ;;
+    --core-only)
+      core_only=true
       shift
       ;;
     --result-dir)
@@ -41,6 +47,11 @@ while [[ "$#" -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$core_only" == true && "$ios_only" != true ]]; then
+  echo "--core-only 需要 --ios-only。" >&2
+  exit 2
+fi
 
 if [[ "$ios_only" == false ]]; then
   echo "==> Go unit and gateway integration regressions"
@@ -63,6 +74,8 @@ fi
 
 echo "==> iOS conversation regressions"
 # 这些测试组覆盖 Mimi Remote 对话请求链路和发布安全边界：
+# - A2UISDKSmokeTests、A2UIFormValidatorTests、A2UIFormStateAndReviewTests、A2UIVisualTests、A2UIIntegrationTests：官方 Google A2UI Swift SDK 严格模式解析、
+#   P0.2 6 控件白名单校验、视觉扩展目录、多卡隔离、三路语义合并、冻结快照草稿追加与 P0.3 网关授权端到端集成。
 # - AgentAPIClientRequestTests：全部 REST 调用的路径、方法、鉴权、JSON 字段和超时契约。
 # - CameraAttachmentTests：相机可用性、权限恢复和现有图片压缩上限。
 # - CodexAppServerProtocolTests：JSON-RPC payload、collaborationMode、目标/steer 协议。
@@ -70,6 +83,7 @@ echo "==> iOS conversation regressions"
 #   同时保留完成内容、游标确认和当前回合的反馈语义（#900）。
 # - NativePromptSuggestionTests：原生建议的轮次/连接隔离、草稿保护和显式接受。
 # - ComposerAutocompleteTests：输入框 `/` 命令与 `$` 技能补全的触发、替换范围和排序。
+# - ComposerCapsuleTests：模型缩写、权限风险、实时转写操作与小屏触控区域。
 # - ComposerMetadataBudgetTests：输入框组合类型的嵌套层数与值大小，防止真机打开会话时主线程栈溢出（#852）。
 # - ComposerTouchTargetSourceTests：44pt 按钮 label 必须声明 contentShape/background 或使用系统画底样式，防止图标字形缩水命中区。
 # - ClaudeSlashCommandCatalogTests：Claude 会话 `/` 菜单命令目录的解析、请求与按键缓存。
@@ -86,18 +100,25 @@ echo "==> iOS conversation regressions"
 # - SessionListLifecycleCoordinatorTests：滚动冻结、idle 重排和完成/失败 Haptic exactly-once。
 # - SessionListPresentationTests：会话摘要、分支身份、时间格式和紧凑行数策略。
 # - ConversationSnapshotTests：用户气泡/助手文档流、复杂 Markdown、图片和活动行的关键视觉回归。
+# - 窄屏搜索与展开的父子行：真实底栏、几何图形、连接线和未读点不能由品牌图标用例代替。
 # - ConversationQuestionReplyTests：Desktop 异步提问答复的结构化投影，以及实时、重进和分页历史的一致顺序。
 # - MarkdownRenderingTests：proposed_plan 流式和完整渲染。
+# - TurnFileChangesSummaryTests：回合末尾改动汇总、去重、旧数据兼容与 unified diff 解析（#1601）。
+# - HTMLArtifactTests / CodexHTMLAccessTests：正文预览位置、受限读取、图文引用和草稿隔离。
 # - ConversationImageGalleryTests：多图画廊收集、下拉返回手势判定、预览文件缓存隔离与视图承载。
 # - PairingLinkTests：Endpoint allowlist、ATS 传输策略、Host capability 隔离和 stale lease。
+# - ExternalPairingLinkTests：外部配对回传、取消和同路由重复打开时的反馈所有权。
 # - PairingErrorMapperTests：首次引导 v1 配对错误契约、媒体类型主版本校验与公开字段边界。
 # - HostSwitchSlowHandshakeTests：一台电脑握手挂起时可改选或取消，连续切换可用，提交后的请求不继承预热剩余时间（#801）。
 # - DoctorDiagnosticsTests：结构化 Doctor 响应、HTTP 错误和向后兼容。
 # - ProtocolContractTests：iOS/agentd 当前、上一版和明确不兼容的版本窗口。
+# - ConnectionStatusReconciliationTests 的预检取消场景：保留当前电脑已收到的明确凭据拒绝。
 # - ConnectionSettingsSnapshotTests 的首启页：固定环境检查常显购买入口在紧凑、宽屏和深色下的布局。
 # - ManagedConnectionEntitlementStoreTests、ManagedConnectionEntitlementAPIClientTests、
 #   ManagedConnectionStoreKitClientTests：订阅状态机、服务端授权契约和 StoreKit 适配。
+# - ManagedConnectionDeviceStoreTests：切换权益时清空旧设备，隔离在途请求。
 # - LocalizationTests：日常单次 XCTest 内覆盖双语资源和 App 内显式语言切换。
+# - SwarmMemberPresentationTests：agy /swarm 成员昵称、审批归属与五态判定（#1420）。
 # - RuntimeRouteRetentionTests：回前台重建 bundle 后会话仍走所属 Runtime，重新授权不为别的 Runtime 翻列表（#784）。
 # - LocalCompletionSupersededTests：本地完成标记只挡落后快照，电脑端开始的新一轮能恢复进行中并让发送排队（#805）。
 # - ForegroundRecoveryHistoryOrderingTests：回前台时当前会话的恢复历史与列表刷新并行，列表慢或失败不拖住它，
@@ -165,6 +186,11 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -testLanguage zh-Hans \
   -testRegion CN \
   ${quarantine_skip_args[@]+"${quarantine_skip_args[@]}"} \
+  -only-testing:MimiRemoteTests/A2UISDKSmokeTests \
+  -only-testing:MimiRemoteTests/A2UIFormValidatorTests \
+  -only-testing:MimiRemoteTests/A2UIFormStateAndReviewTests \
+  -only-testing:MimiRemoteTests/A2UIVisualTests \
+  -only-testing:MimiRemoteTests/A2UIIntegrationTests \
   -only-testing:MimiRemoteTests/SessionLibraryScopeTests \
   -only-testing:MimiRemoteTests/AgentAPIClientRequestTests \
   -only-testing:MimiRemoteTests/CameraAttachmentTests \
@@ -173,6 +199,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/CodexAppServerHistoryFeedbackTests \
   -only-testing:MimiRemoteTests/NativePromptSuggestionTests \
   -only-testing:MimiRemoteTests/ComposerAutocompleteTests \
+  -only-testing:MimiRemoteTests/ComposerCapsuleTests \
   -only-testing:MimiRemoteTests/ComposerMetadataBudgetTests \
   -only-testing:MimiRemoteTests/ComposerTouchTargetSourceTests \
   -only-testing:MimiRemoteTests/WorkbenchShellMetadataBudgetTests \
@@ -201,6 +228,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/HarnessRecoveryCoordinatorTests \
   -only-testing:MimiRemoteTests/HarnessHostEventObserverTests \
   -only-testing:MimiRemoteTests/HarnessHistoryPageTests \
+  -only-testing:MimiRemoteTests/HarnessMemberReaderTests \
+  -only-testing:MimiRemoteTests/ConversationHistoryContinuityTests \
   -only-testing:MimiRemoteTests/HistoryPolicyClassificationTests \
   -only-testing:MimiRemoteTests/ClaudeTakeoverTests \
   -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \
@@ -213,6 +242,12 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/NewSessionBufferedReplyTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSessionStoreConsumesDirectAppServerEventsWithoutMobileProtocolConversion \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedLocalOpeningIdleThreadResumesToValidateWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDesktopQueueSendsTextOnceWhileAnotherProcessOwnsWriter \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterYieldsOnceAndConfirmsDesktopBeforeSwitchingToQueue \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRapidSendWaitsForUnsubscribeThenResumesOnce \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRetriesFailedReleaseAndResumesBeforeCompaction \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRebindsWhenSharedBackendBecomesActive \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testIdleWriterRecoversWhenListUpdatesBeforeObservation \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSharedSSHOpeningIdleThreadResumesToValidateWriter \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testThreadResumeRestoresPlanModeWithoutWritingSharedMode \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedThreadResumeDoesNotPublishCollaborationMode \
@@ -225,11 +260,13 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAcceptedPlanSendSuppressesSubmittedModeBeforeSettingsEcho \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testPartialAnswerAllowsMoreItemsUntilTurnCompleted \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgentMessageWithoutPhaseKeepsLegacyMessageProjection \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAppServerAutomaticRetryPreservesTurnAndPendingInteractionUntilTerminalError \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDirectIdleHistorySessionSendsThroughResumePath \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testActiveTurnConflictKeepsSessionAndPendingInputAlive \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBootstrapHonorsThreadListRetryAfterBeforeRetrying \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkspaceManualRefreshWaitsOutCooldownAndFetchesFreshPage \
-  -only-testing:MimiRemoteTests/WriterConflictForkStoreTests \
+  -only-testing:MimiRemoteTests/DesktopQueueStoreTests \
+  -only-testing:MimiRemoteTests/DesktopHandoffRuntimeTests \
   -only-testing:MimiRemoteTests/ForkOnWriterConflictProtocolTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSteerTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStartTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
@@ -266,6 +303,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ControlledGlobalCursorLifecycleTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testGlobalLibraryPublishesAllRuntimeFirstPagesBeforeBackfill \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testGlobalLibraryFirstPageFailureDoesNotBlockOtherRuntimeFirstPages \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testGlobalLibrarySkipKeepsNativeRowsAndHealthyHostObservation \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testScanFallbackContinuationKeepsItsQueryModeForDirectoryAndGlobalLists \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testGlobalIndexRepairsKnownMissingSessionsAcrossFilteredAndCompletePages \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCodexAppServerSessionRuntimeReconnectsAfterTransportReceiveFailure \
@@ -276,6 +314,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleInterruptRuntimeClearsPendingReplayAndRejectsLateRequests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleInterruptRuntimePreservesSupersedingTurn \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testNonStaleInterruptRuntimeFailureKeepsActiveTurn \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLateInterruptFailuresDoNotReplaceNewerTurnStopFeedback \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCurrentAndThreadLevelInterruptFailuresStillReportRejection \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleStopRealAPIClientsCloseRuntimeWithoutReleasingNextTurn \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleStopRealAPIClientDoesNotCloseSupersedingTurn \
   -only-testing:MimiRemoteTests/CodexTurnInterruptBeforeStartTests \
@@ -295,7 +335,25 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedRunningMessageRetryReusesClientMessageID \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRunningSendFailureNoRolloutFoundMarksLocalEchoFailedAndRetainsRetryPayload \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testApprovalDecisionSendsThroughCurrentWebSocket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentApprovalCardsRespectControlFailuresAndIndependentRequests \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmApprovalsKeepOriginalCoordinatorAndIndependentQueues \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmMemberCannotFallThroughToAnUnrelatedRuntime \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeMemberHandleCannotOpenAnIndependentSession \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeApprovalsKeepOriginalCoordinatorAndIndependentQueues \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRelatedReadCannotSwapAnotherChildOrReopenAfterDismissal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testReconnectedParentRequiresFreshOwnershipAndReissuesOneTicket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentSeesPendingQuestionWithoutCopyingPrivateFormOrOverridingExecution \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSecondChildApprovalSurvivesPreviousResolutionAndSparseRefresh \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBatchCatalogKeepsOrderAndTerminalStatusOnApprovalClear \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStoreKeepsSubagentApprovalCopyOnParentCatalog \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStorePrefersIncomingSubagentApprovalOverCachedCopy \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDuplicateMemberUpdatesDoNotPublishAndOldHistoryCannotReopenTerminal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildOwnedHistoryTurnsFiltersOnlyProvablyInheritedSubagentPrefix \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkbenchNavigationPushesSubagentWhileKeepingParentSelected \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeToolRequestUserInputRegistersLookupKeysForSubmit \
   -only-testing:MimiRemoteTests/LockScreenApprovalTests \
+  -only-testing:MimiRemoteTests/PushSourceRegistryTests \
   -only-testing:MimiRemoteTests/MessageNotificationTests \
   -only-testing:MimiRemoteTests/LockScreenApprovalRoutingTests \
   -only-testing:MimiRemoteTests/NotificationRoutingGateTests \
@@ -317,6 +375,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/WorkspaceGitStoreTests \
   -only-testing:MimiRemoteTests/WorkspaceGitSummaryTests \
   -only-testing:MimiRemoteTests/WorkspaceHostBoundaryTests \
+  -only-testing:MimiRemoteTests/WorktreeHandoffCancellationTests \
+  -only-testing:MimiRemoteTests/CodexSessionStateTests \
   -only-testing:MimiRemoteTests/SessionArchiveReconciliationTests \
   -only-testing:MimiRemoteTests/LocalCompletionSupersededTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testManualWorkspaceRefreshRestartsFromFirstCursor \
@@ -350,6 +410,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/SessionListPresentationTests \
   -only-testing:MimiRemoteTests/TokenUsageCardSnapshotTests \
   -only-testing:MimiRemoteTests/FileAttachmentModelsTests \
+  -only-testing:MimiRemoteTests/ComposerClipboardImageTests/testMountedAnnotationPreservesStrokeAlignmentWhenViewportResizes \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testConversationBubbleAlignment \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testDefaultDarkConversationPalette \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testEmptyConversationShowsCurrentDirectoryAcrossAppearances \
@@ -358,16 +419,22 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testSingleImageMediaCardAlignmentAcrossLayouts \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testUnavailableUserImageGalleryRemainsLegibleInLightTheme \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testSessionRuntimeIconsInPhoneConversationRows \
+  -only-testing:MimiRemoteTests/ConversationSnapshotTests/testNarrowPhoneSearchKeepsClearAndFilterActions \
+  -only-testing:MimiRemoteTests/SessionHierarchySnapshotTests/testExpandedHierarchyOnPhoneWidth \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testProjectSessionDashboard \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testCommentaryAndTrailingActivitiesRendering \
   -only-testing:MimiRemoteTests/ConversationQuestionReplyTests \
   -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationSnapshotTests \
   -only-testing:MimiRemoteTests/MarkdownRenderingTests \
+  -only-testing:MimiRemoteTests/TurnFileChangesSummaryTests \
+  -only-testing:MimiRemoteTests/HTMLArtifactTests \
+  -only-testing:MimiRemoteTests/CodexHTMLAccessTests \
   -only-testing:MimiRemoteTests/ConversationImageGalleryTests \
   -only-testing:MimiRemoteTests/MessageTextSelectionTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLongHistoryFirstPresentationAndCachedReopenForBothProviders \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLongProseHistoryFirstPresentationAndCachedReopenForBothProviders \
   -only-testing:MimiRemoteTests/PairingLinkTests \
+  -only-testing:MimiRemoteTests/ExternalPairingLinkTests \
   -only-testing:MimiRemoteTests/PairingErrorMapperTests \
   -only-testing:MimiRemoteTests/HostInstallationSetupTests \
   -only-testing:MimiRemoteTests/HostSwitchSlowHandshakeTests \
@@ -376,12 +443,20 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/DoctorDiagnosticsTests \
   -only-testing:MimiRemoteTests/ProtocolContractTests \
   -only-testing:MimiRemoteTests/ManagedNodeOwnershipTests \
+  -only-testing:MimiRemoteTests/ConnectionStatusReconciliationTests/testCancelledIPFallbackPreservesConfiguredDNSCredentialRejection \
+  -only-testing:MimiRemoteTests/ConnectionStatusReconciliationTests/testPreflightTaskCancellationPreservesCurrentDNSCredentialRejection \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnCompactWidth \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnWideWidth \
   -only-testing:MimiRemoteTests/ConnectionSettingsSnapshotTests/testUnconfiguredConnectionSettingsOnWideWidthInDarkAppearance \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
+  -only-testing:MimiRemoteTests/ManagedConnectionDeviceStoreTests/testChangingEntitlementClearsDevicesEvenWhenReplacementListFails \
+  -only-testing:MimiRemoteTests/ManagedConnectionDeviceStoreTests/testPreviousDeviceListCannotBlockOrOverwriteReplacementRefresh \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
+  -only-testing:MimiRemoteTests/MimiRelayConnectionCheckTests \
+  -only-testing:MimiRemoteTests/MimiRelayPresentationTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
+  -only-testing:MimiRemoteTests/TurnProgressTests \
+  -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \
   -only-testing:MimiRemoteTests/LocalizationTests || test_status=$?
 
 if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
@@ -389,15 +464,15 @@ if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
   xcrun xcresulttool get test-results summary --path "$test_result_bundle" || true
 fi
 
-if [[ "$test_status" -eq 0 ]]; then
-  echo "==> iOS writer conflict shared guide UI regressions"
+if [[ "$test_status" -eq 0 && "$core_only" == false ]]; then
+  echo "==> iOS desktop queue UI regressions"
   SCHEME=MimiRemotePhysicalUITests bash "$ROOT_DIR/scripts/ios-dev.sh" test \
     -quiet \
     -resultBundlePath "$ui_result_bundle" \
     -collect-test-diagnostics never \
     -testLanguage zh-Hans \
     -testRegion CN \
-    -only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests || test_status=$?
+    -only-testing:MimiRemoteUITests/DesktopQueueUITests || test_status=$?
 
   if [[ "$test_status" -ne 0 && -d "$ui_result_bundle" ]]; then
     xcrun xcresulttool get test-results summary --path "$ui_result_bundle" || true

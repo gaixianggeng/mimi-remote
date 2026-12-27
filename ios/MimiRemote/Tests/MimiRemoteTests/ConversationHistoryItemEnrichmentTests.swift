@@ -53,7 +53,7 @@ extension ConversationDataFlowTests {
                 await client.waitForHistoryItemRequestCount(2)
                 XCTAssertEqual(conversationStore.messages(for: sessionID).map(\.content), ["最终报告"])
                 if fails {
-                    client.resolveHistoryItemRequest(at: 1, result: .failure(URLError(.networkConnectionLost)))
+                    client.resolveHistoryItemRequest(at: 1, result: .failure(AgentAPIError.invalidResponse))
                 } else {
                     client.resolveHistoryItemRequest(at: 1, with: HistoryTurnItemsPage(
                         messages: [CodexHistoryMessage(

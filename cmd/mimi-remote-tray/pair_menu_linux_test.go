@@ -16,6 +16,7 @@ import (
 )
 
 func TestLinuxMenuUsesD2OrderAndTranslatesFourAssistants(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	state := readyLinuxSnapshot()
 	state.Status.NetworkStatus = &networkStatus{Mode: "tailscale", AllowLAN: true}
 	state.Status.RuntimeStatus = &runtimeStatus{Runtimes: []runtimeEntry{
@@ -116,6 +117,7 @@ func TestLinuxPairMenuCopiesExactLinkAndExposesOnlyMenuControls(t *testing.T) {
 }
 
 func TestLinuxPairMenuNeverPublishesIssuanceOrClipboardErrors(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	screen, _ := linuxTerminalFixture(t)
 	a := screen.app
 	t.Cleanup(a.clearMenuPair)

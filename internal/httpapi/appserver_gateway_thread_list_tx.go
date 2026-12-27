@@ -18,6 +18,7 @@ import (
 )
 
 type upstreamFrameDecision struct {
+	artifactHistory      *appServerGatewayPendingHistoryRequest
 	forwardPayload       []byte
 	upstreamRequest      []byte
 	abortUpstreamRequest func()
@@ -54,7 +55,8 @@ type upstreamResponseClaim struct {
 // 2) 清理已回包的过期原条目；
 // 3) 对在途 thread/list 原子构造不可变 threadListBinding；
 // 4) 解锁后释放已摘除的 pendingHistory inflight 与 managed lease（严禁持 p.mu 调 cleanupMu/monitor.mu）。
-func (p *appServerGatewayPolicy) claimUpstreamResponse(payload []byte, frame *appServerGatewayFrame) upstreamResponseClaim {
+func (p *appServerGatewayPolicy) claimUpstreamResponse(inbound decodedGatewayFrame) upstreamResponseClaim {
+	frame := inbound.rpc
 	key := gatewayRequestIDKey(frame.ID)
 	if key == "" {
 		return upstreamResponseClaim{}
@@ -63,10 +65,12 @@ func (p *appServerGatewayPolicy) claimUpstreamResponse(payload []byte, frame *ap
 	// 精确检测顶层 result / error 键是否存在（区分 null 与缺键）。
 	hasResultKey := len(bytes.TrimSpace(frame.Result)) > 0
 	hasErrorKey := len(bytes.TrimSpace(frame.Error)) > 0
-	var topLevel map[string]json.RawMessage
-	if json.Unmarshal(payload, &topLevel) == nil {
-		_, hasResultKey = topLevel["result"]
-		_, hasErrorKey = topLevel["error"]
+	if !inbound.exactResponseKeys {
+		var topLevel map[string]json.RawMessage
+		if json.Unmarshal(inbound.payload, &topLevel) == nil {
+			_, hasResultKey = topLevel["result"]
+			_, hasErrorKey = topLevel["error"]
+		}
 	}
 
 	var historyToRelease *appServerGatewayPendingHistoryRequest
@@ -596,6 +600,11 @@ func (p *appServerGatewayPolicy) prepareThreadListStageA(
 		return stageA, malformedThreadListPolicyError(frame.ID, metaErr.Error())
 	}
 
+	if ids := binding.pendingThread.readStateIDs; ids != nil {
+		if hasNextCursor || !p.matchesReadStateBatch(rawItems, ids, binding.pendingThread.clientSinkGen) {
+			return stageA, malformedThreadListPolicyError(frame.ID, "thread/list 会话复核结果超出请求范围")
+		}
+	}
 	stageA.responseEnvelope = response
 	stageA.resultFields = resultFields
 	stageA.upstreamListMeta = sanitizedMeta
@@ -824,7 +833,7 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 			}
 		}
 	}
-	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs)
+	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs, binding.pendingThread.appServerOnly)
 	return stageA, nil
 }
 
@@ -942,7 +951,8 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 			notLoadedIDs = append(notLoadedIDs, threadID)
 		}
 		related := relatedThreadsForParent(
-			receiverThreadIDsFromWireTurns(wire.Turns),
+			receiverThreadIDsFromWireTurns(wire.Turns, threadID),
+			threadID,
 			normalizeAppServerRuntimeID(p.runtimeID),
 			scope.realPath,
 			scope.id,
@@ -974,7 +984,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 			}
 		}
 	}
-	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs)
+	stageA.writerHolders = p.probeWriterHolders(notLoadedIDs, binding.pendingThread.appServerOnly)
 	return stageA, nil
 }
 
@@ -1782,6 +1792,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	committed []committedThreadListRow,
 ) ([]byte, error) {
 	p.observeCodexThreadListWriterHolders(committed, stageA.writerHolders)
+	readStates := pageReadStates(p.runtimeID, stageA.resultFields["readStates"], committed)
 	if binding.pendingThread.globalDiscovery {
 		safeItems := make([]map[string]any, 0, len(committed))
 		for _, row := range committed {
@@ -1804,6 +1815,9 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 			"data":     safeItems,
 			"listMeta": buildGlobalThreadListMeta(stageA.upstreamListMeta, stageA.hasUpstreamListMeta, stageA.incomplete),
 		}
+		if readStates != nil {
+			safeResult["readStates"] = readStates
+		}
 		if stageA.incomplete || stageA.hasNextCursor {
 			safeResult["nextCursor"] = stageA.preGeneratedToken
 		} else {
@@ -1822,6 +1836,10 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	for _, row := range committed {
 		itemMap := make(map[string]any, len(row.candidate.itemFields)+2)
 		for k, rawVal := range row.candidate.itemFields {
+			// searchPreview 是适配器仅用于网关全局搜索对齐的内部字段，不得透传给客户端。
+			if k == "searchPreview" {
+				continue
+			}
 			var decoded any
 			dec := json.NewDecoder(bytes.NewReader(rawVal))
 			dec.UseNumber()
@@ -1838,7 +1856,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 
 	resultOut := make(map[string]json.RawMessage, len(stageA.resultFields))
 	for k, v := range stageA.resultFields {
-		if k == "data" || k == "listMeta" {
+		if k == "data" || k == "listMeta" || k == "readStates" {
 			continue
 		}
 		resultOut[k] = v
@@ -1856,6 +1874,9 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 		return nil, err
 	}
 	resultOut["data"] = dataBytes
+	if readStates != nil {
+		resultOut["readStates"] = readStates
+	}
 	if stageA.hasUpstreamListMeta {
 		metaBytes, err := json.Marshal(stageA.upstreamListMeta)
 		if err != nil {

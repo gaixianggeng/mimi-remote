@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -42,6 +43,42 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
             observation("completed", .completion),
             observation("failed", .failure),
         ]))
+    }
+
+    func testSidebarHighlightRebaselinesForTheSameProfileWithANewHostGeneration() throws {
+        let firstScope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let nextScope = HostScope(profileID: "host", installationID: "installation", generation: 2)
+        let pending = observation("same-session", .waiting)
+        let finished = observation("same-session", .completion)
+        var expiryActions: [@MainActor () -> Void] = []
+        var cancellations = 0
+        let highlights = SessionSidebarHighlightCoordinator { expire in
+            expiryActions.append(expire)
+            return { cancellations += 1 }
+        }
+
+        func observe(_ observation: SessionLifecycleObservation, hostScope: HostScope) {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: false, hostScope: hostScope, observations: [observation]
+            ))
+        }
+
+        observe(pending, hostScope: firstScope)
+        observe(finished, hostScope: firstScope)
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: firstScope))
+        XCTAssertFalse(highlights.isHighlighted(finished.id, in: nextScope))
+        let previousExpiry = try XCTUnwrap(expiryActions.first)
+
+        observe(finished, hostScope: nextScope)
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(cancellations, 1)
+        observe(pending, hostScope: nextScope)
+        observe(finished, hostScope: nextScope)
+
+        // 即使已取消的旧回调迟到，也不能清除新代次同一个 ID 的高亮。
+        previousExpiry()
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: nextScope))
+        XCTAssertEqual(expiryActions.count, 2)
     }
 
     func testWaitingSessionCompletesOnceAndTerminalCorrectionDoesNotRepeat() {
@@ -340,6 +377,67 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
             membership: .empty,
             observations: [observation("session", .completion)]
         )))
+    }
+
+    func testScrollPhasesOnlyPublishWhenMembershipChanges() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = membership(active: ["row"], history: [])
+        _ = coordinator.observe(input(membership: initial))
+        var changes = 0
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        coordinator.setScrollPhase(.tracking, latestMembership: initial)
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        coordinator.setScrollPhase(.decelerating, latestMembership: initial)
+        coordinator.setScrollPhase(.idle, latestMembership: initial)
+        XCTAssertEqual(changes, 0)
+
+        let updated = membership(active: [], history: ["row"])
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        _ = coordinator.observe(input(membership: updated))
+        XCTAssertEqual(changes, 0)
+        coordinator.setScrollPhase(.idle, latestMembership: updated)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(coordinator.membership, updated)
+    }
+
+    func testScrollingFreezesAttentionMembershipAndAppliesPendingOnIdle() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = SessionListMembership(
+            attentionIDs: ["waiting-a", "vanishing"],
+            activeIDs: ["running-b"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: initial))
+        coordinator.setUserScrolling(true, latestMembership: initial)
+
+        // 滚动期间：waiting-a 处理完转回运行，running-b 进入待处理，vanishing 被删除。
+        let updated = SessionListMembership(
+            attentionIDs: ["running-b"],
+            activeIDs: ["waiting-a"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: updated))
+
+        // 已消失的 ID 立即移除，但其余会话在滚动停止前不跨区跳动。
+        XCTAssertEqual(
+            coordinator.membership,
+            SessionListMembership(
+                attentionIDs: ["waiting-a"],
+                activeIDs: ["running-b"],
+                historyIDs: ["history-c"]
+            )
+        )
+        XCTAssertEqual(coordinator.pendingMembership, updated)
+
+        coordinator.setUserScrolling(false, latestMembership: updated)
+        XCTAssertEqual(coordinator.membership, updated)
+        XCTAssertNil(coordinator.pendingMembership)
+
+        let previousTick = coordinator.attentionExpiryTick
+        coordinator.bumpAttentionExpiryTick()
+        XCTAssertEqual(coordinator.attentionExpiryTick, previousTick + 1)
     }
 
     private func observation(

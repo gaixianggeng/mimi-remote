@@ -44,7 +44,7 @@ private struct WorkbenchTopScrollEdgeSample: Equatable {
 /// 强度随正文上滚淡入，静止贴顶时为 0：那时这一层盖住的是一整块纯色画布，玻璃对纯色不产生
 /// 任何虚化，只会把顶部这一条提亮，没有可读性收益。
 @available(iOS 26.0, *)
-private struct WorkbenchTopScrollEdgeBoost: View {
+struct WorkbenchTopScrollEdgeBoost: View {
     /// 0 = 完全不绘制，1 = 满强度。
     let intensity: Double
     let topInset: CGFloat
@@ -271,12 +271,14 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.pixelLength) private var pixelLength
 
     private var increasedContrast: Bool {
         colorSchemeContrast == .increased
     }
 
     func body(content: Content) -> some View {
+        let glassColors = tokens.glassChromeColors
         if reduceTransparency || increasedContrast {
             let borderOpacity: Double = colorScheme == .light
                 ? (increasedContrast ? 0.24 : 0.14)
@@ -352,14 +354,23 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                     )
                 }
                 .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    .regular.tint(glassColors?.tint).interactive(interactive),
                     in: shape
                 )
+                .overlay {
+                    if let glassColors {
+                        shape.strokeBorder(glassColors.border, lineWidth: pixelLength)
+                            .allowsHitTesting(false)
+                    }
+                }
         } else {
             content
                 .background {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
+                        if let glassColors {
+                            shape.fill(glassColors.tint)
+                        }
                         shape.fill(
                             WorkbenchChromeMaterial<ChromeShape>.selectionTint(
                                 tokens: tokens,
@@ -371,10 +382,10 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                 }
                 .overlay {
                     shape.strokeBorder(
-                        colorScheme == .light
+                        glassColors?.border ?? (colorScheme == .light
                             ? Color.black.opacity(0.08)
-                            : Color.white.opacity(0.16),
-                        lineWidth: 0.75
+                            : Color.white.opacity(0.16)),
+                        lineWidth: glassColors == nil ? 0.75 : pixelLength
                     )
                 }
                 .shadow(

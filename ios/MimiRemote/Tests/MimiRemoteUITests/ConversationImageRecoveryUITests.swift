@@ -203,8 +203,7 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         let counter = app.staticTexts["conversation.imageGallery.counter"]
         waitForLabel(counter, expected: "2 / 2")
         try waitForFittedImage(viewer.images["layout.png"], in: viewer, aspectRatio: 0.5)
-        viewer.swipeRight()
-        waitForLabel(counter, expected: "1 / 2")
+        swipeToFirstImage(in: viewer, counter: counter)
         try waitForFittedImage(viewer.images["trend.png"], in: viewer, aspectRatio: 2)
         pullDownToDismiss(viewer)
         XCTAssertTrue(document.isHittable)
@@ -219,18 +218,58 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         let opened = NSPredicate { _, _ in titledBar.exists || titledItem.exists || content.exists }
         let preview = XCTNSPredicateExpectation(predicate: opened, object: app)
         if XCTWaiter.wait(for: [preview], timeout: 10) != .completed {
-            // 系统预览有时由独立进程绘制，宿主无障碍树只剩根节点。确认屏上确有文件正文。
-            let request = VNRecognizeTextRequest()
-            request.recognitionLanguages = ["en-US"]
-            let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
-            try VNImageRequestHandler(cgImage: screen).perform([request])
-            let text = (request.results ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: " ")
-            XCTAssertTrue(text.contains("The two images show a trend and a layout"),
-                          "系统预览应显示 reading-notes.md 的正文")
+            // QuickLook 独立绘制时，宿主树可能只剩根节点，第一帧也可能还没有正文。
+            // 每次都从当前屏幕重新识别，仍要求同一帧包含完整的样例句子。
+            let bodyVisible = NSPredicate { _, _ in
+                autoreleasepool {
+                    guard let screen = XCUIScreen.main.screenshot().image.cgImage else { return false }
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLanguages = ["en-US"]
+                    do {
+                        try VNImageRequestHandler(cgImage: screen).perform([request])
+                    } catch {
+                        XCTFail("无法识别系统预览正文")
+                        return false
+                    }
+                    let text = (request.results ?? [])
+                        .compactMap { $0.topCandidates(1).first?.string }
+                        .joined(separator: " ")
+                    return text.contains("The two images show a trend and a layout")
+                }
+            }
+            let body = XCTNSPredicateExpectation(predicate: bodyVisible, object: app)
+            XCTAssertEqual(XCTWaiter.wait(for: [body], timeout: 5), .completed,
+                           "系统预览应显示 reading-notes.md 的正文")
         }
         XCTAssertFalse(viewer.exists)
+    }
+
+    private func swipeToFirstImage(in viewer: XCUIElement, counter: XCUIElement) {
+        // M5 上默认右滑只有 200 pt，低速松手时分页器会回弹。一次拖过半页，让翻页不依赖惯性。
+        let start = viewer.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        let end = viewer.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        let frame = viewer.frame
+        let before = app.state
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: 1000, thenHoldForDuration: 0)
+        let after = app.state
+
+        let expected = NSPredicate(format: "label == %@", "1 / 2")
+        let page = XCTNSPredicateExpectation(predicate: expected, object: counter)
+        if XCTWaiter.wait(for: [page], timeout: 5) != .completed {
+            // 在 tearDown 终止应用之前记录状态，离开前台后不再查询可能过期的无障碍树。
+            let state = app.state
+            let label = state == .runningForeground && counter.exists ? counter.label : "不可读"
+            let states = [before, after, state].map { state in
+                switch state {
+                case .runningForeground: "前台"
+                case .runningBackground: "后台"
+                case .runningBackgroundSuspended: "后台挂起"
+                case .notRunning: "未运行"
+                default: "未知"
+                }
+            }
+            XCTFail("右滑后未显示 1 / 2，页码 \(label)，画廊视口 \(frame)，滑动前、后、等待结束时应用状态 \(states)")
+        }
     }
 
     private struct GestureState: Decodable {

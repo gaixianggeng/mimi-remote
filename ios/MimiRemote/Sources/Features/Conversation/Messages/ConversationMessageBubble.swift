@@ -2,6 +2,14 @@ import QuickLook
 import SwiftUI
 
 struct ConversationMessageContent: View {
+    var typography = ConversationTypography()
+    @Environment(\.conversationTimestampPlacement) private var timestampPlacement
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    private var showsTimestamp: Bool {
+        timestampPlacement.showsInline(voiceOver: voiceOverEnabled)
+    }
+
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
@@ -11,9 +19,11 @@ struct ConversationMessageContent: View {
     let retry: (ConversationMessage) -> Void
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
-    var supportsAgyHTML = false
+    var htmlProvider: ConversationTimelineProvider?
+    var suppressesDocumentFileReferences = false
     var allowsSkillNameFallback = true
-    @State private var agyHTMLPreview: AgyHTMLPreview?
+    @Environment(\.conversationHTMLContext) private var htmlContext
+    @Environment(\.conversationA2UIContext) private var a2uiContext
     @State private var previewURL: URL?
     @State private var previewingPath: String?
     @State private var previewError: String?
@@ -23,40 +33,37 @@ struct ConversationMessageContent: View {
         Group {
             if isQuestionReply {
                 questionReplySurface
-            } else if shouldRenderUserImages {
-                userImageBubbleSurface
+            } else if let images = userImages {
+                userImageBubbleSurface(images)
             } else if isAssistantDocument {
                 assistantDocumentSurface
-            } else if isPlainUserMessage {
-                plainUserBubbleSurface
+            } else if message.role == .user {
+                userBubbleSurface
             } else {
                 bubbleSurface
             }
         }
             .frame(maxWidth: maxContentWidth, alignment: contentAlignment)
             .quickLookPreview($previewURL)
-            .sheet(item: $agyHTMLPreview) { preview in
-                AgyHTMLPreviewView(preview: preview)
-            }
             .onChange(of: message.id) { _, _ in
                 expandedFoldedBlockIDs.removeAll()
             }
     }
 
-    private var userImageBubbleSurface: some View {
+    private func userImageBubbleSurface(_ images: UserImages) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
-        return userImageContent(style: style)
+        return userImageContent(images, style: style)
             .contentShape(.interaction, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .messageContextMenu(
                 for: message,
-                hasSelectableBody: !userImageText.isEmpty,
+                hasSelectableBody: !images.text.isEmpty,
                 retry: {
                     retry(message)
                 },
@@ -80,68 +87,51 @@ struct ConversationMessageContent: View {
             )
     }
 
-    private var plainUserBubbleSurface: some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            renderContent
-                // 纯文本用户消息只把正文放进气泡；时间单独落在下方，避免正文右下角
-                // 被时间占位挤出不必要的空白。context menu 仍锚定真实气泡边界。
-                .foregroundStyle(foreground)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(background, in: shape)
-                .contentShape(.interaction, shape)
-                .contentShape(.contextMenuPreview, shape)
-                .messageContextMenu(
-                    for: message,
-                    retry: {
-                        retry(message)
-                    },
-                    stop: stop
-                )
-
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: timestampForeground,
-                details: message.timestampCaptionText
+    private var userBubbleSurface: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return renderContent
+            // 所有用户消息的时间与投递状态统一放在 MessageRow 气泡外下方单行展示，
+            // 气泡本身只承载正文与附件卡片，避免结构化消息在气泡内额外挤出“发送于 xx:xx”。
+            .foregroundStyle(foreground)
+            .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+            .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
+            .background(background, in: shape)
+            .contentShape(.interaction, shape)
+            .contentShape(.contextMenuPreview, shape)
+            .messageContextMenu(
+                for: message,
+                hasSelectableBody: !shouldRenderStructuredUserPayload || !structuredPayloadText.isEmpty,
+                retry: {
+                    retry(message)
+                },
+                stop: stop
             )
-        }
-        .fixedSize(horizontal: false, vertical: true)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// 异步提问的答复在投影层已映射为独立类型，正文只有答案。用“已回答”标识与普通
     /// 用户请求区分，避免与紧随其后的引导消息看起来像两条独立请求。
     private var questionReplySurface: some View {
-        VStack(alignment: .trailing, spacing: 3) {
-            let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .imageScale(.small)
-                    Text(L10n.text("ui.question_reply_label"))
-                }
-                .font(themeStore.uiFont(.caption, weight: .semibold))
-                .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
-                renderContent
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .imageScale(.small)
+                Text(L10n.text("ui.question_reply_label"))
             }
-            .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(background, in: shape)
-            .contentShape(.interaction, shape)
-            .contentShape(.contextMenuPreview, shape)
-            .messageContextMenu(for: message)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("conversation.message.questionReply")
-
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: timestampForeground,
-                details: message.timestampCaptionText
-            )
+            .font(themeStore.uiFont(.caption, weight: .semibold))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            renderContent
         }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+        .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
+        .background(background, in: shape)
+        .contentShape(.interaction, shape)
+        .contentShape(.contextMenuPreview, shape)
+        .messageContextMenu(for: message)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("conversation.message.questionReply")
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -154,13 +144,13 @@ struct ConversationMessageContent: View {
             // 内容仍走原有 MessageRenderPlanCache，流式增量解析和稳定块复用保持不变。
             renderContent
 
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
+            if showsTimestamp {
                 MessageTimestampCaption(
                     text: message.displayTimestampText,
                     isFallback: message.isTimestampFallback,
                     details: message.timestampCaptionText
                 )
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .foregroundStyle(tokens.conversationPrimaryText)
@@ -180,8 +170,8 @@ struct ConversationMessageContent: View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return contentWithTimestamp
             .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, message.role == .user ? ConversationMetrics.bubbleHorizontalPadding : 14)
+            .padding(.vertical, message.role == .user ? ConversationMetrics.bubbleVerticalPadding : 10)
             .background(background, in: shape)
             .overlay {
                 shape.strokeBorder(message.role == .user ? .clear : bubbleBorder, lineWidth: 1)
@@ -189,10 +179,9 @@ struct ConversationMessageContent: View {
     }
 
     private var contentWithTimestamp: some View {
-        ZStack(alignment: .bottomTrailing) {
+        VStack(alignment: .trailing, spacing: 3) {
             renderContent
-                .padding(.bottom, 16)
-            MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback, foreground: timestampForeground)
+            MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback)
         }
     }
 
@@ -202,53 +191,88 @@ struct ConversationMessageContent: View {
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
+        let allowsHTML = htmlContext != nil && isAssistantDocument && message.sendStatus == .confirmed
+            && htmlProvider != nil && htmlProvider != .deepseek
+        let codexItem = allowsHTML && htmlProvider == .codex
+            ? HTMLArtifact.Item(turnID: message.turnID, itemID: message.itemID) : nil
         let presentationContent = message.role == .user
             ? ConversationUserMessagePresentation.displayContent(from: message.content)
-            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(from: message.content) : message.content)
-        if shouldRenderUserImages {
-            userImageContent(style: style)
-        } else if shouldRenderStructuredUserPayload {
+            : (message.role == .assistant ? ConversationMarkdownPresentation.displayContent(
+                from: message.content, preservingVisualizations: codexItem != nil
+            ) : message.content)
+        if shouldRenderStructuredUserPayload {
             structuredUserContent(style: style)
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
-            let references = fileReferences(renderedBlocks: plan.blocks)
-            let artifacts = AgyHTMLArtifactPresentation(
+            let files = fileReferences(in: presentationContent, renderedBlocks: plan.blocks)
+            let htmlEnabled = allowsHTML && (presentationContent.contains("<mimi-visualization ")
+                || presentationContent.range(of: ".html", options: .caseInsensitive) != nil)
+            let artifacts = HTMLArtifactPresentation(
                 blocks: plan.blocks,
-                references: supportsAgyHTML ? references : []
+                references: htmlEnabled ? files : [],
+                codexItem: htmlEnabled ? codexItem : nil,
+                workspace: htmlEnabled ? htmlContext?.workspace : nil,
+                acceptsEmbeds: htmlProvider == .agy,
+                allowsVisualization: htmlContext?.scope.allowsVisualization == true
             )
-            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
-            if references.isEmpty {
+            let references = files.filter { !artifacts.paths.contains($0.path) }
+            let visibleReferences: [ConversationFileReference] = suppressesDocumentFileReferences
+                ? references.filter { ConversationFileReferenceDetector.isImagePath($0.path) }
+                : references
+            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: visibleReferences)
+            let a2uiDescriptors: [A2UIArtifactDescriptor] = {
+                guard Self.permitsA2UICards(for: message),
+                      let a2uiContext,
+                      a2uiContext.scope.isEligible else {
+                    return []
+                }
+                return a2uiContext.descriptors(
+                    for: a2uiContext.scope.selection.sessionID,
+                    turnID: message.turnID,
+                    itemID: message.itemID
+                )
+            }()
+            if visibleReferences.isEmpty && a2uiDescriptors.isEmpty {
                 markdownContent(
                     blocks: artifacts.blocks, style: style, context: context,
+                    artifacts: artifacts.insertions,
+                    preferredHTML: artifacts.preferredHTML,
                     isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                 )
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    if !artifacts.blocks.isEmpty {
+                    if !artifacts.blocks.isEmpty || !artifacts.insertions.isEmpty {
                         markdownContent(
                             blocks: artifacts.blocks, style: style, context: context,
+                            artifacts: artifacts.insertions,
+                            preferredHTML: artifacts.preferredHTML,
                             isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
                         )
                     }
-                    FileReferencePreviewStrip(
-                        references: references,
-                        imageGallery: context,
-                        style: style,
-                        availableWidth: layout.assistantBubbleMaxWidth,
-                        previewingPath: previewingPath,
-                        previewError: previewError,
-                        onPreview: { reference in
-                            if let presentConversationImageGallery,
-                               let presentation = context.presentation(forFilePath: reference.path) {
-                                presentConversationImageGallery(presentation)
-                                return
+                    ForEach(a2uiDescriptors) { descriptor in
+                        A2UIConversationCard(descriptor: descriptor, messageID: htmlMessageID)
+                    }
+                    if !visibleReferences.isEmpty {
+                        FileReferencePreviewStrip(
+                            references: visibleReferences,
+                            imageGallery: context,
+                            style: style,
+                            availableWidth: layout.assistantBubbleMaxWidth,
+                            previewingPath: previewingPath,
+                            previewError: previewError,
+                            onPreview: { reference in
+                                if let presentConversationImageGallery,
+                                   let presentation = context.presentation(forFilePath: reference.path) {
+                                    presentConversationImageGallery(presentation)
+                                    return
+                                }
+                                Task { await preview(reference) }
                             }
-                            Task { await preview(reference, interactiveHTML: artifacts.paths.contains(reference.path)) }
-                        }
-                    )
+                        )
+                    }
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -257,31 +281,24 @@ struct ConversationMessageContent: View {
         }
     }
 
-    private func userImageContent(style: MarkdownStyle) -> some View {
+    private func userImageContent(_ images: UserImages, style: MarkdownStyle) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let text = userImageText
+        let text = images.text
         let plan = userMarkdownPlan(for: text)
-        let sources = userImageSources
+        let sources = images.sources
         let context = ConversationImageGalleryCollector.context(from: plan?.blocks ?? [], userImages: sources)
         return VStack(alignment: .trailing, spacing: 8) {
             if !text.isEmpty {
                 userTextContent(text, plan: plan, style: style, context: context)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                    .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
                     .background(tokens.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
             userImageGallery(sources: sources, style: style, context: context)
 
             userPayloadAccessories(style: style)
-
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: tokens.secondaryText,
-                details: message.timestampCaptionText
-            )
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -296,7 +313,7 @@ struct ConversationMessageContent: View {
         let statusStyle = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         if sources.count > 1 {
@@ -317,6 +334,7 @@ struct ConversationMessageContent: View {
                         maxHeight: 208,
                         showsCaption: false,
                         fillsAvailableWidth: true,
+                        contentAlignment: .center,
                         galleryPresentationOverride: context.presentation(forRawIndex: index)
                     )
                     .frame(height: 220, alignment: .center)
@@ -325,7 +343,7 @@ struct ConversationMessageContent: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
-                // 单图按图片实际渲染尺寸收缩媒体卡，并继续保持用户消息的右侧语义。
+                // 单图沿用统一缩略图画布，保持用户消息右对齐。
                 ConversationImagePreview(
                     source: source,
                     title: nil,
@@ -345,9 +363,11 @@ struct ConversationMessageContent: View {
     @ViewBuilder
     private func markdownContent(
         blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
+        artifacts: [Int: [HTMLArtifact]] = [:],
+        preferredHTML: HTMLArtifact? = nil,
         isProvisionalPlainStreaming: Bool = false
     ) -> some View {
-        let chunks = Self.markdownContentChunks(for: blocks)
+        let chunks = Self.markdownContentChunks(for: blocks, artifacts: artifacts)
         if chunks.count == 1, case .standard(_, let singleBlocks) = chunks[0] {
             MessageMarkdownBody(
                 blocks: singleBlocks, style: style, fillsWidth: message.role == .assistant,
@@ -358,6 +378,8 @@ struct ConversationMessageContent: View {
             VStack(alignment: .leading, spacing: style.blockSpacing) {
                 ForEach(chunks) { chunk in
                     switch chunk {
+                    case .artifact(let artifact, let index):
+                        artifactCard(artifact, ordinal: index, preferred: artifact == preferredHTML)
                     case .standard(let startIndex, let runBlocks):
                         MessageMarkdownBody(
                             blocks: runBlocks,
@@ -400,9 +422,12 @@ struct ConversationMessageContent: View {
     enum MarkdownContentChunk: Identifiable {
         case standard(startIndex: Int, blocks: [MarkdownBlock])
         case foldableDiff(MessageTextDocument.FoldableDiffBlock)
+        case artifact(HTMLArtifact, ordinal: Int)
 
         var id: String {
             switch self {
+            case .artifact(_, let ordinal):
+                return "artifact-\(ordinal)"
             case .standard(_, let blocks):
                 return "standard-\(blocks.first?.id ?? 0)"
             case .foldableDiff(let diff):
@@ -411,19 +436,30 @@ struct ConversationMessageContent: View {
         }
     }
 
-    static func markdownContentChunks(for blocks: [MarkdownBlock]) -> [MarkdownContentChunk] {
+    static func markdownContentChunks(
+        for blocks: [MarkdownBlock], artifacts: [Int: [HTMLArtifact]] = [:]
+    ) -> [MarkdownContentChunk] {
         var chunks: [MarkdownContentChunk] = []
         var standardStartIndex = 0
-        for (index, block) in blocks.enumerated() {
-            guard let diff = MessageTextDocument.foldableDiffBlock(for: block) else { continue }
+        var ordinal = 0
+        for index in 0...blocks.count {
+            let diff = index < blocks.count ? MessageTextDocument.foldableDiffBlock(for: blocks[index]) : nil
+            guard diff != nil || artifacts[index] != nil else { continue }
             if standardStartIndex < index {
                 chunks.append(.standard(
                     startIndex: standardStartIndex,
                     blocks: Array(blocks[standardStartIndex..<index])
                 ))
             }
-            chunks.append(.foldableDiff(diff))
-            standardStartIndex = index + 1
+            for artifact in artifacts[index] ?? [] {
+                chunks.append(.artifact(artifact, ordinal: ordinal))
+                ordinal += 1
+            }
+            standardStartIndex = index
+            if let diff {
+                chunks.append(.foldableDiff(diff))
+                standardStartIndex += 1
+            }
         }
         if standardStartIndex < blocks.endIndex {
             chunks.append(.standard(
@@ -438,15 +474,23 @@ struct ConversationMessageContent: View {
         message.role == .assistant && message.kind == .message
     }
 
-    private var isQuestionReply: Bool {
-        message.role == .user && message.kind == .questionReply
+    /// 纵深防御：在异步吊销事件送达之前，拒绝为进行中、失败或已中断的助手消息渲染任何 A2UI 卡片（含折叠态）。
+    static func permitsA2UICards(for message: ConversationMessage) -> Bool {
+        guard message.role == .assistant,
+              message.kind == .message,
+              message.sendStatus == .confirmed else {
+            return false
+        }
+        switch message.turnLifecycle {
+        case .failed, .interrupted, .inProgress:
+            return false
+        case .completed, .unknown, nil:
+            return true
+        }
     }
 
-    private var isPlainUserMessage: Bool {
-        message.role == .user
-            && message.kind == .message
-            && !shouldRenderUserImages
-            && !shouldRenderStructuredUserPayload
+    private var isQuestionReply: Bool {
+        message.role == .user && message.kind == .questionReply
     }
 
     private var shouldRenderMarkdownMessage: Bool {
@@ -459,12 +503,6 @@ struct ConversationMessageContent: View {
 
     private var userDisplayContent: String {
         ConversationUserMessagePresentation.displayContent(from: message.content)
-    }
-
-    private var shouldRenderUserImages: Bool {
-        message.role == .user
-            && message.kind == .message
-            && (!payloadImageItems.isEmpty || !contentImageReferences.isEmpty)
     }
 
     private var shouldRenderStructuredUserPayload: Bool {
@@ -566,35 +604,28 @@ struct ConversationMessageContent: View {
         }
     }
 
-    private var payloadImageItems: [CodexAppServerUserInput] {
-        guard let payload = message.turnPayload else {
-            return []
-        }
-        return payload.input.filter { ConversationImageSource.input($0) != nil }
+    struct UserImages {
+        let sources: [ConversationImageSource]
+        let text: String
     }
 
-    private var contentImageReferences: [ConversationFileReference] {
-        guard message.turnPayload == nil || payloadImageItems.isEmpty else {
-            return []
+    /// 同一次渲染共用图片源与正文，避免为分支、菜单和画廊分别扫描整份 Base64。
+    var userImages: UserImages? {
+        guard message.role == .user, message.kind == .message else { return nil }
+        if let payload = message.turnPayload {
+            let sources = payload.input.compactMap(ConversationImageSource.input)
+            if !sources.isEmpty {
+                return UserImages(sources: sources, text: payloadText)
+            }
         }
-        return ConversationFileReferenceDetector.imageReferences(
+        let references = ConversationFileReferenceDetector.imageReferences(
             in: ConversationUserMessagePresentation.imageReferenceContent(from: message.content)
         )
-    }
-
-    private var userImageSources: [ConversationImageSource] {
-        let payloadSources = payloadImageItems.compactMap(ConversationImageSource.input)
-        if !payloadSources.isEmpty {
-            return payloadSources
-        }
-        return contentImageReferences.map { .localPath($0.path) }
-    }
-
-    private var userImageText: String {
-        if !payloadImageItems.isEmpty {
-            return payloadText
-        }
-        return contentTextWithoutImagePaths
+        guard !references.isEmpty else { return nil }
+        return UserImages(
+            sources: references.map { .localPath($0.path) },
+            text: contentTextWithoutImagePaths(references)
+        )
     }
 
     private var payloadText: String {
@@ -612,9 +643,9 @@ struct ConversationMessageContent: View {
         return ConversationUserMessagePresentation.displayContent(from: text)
     }
 
-    private var contentTextWithoutImagePaths: String {
+    private func contentTextWithoutImagePaths(_ references: [ConversationFileReference]) -> String {
         var text = userDisplayContent
-        for reference in contentImageReferences {
+        for reference in references {
             let fileURL = URL(fileURLWithPath: reference.path).absoluteString
             let variants = [
                 reference.path,
@@ -680,14 +711,30 @@ struct ConversationMessageContent: View {
         } ?? []
     }
 
-    private func fileReferences(renderedBlocks: [MarkdownBlock]) -> [ConversationFileReference] {
+    private func fileReferences(in content: String, renderedBlocks: [MarkdownBlock]) -> [ConversationFileReference] {
         guard isAssistantDocument, message.sendStatus != .sending else {
             return []
         }
-        return ConversationFileReferencePresentation.references(in: message.content, renderedBlocks: renderedBlocks)
+        return ConversationFileReferencePresentation.references(in: content, renderedBlocks: renderedBlocks)
     }
 
-    private func preview(_ reference: ConversationFileReference, interactiveHTML: Bool) async {
+    private var htmlMessageID: String { message.stableID ?? message.id.uuidString }
+
+    @ViewBuilder
+    private func artifactCard(_ artifact: HTMLArtifact, ordinal: Int, preferred: Bool) -> some View {
+        let key = HTMLPreviewKey(messageID: htmlMessageID, artifact: artifact, ordinal: ordinal)
+        if case .file(let reference, false) = artifact {
+            HTMLInlineCard(key: key, preferred: preferred) { Task { await preview(reference) } }
+                .disabled(previewingPath != nil)
+            if let previewError {
+                Text(previewError).foregroundStyle(.red).font(.caption)
+            }
+        } else {
+            HTMLInlineCard(key: key, preferred: preferred)
+        }
+    }
+
+    private func preview(_ reference: ConversationFileReference) async {
         previewingPath = reference.path
         previewError = nil
         defer {
@@ -696,12 +743,7 @@ struct ConversationMessageContent: View {
             }
         }
         do {
-            let url = try await previewFile(reference.path)
-            if interactiveHTML {
-                agyHTMLPreview = AgyHTMLPreview(name: reference.name, fileURL: url)
-            } else {
-                previewURL = url
-            }
+            previewURL = try await previewFile(reference.path)
         } catch {
             previewError = userFacingPreviewError(error)
         }
@@ -737,14 +779,6 @@ struct ConversationMessageContent: View {
     private var foreground: Color {
         let tokens = themeStore.tokens(for: colorScheme)
         return message.role == .user ? userBubbleForeground : tokens.conversationPrimaryText
-    }
-
-    private var timestampForeground: Color? {
-        guard message.role == .user else {
-            return nil
-        }
-        return themeStore.tokens(for: colorScheme)
-            .userMessageTimestampForeground(isSending: message.sendStatus == .sending)
     }
 
     private var userBubbleForeground: Color {

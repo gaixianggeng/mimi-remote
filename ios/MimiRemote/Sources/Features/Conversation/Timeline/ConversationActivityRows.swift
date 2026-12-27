@@ -10,9 +10,11 @@ struct ConversationProcessGroupRow: View, Equatable {
     let layout: ConversationLayout
     let showsDetailedTranscript: Bool
     let toggle: () -> Void
+    var inline = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.group.id == rhs.group.id
+        lhs.inline == rhs.inline
+            && lhs.group.id == rhs.group.id
             && lhs.group.isExpanded == rhs.group.isExpanded
             && lhs.group.lifecycle == rhs.group.lifecycle
             && lhs.group.failedCount == rhs.group.failedCount
@@ -21,42 +23,82 @@ struct ConversationProcessGroupRow: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            Button(action: toggle) {
-                header(text: group.title, warning: group.lifecycle == .failed || group.failedCount > 0)
-            }
-            .buttonStyle(.plain)
-            .disabled(showsDetailedTranscript)
-            .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
-            .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
-            .accessibilityIdentifier("conversation.process.\(group.id)")
-            .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
-            Spacer(minLength: layout.messageSideSpacer)
+        if inline {
+            disclosure
+        } else {
+            disclosure
+                .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func header(text: String, warning: Bool) -> some View {
+    @ViewBuilder
+    private var disclosure: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        return HStack(spacing: 8) {
-            Text(text)
-                .font(themeStore.uiFont(size: 14, weight: .medium))
-                .lineLimit(1)
+        let warning = group.lifecycle == .failed || group.failedCount > 0
+        Group {
+            if showsDetailedTranscript {
+                HStack(spacing: 8) {
+                    Text(warning || group.lifecycle == .interrupted ? group.title : L10n.text("ui.detailed_transcript"))
+                    if group.failedCount > 0 {
+                        Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
+                    }
+                }
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
+                .frame(minHeight: 28)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+            } else {
+                Button(action: toggle) {
+                    ConversationTranscriptLabel(group: group, warning: warning)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
+                .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
+            }
+        }
+        .accessibilityIdentifier("conversation.process.\(group.id)")
+    }
+}
+
+private struct ConversationTranscriptLabel: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    let group: ConversationProcessGroup
+    let warning: Bool
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let interrupted = group.lifecycle == .interrupted
+        let failed = group.lifecycle == .failed
+        HStack(spacing: 6) {
+            Image(systemName: interrupted ? "stop.circle" : warning ? "exclamationmark.circle" : "list.bullet")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(warning ? tokens.warning : tokens.accent)
+                .accessibilityHidden(true)
+            if interrupted || failed {
+                Text(interrupted ? L10n.text("ui.interrupted_status") : L10n.text("ui.failed_status"))
+                    .foregroundStyle(warning ? tokens.warning : tokens.primaryText)
+                Rectangle()
+                    .fill(tokens.settingsRowSeparator)
+                    .frame(width: 1, height: 13)
+            }
+            Text(L10n.text("ui.view_process"))
             if group.failedCount > 0 {
                 Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
-                    .font(themeStore.uiFont(.caption))
-                    .lineLimit(1)
+                    .foregroundStyle(tokens.warning)
             }
-            if !showsDetailedTranscript {
-                Image(systemName: "chevron.right")
-                    .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .rotationEffect(.degrees(group.isExpanded ? 90 : 0))
-            }
-            Spacer(minLength: 0)
+            Image(systemName: group.isExpanded ? "chevron.up" : "chevron.down")
+                .font(themeStore.uiFont(.caption2, weight: .semibold))
+                .foregroundStyle(tokens.tertiaryText)
+                .accessibilityHidden(true)
         }
-        .foregroundStyle(warning ? tokens.warning : tokens.secondaryText)
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        .font(themeStore.uiFont(.caption, weight: .medium))
+        .multilineTextAlignment(.leading)
+        .foregroundStyle(tokens.conversationSecondaryText)
+        .fixedSize(horizontal: false, vertical: true)
+        .conversationActionCapsule()
         .accessibilityElement(children: .combine)
     }
 }
@@ -66,12 +108,13 @@ struct ConversationActivityRow: View, Equatable {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var activityTitleSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var activityTitleSize: CGFloat = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var activityDetailSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var activityMarkerSize: CGFloat = 11
     @State private var historyOutputPreviewURL: URL?
     @State private var isOpeningHistoryOutput = false
     @State private var historyOutputError: String?
+    @State private var outputQuote: ConversationOutputQuote?
     @State private var isReasoningDetailExpanded = false
     let message: ConversationMessage
     let layout: ConversationLayout
@@ -126,13 +169,13 @@ struct ConversationActivityRow: View, Equatable {
                 ) {
                     isReasoningDetailExpanded.toggle()
                 }
-                .padding(.leading, 22)
+                .padding(.leading, markerWidth + 8)
                 .padding(.bottom, 4)
             }
 
             if isExpanded, hasExpandableDetails, !isReasoning {
                 expandedDetails
-                    .padding(.leading, 22)
+                    .padding(.leading, markerWidth + 8)
                     .padding(.bottom, 6)
             }
         }
@@ -152,7 +195,7 @@ struct ConversationActivityRow: View, Equatable {
                 Text(reasoningText)
                     .font(themeStore.uiFont(size: activityTitleSize))
                     .italic()
-                    .foregroundStyle(tokens.secondaryText)
+                    .foregroundStyle(tokens.conversationSecondaryText)
                     .lineLimit(isExpanded ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 1))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,13 +204,13 @@ struct ConversationActivityRow: View, Equatable {
                     Text(activityTitle)
                         .font(themeStore.uiFont(size: activityTitleSize, weight: .medium))
                         .foregroundStyle(activityTint)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                        .lineLimit(isExpanded && titleIncludesOnlyPath ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 1))
                         // 命令开头最能说明在做什么；路径和工具名保留首尾。
                         .truncationMode(isRawCommandTitle ? .tail : .middle)
                     if let detail = activityDetail {
                         Text(detail)
                             .font(themeStore.uiFont(size: activityDetailSize))
-                            .foregroundStyle(tokens.secondaryText.opacity(0.84))
+                            .foregroundStyle(tokens.conversationTertiaryText)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
                             .truncationMode(.middle)
                     }
@@ -178,8 +221,8 @@ struct ConversationActivityRow: View, Equatable {
             if hasExpandableDetails, !showsDetailedTranscript {
                 Image(systemName: "chevron.right")
                     .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryText.opacity(0.75))
-                    .frame(width: 12, height: 16)
+                    .foregroundStyle(tokens.conversationTertiaryText)
+                    .frame(minWidth: 12, minHeight: 16)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
         }
@@ -201,7 +244,7 @@ struct ConversationActivityRow: View, Equatable {
                 if let cwd = payload.cwd?.conversationActivityTrimmedNonEmpty {
                     activityDetailLine(L10n.text("ui.directory"), value: cwd, monospaced: true)
                 }
-                if !payload.filePaths.isEmpty {
+                if !payload.filePaths.isEmpty, !titleIncludesOnlyPath {
                     activityDetailLine(L10n.text("ui.file"), value: payload.filePaths.joined(separator: "\n"), monospaced: true)
                 }
                 let status = [
@@ -217,11 +260,15 @@ struct ConversationActivityRow: View, Equatable {
                     ConversationFoldableOutputView(
                         text: detailText,
                         kind: ConversationOutputFoldingPolicy.kind(for: message, text: detailText),
-                        font: themeStore.uiFont(.caption2).monospaced(),
-                        foreground: tokens.secondaryText,
+                        font: themeStore.codeFont(scaledMetric: activityDetailSize),
+                        foreground: tokens.conversationSecondaryText,
                         selectable: true,
-                        accessibilityIDPrefix: "conversation.activity.detail"
+                        accessibilityIDPrefix: "conversation.activity.detail",
+                        onQuote: quoteAction(for: payload)
                     )
+                    .sheet(item: $outputQuote) {
+                        ConversationOutputQuoteView($0).environmentObject(sessionStore)
+                    }
                 }
                 if let historyOutputID = payload.historyOutputID {
                     Button {
@@ -249,6 +296,17 @@ struct ConversationActivityRow: View, Equatable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    private func quoteAction(for payload: ConversationActivityPayload) -> ((String, Bool) -> Void)? {
+        guard payload.category == .runCommand, !payload.isInProgress,
+              let code = payload.exitCode, code != 0 else { return nil }
+        let selection = sessionStore.currentSelectionLease()
+        guard let destination = sessionStore.quoteDestination(for: selection) else { return nil }
+        return { displayed, folded in
+            outputQuote = ConversationOutputQuote(payload: payload, visible: displayed, folded: folded,
+                                                   selection: selection, destination: destination)
         }
     }
 
@@ -287,16 +345,23 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private func activityDetailLine(_ label: String, value: String, monospaced: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return layout {
             Text(label)
-                .font(themeStore.uiFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText.opacity(0.76))
-                .frame(width: 30, alignment: .leading)
+                .font(themeStore.uiFont(size: activityDetailSize, weight: .medium))
+                .foregroundStyle(tokens.conversationTertiaryText)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
             Text(value)
-                .font(monospaced ? themeStore.uiFont(.caption2).monospaced() : themeStore.uiFont(.caption2))
-                .foregroundStyle(tokens.secondaryText)
+                .font(monospaced ? themeStore.codeFont(scaledMetric: activityDetailSize) : themeStore.uiFont(size: activityDetailSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var markerWidth: CGFloat {
+        max(14, ceil(activityMarkerSize * 1.25))
     }
 
     @ViewBuilder
@@ -306,7 +371,7 @@ struct ConversationActivityRow: View, Equatable {
             Text(verbatim: "\u{2007}")
                 .font(themeStore.uiFont(size: activityTitleSize, weight: .medium))
                 .hidden()
-                .frame(width: 14)
+                .frame(width: markerWidth)
                 .overlay {
                     ProgressView()
                         .controlSize(.mini)
@@ -319,7 +384,7 @@ struct ConversationActivityRow: View, Equatable {
                     weight: .semibold
                 ))
                 .foregroundStyle(activityTint)
-                .frame(width: 14, height: 16)
+                .frame(width: markerWidth, height: max(16, markerWidth))
         }
     }
 
@@ -372,13 +437,22 @@ struct ConversationActivityRow: View, Equatable {
         }
     }
 
+    // 唯一路径已完整出现在标题中时，让展开的标题换行，省去重复的文件行。
+    private var titleIncludesOnlyPath: Bool {
+        guard let payload = message.activityPayload, payload.category == .editFile,
+              payload.filePaths.count == 1, let path = payload.filePaths.first, !path.isEmpty else { return false }
+        return payload.displayTitle == path || payload.displayTitle.hasSuffix(" " + path)
+    }
+
     private var activityDetail: String? {
         guard let payload = message.activityPayload else {
             return interactionDetail
         }
         switch payload.category {
         case .editFile:
-            return payload.filePaths.isEmpty ? payload.displayStatusText : payload.filePaths.prefix(4).joined(separator: ", ")
+            if isExpanded { return nil }
+            if payload.filePaths.isEmpty { return payload.displayStatusText }
+            return titleIncludesOnlyPath ? nil : payload.filePaths.prefix(4).joined(separator: ", ")
         case .runCommand:
             // 工作目录几乎每行相同，只在展开详情里显示。
             return compactActivityDetail(
@@ -406,7 +480,13 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private var compactOutputPreview: String? {
-        ConversationActivityPresentationText.compactPreview(for: message)
+        guard let preview = ConversationActivityPresentationText.compactPreview(for: message) else { return nil }
+        // 展开后，预览已经出现在输出开头时只留正文。不同的摘要仍独立保留。
+        if isExpanded, message.content.prefix(256).contains(preview)
+            || (message.content.isEmpty && message.activityPayload?.outputPreview == preview) {
+            return nil
+        }
+        return preview
     }
 
     private var fullDetailText: String? {
@@ -501,7 +581,7 @@ struct ConversationActivityRow: View, Equatable {
         if message.activityPayload?.category == .editFile {
             return tokens.accent
         }
-        return tokens.secondaryText
+        return tokens.conversationSecondaryText
     }
 
     private var isApprovedInteraction: Bool {
@@ -513,8 +593,7 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private var isSkippedInteraction: Bool {
-        message.kind == .userInput &&
-            (message.content.hasPrefix(L10n.text("ui.additional_information_skipped")) || message.content.hasPrefix(L10n.text("ui.boot_input_skipped")))
+        message.timelineUserInputOutcome == .skipped
     }
 
     private var tokens: ThemeTokens {

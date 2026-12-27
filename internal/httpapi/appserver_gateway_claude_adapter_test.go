@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/setup"
@@ -29,7 +31,23 @@ func configureTestClaudeCLI(t *testing.T, cfg *config.ClaudeConfig) {
 	if cfg.Env == nil {
 		cfg.Env = map[string]string{}
 	}
-	cfg.Env["CLAUDE_BRIDGE_CLAUDE_BIN"] = writeTestBridgeWithVersion(t, "2.1.300 (Claude Code)")
+	path := writeTestBridgeWithVersion(t, "2.1.300 (Claude Code)")
+	checkFreshTestExecutable(t, path)
+	cfg.Env["CLAUDE_BRIDGE_CLAUDE_BIN"] = path
+}
+
+// The first launch of a freshly copied helper can exceed the whole gateway
+// test deadline while the OS scans it, on macOS and Windows alike. Warm only
+// our generated helpers before timing the request. The router still performs
+// discovery and version checks from scratch.
+func checkFreshTestExecutable(t *testing.T, path string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, "--version").Output()
+	if err != nil || len(bytes.TrimSpace(out)) == 0 {
+		t.Fatalf("模拟程序版本自检失败：%s，err=%v", filepath.Base(path), err)
+	}
 }
 
 func writeTestAdapterBridge(t *testing.T, capabilities string) string {

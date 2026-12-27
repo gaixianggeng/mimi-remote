@@ -17,16 +17,23 @@ struct ConversationHistoryAnchorView: UIViewRepresentable {
         bind(uiView)
     }
 
+    static func dismantleUIView(_ uiView: MarkerView, coordinator: ()) {
+        uiView.bind = nil
+    }
+
     final class MarkerView: UIView {
         var bind: ((UIView) -> Void)?
+        var messageIDs: [UUID] = []
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            guard window != nil else { return }
             bind?(self)
         }
 
         override func layoutSubviews() {
             super.layoutSubviews()
+            guard window != nil else { return }
             // 在原生布局提交中报告行高，不能依赖下一拍 SwiftUI geometry 才纠正可读画面。
             bind?(self)
         }
@@ -34,6 +41,10 @@ struct ConversationHistoryAnchorView: UIViewRepresentable {
 }
 
 private struct ConversationMediaLayoutWillChangeKey: EnvironmentKey {
+    static let defaultValue: @MainActor () -> Void = {}
+}
+
+private struct ConversationDeferredMediaKey: EnvironmentKey {
     static let defaultValue: @MainActor () -> Void = {}
 }
 
@@ -63,6 +74,11 @@ extension EnvironmentValues {
     var conversationMediaLayoutWillChange: @MainActor () -> Void {
         get { self[ConversationMediaLayoutWillChangeKey.self] }
         set { self[ConversationMediaLayoutWillChangeKey.self] = newValue }
+    }
+
+    var conversationDeferredMedia: @MainActor () -> Void {
+        get { self[ConversationDeferredMediaKey.self] }
+        set { self[ConversationDeferredMediaKey.self] = newValue }
     }
 
     var conversationTimelineIsScrolling: Bool {

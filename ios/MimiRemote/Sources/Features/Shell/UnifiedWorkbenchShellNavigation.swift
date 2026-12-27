@@ -92,7 +92,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
     let tokens: ThemeTokens
     let availableWidth: CGFloat
     let isMenuDisabled: Bool
+    let draftSession: AgentSession?
     let onBack: () -> Void
+    let onOpenOtherWorkspaceForDraft: (() -> Void)?
     let onMeasuredLayout: ((PhoneSessionFloatingHeaderLayoutSnapshot) -> Void)?
     private let moreMenuContent: MoreMenuContent
 
@@ -103,7 +105,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
         tokens: ThemeTokens,
         availableWidth: CGFloat,
         isMenuDisabled: Bool,
+        draftSession: AgentSession? = nil,
         onBack: @escaping () -> Void,
+        onOpenOtherWorkspaceForDraft: (() -> Void)? = nil,
         onMeasuredLayout: ((PhoneSessionFloatingHeaderLayoutSnapshot) -> Void)? = nil,
         @ViewBuilder moreMenuContent: () -> MoreMenuContent
     ) {
@@ -111,7 +115,9 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
         self.tokens = tokens
         self.availableWidth = availableWidth
         self.isMenuDisabled = isMenuDisabled
+        self.draftSession = draftSession
         self.onBack = onBack
+        self.onOpenOtherWorkspaceForDraft = onOpenOtherWorkspaceForDraft
         self.onMeasuredLayout = onMeasuredLayout
         self.moreMenuContent = moreMenuContent()
     }
@@ -162,10 +168,20 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
 
             Spacer(minLength: PhoneSessionFloatingCapsuleMetrics.interItemSpacing)
 
-            centerTitleCapsule
-                .background { frameReporter { updateMeasuredCenterFrame($0) } }
-                .frame(maxWidth: centerCapsuleMaxWidth, alignment: .center)
-                .layoutPriority(0)
+            Group {
+                if let draftSession, draftSession.isLocalDraft {
+                    LocalDraftTargetMenuView(
+                        session: draftSession,
+                        style: .floatingCapsule(workspaceIcon: data.workspaceIcon, tokens: tokens),
+                        onOpenOtherWorkspace: onOpenOtherWorkspaceForDraft
+                    )
+                } else {
+                    centerTitleCapsule
+                }
+            }
+            .background { frameReporter { updateMeasuredCenterFrame($0) } }
+            .frame(maxWidth: centerCapsuleMaxWidth, alignment: .center)
+            .layoutPriority(0)
 
             Spacer(minLength: PhoneSessionFloatingCapsuleMetrics.interItemSpacing)
 
@@ -359,6 +375,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
     var opaqueBorderWidth: CGFloat = 0.75
 
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.pixelLength) private var pixelLength
 
     private var defaultOpaqueBorderColor: Color {
         colorScheme == .light
@@ -373,6 +390,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
     }
 
     func body(content: Content) -> some View {
+        let glassColors = tokens.glassChromeColors
         if reduceTransparency || increasedContrast {
             let shadowOpacity: Double = increasedContrast
                 ? 0.05
@@ -411,22 +429,30 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
         } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    .regular.tint(glassColors?.tint).interactive(interactive),
                     in: shape
                 )
                 .overlay {
                     if let accentBorderColor {
                         shape.strokeBorder(accentBorderColor, lineWidth: accentBorderWidth)
+                    } else if let glassColors {
+                        shape.strokeBorder(glassColors.border, lineWidth: pixelLength)
+                            .allowsHitTesting(false)
                     }
                 }
         } else {
             content
+                .background {
+                    if let glassColors {
+                        shape.fill(glassColors.tint)
+                    }
+                }
                 .background(.ultraThinMaterial, in: shape)
                 .overlay {
                     shape
                         .strokeBorder(
-                            accentBorderColor ?? defaultMaterialBorderColor,
-                            lineWidth: accentBorderColor != nil ? accentBorderWidth : 0.75
+                            accentBorderColor ?? glassColors?.border ?? defaultMaterialBorderColor,
+                            lineWidth: accentBorderColor != nil ? accentBorderWidth : (glassColors == nil ? 0.75 : pixelLength)
                         )
                 }
                 .shadow(
@@ -765,24 +791,10 @@ final class CompactSelectedTabPersistenceBox {
     }
 }
 
-/// 紧凑导航（iPhone 与窄分栏）没有侧栏；跳过侧栏快捷键排序与侧栏生命周期全量映射，
-/// 避免每次切 Tab 在主线程白跑全库排序与整数组 `Equatable` 比对。
+/// 紧凑导航没有侧栏，跳过侧栏生命周期全量映射。
 enum WorkbenchShellSidebarComputationPolicy {
     static func shouldComputeSidebarData(usesCompactNavigation: Bool) -> Bool {
         !usesCompactNavigation
-    }
-
-    static func sidebarShortcuts(
-        usesCompactNavigation: Bool,
-        monitorSections: () -> [SessionSidebarSection]
-    ) -> [WorkbenchCommandActions.SidebarShortcut] {
-        guard shouldComputeSidebarData(usesCompactNavigation: usesCompactNavigation) else {
-            return []
-        }
-        return monitorSections()
-            .flatMap(\.sessions)
-            .prefix(9)
-            .map { WorkbenchCommandActions.SidebarShortcut(id: $0.id, title: $0.title) }
     }
 
     static func sidebarLifecycleObservations(
@@ -799,10 +811,14 @@ enum WorkbenchShellSidebarComputationPolicy {
 extension UnifiedWorkbenchShell {
     /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
     func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
-        let sidebarShortcuts = WorkbenchShellSidebarComputationPolicy.sidebarShortcuts(
-            usesCompactNavigation: layout.usesCompactNavigation
+        let now = Date()
+        let sidebarShortcuts = sidebarShortcutCache.shortcuts(
+            layout: layout,
+            hasConfiguredHost: !appStore.hasNoConfiguredHost,
+            sessionStore: sessionStore,
+            now: now
         ) {
-            sidebarMonitorSections(now: Date())
+            makeSidebarMonitorSections(now: now)
         }
         let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
         let canStop = sessionStore.selectedSession.map { session in
@@ -813,8 +829,20 @@ extension UnifiedWorkbenchShell {
         return WorkbenchCommandActions(
             sidebarShortcuts: sidebarShortcuts,
             openJumpPanel: { isSessionJumpPanelPresented = true },
-            openSession: { open(.session($0), source: .sessions, layout: layout) },
-            newSession: { presentSheet(.newSession) },
+            openSession: { id in
+                if !layout.usesCompactNavigation {
+                    openWideSidebarSession(id, layout: layout)
+                } else {
+                    open(.session(id), source: .sessions, layout: layout)
+                }
+            },
+            newSession: {
+                if !layout.usesCompactNavigation, navigationState.selection == .workspaces {
+                    startNewSessionInWideScope(source: nil)
+                } else {
+                    presentSheet(.newSession)
+                }
+            },
             stopCurrentReply: stopCurrentReply,
             goBack: sessionHistory.canGoBack ? { stepSessionHistory(back: true, layout: layout) } : nil,
             goForward: sessionHistory.canGoForward ? { stepSessionHistory(back: false, layout: layout) } : nil
@@ -905,23 +933,24 @@ extension UnifiedWorkbenchShell {
         if restorationRoute != commit.state.route {
             restorationRoute = commit.state.route
         }
-        if layout.usesPhoneIntegratedBottomChrome {
-            compactSelectedTabStorage.record(commit.state.compactSelectedTab)
+        if layout.usesCompactNavigation {
+            compactSelectedTabStorage.record(commit.state.compactCanvasMode.compactTab)
         }
 
         switch commit.effect {
         case .returnToSessionList:
             sessionStore.returnToSessionList()
         case .selectSession(let sessionID):
-            let session = preferredSession?.id == sessionID
-                ? preferredSession
-                : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
-            guard let session else {
-                applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
-                return
-            }
+            let host = appStore.activeHostScope
             Task {
-                await sessionStore.selectSession(session)
+                guard appStore.activeHostScope == host else { return }
+                // 侧栏只传 ID。点击与异步选择之间可能已收到终态，不能把旧行写回索引。
+                let session = preferredSession?.id == sessionID
+                    ? preferredSession
+                    : sessionStore.openedWorkspaceSessionLibrarySessions.first(where: { $0.id == sessionID })
+                if let session {
+                    await sessionStore.selectSession(session)
+                }
                 applyNavigation(.sessionSelectionFinished(sessionID), layout: layout)
             }
         case nil:
@@ -1056,6 +1085,7 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         onBack: @escaping () -> Void,
+        onOpenOtherWorkspaceForDraft: (() -> Void)? = nil,
         @ViewBuilder moreMenuContent: @escaping () -> MoreMenuContent
     ) -> some View {
         // 中间胶囊仅展示工作区图标与单行标题，无秒级定时器；无障碍值改用不依赖冻结秒数的稳定状态与连接摘要，
@@ -1072,7 +1102,9 @@ extension UnifiedWorkbenchShell {
             tokens: tokens,
             availableWidth: layout.containerWidth,
             isMenuDisabled: !canPresentSessionDetail,
+            draftSession: session?.isLocalDraft == true ? session : nil,
             onBack: onBack,
+            onOpenOtherWorkspaceForDraft: onOpenOtherWorkspaceForDraft,
             moreMenuContent: moreMenuContent
         )
     }

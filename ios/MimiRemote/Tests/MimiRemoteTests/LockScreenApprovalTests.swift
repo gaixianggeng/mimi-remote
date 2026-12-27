@@ -105,18 +105,18 @@ final class LockScreenApprovalTests: XCTestCase {
             "session_tag": LockScreenApprovalRouting.messageSessionTag(threadID: "thread-2"),
         ])
         // 没有能显示轻提示的前台窗口时（未进入工作台或 Scene inactive），仍由系统横幅兜底。
-        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: otherTask), [.banner, .sound])
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: otherTask), [.banner, .list])
         adapter.setVisibleSessionRoute(route, for: scene, installationID: "other-mac")
-        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: userInfo), [.banner, .sound])
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: userInfo), [.banner, .list])
         adapter.setVisibleSessionRoute(nil, for: scene)
-        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: userInfo), [.banner, .sound])
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: userInfo), [.banner, .list])
         // 工作台在前台时，没在看的任务改为 App 内轻提示，不再弹横幅或响铃，只留在通知中心（#510）。
         adapter.setInAppNoticeHostAvailable(true, for: scene)
         XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: otherTask), [.list])
         XCTAssertEqual(
             adapter.presentationOptions(forNotificationIdentifier: "remote-id", userInfo: payload()),
-            [.banner, .sound],
-            "审批推送有时效，前台仍走系统横幅"
+            [],
+            "审批只留在会话内"
         )
     }
 
@@ -218,6 +218,22 @@ final class LockScreenApprovalTests: XCTestCase {
             .deny
         )
         XCTAssertNil(LockScreenApprovalCategory.decision(forActionIdentifier: UNNotificationDefaultActionIdentifier))
+    }
+
+    @MainActor
+    func testRetryOpenOnlyRestoresCurrentReadIntent() throws {
+        let inbox = LockScreenApprovalInbox()
+        XCTAssertTrue(inbox.receive(userInfo: payload(), actionIdentifier: LockScreenApprovalCategory.allowActionID))
+        XCTAssertFalse(inbox.retryOpen(try XCTUnwrap(inbox.pending)))
+        XCTAssertTrue(inbox.receive(userInfo: payload(), actionIdentifier: UNNotificationDefaultActionIdentifier))
+        let first = try XCTUnwrap(inbox.pending)
+        inbox.consume(first)
+        XCTAssertTrue(inbox.retryOpen(first))
+        XCTAssertEqual(inbox.pending, first)
+        inbox.navigationOwnership.userNavigated()
+        XCTAssertFalse(inbox.retryOpen(first))
+        XCTAssertTrue(inbox.receive(userInfo: payload(), actionIdentifier: UNNotificationDefaultActionIdentifier))
+        XCTAssertFalse(inbox.retryOpen(first))
     }
 
     @MainActor
@@ -652,7 +668,7 @@ private final class ProfilePushStatusURLProtocol: URLProtocol {
 		let providerHost = sourceHost == "profile-a.example" ? "provider-a.example" : "provider-b.example"
 		let providerURL = providerOverride ?? "https://\(providerHost)/mimi-push"
 		let body = """
-		{"enabled":true,"provider_configured":true,"provider_url":"\(providerURL)"}
+		{"enabled":true,"provider_configured":true,"supports_terminal_only":true,"provider_url":"\(providerURL)"}
 		"""
 		client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
 		client?.urlProtocol(self, didLoad: Data(body.utf8))
@@ -939,18 +955,18 @@ extension LockScreenApprovalTests {
         await fixture.store.refreshHostSupport(client: fixture.oldClient, profileID: "profile-old")
         fixture.store.recordConsent(for: "profile-old")
 
-        // 旧 agentd 不返回能力字段：保留绑定；升级后明确 false 才补登记。
+        // 未选择终态筛选的旧设备复用原票据补登记。
         for capability: Bool? in [nil, false, true] {
-            RebindURLProtocol.setStatusDevice(fixture.store.deviceID, supportsHolderWaiting: capability)
+            RebindURLProtocol.setStatusDevice(fixture.store.deviceID, terminalOnly: capability)
             RebindURLProtocol.clearRecordedRequests()
             await fixture.store.synchronize(client: fixture.oldClient, profileID: "profile-old")
             let requests = RebindURLProtocol.recordedRequests
-            XCTAssertEqual(requests, capability == false
+            XCTAssertEqual(requests, capability != true
                 ? ["GET profile-old.example /api/push/status", "POST profile-old.example /api/push/devices"]
                 : ["GET profile-old.example /api/push/status"])
-            if capability == false {
+            if capability != true {
                 let body = try XCTUnwrap(RebindURLProtocol.registeredBodies.last)
-                XCTAssertEqual(body["supports_holder_waiting"] as? Bool, true)
+                XCTAssertEqual(body["terminal_only"] as? Bool, true)
                 XCTAssertEqual(body["supports_deepseek_messages"] as? Bool, true)
                 XCTAssertEqual(body["ticket"] as? String, "ticket-old")
                 XCTAssertEqual(body["device_id"] as? String, fixture.store.deviceID)
@@ -962,7 +978,7 @@ extension LockScreenApprovalTests {
 
         // 只缺 DeepSeek 回复提醒能力（已支持等待提醒的旧版 App 升级后）同样补登记一次。
         RebindURLProtocol.setStatusDevice(
-            fixture.store.deviceID, supportsHolderWaiting: true, supportsDeepSeekMessages: false
+            fixture.store.deviceID, terminalOnly: true, supportsDeepSeekMessages: false
         )
         RebindURLProtocol.clearRecordedRequests()
         await fixture.store.synchronize(client: fixture.oldClient, profileID: "profile-old")
@@ -973,7 +989,7 @@ extension LockScreenApprovalTests {
         XCTAssertEqual(try fixture.tickets.loadRequired(), "ticket-old")
 
         // 补登记失败不能注销设备或轮换 Ticket；下次恢复前台仍可重试。
-        RebindURLProtocol.setStatusDevice(fixture.store.deviceID, supportsHolderWaiting: false)
+        RebindURLProtocol.setStatusDevice(fixture.store.deviceID, terminalOnly: false)
         RebindURLProtocol.fail("POST profile-old.example /api/push/devices", status: 503)
         RebindURLProtocol.clearRecordedRequests()
         await fixture.store.synchronize(client: fixture.oldClient, profileID: "profile-old")
@@ -1168,13 +1184,13 @@ private final class RebindURLProtocol: URLProtocol {
 
     static func setStatusDevice(
         _ deviceID: String,
-        supportsHolderWaiting: Bool?,
+        terminalOnly: Bool?,
         supportsDeepSeekMessages: Bool? = nil
     ) {
         lock.lock()
         defer { lock.unlock() }
         statusDevice = ["device_id": deviceID]
-        if let supportsHolderWaiting { statusDevice?["supports_holder_waiting"] = supportsHolderWaiting }
+        if let terminalOnly { statusDevice?["terminal_only"] = terminalOnly }
         if let supportsDeepSeekMessages { statusDevice?["supports_deepseek_messages"] = supportsDeepSeekMessages }
     }
 
@@ -1245,11 +1261,11 @@ private final class RebindURLProtocol: URLProtocol {
         let payload: String
         switch url.path {
         case let path where path.hasSuffix("/api/push/status"):
-            var object: [String: Any] = ["enabled": true, "provider_configured": true, "provider_url": Self.providerURL]
+            var object: [String: Any] = ["enabled": true, "provider_configured": true, "supports_terminal_only": true, "provider_url": Self.providerURL]
             if let statusDevice { object["devices"] = [statusDevice] }
             payload = String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)!
         case let path where path.hasSuffix("/api/push/devices") && method == "POST":
-            payload = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false}"#
+            payload = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false,"terminal_only":true}"#
         case let path where path.hasSuffix("/api/push/devices"):
             payload = #"{"removed":true}"#
         case let path where path.hasSuffix("/v1/ticket/revoke"):

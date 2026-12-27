@@ -1,28 +1,51 @@
 # 项目协作约定
 
+可机检的约定已经进了门禁，失败信息会说明怎么改：`scripts/check-agent-rules.sh`、`scripts/check-source-size.sh`、`scripts/check-pr-metadata.sh`、`scripts/check-public-repo-safety.sh`。iOS 入口和默认目标见 `bash ./scripts/ios-dev.sh --help`。
+
 ## 按任务读取
 
-以下文件保留完整约束。只在对应场景读取，不在每次修改前全量加载。
-
-| 场景 | 必读规则 |
+| 场景 | 读取 |
 | --- | --- |
 | 报告或处理问题、操作 Issue、分支、PR、完成交付 | [问题归档与执行](docs/operations/agent-guides/issues.md) |
-| 编译、安装、运行测试、调整构建脚本或清理开发缓存 | [开发缓存](docs/operations/agent-guides/development-cache.md) |
-| 新增、修改或提交源码 | [源码行数](docs/operations/agent-guides/source-size.md) |
-| 选择或执行验证、等待 CI、交付或 push | [分层验证](docs/operations/agent-guides/verification.md) |
+| 选择或执行验证、交付或 push 前 | [本地验证](CONTRIBUTING.md#本地验证)，先用 `bash ./scripts/verify-change.sh --plan` 查看计划，再按同一模式执行 quick 或 full |
+| 改动运行时行为、UI、CLI 或协议后的端到端自验 | [运行时自验技能](.agents/skills/verify/SKILL.md)（`/verify`），按受影响栈真实构建运行并做边界探测 |
+| 开发或修复 UI、功能时 | 自动执行[独立产品验收](.agents/skills/product-review/SKILL.md)，按需查阅[产品体验记录](docs/design/product-quality.md) |
+| 开 PR 或更新已有 PR 前 | [Mac Studio 预验证](docs/operations/apple-ci.md)，有适用的 Apple 或根模块 Go 任务时默认先在 Studio 跑 |
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
 | 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |
 
-## 始终适用的边界
+## 独立产品验收
 
-- GitHub Issues 唯一账本是 `gaixianggeng/mimi-remote`，不创建或同步 Linear 问题。迁移对照见 `docs/operations/github-issues-migration.md`。
-- 用户报告可操作问题即授权查重归档，默认不改代码；明确要求处理后持续完成范围内实现与验证。收集模式结束前只按 B1、B2 编号记录。
-- 一项独立用户结果对应一张 Issue、一个主要任务和一个主要 Worktree；同一 Worktree 同时只允许一个执行者写入。最多 5 张独立 Issue 为 In Progress，仅汇总子任务的父 Issue 不重复计数，启动更多前由用户决定。
-- 仓库公开。写入前脱敏 Token、账号、用户数据、本机路径、真实 IP、设备和会话标识、私有链接。GitHub 写入后必须告知用户。
-- 新分支使用 `codex/gh-<编号>-<英文描述>`；迁移问题复用旧分支。PR 用 `Refs #<编号>` 关联，不默认自动关闭 Issue。
-- 开始实现用 In Progress；PR、测试或合并待完成用 Verify。只有改动进入并推送 main、必要验证或发布完成且临时 Worktree 清理后才关闭 Issue。
-- 不在 Worktree 内建立 GB 级可再生缓存；使用 `bash ./scripts/development-cache-path.sh <组件>`。不删除源码、未提交改动、发布归档或模拟器数据，不删除锁文件抢占缓存。
-- 源码行数以 `scripts/check-source-size.sh` 为唯一事实来源，不通过压缩代码或扩大豁免绕过限制。
-- 开发中只做定向验证。最后一次改动后按分层验证规则选择一次 quick 或 full，先运行同模式 --plan。不得为了保险自动扩大测试，失败后只重跑受影响项。
-- iOS 日常构建与运行统一使用 `bash ./scripts/ios-dev.sh`。测试与快照固定 `iPad Pro 13-inch (M5)`；设备忙时等待或报告阻塞，不绕过租约切换设备。
+- 凡改动 UI 或产品功能（含无界面的 CLI、服务和跨端行为），主 Agent 在自验后、提交 PR 或交付前主动运行 `product-review`，无需用户提醒。纯文档、测试、工程维护等未改变产品体验或行为的改动跳过。
+- 启动不继承开发上下文的验收 Agent（`fork_turns="none"`），只交代用户目标、受检版本、环境和授权边界。验收者从真实入口自行探索，UI 要看实际渲染和交互过程。验收者不再派发验收。
+- 主 Agent 修复范围内的明确问题后，在最新版本重新自验并安排独立复验。交付时列明独立发现、修复与复验结果、待定取舍和未验范围。无法独立执行或缺少必要运行条件时标明阻塞，不得以自验代签。
+
+## iPhone 和 iPad 真机验收
+
+- 用户要求真机验收时，核对并锁定用户指定的 iPhone 或 iPad，默认复用日常 Mimi App、现有配对和真实会话。需要更新时，用 `IOS_TARGET_MODE=device IOS_DEVICE_ID="$device_id" bash ./scripts/ios-dev.sh run` 原位覆盖同一 Bundle ID 的开发包，无需逐次确认。默认不另建验收包或测试会话，不卸载、不清数据、不重置配对。
+- 用户协调同一时间只让一个会话操作设备。执行前核对目标、签名和租约，发现占用先等待，不抢锁。完成后释放本次租约。
+- 联动验收对照同一条会话在真实桌面端和手机上的可见状态，核对运行、结束、电脑占用和双向已读未读，记录延迟与差异。优先用当前任务，避免改变无关会话。证据脱敏，明确区分真机实测、示例和未验证项。
+
+## Apple 和 Go CI 默认先跑 Mac Studio
+
+1. 仓库所有者从同仓库 `codex/` 分支向 `main` 提 PR 时，Mac 任务必须有可信 Studio 证明。完成本地验证、提交并审阅后，用 `bash scripts/ci-pr-scope.sh --base origin/main --head HEAD` 确认范围。`go=true` 或 `tailcat=true` 也要先跑 Studio。无 Apple 和 Go 任务时走常规 PR。外部代码不在 Studio 上执行。
+2. 用可信主线的 `python3 -I -B scripts/ci-apple-submit.py` 提交，可用 `--dry-run` 预览。需要 Studio 时，先同步主线，用独立的临时分支预验证，证明齐全后再推正式主题分支。新开 PR 前再用 `--check-ready` 只读复核。主线或主题提交变化时重新验证，不靠关闭和重开 PR 刷新。
+3. 在干净且与远端同步的可信 `main` 工作树，按[操作说明](docs/operations/apple-ci.md)运行 `python3 -I -B scripts/ci-apple-controller.py`。用 `git config --local --get mimi.studioHost` 读取本机已核实的 SSH 别名，传入刚推送的分支和完整 SHA，先 `--plan`，再 `--publish`。别名不写入仓库文件。
+4. 确认适用的 `Studio Apple / <任务>` 和 `Studio Go / linux` 成功状态已发布。`ios_full=true` 时同时核对 `ios_ui` 和 `full`。Studio 离线、验证失败、证据不匹配或受保护的 CI 变更使 Mac 任务无法验证时，停止并排查。不要回退到托管 Mac、跳过必需检查或手填成功状态。
+5. 核对 GitHub 分流结果和最新 `PR Gate`。必需检查通过且获授权后用普通双亲合并，核对 `Main CI` 摘要中的复用项、补跑项和独立的完整历史安全检查。
+
+## 托管 Runner 排队熔断与分流
+
+- 等待 GitHub CI 或发布时，在可信主线用 `python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"` 只读跟踪。未分配机器满 5 分钟先报告并评估分流，保留在途任务。恢复等待和退出码见[排队处置](docs/operations/apple-ci.md#托管-runner-排队熔断与分流)。
+- **首次确认托管 Runner 分配超时就停止原样重跑**，不用等其他任务结束。主动告知用户运行链接、受影响任务、实际等待时长、测试是否启动及下一步。优先评估拆分独立改动或先在 Studio 验证。必须托管时说明原因，保留已通过的结果。普通取消、测试失败和监听中断单独排查，不能绕过必需检查。
+- [定时 Nightly](docs/nightly-release.md) 有成功发布基线时，仅 iOS 客户端构建输入的最终内容变化才发 TestFlight 新包。纯后端、CI 或非随包文档改动跳过。待分发的旧包按原回执恢复，上传结果不明先核实。
+
+## 始终适用
+
+- GitHub Issues 唯一账本是 `gaixianggeng/mimi-remote`，不创建或同步 Linear 问题。
+- 用户报告可操作问题即授权查重归档，默认不改代码；明确要求处理后持续完成范围内实现与验证。
+- 仓库公开。写 Issue、PR 和评论前脱敏 Token、账号、用户数据、本机路径、真实 IP、设备和会话标识、私有链接；每次 GitHub 写入后告知用户。
+- 同一 Worktree 同时只允许一个执行者写入。
+- 不删除源码、未提交改动、发布归档或模拟器数据，不删除锁文件抢占缓存。清理磁盘前确认没有相关构建进程或设备租约，只删 Git 忽略且可再生成的目录；共享缓存异常时只清理对应组件目录，不另建一份缓存绕过。
+- 文件超出行数上限时按职责拆分，不靠压缩代码、合并无关语句、删必要测试或扩大例外绕过。
 - 只报告最新受检版本实际成功的检查。quick 不等于完整回归，等待或超时不等于通过。

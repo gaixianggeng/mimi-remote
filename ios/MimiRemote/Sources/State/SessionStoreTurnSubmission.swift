@@ -24,14 +24,68 @@ struct PendingGuidanceSubmission {
 }
 
 extension SessionStore {
+    // 没有投递标识的旧消息需要新 ID，后续重试都复用这次创建的气泡。
+    func retryLegacyUserMessage(
+        _ id: UUID,
+        sessionID: SessionID,
+        payload: CodexAppServerTurnPayload,
+        context: TurnSubmissionContext
+    ) async -> Bool {
+        let replacementID = UUID().uuidString
+        let accepted = await sendTurn(payload, retryClientMessageID: replacementID, submissionContext: context)
+        if isSubmissionHostCurrent(context) {
+            conversationStore.removeRetriedLegacyMessage(
+                id: id, sessionID: sessionID, replacementID: replacementID, accepted: accepted
+            )
+        }
+        return accepted
+    }
+
+    func showQueuedRetry(_ item: QueuedTurnEntry) {
+        conversationStore.appendLocalUser(
+            item.previewText,
+            sessionID: item.sessionID,
+            clientMessageID: item.clientMessageID,
+            sendStatus: .local,
+            turnPayload: item.payload,
+            userDelivery: .queued
+        )
+    }
+
     var canSendInSelectedSession: Bool {
         canControlSession(selectedSession)
             && !isAwaitingSessionCreation(selectedSession)
             && selectedQuotaNotice?.blocksSending != true
+            && selectedSendBlocker == nil
+    }
+
+    /// 在真正发出 `sendTurn` / `startGoalTurn` 前拦截主机断线、本地草稿缺目录与确认不可用的助手。
+    /// 未配对电脑已由 `canSendInSelectedSession` 在入口禁用，此处避免阻断依赖注入 mock client 的历史单测。
+    func submissionBlockerErrorMessage(for targetSession: AgentSession?) -> String? {
+        if isHostDisconnectedForSending {
+            return hostDisconnectedMessageForSending ?? L10n.text("ui.connection_failed")
+        }
+        guard let session = targetSession, session.isLocalDraft else {
+            return nil
+        }
+        if !localDraftHasValidWorkspace(session) {
+            return L10n.text("ui.please_select_the_project_first")
+        }
+        if isLocalDraftRuntimeConfirmedUnavailable(session) {
+            return LocalDraftRuntimeAvailability.unavailableMessage(
+                for: localDraftRuntimeProvider(session),
+                diagnosticsByProvider: runtimeChannelDiagnosticsByProvider
+            )
+        }
+        return nil
     }
 
     func isAwaitingSessionCreation(_ session: AgentSession?) -> Bool {
         guard let session else { return false }
+        if session.isLocalDraft,
+           submittingLocalDrafts.contains(HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)) {
+            return true
+        }
         let current = sessionsByID[session.id] ?? session
         // running 的 local 占位尚无可派发的远端 ID；切页只解除页面 loading，
         // 不能让重入占位的后续消息进入一个随后会被删除的临时队列。

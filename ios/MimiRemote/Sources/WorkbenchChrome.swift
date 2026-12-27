@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 
 enum AppDestination: Hashable {
@@ -54,6 +55,90 @@ final class WorkbenchNavigationBindingScheduler {
     }
 }
 
+/// 紧凑单画布工作台（iPhone 与窄窗 / 分屏 iPad）的根画布模式。
+/// 与 `CompactWorkbenchTab` / `WorkbenchRootPage` 保持双向平滑映射，
+/// 避免破坏既有的恢复路由、通知直达与宽窄布局互切逻辑。
+enum CompactCanvasMode: String, Equatable, Hashable, CaseIterable, Sendable {
+    case all
+    case workspace
+
+    var compactTab: CompactWorkbenchTab {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    var rootPage: WorkbenchRootPage {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    var rootDestination: AppDestination {
+        switch self {
+        case .all:
+            return .sessions
+        case .workspace:
+            return .workspaces
+        }
+    }
+
+    init(compactTab: CompactWorkbenchTab, fallbackRootPage: WorkbenchRootPage = .sessions) {
+        switch compactTab {
+        case .sessions:
+            self = .all
+        case .workspaces:
+            self = .workspace
+        case .devices, .me:
+            self = fallbackRootPage == .workspaces ? .workspace : .all
+        }
+    }
+
+    init(rootPage: WorkbenchRootPage) {
+        switch rootPage {
+        case .sessions:
+            self = .all
+        case .workspaces:
+            self = .workspace
+        }
+    }
+}
+
+/// 紧凑单画布底栏（`CompactBottomDockBar`）与列表/工作区画布之间的轻量状态桥接。
+/// 采用 Observation 细粒度订阅，避免搜索聚焦或筛选切换导致外层 `UnifiedWorkbenchShell.body` 重绘。
+@MainActor @Observable
+final class CompactSingleCanvasBridge {
+    var statusFilterRawValue: String = "all"
+    var workspaceFilterID: String = "all"
+    var isSearchFocused: Bool = false
+    var refreshRequestToken: UUID? = nil
+    var activeWorkspaceID: String? = nil
+    /// 当前紧凑单画布实际停留的根模式，由分页视图实时更新，供底栏筛选按钮与新建草稿细粒度订阅，
+    /// 避免每次「全部 ↔ 项目」切页都立刻触发外层 `UnifiedWorkbenchShell.body` 整树重绘。
+    var activeCanvasMode: CompactCanvasMode = .all
+
+    var hasActiveAllSessionsFilters: Bool {
+        statusFilterRawValue != "all" || workspaceFilterID != "all"
+    }
+
+    func resetAllSessionsFilters() {
+        statusFilterRawValue = "all"
+        workspaceFilterID = "all"
+    }
+
+    func resetForHostSwitch() {
+        resetAllSessionsFilters()
+        isSearchFocused = false
+        activeWorkspaceID = nil
+    }
+}
+
 enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case sessions
     case workspaces
@@ -61,6 +146,17 @@ enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case me
 
     var isGlobalSettings: Bool { self == .me || self == .devices }
+
+    var compactCanvasMode: CompactCanvasMode? {
+        switch self {
+        case .sessions:
+            return .all
+        case .workspaces:
+            return .workspace
+        case .devices, .me:
+            return nil
+        }
+    }
 
     var destination: AppDestination {
         switch self {
@@ -113,7 +209,11 @@ struct WorkbenchNavigationCommit {
 
 enum WorkbenchNavigationEvent: Equatable {
     case open(AppDestination, source: WorkbenchRootPage?)
-    case synchronize(WorkbenchRestorationRoute, preferredCompactTab: CompactWorkbenchTab? = nil)
+    case synchronize(
+        WorkbenchRestorationRoute,
+        preferredCompactTab: CompactWorkbenchTab? = nil,
+        clearsGlobalSettings: Bool = false
+    )
     case selectionCommitted(SessionSelectionCommit)
     case compactPathChanged(tab: CompactWorkbenchTab, path: [AppDestination])
     case compactTabChanged(CompactWorkbenchTab)
@@ -170,6 +270,27 @@ struct WorkbenchNavigationState: Equatable {
                 compactWorkspacePath = [destination]
             }
         }
+    }
+
+    /// 紧凑单画布当前的根模式（`.all` 对应全部会话，`.workspace` 对应工作区浏览）。
+    var compactCanvasMode: CompactCanvasMode {
+        CompactCanvasMode(compactTab: compactSelectedTab, fallbackRootPage: route.rootPage)
+    }
+
+    /// 翻页动画的延迟回写只能同步根页。进入详情后到达的旧值不再有权弹栈。
+    func compactCanvasCommit(for mode: CompactCanvasMode) -> WorkbenchNavigationEvent? {
+        guard compactSingleCanvasPath.isEmpty, !compactSelectedTab.isGlobalSettings,
+              mode != compactCanvasMode else { return nil }
+        return .synchronize(mode == .workspace ? .workspaces : .sessions)
+    }
+
+    /// 紧凑单画布单一 `NavigationStack` 使用的聚合路径。
+    /// 任意时刻最多只有一路详情栈非空（见 `alignCompactPathsWithRoute()`）。
+    var compactSingleCanvasPath: [AppDestination] {
+        if !compactSessionPath.isEmpty {
+            return compactSessionPath
+        }
+        return compactWorkspacePath
     }
 
     /// selectedSessionID 可能在“我的”或列表页继续保留，不能据此判断会话是否真的可见。
@@ -248,8 +369,10 @@ struct WorkbenchNavigationState: Equatable {
                 selectedSessionID: selectedSessionID
             )
 
-        case .synchronize(let restoredRoute, let preferredCompactTab):
-            let preservedGlobalTab = globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
+        case .synchronize(let restoredRoute, let preferredCompactTab, let clearsGlobalSettings):
+            let preservedGlobalTab = clearsGlobalSettings
+                ? nil
+                : globalSettingsTab(usesCompactNavigation: usesCompactNavigation)
             let preservedPendingSessionID = restoredRoute.detailSessionID == pendingSessionSelectionID
                 ? pendingSessionSelectionID
                 : nil
@@ -266,7 +389,8 @@ struct WorkbenchNavigationState: Equatable {
             if let preservedGlobalTab {
                 compactSelectedTab = preservedGlobalTab
                 selection = preservedGlobalTab.destination
-            } else if usesPhoneIntegratedBottomChrome, let preferredCompactTab {
+            } else if let preferredCompactTab,
+                      usesPhoneIntegratedBottomChrome || restoredRoute.detailSessionID == nil {
                 restorePreferredCompactTabOnLaunch(preferredCompactTab)
             }
             return nil
@@ -766,8 +890,23 @@ struct WorkbenchLayout: Equatable {
     let prefersSessionTableDensity: Bool
     let isPhone: Bool
 
+    // 组词或转场期间暂时留在宽屏导航树，缩到窄窗后仍要让出侧栏占用的宽度。
+    var hasRoomForFloatingSidebar: Bool {
+        usesFloatingSidebarSurface && containerWidth >= WorkbenchSidebarSurfaceMetrics.minimumContainerWidth
+    }
+
     var usesSheetInspectorNavigation: Bool {
         !usesCompactNavigation && !usesAttachedInspector
+    }
+
+    /// 侧栏布局仍按宽度决策。大屏 iPad 竖屏只收起快捷菜单，Catalyst 窗口不受方向限制。
+    func showsSidebarHostSwitcher(isLandscapeWindow: Bool) -> Bool {
+        guard !usesCompactNavigation, !isPhone else { return false }
+#if targetEnvironment(macCatalyst)
+        return true
+#else
+        return !usesFloatingSidebarSurface || isLandscapeWindow
+#endif
     }
 
     var usesCompactPhoneNavigationTypography: Bool {
@@ -1110,10 +1249,24 @@ struct WorkbenchSidebarContainer<
 /// 真正浮层没有 NavigationSplitView 自动提供的“显示边栏”按钮，这里用磨砂圆与 SF Symbol 补回入口。
 struct WorkbenchFloatingSidebarRevealButton: View {
     let tokens: ThemeTokens
+    var showsAttentionBadge: Bool = false
     let action: () -> Void
 
     var body: some View {
         WorkbenchFloatingSidebarToggleButton(tokens: tokens, action: action)
+            .overlay(alignment: .topTrailing) {
+                if showsAttentionBadge {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.42, blue: 0.42))
+                        .frame(width: 9, height: 9)
+                        .overlay {
+                            Circle()
+                                .stroke(tokens.workbenchCanvasBackground, lineWidth: 1.8)
+                        }
+                        .offset(x: -5, y: 5)
+                        .accessibilityHidden(true)
+                }
+            }
             .accessibilityLabel(L10n.text("ui.show_sidebar"))
             .accessibilityIdentifier("sidebar.show")
     }
@@ -1237,37 +1390,81 @@ struct SessionInspectorPresentation: ViewModifier {
     let onRequestDismiss: () -> Void
     let onDismiss: () -> Void
 
-    @ViewBuilder
+    // 转屏时旧浮层的关闭回调可能晚于新检视器的展示。
+    // 两个绑定都读取同一份当前布局，旧回调不能再关闭新面板。
+    @State private var attachedHost: Bool?
+    // 浮层与右栏是同一个检视器的两种呈现方式，转屏时保留当前页。
+    @State private var selectedSection: SessionInspectorSection = .overview
+
+    private var isAttached: Bool {
+        attachedHost ?? layout.usesAttachedInspector
+    }
+
+    private func presentationBinding(attached: Bool) -> Binding<Bool> {
+        Binding(
+            get: { isAttached == attached && isPresented },
+            set: { value in
+                guard isAttached == attached else { return }
+                isPresented = value
+            }
+        )
+    }
+
     func body(content: Content) -> some View {
-        if layout.usesAttachedInspector {
-            content.inspector(isPresented: $isPresented) {
-                Group {
-                    if let relatedSubagent, let parentSessionID {
-                        RelatedSessionConversationView(
-                            relation: relatedSubagent,
-                            parentSessionID: parentSessionID,
-                            showsCloseButton: true,
-                            onClose: onCloseRelatedSubagent
-                        )
-                    } else {
-                        SessionInspectorView()
-                    }
+        presenting(content)
+            .onChange(of: isPresented) { _, presented in
+                if !presented { selectedSection = .overview }
+            }
+    }
+
+    @ViewBuilder
+    private func presenting(_ content: Content) -> some View {
+        if layout.usesFloatingSidebarSurface {
+            // 大屏 iPad 转向时仍是同一双栏会话。只切换检视器的绑定，
+            // 不用条件分支替换整页，否则会中断拼音组词并折叠消息过程。
+            content
+                .inspector(isPresented: presentationBinding(attached: true)) {
+                    inspectorColumn
                 }
-                .inspectorColumnWidth(
-                    min: layout.inspectorColumn.min,
-                    ideal: layout.inspectorColumn.ideal,
-                    max: layout.inspectorColumn.max
-                )
-                .environment(
-                    \.openSubagentSession,
-                    OpenSubagentSessionAction(handler: onOpenSubagent)
-                )
+                .sheet(isPresented: presentationBinding(attached: false), onDismiss: onDismiss) {
+                    transitionedInspectorSheet
+                }
+                .onChange(of: layout.usesAttachedInspector, initial: true) { _, attached in
+                    attachedHost = attached
+                }
+        } else if layout.usesAttachedInspector {
+            content.inspector(isPresented: $isPresented) {
+                inspectorColumn
             }
         } else {
             content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
                 transitionedInspectorSheet
             }
         }
+    }
+
+    private var inspectorColumn: some View {
+        Group {
+            if let relatedSubagent, let parentSessionID {
+                RelatedSessionConversationView(
+                    relation: relatedSubagent,
+                    parentSessionID: parentSessionID,
+                    showsCloseButton: true,
+                    onClose: onCloseRelatedSubagent
+                )
+            } else {
+                SessionInspectorView(selectedSection: $selectedSection)
+            }
+        }
+        .inspectorColumnWidth(
+            min: layout.inspectorColumn.min,
+            ideal: layout.inspectorColumn.ideal,
+            max: layout.inspectorColumn.max
+        )
+        .environment(
+            \.openSubagentSession,
+            OpenSubagentSessionAction(handler: onOpenSubagent)
+        )
     }
 
     @ViewBuilder
@@ -1285,7 +1482,7 @@ struct SessionInspectorPresentation: ViewModifier {
 
     private var inspectorSheet: some View {
         NavigationStack {
-            SessionInspectorView()
+            SessionInspectorView(selectedSection: $selectedSection)
                 .environment(
                     \.openSubagentSession,
                     OpenSubagentSessionAction(handler: onOpenSubagent)
@@ -1327,216 +1524,6 @@ struct SessionInspectorPresentation: ViewModifier {
         )
         .presentationDetents(horizontalSizeClass == .compact ? [.large] : [.medium, .large])
         .presentationDragIndicator(.visible)
-    }
-}
-
-/// 子 Agent 始终保留父会话为主选择，并使用独立订阅读取真实 Thread。
-/// iPad 将它放入附着检查器列；iPhone 由外层 NavigationStack 原生 push。
-struct RelatedSessionConversationView: View {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    let relation: SessionContextSubagent
-    let parentSessionID: SessionID
-    let showsCloseButton: Bool
-    var shouldHideTabBar = false
-    let onClose: () -> Void
-
-    @State private var isLoading = true
-    @State private var didFailToLoad = false
-    @State private var measuredContentWidth: CGFloat?
-
-    private var childSession: AgentSession? {
-        sessionStore.sessionsByID[relation.id]
-    }
-
-    private var title: String {
-        let nickname = relation.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let nickname, !nickname.isEmpty {
-            return nickname
-        }
-        let childTitle = childSession?.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let childTitle, !childTitle.isEmpty {
-            return childTitle
-        }
-        return relation.displayName
-    }
-
-    private var isReadOnly: Bool {
-        childSession?.allowsDirectInput != true || relation.canAcceptDirectInput != true
-    }
-
-    var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-
-        GeometryReader { proxy in
-            let width = measuredContentWidth ?? proxy.size.width
-            let layout = ConversationLayout(
-                containerWidth: width,
-                horizontalSizeClass: horizontalSizeClass,
-                safeAreaInsets: proxy.safeAreaInsets
-            )
-
-            VStack(spacing: 0) {
-                relatedHeader(tokens: tokens)
-                Divider()
-                    .overlay(tokens.border.opacity(0.72))
-
-                ZStack {
-                    ConversationTimelineView(layout: layout, sessionID: relation.id)
-
-                    if isLoading {
-                        LoadingStateView(message: L10n.text("ui.loading"))
-                    } else if didFailToLoad && childSession == nil {
-                        ContentUnavailableView(
-                            L10n.text("ui.sub_agent"),
-                            systemImage: "exclamationmark.triangle",
-                            description: Text(L10n.text("ui.sub_agent_unavailable"))
-                        )
-                    }
-                }
-            }
-            .onGeometryChange(for: CGFloat.self) { geometry in
-                geometry.size.width
-            } action: { newWidth in
-                guard newWidth > 0, measuredContentWidth != newWidth else { return }
-                measuredContentWidth = newWidth
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                relatedFooter(tokens: tokens)
-            }
-            .background(tokens.background.ignoresSafeArea())
-        }
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
-        .accessibilityIdentifier("subagent.conversation.\(relation.id)")
-        .task(id: relation.id) {
-            isLoading = true
-            didFailToLoad = false
-            let loaded = await sessionStore.prepareRelatedSession(
-                relation,
-                parentSessionID: parentSessionID
-            )
-            guard !Task.isCancelled else { return }
-            didFailToLoad = loaded == nil
-            isLoading = false
-        }
-        .onDisappear {
-            sessionStore.stopRelatedSessionObservation(sessionID: relation.id)
-        }
-    }
-
-    private func relatedHeader(tokens: ThemeTokens) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Image(systemName: statusSymbolName)
-                        .foregroundStyle(statusColor(tokens: tokens))
-                    Text(title)
-                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(2)
-                }
-
-                HStack(spacing: 6) {
-                    if let role = relation.role, !role.isEmpty {
-                        Text(role)
-                    }
-                    Text(childSession?.displayStatusText ?? statusText)
-                    if isReadOnly {
-                        Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
-                    }
-                }
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
-                .lineLimit(2)
-
-                Text(L10n.text("ui.sub_agent_managed_by_parent"))
-                    .font(themeStore.uiFont(.caption2))
-                    .foregroundStyle(tokens.tertiaryText)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if showsCloseButton {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        // .frame 只排布局，命中区仍取自 label 真正绘制的字形；
-                        // 这里没有任何按钮样式画背景，只能显式声明交互形状。
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(L10n.text("ui.close"))
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.trailing, showsCloseButton ? 4 : 14)
-        .padding(.vertical, 10)
-    }
-
-    private func relatedFooter(tokens: ThemeTokens) -> some View {
-        Label(
-            isReadOnly
-                ? L10n.text("ui.sub_agent_managed_read_only")
-                : L10n.text("ui.sub_agent_managed_by_parent"),
-            systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
-        )
-        .font(themeStore.uiFont(.caption, weight: .medium))
-        .foregroundStyle(tokens.secondaryText)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 12)
-        .background(WorkbenchMaterial.surface)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(tokens.border.opacity(0.72))
-                .frame(height: 0.5)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    private var normalizedStatus: String {
-        (childSession?.status ?? relation.status ?? "").lowercased()
-    }
-
-    private var statusText: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return L10n.text("ui.running")
-        case "completed", "complete", "success", "succeeded":
-            return L10n.text("ui.complete")
-        case "systemerror", "failed":
-            return L10n.text("ui.abnormal")
-        default:
-            return L10n.text("ui.history")
-        }
-    }
-
-    private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
-    }
-
-    private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
     }
 }
 
@@ -1699,6 +1686,8 @@ extension EnvironmentValues {
         get { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] }
         set { self[WorkbenchUsesFloatingCapsuleHeaderKey.self] = newValue }
     }
+
+    @Entry var compactSingleCanvasBridge: CompactSingleCanvasBridge? = nil
 }
 
 extension View {
@@ -1707,8 +1696,7 @@ extension View {
 /// 设置页和工作台侧栏共用的额度窗口模型。集中选择规则后，两个入口不会因为
 /// 服务端 primary / secondary 槽位变化而展示不同的三个圆环。
 struct CombinedUsageItem: Identifiable {
-    /// Codex 用低饱和墨蓝，Claude 两个窗口用陶土色深浅，Gemini 两个窗口用玉青色深浅，与梅子紫热力图和暖白底同温。
-    /// 深色外观整体提亮一档，否则墨蓝和玉青会沉进 #1F1F1F 的卡片底。
+    /// 长窗口沿用顶栏助手的色系，短窗口单独配色，便于在小尺寸圆环上区分。
     private struct Palette {
         let codex: Color
         let claudeLong: Color
@@ -1718,19 +1706,19 @@ struct CombinedUsageItem: Identifiable {
     }
 
     private static let lightPalette = Palette(
-        codex: Color(red: 62.0 / 255.0, green: 92.0 / 255.0, blue: 128.0 / 255.0),
-        claudeLong: Color(red: 200.0 / 255.0, green: 100.0 / 255.0, blue: 63.0 / 255.0),
-        claudeShort: Color(red: 232.0 / 255.0, green: 165.0 / 255.0, blue: 135.0 / 255.0),
-        geminiLong: Color(red: 58.0 / 255.0, green: 134.0 / 255.0, blue: 112.0 / 255.0),
-        geminiShort: Color(red: 126.0 / 255.0, green: 184.0 / 255.0, blue: 166.0 / 255.0)
+        codex: Color(red: 59.0 / 255.0, green: 112.0 / 255.0, blue: 224.0 / 255.0),
+        claudeLong: Color(red: 214.0 / 255.0, green: 126.0 / 255.0, blue: 50.0 / 255.0),
+        claudeShort: Color(red: 238.0 / 255.0, green: 174.0 / 255.0, blue: 110.0 / 255.0),
+        geminiLong: Color(red: 222.0 / 255.0, green: 96.0 / 255.0, blue: 78.0 / 255.0),
+        geminiShort: Color(red: 132.0 / 255.0, green: 108.0 / 255.0, blue: 230.0 / 255.0)
     )
 
     private static let darkPalette = Palette(
-        codex: Color(red: 143.0 / 255.0, green: 169.0 / 255.0, blue: 200.0 / 255.0),
-        claudeLong: Color(red: 224.0 / 255.0, green: 135.0 / 255.0, blue: 106.0 / 255.0),
-        claudeShort: Color(red: 242.0 / 255.0, green: 192.0 / 255.0, blue: 168.0 / 255.0),
-        geminiLong: Color(red: 112.0 / 255.0, green: 188.0 / 255.0, blue: 165.0 / 255.0),
-        geminiShort: Color(red: 164.0 / 255.0, green: 214.0 / 255.0, blue: 198.0 / 255.0)
+        codex: Color(red: 132.0 / 255.0, green: 168.0 / 255.0, blue: 255.0 / 255.0),
+        claudeLong: Color(red: 235.0 / 255.0, green: 168.0 / 255.0, blue: 102.0 / 255.0),
+        claudeShort: Color(red: 245.0 / 255.0, green: 204.0 / 255.0, blue: 152.0 / 255.0),
+        geminiLong: Color(red: 242.0 / 255.0, green: 136.0 / 255.0, blue: 114.0 / 255.0),
+        geminiShort: Color(red: 172.0 / 255.0, green: 152.0 / 255.0, blue: 250.0 / 255.0)
     )
 
     let runtimeProvider: String
@@ -1893,10 +1881,13 @@ struct CombinedUsageRingsGraphic: View {
         ZStack {
             ForEach(0..<ringCount, id: \.self) { index in
                 let ringDiameter = diameter - CGFloat(index) * ringStep
+                let trackColor: Color = index < items.count
+                    ? items[index].tint.opacity(colorScheme == .dark ? 0.22 : 0.16)
+                    : tokens.tertiaryText.opacity(0.18)
 
                 ZStack {
                     Circle()
-                        .stroke(tokens.tertiaryText.opacity(0.18), lineWidth: lineWidth)
+                        .stroke(trackColor, lineWidth: lineWidth)
 
                     if index < items.count,
                        let progress = items[index].window.remainingProgress {

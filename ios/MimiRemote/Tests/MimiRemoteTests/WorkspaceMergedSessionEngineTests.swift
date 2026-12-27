@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Observation
 import XCTest
@@ -625,12 +626,13 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
             }
             return .failure(page2Error)
         }
+        var now = Date(timeIntervalSince1970: 1_780_000_000)
         let appStore = makeIsolatedAppStore()
         let store = SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
-            clientFactory: { client }
+            clientFactory: { client }, sessionListNow: { now }
         )
         store.projects = [project]
         store.availableRuntimeProviders = ["codex", "claude"]
@@ -652,6 +654,10 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertNil(afterRateLimit.partialNotice)
         XCTAssertEqual(coordinator.loadState(for: key), .loaded)
 
+        await coordinator.loadMore(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(client.callCount(for: "claude"), 2, "冷却中翻页不重新请求")
+        now = now.addingTimeInterval(15)
+
         // Next loadMore hits per-runtime CancellationError on page 2: must stop after 1 attempt and stay loaded.
         page2Error = CancellationError()
         await coordinator.loadMore(project: project, key: key, sessionStore: store)
@@ -660,6 +666,319 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertEqual(afterCancel.visibleSessions.map(\.id), ["x1", "c1"])
         XCTAssertNil(afterCancel.partialNotice)
         XCTAssertEqual(coordinator.loadState(for: key), .loaded)
+    }
+
+    @MainActor
+    func testManualFirstPageTimeoutKeepsPreviousRowsOutsideFreshPagination() async {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let firstCodex = makePage(runtime: "codex", items: [("codex-old", 1_700_000_003_000, nil, nil)])
+        let nextCodex = makePage(runtime: "codex", items: [("codex-new", 1_700_000_004_000, nil, nil)])
+        let firstDeepSeek = makePage(runtime: "deepseek", items: [("deepseek-old", 1_700_000_002_000, nil, nil)])
+        let nextDeepSeek = makePage(runtime: "deepseek", items: [("deepseek-new", 1_700_000_005_000, nil, nil)])
+        var codexPage = firstCodex
+        var deepSeekPage: Result<SessionsPage, Error> = .success(firstDeepSeek)
+        var deepSeekAvailability: Result<Bool, Error> = .success(true)
+        let client = MergedCoordinatorTestClient(projects: [project], runtimeAvailability: { runtime in
+            if runtime == "deepseek" { return try deepSeekAvailability.get() }
+            return runtime == "codex"
+        }) { runtime, _ in
+            runtime == "codex" ? .success(codexPage) : deepSeekPage
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "deepseek"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.codex, .deepseek]
+        )
+        func refresh() async -> WorkspaceMergedProjection {
+            await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+            return coordinator.projection(for: key, sessionStore: store)
+        }
+        func assertPreview(_ projection: WorkspaceMergedProjection, ids: [String]) {
+            XCTAssertEqual(projection.visibleSessions.map(\.id), ids)
+            XCTAssertEqual(projection.displayableCount, 2)
+            XCTAssertEqual(projection.totalLoadedListableCount, 1)
+            XCTAssertEqual(projection.strictCommittedCount, 1)
+            XCTAssertEqual(projection.partialNotice?.unavailableRuntimes, [.deepseek])
+            XCTAssertEqual(coordinator.loadState(for: key), .loaded)
+            XCTAssertFalse(projection.canLoadMore)
+        }
+
+        let initial = await refresh()
+        XCTAssertEqual(initial.visibleSessions.map(\.id), ["codex-old", "deepseek-old"])
+        XCTAssertEqual(initial.strictCommittedCount, 2)
+
+        codexPage = nextCodex
+        deepSeekPage = .failure(URLError(.timedOut))
+        let timedOut = await refresh()
+        assertPreview(timedOut, ids: ["codex-new", "deepseek-old"])
+
+        // A failed health check here leaves the previously observed channel enabled.
+        deepSeekAvailability = .failure(URLError(.timedOut))
+        deepSeekPage = .failure(HarnessTransportError.timedOut)
+        let timedOutAgain = await refresh()
+        assertPreview(timedOutAgain, ids: ["codex-new", "deepseek-old"])
+        XCTAssertEqual(client.callCount(for: "deepseek"), 3)
+
+        deepSeekPage = .success(nextDeepSeek)
+        let recovered = await refresh()
+        XCTAssertEqual(recovered.visibleSessions.map(\.id), ["deepseek-new", "codex-new"])
+        XCTAssertEqual(recovered.strictCommittedCount, 2)
+        XCTAssertNil(recovered.partialNotice)
+
+        deepSeekPage = .failure(URLError(.timedOut))
+        let timedOutAfterRecovery = await refresh()
+        assertPreview(timedOutAfterRecovery, ids: ["deepseek-new", "codex-new"])
+
+        deepSeekAvailability = .success(false)
+        let disabled = await refresh()
+        XCTAssertEqual(disabled.visibleSessions.map(\.id), ["codex-new"])
+        XCTAssertEqual(disabled.strictCommittedCount, 1)
+        XCTAssertNil(disabled.partialNotice)
+        XCTAssertEqual(client.callCount(for: "deepseek"), 5)
+    }
+
+    @MainActor
+    func testTimeoutPreviewRemainsWhenAllCurrentListsFailAndDropsOnDefiniteFailure() async throws {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let firstCodex = makePage(runtime: "codex", items: [("old-codex", 1_700_000_003_000, nil, nil)])
+        let firstDeepSeek = makePage(runtime: "deepseek", items: [("old-deepseek", 1_700_000_002_000, nil, nil)])
+        var results: [String: Result<SessionsPage, Error>] = ["codex": .success(firstCodex), "deepseek": .success(firstDeepSeek)]
+        let client = MergedCoordinatorTestClient(projects: [project], runtimeAvailability: { _ in true }) { runtime, _ in
+            results[runtime] ?? .success(SessionsPage(sessions: []))
+        }
+        let appStore = makeIsolatedAppStore()
+        try await commitMergedTestHost("old-host", appStore: appStore)
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "deepseek"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        func key() -> WorkspaceMergedPresentationKey {
+            WorkspaceMergedPresentationKey(
+                hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+                enabledRuntimes: [.codex, .deepseek]
+            )
+        }
+        func refresh() async -> WorkspaceMergedProjection {
+            let currentKey = key()
+            await coordinator.refresh(project: project, key: currentKey, sessionStore: store, restartFromFirst: true, reason: .manual)
+            return coordinator.projection(for: currentKey, sessionStore: store)
+        }
+
+        let initial = await refresh()
+        XCTAssertEqual(initial.strictCommittedCount, 2)
+        results = [
+            "codex": .failure(CodexAppServerConnectionError.outcomeUnknown(
+                method: "thread/list", id: .int(1), cause: L10n.text("ui.request_timed_out_after_sending")
+            )),
+            "deepseek": .failure(URLError(.timedOut)),
+        ]
+        let timedOut = await refresh()
+        XCTAssertEqual(timedOut.visibleSessions.map(\.id), ["old-codex", "old-deepseek"])
+        XCTAssertEqual(timedOut.completeness, .partial)
+        XCTAssertEqual(timedOut.displayableCount, 2)
+        XCTAssertEqual(timedOut.totalLoadedListableCount, 0)
+        XCTAssertEqual(timedOut.strictCommittedCount, 0)
+
+        results["deepseek"] = .failure(HarnessNativeUnavailableError.directoryNotConfigured)
+        let unavailable = await refresh()
+        XCTAssertEqual(unavailable.visibleSessions.map(\.id), ["old-codex"])
+        XCTAssertEqual(unavailable.partialNotice?.unavailableRuntimes, [.codex, .deepseek])
+
+        let oldKey = key()
+        try await commitMergedTestHost("next-host", appStore: appStore)
+        XCTAssertNotEqual(key().hostScope, oldKey.hostScope)
+        XCTAssertTrue(coordinator.projection(for: oldKey, sessionStore: store).visibleSessions.isEmpty)
+        let newHost = await refresh()
+        XCTAssertTrue(newHost.visibleSessions.isEmpty)
+        XCTAssertEqual(newHost.completeness, .allUnavailable)
+    }
+
+    @MainActor
+    func testRetainedRowAllowsLocalExpansionToAnExhaustedFreshRow() async {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let freshCount = SessionStore.initialSessionPageLimit
+        let freshCodex = makePage(runtime: "codex", items: (0..<freshCount).map { index in
+            ("fresh-\(index)", 1_700_000_003_000 - Int64(index), nil, nil)
+        })
+        let oldDeepSeek = makePage(runtime: "deepseek", items: [("retained-newest", 1_700_000_005_000, nil, nil)])
+        var didTimeOut = false
+        let client = MergedCoordinatorTestClient(projects: [project]) { runtime, _ in
+            if runtime == "codex" { return .success(freshCodex) }
+            return didTimeOut ? .failure(URLError(.timedOut)) : .success(oldDeepSeek)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "deepseek"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.codex, .deepseek]
+        )
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        didTimeOut = true
+        await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+
+        let partial = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(partial.visibleSessions.first?.id, "retained-newest")
+        XCTAssertEqual(partial.visibleSessions.count, freshCount)
+        XCTAssertEqual(partial.displayableCount, freshCount + 1)
+        XCTAssertEqual(partial.totalLoadedListableCount, freshCount)
+        XCTAssertEqual(partial.strictCommittedCount, freshCount)
+        XCTAssertTrue(partial.canLoadMore)
+
+        await coordinator.loadMore(project: project, key: key, sessionStore: store)
+
+        let expanded = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(expanded.visibleSessions.count, freshCount + 1)
+        XCTAssertEqual(expanded.visibleSessions.last?.id, "fresh-\(freshCount - 1)")
+        XCTAssertFalse(expanded.canLoadMore)
+        XCTAssertEqual(client.callCount(for: "codex"), 2)
+        XCTAssertEqual(client.callCount(for: "deepseek"), 2)
+    }
+
+    @MainActor
+    func testRetainedTimeoutPreviewKeepsPartialNoticeWhenOtherFirstPageCancels() async {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let deepSeek = makePage(runtime: "deepseek", items: [("old-deepseek", 1_700_000_002_000, nil, nil)])
+        var didTimeOut = false
+        let client = MergedCoordinatorTestClient(projects: [project]) { runtime, _ in
+            if runtime == "codex" { return .failure(CancellationError()) }
+            return didTimeOut ? .failure(URLError(.timedOut)) : .success(deepSeek)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "deepseek"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.codex, .deepseek]
+        )
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["old-deepseek"])
+        didTimeOut = true
+        await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+
+        let partial = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(partial.visibleSessions.map(\.id), ["old-deepseek"])
+        XCTAssertEqual(partial.displayableCount, 1)
+        XCTAssertEqual(partial.totalLoadedListableCount, 0)
+        XCTAssertEqual(partial.strictCommittedCount, 0)
+        XCTAssertEqual(partial.completeness, .partial)
+        XCTAssertEqual(partial.partialNotice?.unavailableRuntimes, [.deepseek])
+        XCTAssertEqual(client.callCount(for: "codex"), 2)
+        XCTAssertEqual(client.callCount(for: "deepseek"), 2)
+    }
+
+    @MainActor
+    func testLastExplicitlyDisabledRuntimeDropsTimeoutPreviewWithoutAnotherList() async {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let previousPage = makePage(runtime: "deepseek", items: [("old-deepseek", 1_700_000_002_000, nil, nil)])
+        var didTimeOut = false
+        var isAvailable = true
+        let client = MergedCoordinatorTestClient(projects: [project], runtimeAvailability: { _ in isAvailable }) { _, _ in
+            didTimeOut ? .failure(URLError(.timedOut)) : .success(previousPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = []
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.deepseek]
+        )
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["old-deepseek"])
+        XCTAssertEqual(client.callCount(for: "deepseek"), 1)
+
+        store.availableRuntimeProviders = ["deepseek"]
+        didTimeOut = true
+        await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["old-deepseek"])
+        XCTAssertEqual(client.callCount(for: "deepseek"), 2)
+
+        isAvailable = false
+        await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+
+        XCTAssertTrue(store.availableRuntimeProviders.isEmpty)
+        XCTAssertEqual(store.confirmedUnavailableRuntimeProviders, ["deepseek"])
+        let disabled = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertTrue(disabled.visibleSessions.isEmpty)
+        XCTAssertEqual(disabled.completeness, .allUnavailable)
+        XCTAssertEqual(client.callCount(for: "deepseek"), 2)
+    }
+
+    @MainActor
+    func testExplicitlyDisabledRowsStayHiddenWhenUnknownSiblingUsesCachedPreview() async throws {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let deepSeekPage = makePage(runtime: "deepseek", items: [("disabled-old", 1_700_000_004_000, nil, nil)])
+        let codexPage = makePage(runtime: "codex", items: [("fresh-codex", 1_700_000_003_000, nil, nil)])
+        let cachedCodex = makeSession(id: "cached-codex", runtimeProvider: "codex", updatedAtMs: 1_700_000_002_000)
+        var didTimeOut = false
+        var deepSeekEnabled = true
+        var codexCancels = true
+        let client = MergedCoordinatorTestClient(projects: [project], runtimeAvailability: { runtime in
+            if runtime == "deepseek" { return deepSeekEnabled }
+            throw URLError(.timedOut)
+        }) { runtime, _ in
+            if runtime == "codex" {
+                return codexCancels ? .failure(CancellationError()) : .success(codexPage)
+            }
+            return didTimeOut ? .failure(URLError(.timedOut)) : .success(deepSeekPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = []
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.codex, .deepseek]
+        )
+        func refresh() async -> WorkspaceMergedProjection {
+            await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+            return coordinator.projection(for: key, sessionStore: store)
+        }
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["disabled-old"])
+        store.availableRuntimeProviders = ["deepseek"]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        let deepSeek = try XCTUnwrap(deepSeekPage.sessions.first)
+        store.recordWorkspaceCreatedSession(deepSeek, in: workspace, runtimeProvider: "deepseek")
+        store.mergeSessionPage([cachedCodex])
+        store.recordWorkspaceDirectorySessionPage([cachedCodex], in: workspace, runtimeProvider: "codex", replacing: true)
+        didTimeOut = true
+        _ = await refresh()
+
+        deepSeekEnabled = false
+        let preview = await refresh()
+        XCTAssertEqual(store.confirmedUnavailableRuntimeProviders, ["deepseek"])
+        XCTAssertEqual(preview.completeness, .cachedPreview)
+        XCTAssertEqual(preview.visibleSessions.map(\.id), ["cached-codex"])
+
+        codexCancels = false
+        let recovered = await refresh()
+        XCTAssertEqual(recovered.visibleSessions.map(\.id), ["fresh-codex"])
+        XCTAssertEqual(recovered.strictCommittedCount, 1)
+        XCTAssertEqual(client.callCount(for: "deepseek"), 2)
     }
 
     @MainActor
@@ -744,6 +1063,351 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertTrue(
             coordinator.projection(for: key, sessionStore: store).visibleSessions.contains { $0.id == "loaded-only" }
         )
+    }
+
+    // MARK: - #1602: 「全部助手」包含单助手已有会话、按展示时间排序且身份不串用
+
+    func testAllProjectionIncludesCachedSessionsAndSortsByDisplayedTimestamp() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        // Agy 服务端排序证据仍是旧时间，但本机最近活动投影把它更新到 09:17；
+        // 单助手列表按 Store 的展示时间置顶，合并列表也必须使用同一时间排序。
+        let wireAgy = makeSession(
+            id: "agy-0917",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        var localAgy = wireAgy
+        localAgy.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        localAgy.sessionOrigin = "other"
+        let cachedOnlyAgy = makeSession(
+            id: "agy-cached",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_025_000
+        )
+        let codex0800 = makeSession(
+            id: "codex-0800",
+            runtimeProvider: "codex",
+            updatedAtMs: 1_700_000_020_000
+        )
+        let agy0800 = makeSession(
+            id: "agy-0800",
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_015_000
+        )
+        let page1 = SessionsPage(
+            sessions: [wireAgy, agy0800],
+            nextCursor: "agy-next",
+            hasMore: true,
+            listMeta: SessionListMeta(complete: true),
+            rawSortEvidenceBySessionID: [
+                wireAgy.id: .epochMs(1_700_000_010_000),
+                agy0800.id: .epochMs(1_700_000_015_000)
+            ]
+        )
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex0800],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex0800.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        engine.ingestPage(runtime: .agy, page: page1, isRefresh: true)
+
+        let canonical = Dictionary(
+            uniqueKeysWithValues: [localAgy, codex0800, agy0800, cachedOnlyAgy].map {
+                (CanonicalSessionKey(session: $0, hostScope: hostScope), $0)
+            }
+        )
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [localAgy, cachedOnlyAgy, agy0800],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(
+            projection.visibleSessions.map(\.id),
+            ["agy-0917", "agy-cached", "codex-0800", "agy-0800"],
+            "All must include Store-only Agy rows while the stream is incomplete and sort by displayed time"
+        )
+        XCTAssertEqual(Set(projection.visibleSessions.map { "\($0.runtimeProvider ?? ""):\($0.id)" }).count, 4)
+        XCTAssertEqual(projection.visibleSessions[0].recencyAt, localAgy.recencyAt)
+        XCTAssertEqual(projection.visibleSessions[0].antigravityOriginBadgeTitle, "Other")
+        XCTAssertNil(projection.visibleSessions[2].antigravityOriginBadgeTitle)
+    }
+
+    func testAllProjectionDropsCacheOnlyRowsOnceStreamIsAuthoritativelyExhausted() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.agy]
+        )
+        let fresh = makeSession(id: "agy-fresh", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [fresh],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [fresh.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let staleCached = makeSession(id: "agy-stale", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [staleCached, fresh],
+            canonicalByKey: [CanonicalSessionKey(session: staleCached, hostScope: hostScope): staleCached]
+        )
+        XCTAssertEqual(projection.visibleSessions.map(\.id), ["agy-fresh"])
+
+        // 仅时间戳较新但没有本地最近活动证据（例如主机已删除、仅 Store 中残留的旧会话）：
+        // 权威流耗尽时不能复活。
+        var serverNewer = makeSession(id: "agy-server-newer", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        serverNewer.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        let revived = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [serverNewer],
+            canonicalByKey: [CanonicalSessionKey(session: serverNewer, hostScope: hostScope): serverNewer]
+        )
+        XCTAssertEqual(revived.visibleSessions.map(\.id), ["agy-fresh"])
+
+        // 权威耗尽但会话仍有未确认的本机最近活动投影：仍应保留在「全部」里。
+        var locallyNewer = makeSession(id: "agy-locally-newer", runtimeProvider: "agy", updatedAtMs: 1_700_000_010_000)
+        locallyNewer.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        let locallyNewerKey = CanonicalSessionKey(session: locallyNewer, hostScope: hostScope)
+        let retained = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [locallyNewer],
+            canonicalByKey: [locallyNewerKey: locallyNewer],
+            localActivityKeys: [locallyNewerKey]
+        )
+        XCTAssertEqual(retained.visibleSessions.map(\.id), ["agy-locally-newer", "agy-fresh"])
+    }
+
+    func testAllProjectionKeepsCachedRowsDuringContinuationLoadingButNotFirstPageLoading() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        let codex = makeSession(id: "codex", runtimeProvider: "codex", updatedAtMs: 1_700_000_010_000)
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        let agyRemote = makeSession(id: "agy-remote", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [agyRemote],
+                nextCursor: "agy-next",
+                hasMore: true,
+                listMeta: SessionListMeta(complete: true),
+                rawSortEvidenceBySessionID: [agyRemote.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let cachedOnly = makeSession(id: "agy-cached", runtimeProvider: "agy", updatedAtMs: 1_700_000_015_000)
+        let canonical = Dictionary(
+            uniqueKeysWithValues: [codex, agyRemote, cachedOnly].map {
+                (CanonicalSessionKey(session: $0, hostScope: hostScope), $0)
+            }
+        )
+
+        let ready = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(ready.visibleSessions.map(\.id), ["agy-remote", "agy-cached", "codex"])
+
+        engine.markLoading(.agy)
+        let continuationLoading = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(
+            continuationLoading.visibleSessions.map(\.id),
+            ["agy-remote", "agy-cached", "codex"],
+            "继续翻页加载期间，已展示的缓存会话不应消失"
+        )
+
+        // 首屏加载（尚无已加载页）时仍不补入旧缓存，避免等待期间闪现缓存或绕过不可用诊断。
+        var firstPageEngine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        firstPageEngine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codex],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        firstPageEngine.markLoading(.agy)
+        let firstPageLoading = firstPageEngine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [cachedOnly],
+            canonicalByKey: canonical
+        )
+        XCTAssertEqual(firstPageLoading.visibleSessions.map(\.id), ["codex"])
+    }
+
+    func testAllProjectionKeepsSameIDAcrossRuntimesDistinctAndDeduplicatesCache() {
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: hostScope,
+            enabledRuntimes: [.codex, .agy]
+        )
+        let codexSameID = makeSession(id: "shared-id", runtimeProvider: "codex", updatedAtMs: 1_700_000_010_000)
+        var agySameID = makeSession(id: "shared-id", runtimeProvider: "agy", updatedAtMs: 1_700_000_020_000)
+        agySameID.sessionOrigin = "cli"
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(
+                sessions: [codexSameID],
+                nextCursor: "c2",
+                hasMore: true,
+                rawSortEvidenceBySessionID: [codexSameID.id: .epochMs(1_700_000_010_000)]
+            ),
+            isRefresh: true
+        )
+        engine.ingestPage(
+            runtime: .agy,
+            page: SessionsPage(
+                sessions: [agySameID],
+                nextCursor: "a2",
+                hasMore: true,
+                listMeta: SessionListMeta(complete: true),
+                rawSortEvidenceBySessionID: [agySameID.id: .epochMs(1_700_000_020_000)]
+            ),
+            isRefresh: true
+        )
+        let projection = engine.projection(
+            targetVisibleCount: 20,
+            cachedFallbackSessions: [agySameID, agySameID, codexSameID],
+            canonicalByKey: [
+                CanonicalSessionKey(session: codexSameID, hostScope: hostScope): codexSameID,
+                CanonicalSessionKey(session: agySameID, hostScope: hostScope): agySameID
+            ]
+        )
+        XCTAssertEqual(projection.visibleSessions.count, 2, "Same ID across runtimes stays distinct, cache duplicates dedupe")
+        XCTAssertEqual(projection.visibleSessions.map(\.runtimeProvider), ["agy", "codex"])
+        XCTAssertEqual(projection.visibleSessions.map(\.id), ["shared-id", "shared-id"])
+        XCTAssertEqual(projection.visibleSessions[0].antigravityOriginBadgeTitle, "CLI")
+        XCTAssertNil(projection.visibleSessions[1].antigravityOriginBadgeTitle)
+    }
+
+    @MainActor
+    func testCoordinatorKeepsAgyInBothListsAndOnlyLabelsTheMixedList() async throws {
+        let project = AgentProject(id: "ws-1602-joined", name: "demo", path: "/Users/dev/demo")
+        let cachedAgy = makeSession(
+            id: "agy-cached",
+            projectID: project.id,
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        var locallyActiveAgy = cachedAgy
+        locallyActiveAgy.recencyAt = Date(timeIntervalSince1970: 1_700_000_030)
+        locallyActiveAgy.sessionOrigin = "other"
+        let serverAgy = makeSession(
+            id: "agy-server",
+            projectID: project.id,
+            runtimeProvider: "agy",
+            updatedAtMs: 1_700_000_010_000
+        )
+        let codex = makeSession(
+            id: "codex-0800",
+            projectID: project.id,
+            runtimeProvider: "codex",
+            updatedAtMs: 1_700_000_015_000
+        )
+        let client = MergedCoordinatorTestClient(projects: [project]) { runtime, cursor in
+            if runtime == "codex" {
+                return .success(SessionsPage(
+                    sessions: [codex],
+                    nextCursor: nil,
+                    hasMore: false,
+                    rawSortEvidenceBySessionID: [codex.id: .epochMs(1_700_000_015_000)]
+                ))
+            }
+            if cursor == nil {
+                return .success(SessionsPage(
+                    sessions: [serverAgy],
+                    nextCursor: "agy-next",
+                    hasMore: true,
+                    listMeta: SessionListMeta(complete: true),
+                    rawSortEvidenceBySessionID: [serverAgy.id: .epochMs(1_700_000_010_000)]
+                ))
+            }
+            return .success(SessionsPage(
+                sessions: [],
+                nextCursor: nil,
+                hasMore: false,
+                listMeta: SessionListMeta(complete: true)
+            ))
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "agy"]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        store.sessions = [locallyActiveAgy]
+        store.setSessionRecentActivityProjection(sessionID: locallyActiveAgy.id, clientMessageID: nil)
+        store.recordWorkspaceDirectorySessionPage([locallyActiveAgy], in: workspace, runtimeProvider: "agy", replacing: true)
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: [.codex, .agy]
+        )
+
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        let all = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(
+            all.visibleSessions.map(\.id),
+            ["agy-cached", "codex-0800", "agy-server"],
+            "All assistants must include the locally active Agy session ahead of older rows"
+        )
+        XCTAssertEqual(Set(all.visibleSessions.map(\.id)).count, 3, "Cached and stream rows must not duplicate")
+        let singleAgy = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "agy",
+            pageState: nil,
+            visibleLimit: 20
+        )
+        XCTAssertTrue(singleAgy.visibleSessions.contains { $0.id == "agy-cached" })
+        let allBadge = SessionIndexRow.badgeTitle(
+            for: try XCTUnwrap(all.visibleSessions.first { $0.id == "agy-cached" }),
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: true
+        )
+        let singleBadge = SessionIndexRow.badgeTitle(
+            for: try XCTUnwrap(singleAgy.visibleSessions.first { $0.id == "agy-cached" }),
+            leadingSlot: .geometricGlyph,
+            showsRuntimeBadge: false
+        )
+        XCTAssertEqual(allBadge, "Agy")
+        XCTAssertNil(singleBadge)
+        XCTAssertEqual(singleAgy.visibleSessions.first { $0.id == "agy-cached" }?.sessionOrigin, "other")
     }
 
     @MainActor
@@ -1404,6 +2068,163 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
     }
 
     @MainActor
+    func testIncompleteMergedPageWaitsForTailcatForegroundReadiness() async throws {
+        let project = AgentProject(id: "ws-foreground", name: "Foreground", path: "/workspace/foreground")
+        let heldThirdRuntime = expectation(description: "Third runtime in flight before backgrounding")
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let codexPage = mergedResumePage(project: project, sessionID: "kept-codex", runtimeProvider: "codex")
+        let stalePage = mergedResumePage(project: project, sessionID: "stale-agy")
+        let resumedPage = mergedResumePage(project: project, sessionID: "resumed-agy")
+        let client = AsyncMergedCoordinatorTestClient(projects: [project]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            switch runtime {
+            case "codex":
+                return .success(codexPage)
+            case "agy":
+                if attempt == 1 {
+                    heldThirdRuntime.fulfill()
+                    await gate.wait()
+                    return .success(stalePage)
+                }
+                return .success(resumedPage)
+            default:
+                return .success(SessionsPage(sessions: []))
+            }
+        }
+        let appStore = makeIsolatedAppStore()
+        try await commitMergedTestHost("foreground-host", appStore: appStore)
+        appStore.setTailcatExperimentModeEnabled(true)
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:19876")
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "claude", "agy"]
+        store.networkReachabilityStatus = .unsatisfied
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = mergedResumeKey(project: project, hostScope: appStore.activeHostScope)
+        var lifecycleChanges: [Bool] = []
+        let lifecycle = store.$isAppInBackground.sink { lifecycleChanges.append($0) }
+        defer { lifecycle.cancel() }
+        func taskKey() -> WorkspaceMergedPresentationKey? {
+            WorkspaceMergedSessionRefreshScope(key: key, sessionStore: store, hasNoConfiguredHost: false).key
+        }
+
+        XCTAssertEqual(taskKey(), key)
+        let inFlight = Task { @MainActor in
+            await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        }
+        await fulfillment(of: [heldThirdRuntime], timeout: 2)
+        let beforeBackground = await requests.runtimes(for: project.id)
+        XCTAssertEqual(Set(beforeBackground), ["codex", "claude", "agy"])
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["kept-codex"])
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        XCTAssertNil(taskKey())
+        coordinator.cancelActiveRefresh(for: key)
+        inFlight.cancel()
+        appStore.setTailcatExperimentEndpoint(nil)
+        try await appStore.restoreCredentialsForForeground()
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(store.isAppInBackground)
+        XCTAssertNil(taskKey())
+        XCTAssertTrue(coordinator.needsInitialPages(for: key))
+        await gate.release()
+        await inFlight.value
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+
+        await store.resumeFromForeground()
+        XCTAssertEqual(lifecycleChanges, [false, true, false])
+        XCTAssertNil(taskKey(), "A failed foreground probe can leave Tailcat without an endpoint")
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        let beforeRouteRecovery = await requests.runtimes(for: project.id)
+        XCTAssertEqual(beforeRouteRecovery, beforeBackground)
+        XCTAssertTrue(coordinator.needsInitialPages(for: key))
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["kept-codex"])
+
+        let unavailableRouteGeneration = appStore.connectionGeneration
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:19877")
+        XCTAssertGreaterThan(appStore.connectionGeneration, unavailableRouteGeneration)
+        XCTAssertEqual(taskKey(), key)
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        let finalRequests = await requests.runtimes(for: project.id)
+        XCTAssertEqual(finalRequests, beforeBackground + ["agy"])
+        XCTAssertFalse(coordinator.needsInitialPages(for: key))
+        XCTAssertNil(store.sessionsByID["stale-agy"])
+        XCTAssertEqual(Set(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id)),
+                       ["kept-codex", "resumed-agy"])
+    }
+
+    @MainActor
+    func testMergedAvailabilityReconcileWaitsForForegroundAndExcludesRetiredHost() async throws {
+        let project = AgentProject(id: "ws-reconcile", name: "Reconcile", path: "/workspace/reconcile")
+        let revivedRequest = expectation(description: "Reconcile revived Claude when ready")
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let oldHostPage = mergedResumePage(project: project, sessionID: "old-host-claude", runtimeProvider: "claude")
+        let client = AsyncMergedCoordinatorTestClient(projects: [project]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            guard runtime == "claude" else { return .success(SessionsPage(sessions: [])) }
+            if attempt == 1 { revivedRequest.fulfill() }
+            await gate.wait()
+            return .success(oldHostPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        try await commitMergedTestHost("old-host", appStore: appStore)
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex"]
+        store.networkReachabilityStatus = .unsatisfied
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = mergedResumeKey(project: project, hostScope: appStore.activeHostScope)
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+
+        store.suspendForBackground()
+        store.availableRuntimeProviders.insert("claude")
+        let earlyReconcile = Task { @MainActor in
+            await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        }
+        // A regression must return a failed assertion rather than hang on the simulated gateway.
+        let earlyReconcileReturned = expectation(description: "Background reconcile returns without waiting for transport")
+        let earlyCheck = Task { @MainActor in
+            await earlyReconcile.value
+            earlyReconcileReturned.fulfill()
+        }
+        await fulfillment(of: [earlyReconcileReturned], timeout: 1)
+        let beforeForeground = await requests.runtimes(for: project.id)
+        XCTAssertEqual(beforeForeground, ["codex"])
+        if beforeForeground != ["codex"] {
+            await gate.release()
+            await earlyCheck.value
+            return
+        }
+        await store.resumeFromForeground()
+        let reconcile = Task { @MainActor in
+            await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        }
+        await fulfillment(of: [revivedRequest], timeout: 2)
+        try await commitMergedTestHost("next-host", appStore: appStore)
+        XCTAssertNotEqual(appStore.activeHostScope, key.hostScope)
+        await gate.release()
+        await reconcile.value
+        XCTAssertNil(store.sessionsByID["old-host-claude"])
+        store.availableRuntimeProviders.insert("agy")
+        await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        let finalRequests = await requests.runtimes(for: project.id)
+        XCTAssertEqual(finalRequests, ["codex", "claude"])
+    }
+
+    @MainActor
     func testSwitchingWorkspacesDuringManualRefreshRestoresPreviousStreamImmediately() async {
         let project = AgentProject(id: "ws-manual", name: "Manual", path: "/workspace/manual")
         let refreshReachedAgy = expectation(description: "Manual refresh reached the third runtime")
@@ -1465,12 +2286,29 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         )
     }
 
-    private func mergedResumePage(project: AgentProject, sessionID: String) -> SessionsPage {
+    @MainActor
+    private func commitMergedTestHost(_ id: String, appStore: AppStore) async throws {
+        let committed = try await appStore.commitConnectionSettings(
+            PreparedConnectionSettings(
+                endpoint: "https://192.0.2.20:8787",
+                token: "test-token",
+                profileTarget: .newProfile(id: id, displayName: id),
+                installationID: id
+            )
+        )
+        XCTAssertTrue(committed)
+    }
+
+    private func mergedResumePage(
+        project: AgentProject,
+        sessionID: String,
+        runtimeProvider: String = "agy"
+    ) -> SessionsPage {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let session = AgentSession(
             id: sessionID, projectID: project.id, project: project.name, dir: project.path,
             title: sessionID, status: SessionStatus.completed.rawValue,
-            source: "agy", runtimeProvider: "agy", resumeID: sessionID,
+            source: runtimeProvider, runtimeProvider: runtimeProvider, resumeID: sessionID,
             createdAt: date, updatedAt: date
         )
         return SessionsPage(
@@ -1581,15 +2419,18 @@ private final class AsyncMergedCoordinatorTestClient: SessionStoreAPIClient {
 
 private final class MergedCoordinatorTestClient: SessionStoreAPIClient {
     private let projectsResult: [AgentProject]
+    private let availabilityHandler: ((String) throws -> Bool)?
     private let pageHandler: (String, String?) -> Result<SessionsPage, Error>
     private let lock = NSLock()
     private var counts: [String: Int] = [:]
 
     init(
         projects: [AgentProject],
+        runtimeAvailability: ((String) throws -> Bool)? = nil,
         pageHandler: @escaping (String, String?) -> Result<SessionsPage, Error>
     ) {
         self.projectsResult = projects
+        availabilityHandler = runtimeAvailability
         self.pageHandler = pageHandler
     }
 
@@ -1600,6 +2441,11 @@ private final class MergedCoordinatorTestClient: SessionStoreAPIClient {
     }
 
     func projects() async throws -> [AgentProject] { projectsResult }
+    func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
+        if let availabilityHandler { return try availabilityHandler(runtimeProvider) }
+        let value = runtimeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return value.isEmpty || value == "codex" || value == "openai"
+    }
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] { [] }
     func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
         SessionsPage(sessions: [])

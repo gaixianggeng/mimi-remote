@@ -484,7 +484,7 @@ func (l *stallingListener) Accept() (net.Conn, error) {
 func stallingBrokerTestServer(t *testing.T, upstreamURL string) (*httptest.Server, *Router, <-chan *stalledConn) {
 	t.Helper()
 	handler, router, projectDir := buildAppServerGatewayFixture(t, upstreamURL, func(cfg *config.Config) {
-		cfg.AppServer.ApprovalBroker = true
+		cfg.AppServer.ApprovalBroker = brokerFlag(true)
 	})
 	scope, ok := router.gatewayScopeForPath(projectDir)
 	if !ok {

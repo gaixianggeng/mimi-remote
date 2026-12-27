@@ -5,6 +5,265 @@ import XCTest
 
 @MainActor
 final class MessageTextSelectionTests: XCTestCase {
+    func testComposerKeepsVisibleCaretAfterSidebarReflow() async throws {
+        try await withResizingComposer { input in
+            let draft = input.text ?? ""
+            let length = (draft as NSString).length
+            for selection in [
+                NSRange(location: length, length: 0),
+                NSRange(location: length * 2 / 3, length: 0),
+                NSRange(location: length - 15, length: 5)
+            ] {
+                input.frame.size = CGSize(width: 844, height: 271)
+                input.selectedRange = selection
+                input.layoutIfNeeded()
+                let position = try XCTUnwrap(input.selectedTextRange?.end)
+                let initial = input.caretRect(for: position)
+                let bottom = max(0, input.contentSize.height - input.bounds.height)
+                input.setContentOffset(CGPoint(x: 0, y: min(bottom, max(0, initial.maxY - 255))), animated: false)
+                input.layoutIfNeeded()
+                XCTAssertTrue(input.bounds.contains(input.caretRect(for: position)))
+
+                input.frame.size = CGSize(width: 594, height: 300)
+                input.layoutIfNeeded()
+                await Task.yield()
+                input.layoutIfNeeded()
+                let caret = input.caretRect(for: try XCTUnwrap(input.selectedTextRange?.end))
+                XCTAssertGreaterThanOrEqual(caret.minY, input.bounds.minY - 1)
+                XCTAssertLessThanOrEqual(caret.maxY, input.bounds.maxY + 1)
+                XCTAssertEqual(input.selectedRange, selection)
+                XCTAssertEqual(input.text, draft)
+                XCTAssertTrue(input.isFirstResponder)
+            }
+        }
+    }
+
+    func testComposerSidebarReflowRespectsReadingPositionAndSelection() async throws {
+        try await withResizingComposer { input in
+            let length = (input.text as NSString).length
+            for selection in [
+                NSRange(location: length, length: 0),
+                NSRange(location: length - 15, length: 12)
+            ] {
+                input.frame.size = CGSize(width: 844, height: 271)
+                input.selectedRange = selection
+                input.layoutIfNeeded()
+                input.setContentOffset(.zero, animated: false)
+                input.layoutIfNeeded()
+                let position = try XCTUnwrap(input.selectedTextRange?.end)
+                XCTAssertGreaterThan(input.caretRect(for: position).minY, input.bounds.maxY)
+                input.frame.size = CGSize(width: 594, height: 300)
+                input.layoutIfNeeded()
+                await Task.yield()
+                input.layoutIfNeeded()
+                XCTAssertEqual(input.selectedRange, selection)
+                XCTAssertLessThanOrEqual(abs(input.contentOffset.y + input.adjustedContentInset.top), 1)
+            }
+        }
+    }
+
+    func testComposerKeepsMiddleReadingLineWhenSidebarOrWindowWidthChanges() async throws {
+        try await withResizingComposer { input in
+            let draft = (1...240).map { "第\($0)行继续核对草稿内容" }.joined(separator: " ")
+            input.text = draft
+            let length = (draft as NSString).length
+            let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: length / 2))
+            let lineHeight = try XCTUnwrap(input.font).lineHeight
+            for selection in [NSRange(location: length, length: 0), NSRange(location: 0, length: 4)] {
+                input.frame.size = CGSize(width: 594, height: 220)
+                input.selectedRange = selection
+                input.layoutIfNeeded()
+                let y = input.caretRect(for: marker).minY - lineHeight * 1.5
+                input.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                input.layoutIfNeeded()
+                XCTAssertTrue(input.bounds.contains(input.caretRect(for: marker)))
+                for width: CGFloat in [844, 594, 638, 594, 844, 594] {
+                    input.frame.size.width = width
+                    input.layoutIfNeeded()
+                    await Task.yield()
+                    input.layoutIfNeeded()
+                    let rect = input.caretRect(for: marker)
+                    XCTAssertGreaterThanOrEqual(rect.minY, input.bounds.minY - 1)
+                    XCTAssertLessThanOrEqual(rect.minY, input.bounds.minY + lineHeight * 3)
+                    XCTAssertEqual(input.selectedRange, selection)
+                    XCTAssertEqual(input.text, draft)
+                    XCTAssertTrue(input.isFirstResponder)
+                }
+            }
+        }
+    }
+
+    func testComposerKeepsReadingPositionWithoutReopeningKeyboard() async throws {
+        try await withResizingComposer { input in
+            input.traitOverrides.userInterfaceIdiom = .pad
+            input.updateTraitsIfNeeded()
+            let draft = input.text ?? ""
+            let length = (draft as NSString).length
+            input.selectedRange = NSRange(location: length, length: 0)
+            XCTAssertTrue(input.resignFirstResponder())
+            input.frame.size = CGSize(width: 450, height: 220)
+            input.layoutIfNeeded()
+
+            for offset in [length / 2, length / 3] {
+                let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: offset))
+                let y = input.caretRect(for: marker).minY - 40
+                input.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                input.layoutIfNeeded()
+                XCTAssertTrue(input.bounds.contains(input.caretRect(for: marker)))
+                for width: CGFloat in [604, 844, 604, 450] {
+                    input.frame.size.width = width
+                    input.layoutIfNeeded()
+                    await Task.yield()
+                    input.layoutIfNeeded()
+                    XCTAssertTrue(input.bounds.intersects(input.caretRect(for: marker)))
+                    XCTAssertFalse(input.isFirstResponder)
+                    XCTAssertEqual(input.text, draft)
+                }
+            }
+        }
+    }
+
+    func testComposerPreservesReadingThroughLateWindowScrollAndLetsUserMoveCaret() async throws {
+        try await withResizingComposer { input in
+            let length = (input.text as NSString).length
+            input.selectedRange = NSRange(location: length, length: 0)
+            input.frame.size = CGSize(width: 450, height: 220)
+            input.layoutIfNeeded()
+            let marker = try XCTUnwrap(input.position(from: input.beginningOfDocument, offset: length / 2))
+            let middleY = input.caretRect(for: marker).minY - 50
+            input.setContentOffset(CGPoint(x: 0, y: middleY), animated: false)
+            input.frame.size.width = 510
+            input.layoutIfNeeded()
+            let target = CGPoint(x: 0, y: input.contentSize.height - input.bounds.height)
+            input.setContentOffset(target, animated: true)
+            try await waitForComposerScroll(input)
+            input.layoutIfNeeded()
+            XCTAssertTrue(input.bounds.contains(input.caretRect(for: marker)))
+            XCTAssertEqual(input.selectedRange, NSRange(location: length, length: 0))
+
+            input.frame.size.width = 450
+            input.layoutIfNeeded()
+            input.selectedRange = NSRange(location: 0, length: 0)
+            input.setContentOffset(.zero, animated: true)
+            try await waitForComposerScroll(input)
+            XCTAssertEqual(input.contentOffset.y, 0, accuracy: 1)
+            XCTAssertEqual(input.selectedRange.location, 0)
+        }
+    }
+
+    private func waitForComposerScroll(_ input: CommandSubmitTextView) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        repeat {
+            try await Task.sleep(for: .milliseconds(16))
+        } while input.isScrollAnimating && ContinuousClock.now < deadline
+        XCTAssertFalse(input.isScrollAnimating)
+    }
+
+    func testComposerReflowPreservesMarkedTextAndRepeatedCaretChanges() async throws {
+        try await withResizingComposer { input in
+            let draft = input.text ?? ""
+            input.selectedRange = NSRange(location: (draft as NSString).length, length: 0)
+            input.layoutIfNeeded()
+            let end = try XCTUnwrap(input.selectedTextRange?.end)
+            input.contentOffset.y = max(0, input.caretRect(for: end).maxY - 255)
+            input.layoutIfNeeded()
+            XCTAssertTrue(input.bounds.contains(input.caretRect(for: end)))
+            for width in [594, 844, 594, 844] {
+                input.bounds.size.width = CGFloat(width)
+                input.layoutIfNeeded()
+                await Task.yield()
+                input.layoutIfNeeded()
+                let caret = input.caretRect(for: try XCTUnwrap(input.selectedTextRange?.end))
+                XCTAssertTrue(input.bounds.insetBy(dx: -1, dy: -1).contains(caret), "caret \(caret) outside \(input.bounds)")
+                XCTAssertEqual(input.text, draft)
+            }
+
+            input.setMarkedText("pin", selectedRange: NSRange(location: 3, length: 0))
+            let marked = try XCTUnwrap(input.markedTextRange)
+            XCTAssertEqual(input.text(in: marked), "pin")
+            let selection = input.selectedRange
+            input.frame.size.width = 594
+            input.layoutIfNeeded()
+            await Task.yield()
+            XCTAssertEqual(input.text(in: try XCTUnwrap(input.markedTextRange)), "pin")
+            XCTAssertEqual(input.selectedRange, selection)
+            XCTAssertEqual(input.text, draft + "pin")
+            XCTAssertTrue(input.isFirstResponder)
+            input.unmarkText()
+        }
+    }
+
+    func testComposerKeepsPendingPinyinVisibleAcrossRepeatedReflow() async throws {
+        try await withResizingComposer { input in
+            let draft = input.text ?? ""
+            input.selectedRange = NSRange(location: (draft as NSString).length, length: 0)
+            let pinyin = "nihao"
+            input.setMarkedText(pinyin, selectedRange: NSRange(location: pinyin.utf16.count, length: 0))
+            input.layoutIfNeeded()
+            let selection = input.selectedRange
+            let initialEnd = try XCTUnwrap(input.selectedTextRange?.end)
+            input.contentOffset.y = max(0, input.caretRect(for: initialEnd).maxY - 255)
+            input.layoutIfNeeded()
+            XCTAssertTrue(input.bounds.contains(input.caretRect(for: initialEnd)))
+
+            for width in [604, 844, 594] {
+                input.frame.size.width = CGFloat(width)
+                input.layoutIfNeeded()
+                await Task.yield()
+                input.layoutIfNeeded()
+                let end = try XCTUnwrap(input.selectedTextRange?.end)
+                let caret = input.caretRect(for: end)
+                XCTAssertTrue(input.bounds.insetBy(dx: -1, dy: -1).contains(caret), "caret \(caret) outside \(input.bounds)")
+                XCTAssertEqual(input.text(in: try XCTUnwrap(input.markedTextRange)), pinyin)
+                XCTAssertEqual(input.text, draft + pinyin)
+                XCTAssertEqual(input.selectedRange, selection)
+                XCTAssertTrue(input.isFirstResponder)
+            }
+            input.insertText("你好")
+            XCTAssertNil(input.markedTextRange)
+            XCTAssertEqual(input.text, draft + "你好")
+        }
+    }
+
+    private func withResizingComposer(
+        _ check: (CommandSubmitTextView) async throws -> Void
+    ) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let input = CommandSubmitTextView(frame: CGRect(x: 0, y: 100, width: 844, height: 271))
+        input.font = .systemFont(ofSize: 18)
+        input.textContainer.lineFragmentPadding = 0
+        input.text = String(repeating: "输入到这里继续编辑长草稿", count: 100)
+        controller.view.addSubview(input)
+        window.makeKeyAndVisible()
+        defer {
+            input.resignFirstResponder()
+            window.isHidden = true
+        }
+        XCTAssertTrue(input.becomeFirstResponder())
+        input.layoutIfNeeded()
+        try await check(input)
+    }
+
+    func testWiderComposerLayoutProbePreservesVisibleReplyWrapping() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let view = MessageTextView()
+        let content = String(repeating: "检查控制栏变化时的回复换行。", count: 4)
+        view.apply(content: .provisionalStreamingParagraph(content), style: style)
+        let visible = view.measuredSize(width: 284, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: visible)
+        window.addSubview(view)
+        view.layoutIfNeeded()
+        let wider = view.measuredSize(width: 820, fillsWidth: true)
+        XCTAssertLessThan(wider.height, visible.height)
+        XCTAssertEqual(view.textContainer.size.width, view.bounds.width)
+        view.layoutManager.ensureLayout(for: view.textContainer)
+        XCTAssertEqual(ceil(view.layoutManager.usedRect(for: view.textContainer).height), visible.height)
+    }
+
     func testLongHistoryAnswerKeepsCompleteTextAndReportsRenderingCost() {
         for repetitions in [40, 320] {
             let content = String(repeating: "## 一段较长的回复\n\n这里保留完整的说明、**重点**和[链接](https://example.com)，用于检查长回答的首次解析与布局。\n\n- 第一个步骤\n- 第二个步骤\n\n```swift\nlet message = \"完整内容 🌿\"\n```\n\n", count: repetitions) + "最终答案结束标记"
@@ -21,6 +280,50 @@ final class MessageTextSelectionTests: XCTestCase {
             XCTAssertEqual(document.codeBlocks.count, repetitions)
             XCTAssertTrue(size.height.isFinite && size.height > 0)
             print("History answer fixture: bytes=\(content.utf8.count), parse=\(parsedAt - start)s, document=\(builtAt - parsedAt)s, layout=\(laidOutAt - builtAt)s")
+        }
+    }
+
+    func testRepeatedTextMeasurementReusesOnlyCurrentWidthAndDocument() {
+        let view = MessageTextView()
+        let body = String(repeating: "文字和表格同时进入屏幕。", count: 15)
+        view.apply(content: .provisionalStreamingParagraph(body), style: style)
+        let initial = view.measuredSize(width: 300, fillsWidth: true)
+        for _ in 0..<12 {
+            XCTAssertEqual(view.measuredSize(width: 300, fillsWidth: true), initial)
+        }
+        XCTAssertEqual(view.measurementCountForTesting, 1)
+        let narrow = view.measuredSize(width: 140, fillsWidth: true)
+        XCTAssertGreaterThan(narrow.height, initial.height)
+        view.apply(content: .provisionalStreamingParagraph(body + body), style: style)
+        XCTAssertGreaterThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        view.apply(content: .plain("短"), style: style)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: false).width, 140)
+        XCTAssertEqual(view.measurementCountForTesting, 5)
+        view.textContainer.size.width = 90
+        _ = view.measuredSize(width: 140, fillsWidth: false)
+        XCTAssertEqual(view.measurementCountForTesting, 6)
+    }
+
+    func testMeasuringAnotherWidthDoesNotClipAlreadyDisplayedText() {
+        let text = String(repeating: "窄屏翻页后应当仍能看到每一行，", count: 6) + "末尾"
+        for fillsWidth in [true, false] {
+            let view = MessageTextView()
+            view.apply(content: .plain(text), style: style)
+            let size = view.measuredSize(width: 210, fillsWidth: fillsWidth)
+            view.frame = CGRect(origin: .zero, size: size)
+            view.layoutIfNeeded()
+            let manager = view.layoutManager
+            let index = manager.numberOfGlyphs - 1
+            let expected = manager.lineFragmentUsedRect(forGlyphAt: index, effectiveRange: nil)
+            XCTAssertGreaterThan(expected.minY, 0)
+
+            let wide = view.measuredSize(width: 1200, fillsWidth: fillsWidth)
+            XCTAssertLessThan(wide.height, size.height)
+            let lastLine = manager.lineFragmentUsedRect(forGlyphAt: index, effectiveRange: nil)
+            XCTAssertEqual(lastLine, expected)
+            XCTAssertLessThanOrEqual(lastLine.maxX, view.bounds.width)
+            XCTAssertLessThanOrEqual(lastLine.maxY, view.bounds.height)
         }
     }
 
@@ -106,6 +409,7 @@ final class MessageTextSelectionTests: XCTestCase {
         )
         XCTAssertEqual(firstHeadingParagraph.paragraphSpacingBefore, 0, "首行标题不应增加多余顶部留白")
         XCTAssertLessThan(firstHeadingParagraph.paragraphSpacing, style.markdown.blockSpacing)
+        XCTAssertEqual(firstHeadingFont.pointSize, 25)
         XCTAssertTrue(firstHeadingFont.fontDescriptor.symbolicTraits.contains(.traitBold))
 
         let sectionHeadingRange = source.range(of: "AI 资讯")
@@ -125,6 +429,11 @@ final class MessageTextSelectionTests: XCTestCase {
         let leadFont = try XCTUnwrap(
             document.text.attribute(.font, at: leadRange.location, effectiveRange: nil) as? UIFont
         )
+        let markerFont = try XCTUnwrap(
+            document.text.attribute(.font, at: markerRange.location, effectiveRange: nil) as? UIFont
+        )
+        XCTAssertEqual(markerFont.pointSize, 18)
+        XCTAssertEqual(leadFont.pointSize, markerFont.pointSize)
         XCTAssertEqual(markerColor, style.secondaryForeground)
         XCTAssertEqual(leadColor, style.foreground)
         XCTAssertTrue(leadFont.fontDescriptor.symbolicTraits.contains(.traitBold))
@@ -328,8 +637,78 @@ final class MessageTextSelectionTests: XCTestCase {
         let rich = markdown(content)
         let plainParagraph = try XCTUnwrap(plain.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
         let richParagraph = try XCTUnwrap(rich.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let bodyFont = try XCTUnwrap(plain.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        XCTAssertEqual(bodyFont.pointSize, 18)
+        XCTAssertEqual(plainParagraph.lineSpacing, 6)
+        XCTAssertEqual(plainParagraph.paragraphSpacing, 16)
+        XCTAssertEqual(plainParagraph.paragraphSpacing, richParagraph.paragraphSpacing)
         XCTAssertEqual(plainParagraph.lineSpacing, richParagraph.lineSpacing)
         XCTAssertEqual(plain.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, rich.text.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+    }
+
+    func testNestedListKeepsTightSiblingsAndRestoresParagraphSpacingAfterFinalItem() throws {
+        let document = markdown("""
+        - 第一组
+          - 子项甲
+          - 子项乙
+        - 第二组
+          - 子项丙
+
+        列表之后
+        """)
+        // 含多块内容的外层分组为宽松列表，内层相邻项才是紧凑列表。
+        for (item, expected) in [("第一组", 16.0), ("子项甲", 6.0), ("子项乙", 16.0), ("子项丙", 16.0)] {
+            let range = (document.text.string as NSString).range(of: item)
+            let paragraph = try XCTUnwrap(
+                document.text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+            )
+            XCTAssertEqual(paragraph.paragraphSpacing, CGFloat(expected), item)
+        }
+    }
+
+    func testReadingWidthAndTurnGapsIncludeExistingRowInsets() {
+        let layout = ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
+        XCTAssertEqual(layout.horizontalInset, 20)
+        XCTAssertEqual(layout.assistantBubbleMaxWidth, 350)
+        XCTAssertEqual(layout.assistantSideSpacer, 0)
+        let narrow = ConversationLayout(containerWidth: 344, horizontalSizeClass: .compact)
+        XCTAssertEqual(narrow.horizontalInset, 12)
+        XCTAssertEqual(narrow.assistantBubbleMaxWidth, 308)
+
+        let first = ConversationMessage(turnID: "a", role: .user, content: "提问")
+        let reply = ConversationMessage(turnID: "a", role: .assistant, content: "答复")
+        let next = ConversationMessage(turnID: "b", role: .user, content: "新问题")
+        let rows: [ConversationTimelineItem] = [.message(first), .message(reply), .message(next)]
+        let firstInsets = layout.timelineRowInsets(at: 0, in: rows, hasTimestamp: false)
+        let replyInsets = layout.timelineRowInsets(at: 1, in: rows, hasTimestamp: false)
+        let nextInsets = layout.timelineRowInsets(at: 2, in: rows, hasTimestamp: false)
+        XCTAssertEqual(firstInsets.bottom + replyInsets.top, 16)
+        XCTAssertEqual(replyInsets.bottom + nextInsets.top, 24)
+        let separated = layout.timelineRowInsets(at: 2, in: rows, hasTimestamp: true)
+        XCTAssertEqual(replyInsets.bottom + separated.top, 12)
+        let expanded: [ConversationTimelineItem] = [.activity(reply), .message(next)]
+        XCTAssertEqual(layout.timelineRowInsets(at: 0, in: expanded, hasTimestamp: false).bottom, 0)
+        XCTAssertEqual(layout.timelineRowInsets(at: 1, in: expanded, hasTimestamp: false).top, 24)
+    }
+
+    func testCommentaryAndFinalStreamingUseTheirOwnScaledTypography() throws {
+        let view = MessageTextView()
+        for (isCommentary, pointSize) in [(true, 20.0), (false, 22.5)] {
+            let markdown = MarkdownStyle.make(
+                role: .assistant, colorScheme: .light, fontScale: 1.25, isCommentary: isCommentary
+            )
+            let textStyle = MessageTextStyle(markdown: markdown)
+            view.apply(content: .provisionalStreamingParagraph("第一段"), style: textStyle)
+            view.apply(content: .provisionalStreamingParagraph("第一段追加"), style: textStyle)
+            let attributes = view.textStorage.attributes(at: 3, effectiveRange: nil)
+            let font = try XCTUnwrap(attributes[.font] as? UIFont)
+            let paragraph = try XCTUnwrap(attributes[.paragraphStyle] as? NSParagraphStyle)
+            XCTAssertEqual(font.pointSize, CGFloat(pointSize), accuracy: 0.01)
+            XCTAssertEqual(attributes[.foregroundColor] as? UIColor, isCommentary ? style.secondaryForeground : style.foreground)
+            XCTAssertEqual(paragraph.lineSpacing, 6)
+            XCTAssertEqual(paragraph.paragraphSpacing, 16)
+            XCTAssertEqual(textStyle.listMarkerFont(ordered: false).pointSize, font.pointSize)
+        }
     }
 
     func testWrappedInlineCodeInBulletListDoesNotBleedIntoIndentGutter() throws {
@@ -669,6 +1048,169 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(UIPasteboard.general.string, "开头正文。\n•\t列表内容\nlet value = 1")
     }
 
+    func testTwoLineUserPromptAvoidsOrphanAndRespectsExplicitBreak() throws {
+        let user = MessageTextStyle(markdown: .make(role: .user, colorScheme: .light))
+        let prompt = String(repeating: "山", count: 18)
+        let firstLine = String(prompt.prefix(16))
+        let width = ceil((firstLine as NSString).size(withAttributes: [.font: user.font()]).width) + 1
+        let view = MessageTextView()
+
+        func lineWidths() -> [CGFloat] {
+            var widths: [CGFloat] = []
+            let glyphs = view.layoutManager.glyphRange(for: view.textContainer)
+            view.layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+                widths.append(used.width)
+            }
+            return widths
+        }
+
+        view.apply(content: .plain(prompt), style: user)
+        let original = view.measuredSize(width: width, fillsWidth: true)
+        let size = view.measuredSize(width: width, fillsWidth: false)
+        let lines = lineWidths()
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(size.height, original.height, accuracy: 1)
+        XCTAssertLessThan(size.width, width)
+        let first = try XCTUnwrap(lines.first)
+        let last = try XCTUnwrap(lines.last)
+        XCTAssertGreaterThan(last, first / 2, "自动折行不应把最后两个字单独留在下一行")
+        XCTAssertEqual(view.textStorage.string, prompt)
+        XCTAssertEqual(view.measuredSize(width: width, fillsWidth: false), size)
+
+        let explicit = firstLine + "\n" + String(prompt.suffix(2))
+        view.apply(content: .plain(explicit), style: user)
+        let manual = view.measuredSize(width: width, fillsWidth: false)
+        XCTAssertEqual(lineWidths().count, 2)
+        XCTAssertGreaterThan(manual.width, size.width)
+        XCTAssertEqual(view.textStorage.string, explicit)
+    }
+
+    func testParagraphsAfterTableKeepWrappingAfterWideMeasurement() throws {
+        let blocks = MarkdownParser.shared.parse("""
+        | 变更 | 状态 |
+        | --- | --- |
+        | 更新界面 | 已验证 |
+
+        **变更已完成。** 请查看[说明](https://example.com)中列出的步骤，并检查手机竖屏下的表格和文字能否完整显示。
+
+        表格可以横向滚动，但后面的段落要按当前屏幕宽度自然换行。即使测量时使用了比手机更宽的尺寸，这一段的所有文字也应该在屏幕内显示。
+
+        验证结束。
+        """).blocks
+        let suite = "AfterTableTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = MessageMarkdownBody(blocks: blocks, style: style.markdown)
+            .environmentObject(ThemeStore(defaults: defaults))
+            .frame(width: 362)
+        let controller = UIHostingController(rootView: root)
+        controller.safeAreaRegions = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 600))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        let body = try XCTUnwrap(messageTextView(in: controller.view, containing: "验证结束。"))
+        XCTAssertEqual(body.bounds.width, 362, accuracy: 0.5)
+        // 最后一次提案比显示区域宽，父视图仍沿用之前的手机布局，不再触发 frame 变化。
+        let wide = body.measuredSize(width: 1_600, fillsWidth: true)
+        XCTAssertLessThan(wide.height, body.bounds.height)
+        let used = body.layoutManager.usedRect(for: body.textContainer)
+        XCTAssertEqual(body.textContainer.size.width, body.bounds.width, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(used.maxX, body.bounds.width + 0.5)
+        XCTAssertEqual(ceil(used.maxY), body.bounds.height, accuracy: 1)
+        attachImage(of: controller.view, name: "table-and-wrapped-paragraphs")
+    }
+
+    func testSelectableTableHonorsMarkdownColumnAlignment() throws {
+        let blocks = MarkdownParser.shared.parse("""
+        | 名称 | 数值 | 状态 |
+        | :--- | ---: | :---: |
+        | A | 42 | ok |
+        | B | 1280 | warn |
+        """).blocks
+        let suite = "MessageTableTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = MessageMarkdownBody(blocks: blocks, style: style.markdown)
+            .environmentObject(ThemeStore(defaults: defaults))
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(width: 308)
+        let controller = UIHostingController(rootView: root)
+        controller.safeAreaRegions = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 344, height: 480))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        // 从真实表格取单元格，不能只验证解析器或外层 SwiftUI 的对齐方式。
+        func cell(_ value: String, in view: UIView) -> MessageTextView? {
+            if let text = view as? MessageTextView, text.textStorage.string == value { return text }
+            for child in view.subviews {
+                if let found = cell(value, in: child) { return found }
+            }
+            return nil
+        }
+        let expectedColumns: [(String, NSTextAlignment)] = [
+            ("名称", .left), ("数值", .right), ("状态", .center),
+            ("A", .left), ("42", .right), ("ok", .center)
+        ]
+        for (value, expected) in expectedColumns {
+            let text = try XCTUnwrap(cell(value, in: controller.view), value)
+            let paragraph = try XCTUnwrap(text.textStorage.attribute(
+                .paragraphStyle, at: 0, effectiveRange: nil
+            ) as? NSParagraphStyle)
+            XCTAssertEqual(paragraph.alignment, expected, value)
+        }
+        let number = try XCTUnwrap(cell("1280", in: controller.view))
+        number.beginSelection()
+        defer { _ = number.resignFirstResponder() }
+        number.selectedRange = NSRange(location: 0, length: 2)
+        XCTAssertTrue(number.isSelectingMessageText)
+        XCTAssertEqual(number.selectedRange, NSRange(location: 0, length: 2))
+    }
+
+    func testNestedCodeHeaderTracksListIndentAndPreservesSource() throws {
+        let document = markdown("""
+        - 示例
+
+          ```swift
+          let answer = 42
+          ```
+        """)
+        let view = MessageTextView()
+        view.apply(document, style: style)
+        let size = view.measuredSize(width: 320, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        let window = host(view)
+        defer { window.isHidden = true }
+        view.layoutIfNeeded()
+
+        let block = try XCTUnwrap(document.codeBlocks.first)
+        let list = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: 0, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let code = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: block.range.location, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let label = try XCTUnwrap(view.subviews.compactMap { $0 as? UILabel }.first { $0.text == "swift" })
+        let copy = try XCTUnwrap(view.subviews.compactMap { $0 as? UIButton }.first {
+            $0.accessibilityLabel == L10n.text("ui.copy_code")
+        })
+        XCTAssertGreaterThan(list.headIndent, 0)
+        XCTAssertEqual(block.indent, list.headIndent, accuracy: 1)
+        XCTAssertGreaterThan(code.headIndent, list.headIndent)
+        XCTAssertEqual(label.frame.minX, code.headIndent, accuracy: 1)
+        XCTAssertEqual(label.frame.midY, copy.frame.midY, accuracy: 1)
+        XCTAssertLessThanOrEqual(label.frame.maxX, copy.frame.minX + 1)
+        XCTAssertGreaterThanOrEqual(copy.bounds.height, ConversationMetrics.hitTarget)
+        XCTAssertEqual(block.text.trimmingCharacters(in: .newlines), "let answer = 42")
+        let selected = (document.text.string as NSString).substring(with: block.range)
+        XCTAssertEqual(MessageTextSelectionPolicy.copyText(selected), "let answer = 42")
+    }
+
     func testShortUserTextKeepsContentSizedBubble() {
         let view = MessageTextView()
         view.apply(.plain("好的", style: style), style: style)
@@ -789,9 +1331,11 @@ final class MessageTextSelectionTests: XCTestCase {
         return textView.convert(textView.bounds, to: window)
     }
 
-    private func messageTextView(in view: UIView) -> MessageTextView? {
-        if let text = view as? MessageTextView { return text }
-        return view.subviews.lazy.compactMap { self.messageTextView(in: $0) }.first
+    private func messageTextView(in view: UIView, containing fragment: String? = nil) -> MessageTextView? {
+        if let text = view as? MessageTextView, fragment.map({ text.textStorage.string.contains($0) }) ?? true {
+            return text
+        }
+        return view.subviews.lazy.compactMap { self.messageTextView(in: $0, containing: fragment) }.first
     }
 
     private func markdown(_ source: String) -> MessageTextDocument {

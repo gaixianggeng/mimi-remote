@@ -54,6 +54,47 @@ capability 只决定功能是否可用，不替代协议兼容判断。旧服务
 
 ## 实现
 
+### 结果通知的可选只读首屏
+
+`GET /api/push/actions/route` 沿用原有 v2 鉴权。仅查看完成通知的客户端显式带上
+`include_result=1`，响应可附带 [result_preview](../contracts/mimi-protocol/fixtures/notification-result.json)。
+只有原设备的连续订阅、当前票据、目录作用域和真实运行时线程授权均有效时才返回本轮 `turn_id`。
+电脑内存命中时同时提供 `item_id` 和不超过 32 KiB 的最终文字 `text`。不接受客户端指定轮次。
+这只是现有定位响应的可选字段，不改变全局版本、握手或写权限。缺少字段或版本不兼容时继续普通会话读取。
+不向 Provider、APNs、通知扩展或日志发送预览，不缓存 HTTP 响应。常规通知对账不请求正文。
+
+### 可选的 HTML 预览
+
+`interactive_artifact_v1` 沿用 revision 2 的可选能力协商。已认证原生端为每次 Codex 网关连接
+提供新的 `X-Mimi-Artifact-Binding`。网关为已授权的助手完成项和历史项附加顶层
+`mimiPresentation.blocks`，每项包含 `kind`、`threadId`、`turnId`、`itemId`、`anchor`、
+`blockId` 及短期 `artifactId`。只有稳定的 `blockId` 用于匹配正文占位。未声明支持的旧连接沿用原格式。
+
+`POST /api/artifacts/read` 必须携带认证、协议头与原连接绑定值，请求体接受 `artifactId`
+和可选的 `knownContentVersion`。成功时返回最多 1 MiB 的 `application/octet-stream`、
+`X-Mimi-Content-Version` 和 `Cache-Control: no-store`。已知版本一致时可返回 204。
+引用不可用时返回 404，超限时返回 413。有效引用遇到连接或全局读取并发上限时返回
+429 和 `Retry-After: 1`，客户端只重试同一引用一次，不触发历史重放。能力被关闭时沿用统一的能力拒绝响应。
+授权信息仅在连接内存中使用。绑定值、短期引用和页面内容不得写入日志或聊天历史。
+详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。
+
+### 可选的 A2UI 产物读取
+
+`a2ui_artifact_v1` 独立于 `interactive_artifact_v1`，覆盖本机 Codex、Claude Code 与 Antigravity
+会话工作区内的 `.a2ui.jsonl` 项目产物。已认证客户端在建立 WebSocket 网关连接时同时提供
+`X-Mimi-Artifact-Binding` 与 `X-Mimi-Artifact-Capabilities`（包含 `a2ui_artifact_v1`）；
+未声明该能力的旧客户端保留原始正文与链接，不接收 `kind: "a2ui"` 的 `mimiPresentation.blocks`。
+
+网关只为已授权、已完成、非失败、非中断且非 `commentary` 阶段的助手回复签发短期 `artifactId`，
+排除用户消息、工具输出、围栏/缩进代码块、引用块与行内代码示例。每个 `kind: "a2ui"` 描述项包含
+`blockId`、`artifactId`、`threadId`、`turnId`、`itemId`、`anchor`、`kind` 与工作区相对路径
+`relativePath`，不泄露宿主机绝对路径。客户端继续调用 `POST /api/artifacts/read`（只传不透明
+`artifactId` 与可选 `knownContentVersion`），服务端按连接绑定、sink 代次、runtime、会话工作区
+与逐级 `O_NOFOLLOW` 文件身份复核后返回最多 128 KiB 的字节内容与 `X-Mimi-Content-Version`；
+已知版本一致返回 204，超限返回 413，有效引用触发并发上限返回 429 与 `Retry-After: 1`，
+有效引用对应文件缺失时返回 404 与 `X-Mimi-Artifact-Error: file_not_found`。Windows 与远端 SSH Codex
+后端不开放本机文件读取授权。
+
 ### 更新流程
 
 1. 先编辑 `contracts/mimi-protocol/contract.json` 和对应 fixtures。

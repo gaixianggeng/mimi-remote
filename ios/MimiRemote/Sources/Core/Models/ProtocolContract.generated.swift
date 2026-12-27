@@ -15,10 +15,12 @@ enum MimiProtocolContract {
     static let minimumServerRevisionHeader = "X-Mimi-Minimum-Server-Protocol-Revision"
     static let serverRevisionHeader = "X-Mimi-Server-Protocol-Revision"
     static let minimumClientRevisionHeader = "X-Mimi-Minimum-Client-Protocol-Revision"
-    static let specSHA256 = "3256b2c6e44659390e71cd70036a4656f72fbfed9a74cd82bee3bd28c2438c0c"
+    static let specSHA256 = "2a851fa1b979c1d081d903e6a25c6356287c281d118f5bb9e7451c0b118814b1"
     static let declaredCapabilities: Set<String> = [
+        "a2ui_artifact_v1",
         "codex_remote_full_access_v1",
         "file_upload_v1",
+        "interactive_artifact_v1",
     ]
 
     /// REST 与 WebSocket 共用同一组握手 header，旧 agentd 会安全忽略未知 header。

@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { claudeCommandPath, claudeCommandRoots, typeable } from "../claude/skillCommand.ts";
+import { claudeCommandPath, claudeCommandRoots, isWithin, typeable } from "../claude/skillCommand.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
 import { RpcError } from "../rpc/frames.ts";
 
@@ -21,11 +21,6 @@ interface SkillCandidate {
   entry: SkillEntry;
   canonicalPath: string;
   declaredName?: string;
-}
-
-function isWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 async function canonicalDirectory(directory: string): Promise<string | undefined> {

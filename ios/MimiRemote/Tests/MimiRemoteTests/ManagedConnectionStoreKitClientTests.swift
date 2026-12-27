@@ -25,6 +25,8 @@ final class ManagedConnectionStoreKitClientTests: XCTestCase {
         }
         let verification = try XCTUnwrap(storedVerification)
         XCTAssertLessThanOrEqual(expiresAt, Date())
+        let lapse = await client.latestLapse()
+        XCTAssertEqual(lapse, .expired)
 
         // 使用 StoreKit 产生的真实过期交易，复现真机 purchase 重放的返回值。
         let outcome = await client.purchaseOutcome(from: verification)
@@ -92,6 +94,135 @@ final class ManagedConnectionStoreKitClientTests: XCTestCase {
         for product in products {
             XCTAssertEqual(product.displayPrice, expectedPrices[product.id])
         }
+        let monthly = try XCTUnwrap(products.first { $0.id == ManagedConnectionProductID.monthly })
+        let annual = try XCTUnwrap(products.first { $0.id == ManagedConnectionProductID.annual })
+        let storeMonth = try XCTUnwrap(storeKitProducts.first { $0.id == monthly.id })
+        let storeYear = try XCTUnwrap(storeKitProducts.first { $0.id == annual.id })
+        XCTAssertEqual(
+            annual.annualSavings(comparedTo: monthly),
+            storeYear.priceFormatStyle.format(storeMonth.price * 12 - storeYear.price)
+        )
+    }
+
+    func testAnnualSavingsUsesDecimalPricesAndTheAnnualStorefrontFormat() {
+        let monthly = plan(.month, price: 199 / Decimal(100))
+        let annual = plan(.year, price: 15, locale: "fr_FR")
+        let expected = Decimal.FormatStyle.Currency(code: "EUR", locale: Locale(identifier: "fr_FR"))
+        XCTAssertEqual(annual.annualSavings(comparedTo: monthly), expected.format(888 / Decimal(100)))
+        XCTAssertNil(monthly.annualSavings(comparedTo: annual))
+        XCTAssertNil(annual.annualSavings(comparedTo: annual))
+    }
+
+    func testAnnualSavingsRequiresComparablePricesAndPositiveSavings() {
+        let monthly = plan(.month, price: 10)
+        var annual = plan(.year, price: 90)
+        XCTAssertNil(plan(.year, price: 120).annualSavings(comparedTo: monthly))
+        XCTAssertNil(plan(.year, price: 121).annualSavings(comparedTo: monthly))
+        XCTAssertNil(plan(.year, price: 0).annualSavings(comparedTo: monthly))
+        XCTAssertNil(annual.annualSavings(comparedTo: plan(.month, price: 10, currency: "USD")))
+        let unknownMonth = plan(.month, price: 10, currency: "")
+        let unknownYear = plan(.year, price: 90, currency: "")
+        XCTAssertNil(unknownYear.annualSavings(comparedTo: unknownMonth))
+        annual.billing = nil
+        XCTAssertNil(annual.annualSavings(comparedTo: monthly))
+    }
+
+    func testBillingRequiresTheExactSingleMonthOrYearForEachProduct() throws {
+        let monthly = plan(.month, price: 10)
+        let annual = plan(.year, price: 90)
+        XCTAssertNil(annual.annualSavings(comparedTo: plan(.month, price: 10, value: 3)))
+        XCTAssertNil(plan(.year, price: 90, value: 2).annualSavings(comparedTo: monthly))
+        XCTAssertNil(annual.annualSavings(comparedTo: plan(.week, price: 10)))
+        XCTAssertFalse(try XCTUnwrap(monthly.billing).matchesPeriod(for: annual.id))
+        XCTAssertFalse(try XCTUnwrap(annual.billing).matchesPeriod(for: monthly.id))
+    }
+
+    private func plan(
+        _ unit: Product.SubscriptionPeriod.Unit,
+        price: Decimal,
+        value: Int = 1,
+        currency: String = "EUR",
+        locale: String = "en_IE"
+    ) -> ManagedConnectionProduct {
+        ManagedConnectionProduct(
+            id: unit == .year ? ManagedConnectionProductID.annual : ManagedConnectionProductID.monthly,
+            displayName: "Plan", displayPrice: "—", displayPeriod: "—",
+            isEligibleForTrial: false, displayTrialPeriod: nil,
+            billing: .init(
+                price: price,
+                priceFormatStyle: .init(code: currency, locale: Locale(identifier: locale)),
+                unit: unit, value: value
+            )
+        )
+    }
+
+    func testCatalogRefreshBeforePurchaseStartsRequiresNewConfirmation() async {
+        let confirmed = plan(.month, price: 2)
+        let withTrial = ManagedConnectionProduct(
+            id: confirmed.id, displayName: confirmed.displayName, displayPrice: confirmed.displayPrice,
+            displayPeriod: confirmed.displayPeriod, isEligibleForTrial: true, displayTrialPeriod: "1 week",
+            billing: confirmed.billing
+        )
+        for catalog in [[plan(.month, price: 3)], [withTrial], []] {
+            let kit = StoreKitFake()
+            let store = ManagedConnectionEntitlementStore(
+                storeKit: kit, entitlementAPI: EntitlementAPIFake(result: .failure(URLError(.notConnectedToInternet))),
+                redemptionCodes: InMemoryManagedConnectionRedemptionCodeStore()
+            )
+            await kit.setProducts([confirmed])
+            await store.load()
+            await kit.setProducts(catalog)
+            await store.refreshProducts()
+            let result = await store.purchase(productID: confirmed.id, expected: confirmed)
+            let payments = await kit.purchaseCount
+            XCTAssertEqual(result, .offerChanged)
+            XCTAssertEqual(payments, 0)
+            XCTAssertEqual(store.products, catalog)
+        }
+    }
+
+    func testChangedPriceNeverOpensAPurchase() async throws {
+        let (session, client) = try await makeSessionAndClient()
+        let products = try await client.products()
+        let current = try XCTUnwrap(products.first)
+        let stale = ManagedConnectionProduct(
+            id: current.id, displayName: current.displayName, displayPrice: "old price",
+            displayPeriod: current.displayPeriod, isEligibleForTrial: current.isEligibleForTrial,
+            displayTrialPeriod: current.displayTrialPeriod, billing: current.billing
+        )
+        do {
+            _ = try await client.purchase(productID: current.id, expected: stale)
+            XCTFail("过期报价不能发起购买")
+        } catch ManagedConnectionStoreKitError.offerChanged {
+            XCTAssertTrue(session.allTransactions().isEmpty)
+        }
+    }
+
+    func testOnlyFreeTrialOfferIsPresentedAsTrial() {
+        XCTAssertTrue(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .freeTrial
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .payAsYouGo
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: true,
+                paymentMode: .payUpFront
+            )
+        )
+        XCTAssertFalse(
+            ManagedConnectionTrialEligibility.isFreeTrial(
+                eligible: false,
+                paymentMode: .freeTrial
+            )
+        )
     }
 
     func testProductsRefreshTrialEligibilityAfterPurchaseInSubscriptionGroup() async throws {
@@ -114,6 +245,8 @@ final class ManagedConnectionStoreKitClientTests: XCTestCase {
         try await waitUntilVerified(client, transactionID: revoked.id)
         try session.refundTransaction(identifier: UInt(revoked.id))
         try await waitUntilNotVerified(client, productID: ManagedConnectionProductID.monthly)
+        let lapse = await client.latestLapse()
+        XCTAssertEqual(lapse, .revoked)
     }
 
     private func makeSessionAndClient() async throws -> (

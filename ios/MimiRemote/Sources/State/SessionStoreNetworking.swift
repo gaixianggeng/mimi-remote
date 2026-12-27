@@ -4,6 +4,7 @@ import Network
 enum AgentSessionForkReason: String, Hashable, Sendable {
     case worktreeHandoff = "worktree_handoff"
     case duplicate = "duplicate"
+    case desktopContinuation = "desktop_continuation"
 }
 
 // API 外观、网络状态源与事件批处理从 SessionStore 生命周期实现中解耦。
@@ -100,6 +101,15 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
 }
 
 protocol SessionStoreAPIClient: FileImageReading {
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)?
     func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
@@ -109,6 +119,7 @@ protocol SessionStoreAPIClient: FileImageReading {
     /// 常驻适配器会话 `/` 菜单的命令目录；不支持的主机抛出 ClaudeSlashCommandCatalogError.unsupported。
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
     func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
+    func refreshRuntimeConfiguration() async throws
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool
     func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic]
     /// 该 Runtime 的通道是否声明了目标任务（thread/goal/*）；决定是否展示目标入口（#791）。
@@ -203,6 +214,22 @@ protocol SessionStoreAPIClient: FileImageReading {
 }
 
 extension SessionStoreAPIClient {
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        throw HTMLPreviewFailure.unavailable
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        throw A2UIArtifactFetchFailure.unavailable
+    }
+
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? { nil }
+
     func prepareForegroundRuntime() async throws -> String? { nil }
 
     /// 默认实现只服务单一 Runtime 的客户端与测试替身：没有路由表可写，也不声称知道 runtime。
@@ -255,6 +282,8 @@ extension SessionStoreAPIClient {
     ) async throws -> SessionsPage {
         try await controlledGlobalSessionsPage(cursor: cursor, limit: limit)
     }
+
+    func refreshRuntimeConfiguration() async throws {}
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         let value = runtimeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -711,6 +740,7 @@ final class TerminalStreamStore {
             return previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && sameItem(previousMetadata, nextMetadata)
         default:

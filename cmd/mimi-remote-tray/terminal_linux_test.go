@@ -77,6 +77,7 @@ func TestLinuxTerminalTailcatRequiresEnableThenUsesTailcatPairing(t *testing.T) 
 }
 
 func TestLinuxTerminalServiceConfirmationIsExplicitAndCancelable(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	s, calls := linuxTerminalFixture(t)
 	s.selectAction("stop")
 	if len(*calls) != 0 || !strings.Contains(s.content(), "断开当前连接") {
@@ -94,6 +95,7 @@ func TestLinuxTerminalServiceConfirmationIsExplicitAndCancelable(t *testing.T) {
 }
 
 func TestLinuxTerminalTicketExpiryAndViewport(t *testing.T) {
+	t.Setenv("MIMI_TRAY_LANG", "zh")
 	s, _ := linuxTerminalFixture(t)
 	s.selectAction("pair-tailscale")
 	var output bytes.Buffer
@@ -198,8 +200,19 @@ func TestLinuxMenuSubmenuAndSymbolicStates(t *testing.T) {
 	if linuxTrayIconName(state) != "mimi-remote-attention-symbolic" {
 		t.Fatal("attention symbolic icon missing")
 	}
-	if pixels := linuxTrayPixmap(state); pixels[0].Data[0] != 0 {
+	pixels := linuxTrayPixmap(state)
+	if pixels[0].Data[0] != 0 {
 		t.Fatal("fallback icon has an opaque square")
+	}
+	visible := false
+	for offset := 0; offset < len(pixels[0].Data); offset += 4 {
+		if pixels[0].Data[offset] != 0 {
+			visible = true
+			break
+		}
+	}
+	if !visible {
+		t.Fatal("fallback icon has no visible mark")
 	}
 }
 

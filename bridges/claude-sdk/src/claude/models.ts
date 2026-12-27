@@ -17,6 +17,22 @@ function resolvedId(info: ModelInfo): string {
   return resolved ? resolved : info.value;
 }
 
+function stripContextSuffix(id: string): string {
+  const bracket = id.indexOf("[");
+  return bracket >= 0 && id.endsWith("]") ? id.slice(0, bracket) : id;
+}
+
+/** 第三方自定义模型带 `[1m]` 等上下文后缀时格式化为易读标题，如 `deepseek-v4.1-flash[1m]` → `deepseek-v4.1-flash (1M)`。 */
+function formatCustomModelTitle(id: string): string {
+  const bracket = id.indexOf("[");
+  if (bracket > 0 && id.endsWith("]")) {
+    const base = id.slice(0, bracket);
+    const context = id.slice(bracket + 1, -1);
+    if (base && context) return `${base} (${context.toUpperCase()})`;
+  }
+  return id;
+}
+
 /** `claude-fable-5-1[1m]` → `fable`；识别不出家族返回 undefined。 */
 export function modelFamily(id: string): string | undefined {
   const base = id.split("[")[0]!;
@@ -135,7 +151,7 @@ export function catalogModels(models: ModelInfo[]): Model[] {
   const defaultResolved = aliasDefault ? resolvedId(aliasDefault) : undefined;
   const families = new Set<string>();
   let defaultMarked = false;
-  const out: Model[] = [];
+  const entries: Array<{ model: Model; resolved: string }> = [];
   for (const info of ordered) {
     if (info.value === "default") continue;
     const resolved = resolvedId(info);
@@ -149,12 +165,23 @@ export function catalogModels(models: ModelInfo[]): Model[] {
     if (!model) continue;
     model.hidden = !primary;
     model.isDefault = isDefault;
-    out.push(model);
+    entries.push({ model, resolved });
   }
-  // 默认解析不到任何可见行（例如 CLI 只给了别名）时保留别名行，避免没有默认项。
+  const out = entries.map((entry) => entry.model);
+  // 默认解析不到任何可见行（例如 CLI 只给了别名，或第三方自定义模型的 default 带 `[1m]` 后缀）时
+  // 保留别名行，避免没有默认项。第三方自定义模型把实际模型名展示出来，并折叠同名的无后缀别名行。
   if (!defaultMarked && aliasDefault) {
     const model = convertModel(aliasDefault);
     if (model) {
+      if (defaultResolved && defaultResolved !== "default" && !modelFamily(defaultResolved)) {
+        const customBase = stripContextSuffix(defaultResolved);
+        model.displayName = formatCustomModelTitle(defaultResolved);
+        for (const entry of entries) {
+          if (!modelFamily(entry.resolved) && stripContextSuffix(entry.resolved) === customBase) {
+            entry.model.hidden = true;
+          }
+        }
+      }
       model.isDefault = true;
       out.unshift(model);
     }
@@ -167,7 +194,7 @@ export function fallbackModels(): Model[] {
   return [
     buildModel("opus", "Claude Opus", "Claude CLI alias; model catalog unavailable.", true, efforts),
     buildModel("sonnet", "Claude Sonnet", "Claude CLI alias; model catalog unavailable.", false, efforts),
-    buildModel("haiku", "Claude Haiku", "Claude CLI alias; model catalog unavailable.", false, []),
+    buildModel("haiku", "Claude Haiku", "Claude CLI alias; model catalog unavailable.", false, efforts),
   ];
 }
 
@@ -177,12 +204,16 @@ export type DiscoverModels = (timeoutMs: number) => Promise<ModelInfo[]>;
  * 起一个不带工具、不加载 MCP 与 hooks、不保存会话的 Claude 进程，只读 initialize 返回的
  * 模型目录，不发送任何消息。
  */
-export function sdkModelDiscovery(claudeExecutable: () => string): DiscoverModels {
+export function sdkModelDiscovery(
+  claudeExecutable: () => string,
+  deliveryOptions?: () => { settingsDelivery: "argv" | "initialize"; mcpServersDelivery: "argv" | "initialize" },
+): DiscoverModels {
   return async (timeoutMs) => {
     const abortController = new AbortController();
     const idle: AsyncIterable<never> = {
       [Symbol.asyncIterator]: () => ({ next: () => new Promise<never>(() => {}) }),
     };
+    const delivery = deliveryOptions?.() ?? { settingsDelivery: "argv" as const, mcpServersDelivery: "argv" as const };
     const query = sdkQuery({
       prompt: idle,
       options: {
@@ -192,6 +223,7 @@ export function sdkModelDiscovery(claudeExecutable: () => string): DiscoverModel
         strictMcpConfig: true,
         persistSession: false,
         settings: { disableAllHooks: true },
+        ...delivery,
       },
     });
     const timer = setTimeout(() => abortController.abort(), timeoutMs);
