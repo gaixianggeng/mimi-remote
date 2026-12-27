@@ -227,6 +227,54 @@ extension SessionStore {
         }
     }
 
+    enum QueuedTurnBindingEvent {
+        case started(TurnID)
+        case completed(TurnID, beforeObservedStart: Bool)
+        case idleSnapshot
+    }
+
+    /// 一次保存会编码当前电脑的所有待发消息（包括其他会话的图片）。
+    /// 只在本会话的等待条件变化时落盘，事件去重和后续派发仍由调用方处理。
+    func updateQueuedTurnBindings(sessionID: SessionID, event: QueuedTurnBindingEvent) {
+        guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
+        var changed = false
+        for index in queue.indices where queue[index].dispatchState == .waiting {
+            let expectedTurnID: TurnID?
+            let clearBarrier: Bool
+            switch event {
+            case .started(let turnID):
+                expectedTurnID = turnID
+                clearBarrier = true
+            case .idleSnapshot:
+                // An idle snapshot does not prove that an accepted turn has started.
+                guard queue[index].waitsForAcceptedTurnStart != true else { continue }
+                expectedTurnID = nil
+                clearBarrier = false
+            case .completed(let turnID, let beforeObservedStart):
+                // 漏掉 started 时，终态也能释放已接受的等待项。其余项只认绑定的回合。
+                clearBarrier = queue[index].waitsForAcceptedTurnStart == true
+                guard beforeObservedStart || clearBarrier || queue[index].expectedTurnID == turnID else {
+                    continue
+                }
+                expectedTurnID = nil
+            }
+            if queue[index].expectedTurnID != expectedTurnID {
+                queue[index].expectedTurnID = expectedTurnID
+                changed = true
+            }
+            if clearBarrier,
+               queue[index].waitsForAcceptedTurnStart != nil || queue[index].blockedCompletionID != nil {
+                queue[index].waitsForAcceptedTurnStart = nil
+                queue[index].blockedCompletionID = nil
+                changed = true
+            }
+        }
+        guard changed else { return }
+        mutateAndPersistQueuedTurns {
+            queuedRunningTurnsBySessionID[sessionID] = queue
+        }
+    }
+
     /// 回合确认进入终态后解除绑定到该回合的排队等待项及 accepted-but-not-started 门闩，并推进 FIFO。
     /// `applyRuntimeEvent(.turnCompleted)` 与权威历史首屏收敛共用此逻辑，避免队列项永久卡在旧 `expectedTurnID`。
     func reconcileQueuedTurnsAfterTurnCompletion(
@@ -245,29 +293,10 @@ extension SessionStore {
 
         let completedBeforeObservedStart = queuedTurnAwaitingStartSessionIDs.remove(id) != nil
         queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: id)
-        // 只解除明确绑定到本次完成 turn 的等待项。dispatching / needsConfirmation
-        // 绝不能被完成事件自动重放，否则断线窗口会制造重复消息。
-        _ = mutateAndPersistQueuedTurns {
-            guard var queue = queuedRunningTurnsBySessionID[id] else { return }
-            if completedBeforeObservedStart {
-                for index in queue.indices where queue[index].dispatchState == .waiting {
-                    queue[index].expectedTurnID = completedTurnID
-                }
-            }
-            for index in queue.indices
-            where queue[index].dispatchState == .waiting
-                && queue[index].waitsForAcceptedTurnStart == true {
-                queue[index].waitsForAcceptedTurnStart = nil
-                queue[index].blockedCompletionID = nil
-                queue[index].expectedTurnID = completedTurnID
-            }
-            for index in queue.indices
-            where queue[index].dispatchState == .waiting
-                && queue[index].expectedTurnID == completedTurnID {
-                queue[index].expectedTurnID = nil
-            }
-            queuedRunningTurnsBySessionID[id] = queue
-        }
+        updateQueuedTurnBindings(
+            sessionID: id,
+            event: .completed(completedTurnID, beforeObservedStart: completedBeforeObservedStart)
+        )
         queuedTurnStartedIDBySessionID.removeValue(forKey: id)
         if queuedRunningTurnsBySessionID[id]?.first?.dispatchState == .waiting,
            queuedRunningTurnsBySessionID[id]?.first?.waitsForAcceptedTurnStart != true,
@@ -1318,6 +1347,8 @@ extension SessionStore {
     }
 
     func reconcilePersistedQueuedTurns() async {
+        guard !Task.isCancelled else { return }
+        retryQueuedTurnRestoreIfNeeded()
         guard !queuedRunningTurnsBySessionID.isEmpty,
               connectionTermination == nil,
               !appStore.requiresRePairing,
@@ -1426,18 +1457,20 @@ extension SessionStore {
                           seenCursors.insert(cursor).inserted else { break }
                     before = cursor
                 }
-                if !deliveredIDs.isEmpty || !startedTurnIDs.isEmpty {
-                    _ = mutateAndPersistQueuedTurns {
-                        guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
-                        queue.removeAll { deliveredIDs.contains($0.clientMessageID) }
-                        for index in queue.indices
-                        where queue[index].dispatchState == .waiting
-                            && queue[index].waitsForAcceptedTurnStart == true
-                            && queue[index].expectedTurnID.map(startedTurnIDs.contains) == true {
-                            queue[index].waitsForAcceptedTurnStart = nil
-                            queue[index].blockedCompletionID = nil
-                        }
-                        setQueuedTurns(queue, sessionID: sessionID)
+                if var queue = queuedRunningTurnsBySessionID[sessionID] {
+                    let oldCount = queue.count
+                    queue.removeAll { deliveredIDs.contains($0.clientMessageID) }
+                    var changed = queue.count != oldCount
+                    for index in queue.indices
+                    where queue[index].dispatchState == .waiting
+                        && queue[index].waitsForAcceptedTurnStart == true
+                        && queue[index].expectedTurnID.map(startedTurnIDs.contains) == true {
+                        queue[index].waitsForAcceptedTurnStart = nil
+                        queue[index].blockedCompletionID = nil
+                        changed = true
+                    }
+                    if changed {
+                        mutateAndPersistQueuedTurns { setQueuedTurns(queue, sessionID: sessionID) }
                     }
                 }
             }
@@ -1447,22 +1480,10 @@ extension SessionStore {
                 ensureQueuedSessionMonitoring(sessionID: sessionID)
                 continue
             }
-            _ = mutateAndPersistQueuedTurns {
-                guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
-                for index in queue.indices where queue[index].dispatchState == .waiting {
-                    if let activeTurnID = authoritativeSession.activeTurnID {
-                        // 权威快照已确认上一条真正开始，持久化门闩可以转成具体 turn 等待。
-                        queue[index].expectedTurnID = activeTurnID
-                        queue[index].waitsForAcceptedTurnStart = nil
-                        queue[index].blockedCompletionID = nil
-                    } else if queue[index].waitsForAcceptedTurnStart != true {
-                        // 普通等待项在权威快照 idle 时可恢复派发；accepted-but-not-started
-                        // 门闩仍等待事件回放，避免瞬时 idle 把下一条注入尚未显现的 turn。
-                        queue[index].expectedTurnID = nil
-                    }
-                }
-                queuedRunningTurnsBySessionID[sessionID] = queue
-            }
+            updateQueuedTurnBindings(
+                sessionID: sessionID,
+                event: authoritativeSession.activeTurnID.map(QueuedTurnBindingEvent.started) ?? .idleSnapshot
+            )
             ensureQueuedSessionMonitoring(sessionID: sessionID)
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
         }

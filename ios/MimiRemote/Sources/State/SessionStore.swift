@@ -591,6 +591,9 @@ final class SessionStore: ObservableObject {
         30_000_000_000,
     ]
     var currentQueuedTurnProfileID: String?
+    // A failed read leaves no trustworthy snapshot to edit. Keep it separate
+    // from transient save errors, which roll back and are safe to retry.
+    private var queuedTurnRestoreFailure: Error?
     var queuedCommandActionRuns: [QueuedCommandActionRun] = []
     var projectsByID: [String: AgentProject] = [:]
     var workspacesByID: [String: AgentWorkspace] = [:]
@@ -1238,6 +1241,9 @@ final class SessionStore: ObservableObject {
         sessionID: SessionID,
         clientMessageID: ClientMessageID
     ) {
+        guard pendingPermissionTurnBoundariesBySessionID[sessionID]?.contains(where: {
+            $0.clientMessageID == clientMessageID
+        }) == true else { return }
         _ = mutateAndPersistQueuedTurns {
             guard let boundary = removePendingPermissionTurnBoundary(
                 sessionID: sessionID,
@@ -1320,15 +1326,13 @@ final class SessionStore: ObservableObject {
         guard let selectedSessionID else {
             return []
         }
-        let timelineClientMessageIDs: Set<ClientMessageID> = Set(
-            conversationStore.messages(for: selectedSessionID).compactMap { message in
-                guard message.role == .user else { return nil }
-                return message.clientMessageID
-            }
-        )
-        // 只有对应用户气泡进入时间线后才隐藏；runtime/assistant 消息可能复用 clientMessageID。
-        return selectedQueuedTurns.filter {
-            $0.dispatchState != .dispatching || !timelineClientMessageIDs.contains($0.clientMessageID)
+        let queue = selectedQueuedTurns
+        guard queue.contains(where: { $0.dispatchState == .dispatching }) else { return queue }
+        // Only user messages count as local echoes. The conversation index is
+        // already scoped to the active host and excludes assistant/tool rows.
+        return queue.filter {
+            $0.dispatchState != .dispatching
+                || !conversationStore.containsUserMessage(clientMessageID: $0.clientMessageID, sessionID: selectedSessionID)
         }
     }
 
@@ -1348,6 +1352,16 @@ final class SessionStore: ObservableObject {
               !queuedTurn.intent.startsGoal || !payload.textPrompt.isEmpty
         else {
             return false
+        }
+        // Saving an unchanged plain-text edit need not re-encode unrelated images.
+        // Compare UTF-8 so different normalizations of the user's input survive.
+        if queuedTurn.lastError == nil, !queuedTurn.intent.startsGoal,
+           queuedTurn.payload.options == payload.options,
+           queuedTurn.payload.input.count == 1, payload.input.count == 1,
+           case .text(let old, let oldElements) = queuedTurn.payload.input[0], oldElements.isEmpty,
+           case .text(let text, let elements) = payload.input[0], elements.isEmpty,
+           old.utf8.elementsEqual(text.utf8) {
+            return true
         }
         return mutateAndPersistQueuedTurns {
             guard var queue = queuedRunningTurnsBySessionID[location.sessionID],
@@ -1497,6 +1511,10 @@ final class SessionStore: ObservableObject {
             // 已离开队列的 uncertain 边界没有可见拖动位置，不能让等待项跨过它。
             return false
         }
+        if let range = fromOffsets.rangeView.first, range.count == fromOffsets.count,
+           range.lowerBound <= toOffset, toOffset <= range.upperBound {
+            return true
+        }
         let moving = fromOffsets.sorted().compactMap { queue.indices.contains($0) ? queue[$0] : nil }
         for index in fromOffsets.sorted(by: >) where queue.indices.contains(index) {
             queue.remove(at: index)
@@ -1516,6 +1534,12 @@ final class SessionStore: ObservableObject {
         }
     }
 
+    func retryQueuedTurnRestoreIfNeeded() {
+        guard queuedTurnRestoreFailure != nil,
+              currentQueuedTurnProfileID == appStore.notificationRoutingProfileID else { return }
+        reloadQueuedTurns()
+    }
+
     func reloadQueuedTurns() {
         let profileID = appStore.notificationRoutingProfileID
         currentQueuedTurnProfileID = profileID
@@ -1523,6 +1547,8 @@ final class SessionStore: ObservableObject {
         queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.removeAll()
         do {
             var snapshot = try queuedTurnStore.load(profileID: profileID)
+            guard snapshot.profileID == profileID else { throw QueuedTurnStoreError.invalidProfile }
+            try snapshot.validateRouting()
             // 没有 server receipt 的 dispatching 项在 RPC 确认前中断，必须阻止盲目重放。
             // 已持久化 submissionID 的项已确认入队，重启后保持 dispatching 并等 items 对账。
             var didRecoverAmbiguousDispatch = false
@@ -1537,15 +1563,17 @@ final class SessionStore: ObservableObject {
                 }
                 snapshot.queuesBySessionID[sessionID] = queue
             }
-            queuedRunningTurnsBySessionID = snapshot.queuesBySessionID.filter { !$0.value.isEmpty }
-            pendingPermissionTurnBoundariesBySessionID = snapshot.pendingPermissionTurnBoundariesBySessionID
-            permissionTurnRetryRequirementsByClientMessageID = snapshot.permissionTurnRetryRequirementsByClientMessageID
             if didRecoverAmbiguousDispatch {
                 try queuedTurnStore.save(snapshot)
             }
+            queuedTurnRestoreFailure = nil
+            queuedRunningTurnsBySessionID = snapshot.queuesBySessionID.filter { !$0.value.isEmpty }
+            pendingPermissionTurnBoundariesBySessionID = snapshot.pendingPermissionTurnBoundariesBySessionID
+            permissionTurnRetryRequirementsByClientMessageID = snapshot.permissionTurnRetryRequirementsByClientMessageID
             queuedTurnStorageErrorMessage = nil
         } catch {
-            // 解码失败不覆盖原文件；否则一次版本不兼容会把待发指令静默清空。
+            // Empty in-memory state must never overwrite an unreadable file.
+            queuedTurnRestoreFailure = error
             queuedRunningTurnsBySessionID = [:]
             pendingPermissionTurnBoundariesBySessionID = [:]
             permissionTurnRetryRequirementsByClientMessageID = [:]
@@ -1554,6 +1582,7 @@ final class SessionStore: ObservableObject {
     }
 
     func persistQueuedTurns() throws {
+        if let queuedTurnRestoreFailure { throw queuedTurnRestoreFailure }
         let profileID = currentQueuedTurnProfileID ?? appStore.notificationRoutingProfileID
         let snapshot = QueuedTurnProfileSnapshot(
             profileID: profileID,
@@ -1566,9 +1595,14 @@ final class SessionStore: ObservableObject {
 
     @discardableResult
     func mutateAndPersistQueuedTurns(_ mutation: () -> Void) -> Bool {
+        if let queuedTurnRestoreFailure {
+            reportQueuedTurnStorageError(queuedTurnRestoreFailure, fallback: L10n.text("ui.queue_restore_failed"))
+            return false
+        }
         let previous = queuedRunningTurnsBySessionID
         let previousPermissionBoundaries = pendingPermissionTurnBoundariesBySessionID
         let previousRetryRequirements = permissionTurnRetryRequirementsByClientMessageID
+        let previousStartedIDs = queuedTurnStartedIDBySessionID
         mutation()
         do {
             try persistQueuedTurns()
@@ -1578,6 +1612,7 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID = previous
             pendingPermissionTurnBoundariesBySessionID = previousPermissionBoundaries
             permissionTurnRetryRequirementsByClientMessageID = previousRetryRequirements
+            queuedTurnStartedIDBySessionID = previousStartedIDs
             let reason = (error as? CocoaError)?.code == .fileWriteOutOfSpace
                 ? L10n.text("ui.queue_free_space_before_retry")
                 : L10n.text("ui.please_try_again_later")

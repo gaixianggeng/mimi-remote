@@ -1,0 +1,506 @@
+import XCTest
+@testable import MimiRemote
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testQueueWritesSkipUnrelatedImageQueue() async {
+        let (store, disk) = makeQueueWriteFixture()
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+        let image = "data:image/jpeg;base64," + String(repeating: "A", count: 8 * 1_024 * 1_024)
+        let other = QueuedTurnEntry(
+            sessionID: "other",
+            payload: CodexAppServerTurnPayload(input: [.text("稍后发送"), .image(url: image)]),
+            clientMessageID: "image", intent: .standard
+        )
+        store.queuedRunningTurnsBySessionID["other"] = [other]
+        // 恢复失败后的错误不能被无关回合的空保存清掉。
+        store.queuedTurnStorageErrorMessage = "restore failed"
+
+        await store.applyRuntimeEvent(
+            .turnStarted(queueEventMetadata(1)), lease: lease, sendsNotification: false
+        )
+        XCTAssertEqual(store.queuedTurnStartedIDBySessionID["active"], "current")
+        await store.applyRuntimeEvent(
+            .turnCompleted(queueEventMetadata(2)), lease: lease, sendsNotification: false
+        )
+
+        XCTAssertNil(store.queuedTurnStartedIDBySessionID["active"])
+        XCTAssertEqual(disk.attempts, 0)
+        XCTAssertEqual(store.queuedTurns(sessionID: "other"), [other])
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, "restore failed")
+    }
+
+    func testQueueWritesOnlyWhenWaitingBindingsChange() async {
+        let (store, disk) = makeQueueWriteFixture()
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+        var waiting = waitingEntry()
+        waiting.waitsForAcceptedTurnStart = true
+        waiting.blockedCompletionID = "previous"
+        store.queuedRunningTurnsBySessionID["active"] = [waiting]
+
+        // 即使 expectedTurnID 已相同，首次 started 仍须持久化解除门闩的结果。
+        await store.applyRuntimeEvent(
+            .turnStarted(queueEventMetadata(1)), lease: lease, sendsNotification: false
+        )
+        waiting.waitsForAcceptedTurnStart = nil
+        waiting.blockedCompletionID = nil
+        XCTAssertEqual(disk.savedQueues, [[waiting]])
+        await store.applyRuntimeEvent(
+            .turnStarted(queueEventMetadata(2)), lease: lease, sendsNotification: false
+        )
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "old")
+        XCTAssertEqual(disk.attempts, 1)
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [waiting])
+
+        await store.applyRuntimeEvent(
+            .turnCompleted(queueEventMetadata(3)), lease: lease, sendsNotification: false
+        )
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        waiting.expectedTurnID = nil
+        XCTAssertEqual(disk.attempts, 2)
+        XCTAssertEqual(disk.savedQueues.last, [waiting])
+    }
+
+    func testQueueWritesKeepCompletionBarriersAndNonWaitingEntries() {
+        let (store, disk) = makeQueueWriteFixture()
+        var dispatching = waitingEntry("sending")
+        dispatching.dispatchState = .dispatching
+        var uncertain = waitingEntry("uncertain")
+        uncertain.dispatchState = .needsConfirmation
+        store.queuedRunningTurnsBySessionID["active"] = [dispatching, uncertain]
+        store.updateQueuedTurnBindings(sessionID: "active", event: .started("next"))
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        XCTAssertEqual(disk.attempts, 0)
+
+        var blocked = waitingEntry("blocked")
+        blocked.waitsForAcceptedTurnStart = true
+        blocked.blockedCompletionID = "old"
+        var unrelated = waitingEntry("unrelated")
+        unrelated.expectedTurnID = "another"
+        store.queuedRunningTurnsBySessionID["active"] = [dispatching, uncertain, blocked, unrelated]
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "old")
+        XCTAssertEqual(disk.attempts, 0)
+
+        // 缺少 started 的新终态解开已接受的项，不释放绑定其他回合的等待项。
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "new")
+        blocked.expectedTurnID = nil
+        blocked.waitsForAcceptedTurnStart = nil
+        blocked.blockedCompletionID = nil
+        XCTAssertEqual(disk.savedQueues, [[dispatching, uncertain, blocked, unrelated]])
+
+        store.queuedTurnAwaitingStartSessionIDs.insert("active")
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "later")
+        unrelated.expectedTurnID = nil
+        XCTAssertEqual(disk.attempts, 2)
+        XCTAssertEqual(disk.savedQueues.last, [dispatching, uncertain, blocked, unrelated])
+    }
+
+    func testQueueWritesRollbackAndRetryBeforeSending() {
+        let (store, disk) = makeQueueWriteFixture()
+        let socket = MockWebSocketClient()
+        store.sessions = [
+            makeSession(id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex")
+        ]
+        store.queuedSessionSockets["active"] = socket
+        store.queuedSessionReadyIDs.insert("active")
+        let item = waitingEntry()
+        store.queuedRunningTurnsBySessionID["active"] = [item]
+
+        disk.failOnAttempt = 1
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [item])
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+
+        // 解除等待已保存，但派发状态保存失败。重试时不能再保存一次未变化的等待项。
+        disk.failOnAttempt = 3
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        var ready = item
+        ready.expectedTurnID = nil
+        XCTAssertEqual(disk.savedQueues, [[ready]])
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [ready])
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+
+        disk.failOnAttempt = nil
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        XCTAssertEqual(disk.attempts, 4)
+        XCTAssertEqual(disk.savedQueues.last?.first?.dispatchState, .dispatching)
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.clientMessageID])
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        XCTAssertEqual(socket.sentTurns.count, 1)
+        XCTAssertEqual(disk.attempts, 4)
+    }
+
+    private func makeQueueWriteFixture() -> (SessionStore, QueueWriteRecorder) {
+        let disk = QueueWriteRecorder()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk,
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        return (store, disk)
+    }
+
+    private func waitingEntry(_ id: String = "queued") -> QueuedTurnEntry {
+        QueuedTurnEntry(
+            sessionID: "active", payload: CodexAppServerTurnPayload(prompt: "next"),
+            clientMessageID: id, intent: .standard, expectedTurnID: "current"
+        )
+    }
+
+    private func queueEventMetadata(_ seq: EventSequence) -> AgentEventMetadata {
+        AgentEventMetadata(
+            seq: seq, sessionID: "active", turnID: "current",
+            itemID: nil, messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil
+        )
+    }
+}
+
+private final class QueueWriteRecorder: QueuedTurnPersisting {
+    var initial: QueuedTurnProfileSnapshot?
+    var failOnAttempt: Int?
+    private(set) var attempts = 0
+    private(set) var savedQueues: [[QueuedTurnEntry]] = []
+
+    func load(profileID: String) throws -> QueuedTurnProfileSnapshot {
+        initial ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
+    }
+
+    func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
+        attempts += 1
+        if attempts == failOnAttempt { throw CocoaError(.fileWriteOutOfSpace) }
+        savedQueues.append(snapshot.queuesBySessionID["active"] ?? [])
+    }
+
+    func remove(profileID: String) throws {}
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    private func isolatedQueueFolder() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    func testUnreadableQueueSurvivesNewSendUntilSuccessfulRestore() async throws {
+        let app = makeIsolatedAppStore()
+        app.token = UUID().uuidString
+        let profile = app.notificationRoutingProfileID
+        let disk = FileQueuedTurnStore(directoryURL: try isolatedQueueFolder())
+        let url = disk.fileURL(profileID: profile)
+        let invalid = Data(#"{"version":1,"queuesBySessionID":{"prior":["#.utf8)
+        try invalid.write(to: url)
+        let project = makeProject(id: "demo")
+        let running = makeSession(id: "busy", projectID: project.id, title: "Running",
+                                  status: "running", source: "codex", activeTurnID: "in-progress")
+        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk, clientFactory: { client }, webSocketFactory: { socket }
+        )
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(running)
+        await store.selectSession(running)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+        let accepted = await store.sendTurn(CodexAppServerTurnPayload(prompt: "new message"))
+        XCTAssertFalse(accepted)
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        XCTAssertTrue(store.queuedTurns(sessionID: running.id).isEmpty)
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, L10n.text("ui.queue_restore_failed"))
+        XCTAssertThrowsError(try store.persistQueuedTurns())
+        XCTAssertEqual(try Data(contentsOf: url), invalid)
+
+        // A subsequent successful read must admit edits again, preserving previous work.
+        let prior = QueuedTurnEntry(
+            sessionID: running.id, payload: CodexAppServerTurnPayload(prompt: "previous message"),
+            clientMessageID: "earlier", intent: .standard, expectedTurnID: running.activeTurnID
+        )
+        try disk.save(.init(profileID: profile, queuesBySessionID: [running.id: [prior]]))
+        await store.reconcilePersistedQueuedTurns()
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+        let retried = await store.sendTurn(CodexAppServerTurnPayload(prompt: "new message"))
+        XCTAssertTrue(retried)
+        let stored = try disk.load(profileID: profile).queuesBySessionID[running.id] ?? []
+        XCTAssertEqual(stored.map(\.previewText), ["previous message", "new message"])
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+    }
+
+    func testRejectedQueueRestoreNeverPublishesOrOverwritesAnEmptyReplacement() throws {
+        let app = makeIsolatedAppStore()
+        let profile = app.notificationRoutingProfileID
+        let disk = FileQueuedTurnStore(directoryURL: try isolatedQueueFolder())
+        let url = disk.fileURL(profileID: profile)
+        let snapshots: [QueuedTurnProfileSnapshot] = [
+            .init(version: 99, profileID: profile, queuesBySessionID: [:]),
+            .init(profileID: "different-profile", queuesBySessionID: [:])
+        ]
+        for snapshot in snapshots {
+            let invalid = try JSONEncoder().encode(snapshot)
+            try invalid.write(to: url)
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+            )
+            let issue = try XCTUnwrap(store.queuedTurnStorageErrorMessage)
+            var entered = false
+            XCTAssertFalse(store.mutateAndPersistQueuedTurns { entered = true })
+            XCTAssertFalse(entered)
+            XCTAssertEqual(store.queuedTurnStorageErrorMessage, issue)
+            XCTAssertEqual(try Data(contentsOf: url), invalid)
+        }
+    }
+
+    func testQueueDecodingPreservesLegacyBoundaryAndRefusesMalformedMetadata() throws {
+        let boundary = PendingPermissionTurnBoundary(
+            sessionID: "busy", clientMessageID: "original",
+            permissionSelection: ComposerState().permissionSelectionSnapshot()
+        )
+        let snapshot = QueuedTurnProfileSnapshot(
+            profileID: "sample", queuesBySessionID: [:],
+            pendingPermissionTurnBoundariesBySessionID: ["busy": [boundary]]
+        )
+        let raw = try JSONEncoder().encode(snapshot)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+        let field = "pendingPermissionTurnBoundariesBySessionID"
+        let legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(["busy": boundary]))
+        json[field] = legacy
+        let decoded = try JSONDecoder().decode(
+            QueuedTurnProfileSnapshot.self, from: JSONSerialization.data(withJSONObject: json)
+        )
+        XCTAssertEqual(decoded, snapshot)
+        json[field] = ["busy": [["unexpected": "value"]]]
+        let malformed = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertThrowsError(try JSONDecoder().decode(QueuedTurnProfileSnapshot.self, from: malformed))
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testQueueReadLimitIsCheckedBeforeReplacementAndMissingFilesRemainValid() throws {
+        let root = try isolatedQueueFolder()
+        let disk = FileQueuedTurnStore(directoryURL: root)
+        let app = makeIsolatedAppStore()
+        let profile = app.notificationRoutingProfileID
+        XCTAssertTrue(try disk.load(profileID: profile).queuesBySessionID.isEmpty)
+        let snapshot = QueuedTurnProfileSnapshot(profileID: profile, queuesBySessionID: ["active": [waitingEntry()]])
+        try disk.save(snapshot)
+        let url = disk.fileURL(profileID: profile)
+        let bytes = try Data(contentsOf: url)
+        let exact = FileQueuedTurnStore(directoryURL: root, maximumEncodedByteCount: bytes.count)
+        XCTAssertEqual(try exact.load(profileID: profile), snapshot)
+        let smaller = FileQueuedTurnStore(directoryURL: root, maximumEncodedByteCount: bytes.count - 1)
+        XCTAssertThrowsError(try smaller.load(profileID: profile)) { error in
+            guard case QueuedTurnStoreError.storageTooLarge = error else {
+                return XCTFail("Expected an oversized file error")
+            }
+        }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: smaller, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+        XCTAssertFalse(store.mutateAndPersistQueuedTurns { store.queuedRunningTurnsBySessionID = [:] })
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
+    }
+
+    func testQueueRecoveryWriteFailureRemainsReadOnlyUntilRepairSucceeds() async throws {
+        let (store, disk) = makeQueueWriteFixture()
+        var unsent = waitingEntry()
+        unsent.dispatchState = .dispatching
+        disk.initial = .init(profileID: store.appStore.notificationRoutingProfileID,
+                             queuesBySessionID: ["active": [unsent]])
+        disk.failOnAttempt = 1
+        store.reloadQueuedTurns()
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
+        XCTAssertFalse(store.mutateAndPersistQueuedTurns { XCTFail("cannot mutate an unrecovered file") })
+        XCTAssertEqual(disk.attempts, 1)
+        disk.failOnAttempt = nil
+        await store.reconcilePersistedQueuedTurns()
+        XCTAssertEqual(disk.attempts, 2)
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .needsConfirmation)
+    }
+
+    func testQueueReconciliationSkipsUnchangedActiveAndIdleBindings() async {
+        let (store, disk) = makeQueueWriteFixture()
+        let active = makeSession(id: "active", projectID: "sample", title: "Queue",
+                                 status: "running", source: "codex", activeTurnID: "current")
+        let idle = makeSession(id: "active", projectID: "sample", title: "Queue",
+                               status: "completed", source: "codex")
+        var waiting = waitingEntry()
+        store.sessions = [active]
+        store.queuedRunningTurnsBySessionID["active"] = [waiting]
+        await store.reconcilePersistedQueuedTurns()
+        XCTAssertEqual(disk.attempts, 0)
+        waiting.expectedTurnID = "previous"
+        store.queuedRunningTurnsBySessionID["active"] = [waiting]
+        await store.reconcilePersistedQueuedTurns()
+        waiting.expectedTurnID = "current"
+        XCTAssertEqual(disk.savedQueues, [[waiting]])
+        store.sessions = [idle]
+        await store.reconcilePersistedQueuedTurns()
+        await store.reconcilePersistedQueuedTurns()
+        waiting.expectedTurnID = nil
+        XCTAssertEqual(disk.savedQueues.last, [waiting])
+        XCTAssertEqual(disk.attempts, 2)
+        waiting.waitsForAcceptedTurnStart = true
+        waiting.blockedCompletionID = "previous"
+        store.queuedRunningTurnsBySessionID["active"] = [waiting]
+        await store.reconcilePersistedQueuedTurns()
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [waiting])
+        XCTAssertEqual(disk.attempts, 2)
+    }
+
+    func testQueueTrayLookupFollowsTranscriptReplacementAndProfile() {
+        let (store, _) = makeQueueWriteFixture()
+        store.selectedSessionID = "active"
+        var sending = waitingEntry()
+        sending.dispatchState = .dispatching
+        store.queuedRunningTurnsBySessionID["active"] = [sending]
+        let history = store.conversationStore
+        history.activate(profileID: "first")
+        history.appendLocalUser("copy", sessionID: "active", clientMessageID: sending.clientMessageID)
+        XCTAssertTrue(store.selectedComposerTrayQueuedTurns.isEmpty)
+        history.activate(profileID: "second")
+        XCTAssertEqual(store.selectedComposerTrayQueuedTurns, [sending])
+        history.activate(profileID: "first")
+        XCTAssertTrue(store.selectedComposerTrayQueuedTurns.isEmpty)
+        history.reset(sessionID: "active")
+        XCTAssertEqual(store.selectedComposerTrayQueuedTurns, [sending])
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testDeletingLastQueuedItemRestoresStartedTurnWhenSaveFails() {
+        let (store, disk) = makeQueueWriteFixture()
+        let entry = waitingEntry()
+        store.queuedRunningTurnsBySessionID["active"] = [entry]
+        store.queuedTurnStartedIDBySessionID["active"] = "current"
+        disk.failOnAttempt = 1
+
+        XCTAssertFalse(store.deleteQueuedTurn(clientMessageID: entry.id))
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [entry])
+        XCTAssertEqual(store.queuedTurnStartedIDBySessionID["active"], "current")
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertTrue(store.deleteQueuedTurn(clientMessageID: entry.id))
+        XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
+        XCTAssertNil(store.queuedTurnStartedIDBySessionID["active"])
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+    }
+
+    func testQueueWritesSkipIrrelevantRejectionsAndUnchangedEdits() {
+        let (store, disk) = makeQueueWriteFixture()
+        let first = waitingEntry("first")
+        var second = waitingEntry("second")
+        second.lastError = "try again"
+        store.selectedSessionID = "active"
+        store.queuedRunningTurnsBySessionID["active"] = [first, second]
+        store.preservePermissionTurnRetryRequirementAfterRejection(sessionID: "active", clientMessageID: "absent")
+        XCTAssertTrue(store.moveSelectedQueuedTurns(fromOffsets: IndexSet(integer: 0), toOffset: 1))
+        XCTAssertTrue(store.moveSelectedQueuedTurns(fromOffsets: IndexSet(integersIn: 0..<2), toOffset: 0))
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: first.id, payload: first.payload))
+        XCTAssertEqual(disk.attempts, 0)
+
+        // Clearing an earlier failure is a real edit even if the text is unchanged.
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: second.id, payload: second.payload))
+        XCTAssertEqual(disk.attempts, 1)
+        XCTAssertNil(disk.savedQueues.last?.last?.lastError)
+        XCTAssertTrue(store.moveSelectedQueuedTurns(fromOffsets: IndexSet(integer: 1), toOffset: 0))
+        XCTAssertEqual(disk.savedQueues.last?.map(\.clientMessageID), ["second", "first"])
+    }
+
+    func testQueueRejectsMisplacedEntriesAndDuplicateIdentifiers() throws {
+        let (store, disk) = makeQueueWriteFixture()
+        let profile = store.appStore.notificationRoutingProfileID
+        let entry = waitingEntry()
+        for queue in [["other": [entry]], ["active": [entry, entry]]] {
+            disk.initial = QueuedTurnProfileSnapshot(profileID: profile, queuesBySessionID: queue)
+            store.reloadQueuedTurns()
+            XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+            XCTAssertTrue(store.queuedRunningTurnsBySessionID.isEmpty)
+            XCTAssertThrowsError(try store.persistQueuedTurns())
+            XCTAssertEqual(disk.attempts, 0)
+        }
+        disk.initial = QueuedTurnProfileSnapshot(profileID: profile, queuesBySessionID: ["active": [entry]])
+        store.reloadQueuedTurns()
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(store.queuedTurns(sessionID: "active"), [entry])
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testImageQueueUsesPlainV1JSONAndPreservesUnusualURLs() throws {
+        let disk = FileQueuedTurnStore(directoryURL: try isolatedQueueFolder())
+        let base = "data:image/jpeg;base64," + String(repeating: "AbCd0+/=", count: 32 * 1_024)
+        let escaped = [base + "\"", base + "\\", base + "\n", base + "\0", base + "🐈"]
+        let mixed: [CodexAppServerUserInput] = [.image(url: base, detail: .high), .text("先看图\n第二行")]
+            + escaped.map { .image(url: $0) } + [.image(url: base, detail: .low)]
+        for text in ["ordinary", "__mimi_queue_image_0", "\"__mimi_queue_image_1\"", "__mimi_queue_image_not_an_index"] {
+            var first = waitingEntry("a")
+            first.payload = .init(input: mixed)
+            first.lastError = text
+            let second = QueuedTurnEntry(
+                sessionID: "中文 \"other\"", payload: .init(input: [.text(text), .image(url: base + "A")]),
+                clientMessageID: "b", intent: .plan, dispatchState: .needsConfirmation
+            )
+            let profile = QueuedTurnProfileSnapshot(
+                profileID: "sample", queuesBySessionID: [first.sessionID: [first], second.sessionID: [second]]
+            )
+            try disk.save(profile)
+            let data = try Data(contentsOf: disk.fileURL(profileID: profile.profileID))
+            // Compare the entire wire object, not just what our Codable model happens to read.
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary)
+            let original = try JSONEncoder().encode(profile)
+            let expected = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? NSDictionary)
+            XCTAssertTrue(json.isEqual(expected))
+            XCTAssertTrue(try JSONDecoder().decode(QueuedTurnProfileSnapshot.self, from: data) == profile)
+            XCTAssertTrue(try disk.load(profileID: profile.profileID) == profile)
+        }
+    }
+
+    func testImageQueueExactByteLimitAndOversizeNeverReplaceLastGoodFile() throws {
+        let directory = try isolatedQueueFolder()
+        var entry = waitingEntry("image")
+        let url = "data:image/png;base64," + String(repeating: "A+/a", count: 80 * 1_024)
+        entry.payload = .init(input: [.text("图"), .image(url: url)])
+        let profile = QueuedTurnProfileSnapshot(profileID: "test", queuesBySessionID: ["active": [entry]])
+        let reference = JSONEncoder()
+        reference.outputFormatting = [.withoutEscapingSlashes]
+        let bytes = try reference.encode(profile).count
+        let disk = FileQueuedTurnStore(directoryURL: directory, maximumEncodedByteCount: bytes)
+        try disk.save(profile)
+        let file = disk.fileURL(profileID: profile.profileID)
+        let previous = try Data(contentsOf: file)
+        XCTAssertEqual(previous.count, bytes)
+        XCTAssertTrue(try disk.load(profileID: profile.profileID) == profile)
+        for limit in [bytes - 1, 256, 0] {
+            let smaller = FileQueuedTurnStore(directoryURL: directory, maximumEncodedByteCount: limit)
+            XCTAssertThrowsError(try smaller.save(profile)) { error in
+                guard case QueuedTurnStoreError.storageTooLarge(let allowed) = error else {
+                    return XCTFail("Unexpected storage error")
+                }
+                XCTAssertEqual(allowed, limit)
+            }
+            XCTAssertTrue(try Data(contentsOf: file) == previous)
+        }
+    }
+
+    func testEditingQueuedTextPreservesExactBytesDespiteUnicodeEquivalence() {
+        let (store, disk) = makeQueueWriteFixture()
+        var first = waitingEntry()
+        first.payload = .init(prompt: "café")
+        store.queuedRunningTurnsBySessionID["active"] = [first]
+        let edited = "cafe\u{301}"
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: first.id, payload: .init(prompt: edited)))
+        XCTAssertEqual(disk.attempts, 1)
+        XCTAssertEqual(disk.savedQueues.last?.first?.payload.textPrompt.utf8.map { $0 }, Array(edited.utf8))
+    }
+}
