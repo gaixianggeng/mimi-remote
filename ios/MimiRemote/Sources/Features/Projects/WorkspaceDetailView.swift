@@ -822,6 +822,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
+                    isCachedPreview: actionState.isCachedPreview,
                     isSelected: session.id == sessionStore.selectedSessionID,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
@@ -848,7 +849,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(
                 sessionAccessibilityValue(
-                    for: session,
+                    for: actionState,
                     foregroundActivity: foregroundActivity,
                     isUnread: isUnread,
                     identityFallback: identityFallback
@@ -933,16 +934,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func sessionAccessibilityValue(
-        for session: AgentSession,
+        for actionState: SessionRowActionState,
         foregroundActivity: SessionForegroundActivity?,
         isUnread: Bool,
         identityFallback: SessionIndexRowIdentityFallback
     ) -> String {
+        let session = actionState.session
         let identity: String? = SessionListPresentation.normalizedBranch(session.gitBranchName).map {
             "\(L10n.text("ui.branch")) \($0)"
         } ?? SessionIndexRow.identityFallbackAccessibilityLabel(for: session, fallback: identityFallback)
         return SessionIndexRow.accessibilityValue(
-            status: session.displayStatus(foregroundActivity: foregroundActivity),
+            status: actionState.displayStatus(foregroundActivity: foregroundActivity),
             sessionStatus: session.status,
             isUnread: isUnread,
             showsNeutralHistoryStatus: false,

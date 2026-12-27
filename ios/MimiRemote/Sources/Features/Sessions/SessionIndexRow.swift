@@ -605,6 +605,7 @@ struct SessionIndexRow: View {
 
     let session: AgentSession
     let foregroundActivity: SessionForegroundActivity?
+    var isCachedPreview = false
     let isSelected: Bool
     let isPinned: Bool
     let isArchived: Bool
@@ -1465,7 +1466,9 @@ struct SessionIndexRow: View {
     }
 
     private var status: AgentSessionDisplayStatus {
-        session.displayStatus(foregroundActivity: foregroundActivity)
+        SessionListPresentation.rowStatus(
+            for: session, isCachedPreview: isCachedPreview, foregroundActivity: foregroundActivity
+        )
     }
 
     private var rowState: SessionRowState? {

@@ -1415,6 +1415,7 @@ extension SessionStore {
         // 的排序状态机。撤权按已完整遍历的 runtime 结算，不能把其他通道刚发现的
         // 会话当成“已不存在”删掉。
         do {
+            let discoveryRead = beginWorkspaceTrackingRead()
             let controlledIDsBeforeTraversal = controlledGlobalSessionIDs
             var discoveredSessionIDs: Set<SessionID> = []
             // 撤权按 runtime 独立结算：Claude bridge 未启用或不健康是常态，
@@ -1466,7 +1467,8 @@ extension SessionStore {
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }
-                        reconcileArchivedSessions(page.sessions, snapshot: archiveSnapshot)
+                        let currentRows = page.sessions.filter { canApplyDiscoveredSession($0, from: discoveryRead) }
+                        reconcileArchivedSessions(currentRows, snapshot: archiveSnapshot)
                         recordCarStatusHostObservation(at: sessionListNow())
                         let pageSessionIDs = Set(page.sessions.map(\.id))
                         discoveredSessionIDs.formUnion(pageSessionIDs)
@@ -1535,7 +1537,8 @@ extension SessionStore {
                         settledControlledGlobalIDs: nil,
                         hostScope: hostScope,
                         generation: generation,
-                        authoritative: authoritative
+                        authoritative: authoritative,
+                        discoveryRead: discoveryRead
                     )
                 }
                 round += 1
@@ -1576,7 +1579,8 @@ extension SessionStore {
                 settledControlledGlobalIDs: settledIDs,
                 hostScope: hostScope,
                 generation: generation,
-                authoritative: authoritative
+                authoritative: authoritative,
+                discoveryRead: discoveryRead
             )
         }
 

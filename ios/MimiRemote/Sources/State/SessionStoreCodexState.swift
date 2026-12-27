@@ -313,7 +313,7 @@ extension SessionStore {
                 return scope == host && gen == generation && replacesRevision(result.page)
             case let .directoryBatch(entries, scope, gen, _, _, _):
                 return scope == host && gen == generation && entries.contains { replacesRevision($0.page) }
-            case let .controlledGlobal(pages, _, _, _, scope, gen):
+            case let .controlledGlobal(pages, _, _, _, scope, gen, _):
                 return scope == host && gen == generation && pages.contains { replacesRevision($0) }
             }
         }

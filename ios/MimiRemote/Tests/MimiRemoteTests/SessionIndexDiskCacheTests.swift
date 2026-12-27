@@ -2191,6 +2191,53 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         XCTAssertFalse(data.contains("title"))
     }
 
+    func testIdleRowLosesAwaitingSyncOnIndividualConfirmationWithoutModelChange() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "preview-status")
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let workspace = AgentWorkspace(id: "demo", name: "Sample", path: "/work/demo", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let records = ["waiting_for_input", "running", "failed", "completed", "history"].map {
+            makeCachedRecord(id: $0, projectID: workspace.id, status: $0, recencyAt: now)
+        }
+        XCTAssertTrue(cache.save(profileID: profileID, records: records, capturedAt: now))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        func status(_ row: AgentSession) -> AgentSessionDisplayStatus {
+            SessionRowActionState(session: row, sessionStore: store).displayStatus()
+        }
+
+        let waiting = try XCTUnwrap(store.sessionsByID["waiting_for_input"])
+        let running = try XCTUnwrap(store.sessionsByID["running"])
+        let pending = L10n.text("ui.turn_progress_sync")
+        XCTAssertEqual(waiting.status, SessionStatus.idle.rawValue)
+        XCTAssertEqual(status(waiting).title, pending)
+        XCTAssertFalse(status(waiting).showsSpinner)
+        let pill = SessionIndexRow.compactStatusPillSpec(for: waiting, status: status(waiting))
+        XCTAssertEqual(pill.title, pending)
+        XCTAssertEqual(pill.accessibilityLabel, pending)
+        XCTAssertEqual(pill.tone, .neutral)
+        for id in ["failed", "completed", "history"] {
+            let row = try XCTUnwrap(store.sessionsByID[id])
+            XCTAssertEqual(status(row), row.displayStatus(foregroundActivity: nil))
+        }
+
+        store.sessionSearchQuery = pending
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), [waiting.id, running.id])
+        XCTAssertFalse(store.sessionMatchesSearch(waiting, query: SessionStore.normalizedSearchText(L10n.text("ui.free"))))
+        // 只改变确认集合，不替换行对象。另一条预览仍在等待，不能只看整页的同步状态。
+        store.commitLiveSessionIndex(store.sessions, liveIDs: [waiting.id])
+        XCTAssertEqual(store.sessionLibrarySessions.map(\.id), [running.id])
+        store.sessionSearchQuery = ""
+        XCTAssertEqual(status(waiting).title, L10n.text("ui.free"))
+        XCTAssertEqual(status(running).title, pending)
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
     func testRenderedSessionListKeepsOfflineRowsUntilLiveFirstPage() async throws {
         for compact in [false, true] {
             try await renderCachedListTransition(compact: compact)
@@ -2270,6 +2317,7 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             roots.compactMap { findAccessibilityElement(identifier: id, in: $0) }
         }
         func capture(_ state: String, labels: [SessionID: String], banner: String?) async throws {
+            let pending = L10n.text("ui.turn_progress_sync")
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(3))
             let bannerID = "sessions.cacheStatusBanner"
@@ -2284,7 +2332,14 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
                 let strips = matches(bannerID, in: roots)
                 let hasExpectedRows = labels.allSatisfy { id, expected in
                     let rows = matches("sessions.row.\(id)", in: roots)
-                    return rows.count == 1 && rows[0].accessibilityLabel?.contains(expected) == true
+                    guard rows.count == 1, let label = rows[0].accessibilityLabel,
+                          label.contains(expected) else { return false }
+                    guard id == preview.id else { return true }
+                    let spoken = label + " " + (rows[0].accessibilityValue ?? "")
+                    if banner == nil {
+                        return spoken.contains(live.displayStatusText) && !spoken.contains(pending)
+                    }
+                    return spoken.contains(pending) && !spoken.contains(L10n.text("ui.free"))
                 }
                 let hasExpectedBanner = banner.map { expected in
                     strips.count == 1 && strips[0].accessibilityLabel?.contains(expected) == true

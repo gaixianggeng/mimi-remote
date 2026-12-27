@@ -55,6 +55,7 @@ struct SessionJumpPanel: View {
 
     let sections: [SessionSidebarSection]
     let allSessions: [AgentSession]
+    let cachedPreviewSessionIDs: Set<SessionID>
     let onOpen: (AgentSession) -> Void
 
     @State private var query = ""
@@ -146,7 +147,10 @@ struct SessionJumpPanel: View {
     }
 
     private func row(_ session: AgentSession, isHighlighted: Bool, tokens: ThemeTokens) -> some View {
-        Button {
+        let status = SessionListPresentation.rowStatus(
+            for: session, isCachedPreview: cachedPreviewSessionIDs.contains(session.id)
+        )
+        return Button {
             open(session)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -154,7 +158,7 @@ struct SessionJumpPanel: View {
                     .font(themeStore.uiFont(.body))
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(1)
-                Text("\(session.project) · \(session.displayStatusText)")
+                Text("\(session.project) · \(status.title)")
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
                     .lineLimit(1)

@@ -233,7 +233,9 @@ extension SessionStore {
             guard let self, host == self.appStore.activeHostScope,
                   origin == self.sessionIndexPreviewOrigin, profile == self.currentQueuedTurnProfileID,
                   pathGeneration == self.networkPathGeneration else { return }
-            let waiting = ids.intersection(self.queuedPreviewRecoveryIDs)
+            let waiting = ids.intersection(self.queuedPreviewRecoveryIDs).filter {
+                self.sessionsByID[$0]?.cwdMissing != true
+            }
             self.queuedPreviewRecoveryIDs.subtract(waiting)
             guard !waiting.isEmpty, !self.isAppInBackground else { return }
             await self.reconcilePersistedQueuedTurns(only: waiting)
@@ -248,7 +250,9 @@ extension SessionStore {
         let previouslyCached = cachedPreviewSessionIDs.intersection(liveIDs)
             .union(invalidatedSessionPreviewIDs.intersection(liveIDs))
         invalidatedSessionPreviewIDs.subtract(liveIDs)
-        resumeQueueAfterPreviewConfirmation(previouslyCached)
+        // 第一页可能只确认目录暂时缺失。下一次有效列表或推送再唤醒，不靠定时查询。
+        let pending = queuedPreviewRecoveryIDs.intersection(liveIDs)
+        resumeQueueAfterPreviewConfirmation(previouslyCached.union(pending))
         hasObservedLiveSessionIndexForActiveScope = true
         let now = sessionListNow()
         // 全局发现或状态推送可以更新内容，但不能替代目录查询给旧别名续期。
@@ -333,7 +337,7 @@ extension SessionStore {
     // 横滑期间列表仍显示旧行。快照只排除已明确撤权的 ID，保留本轮目录仍确认的会话。
     func deferredGlobalRevocations(for host: HostScope) -> Set<SessionID> {
         var revoked = Set<SessionID>()
-        for case let .controlledGlobal(_, _, ids, _, scope, _) in deferredSessionLibraryCommits where scope == host {
+        for case let .controlledGlobal(_, _, ids, _, scope, _, _) in deferredSessionLibraryCommits where scope == host {
             revoked.formUnion(ids)
         }
         return revoked

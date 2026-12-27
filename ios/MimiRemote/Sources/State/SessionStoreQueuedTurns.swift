@@ -300,6 +300,7 @@ extension SessionStore {
 
     private func canUseQueuedSessionIndex(_ session: AgentSession) -> Bool {
         connectionTermination == nil && !appStore.requiresRePairing
+            && session.cwdMissing != true
             && !isCachedPreviewSession(session.id) && !session.isUnavailableSessionPreview
             && !invalidatedSessionPreviewIDs.contains(session.id)
             && !unavailableWorkspaceIDs.contains(session.projectID)
@@ -1376,7 +1377,9 @@ extension SessionStore {
         for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
             guard isCurrentRecovery() else { return }
             if let sessionIDs, !sessionIDs.contains(sessionID) { continue }
-            queuedPreviewRecoveryIDs.remove(sessionID)
+            if sessionsByID[sessionID]?.cwdMissing != true {
+                queuedPreviewRecoveryIDs.remove(sessionID)
+            }
             guard !invalidatedSessionPreviewIDs.contains(sessionID) else { continue }
             if isCachedPreviewSession(sessionID) {
                 guard let preview = sessionsByID[sessionID], currentSessionMatchingPreview(preview) != nil,

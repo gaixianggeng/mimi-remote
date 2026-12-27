@@ -110,7 +110,11 @@ extension SessionIndexDiskCacheTests {
         try await checkSearchAfterWorkspaceRecovery(revokeAfterSearch: true)
     }
 
-    private func checkSearchAfterWorkspaceRecovery(revokeAfterSearch: Bool) async throws {
+    func testRemovedRemoteOnlySearchHitCannotPresentAnEmptyDetail() async throws {
+        try await checkSearchAfterWorkspaceRecovery(revokeAfterSearch: true, remoteOnly: true)
+    }
+
+    private func checkSearchAfterWorkspaceRecovery(revokeAfterSearch: Bool, remoteOnly: Bool = false) async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "search-after-restore")
         let workspace = AgentWorkspace(id: "root", name: "Root", path: "/tmp/root")
         let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
@@ -118,7 +122,7 @@ extension SessionIndexDiskCacheTests {
         let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
         let older = cachedWorkspaceRow("older", in: workspace)
         XCTAssertTrue(cache.save(profileID: profileID, records: [
-            makeCachedRecord(id: older.id, projectID: workspace.id, recencyAt: Date())
+            makeCachedRecord(id: remoteOnly ? "another" : older.id, projectID: workspace.id, recencyAt: Date())
         ], capturedAt: Date()))
         let first = (0..<SessionStore.initialSessionPageLimit).map { cachedWorkspaceRow("head-\($0)", in: workspace) }
         let client = MockSessionStoreClient(
@@ -136,7 +140,7 @@ extension SessionIndexDiskCacheTests {
         )
         store.reloadRecentWorkspaces()
         store.setSelectedProjectID(workspace.id)
-        XCTAssertTrue(store.isCachedPreviewSession(older.id))
+        XCTAssertEqual(store.isCachedPreviewSession(older.id), !remoteOnly)
         store.markWorkspaceUnavailable(workspace.id)
         XCTAssertNil(store.sessionsByID[older.id])
         await store.refreshSelectedProjectSessions()
@@ -154,10 +158,25 @@ extension SessionIndexDiskCacheTests {
         let hit = try XCTUnwrap(store.sessionLibrarySessions.first { $0.id == older.id })
         XCTAssertNil(hit.sessionIndexPreviewOrigin)
         if revokeAfterSearch {
+            let original = WorkbenchNavigationState(route: .sessions)
+            let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(hit.id), preferred: hit, navigation: original, store: store
+            ))
             store.markWorkspaceUnavailable(workspace.id)
             store.clearWorkspaceUnavailable(workspace.id)
-            let opened = await store.selectSession(hit)
-            XCTAssertFalse(opened)
+            XCTAssertFalse(store.sessionLibrarySessions.contains { $0.id == hit.id })
+            XCTAssertNil(store.remoteSessionSearchSnippetByID[hit.id])
+            var missing = false
+            var presented = false
+            await attempt.perform(in: store, navigation: original, missing: { missing = true }) {
+                presented = true
+            }
+            XCTAssertTrue(missing)
+            XCTAssertFalse(presented)
+            if !remoteOnly {
+                let opened = await store.selectSession(hit)
+                XCTAssertFalse(opened)
+            }
             XCTAssertEqual(store.selectedSession?.id, draft.id)
             XCTAssertNotNil(store.sessionsByID[draft.id])
             XCTAssertNil(store.sessionsByID[older.id])
@@ -591,6 +610,147 @@ extension SessionIndexDiskCacheTests {
         XCTAssertEqual(disk.load(profileID: profileID, now: now)?.sessions.map(\.id), ["fresh"])
     }
 
+    func testGlobalPageDuringScrollCannotReviveARevokedPreview() async throws {
+        try await checkRevokedPreviewDuringGlobalDiscovery(deferForScroll: true)
+    }
+
+    func testInFlightGlobalDiscoveryCannotReviveARevokedPreview() async throws {
+        try await checkRevokedPreviewDuringGlobalDiscovery(deferForScroll: false)
+    }
+
+    private func checkRevokedPreviewDuringGlobalDiscovery(deferForScroll: Bool) async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "late-global")
+        let now = Date()
+        let stale = AgentWorkspace(id: "old", name: "Old", path: "/work/old", lastOpenedAt: now)
+        let other = AgentWorkspace(id: "new", name: "New", path: "/work/new", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([stale, other], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        var incoming = cachedWorkspaceRow("stale", in: stale)
+        incoming.canAcceptDirectInput = true
+        let live = cachedWorkspaceRow("live", in: other)
+        let page = SessionsPage(sessions: [incoming, live])
+        let ids: Set<SessionID> = [incoming.id, live.id]
+        XCTAssertTrue(disk.save(profileID: profileID, records: [
+            makeCachedRecord(id: incoming.id, projectID: stale.id, recencyAt: now)
+        ], capturedAt: now))
+        var duringRequest: (() -> Void)?
+        let client = MockSessionStoreClient(
+            projects: [stale.project, other.project], sessions: [],
+            controlledGlobalSessionsHandler: { _, _ in
+                duringRequest?()
+                return page
+            }
+        )
+        client.workspacePageHandler = { _, _ in throw URLError(.timedOut) }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }, sessionListNow: { now }, sessionListSleep: { _ in },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        XCTAssertTrue(store.isCachedPreviewSession(incoming.id))
+        store.commitSelection(projectID: stale.id, sessionID: incoming.id, reason: .userOpen)
+        var revoked = false
+        func revoke() {
+            store.markWorkspaceUnavailable(stale.id)
+            store.clearWorkspaceUnavailable(stale.id)
+            XCTAssertEqual(store.selectedSession?.isUnavailableSessionPreview, true)
+            revoked = true
+        }
+        if deferForScroll {
+            store.setWorkspaceHorizontalScrollActive(true)
+            store.commitOrDeferControlledGlobalSessions(
+                [page], ids: ids, revokedSessionIDs: [], settledControlledGlobalIDs: ids,
+                hostScope: app.activeHostScope, generation: app.connectionGeneration
+            )
+            XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+            revoke()
+            store.setWorkspaceHorizontalScrollActive(false)
+        } else {
+            duringRequest = revoke
+            await store.refreshSessionLibraryIndex(authoritative: true)
+            duringRequest = nil
+        }
+        XCTAssertTrue(revoked)
+        XCTAssertNotNil(store.sessionsByID[live.id], "同页的其他目录仍需更新")
+        XCTAssertEqual(store.controlledGlobalSessionIDs, [live.id])
+        XCTAssertEqual(store.selectedSession?.isUnavailableSessionPreview, true)
+        XCTAssertFalse(store.canControlSession(store.selectedSession))
+        XCTAssertNil(store.sessionIndexConfirmedAtByID[incoming.id])
+        XCTAssertTrue(store.isCachedPreviewSession(incoming.id))
+
+        // 重新发起的真实发现仍可重新确认，不把临时失效变成永久拒绝。
+        await store.refreshSessionLibraryIndex(authoritative: true)
+        XCTAssertEqual(store.controlledGlobalSessionIDs, ids)
+        XCTAssertFalse(store.isCachedPreviewSession(incoming.id))
+        XCTAssertEqual(store.selectedSession?.isUnavailableSessionPreview, false)
+    }
+
+    func testDeferredGlobalDiscoveryKeepsExternalRowScopedWhenOldPageIsSuperseded() async throws {
+        try await checkDeferredGlobalScope(forgetChild: false)
+    }
+
+    func testDeferredGlobalDiscoveryCannotReattachForgottenChildToRoot() async throws {
+        try await checkDeferredGlobalScope(forgetChild: true)
+    }
+
+    private func checkDeferredGlobalScope(forgetChild: Bool) async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "global-scope")
+        let now = Date()
+        let root = AgentWorkspace(id: "root", name: "Root", path: "/work/root", lastOpenedAt: now)
+        let child = AgentWorkspace(id: "child", name: "Child", path: "/work/root/child", lastOpenedAt: now)
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([root, child], profileID: profileID)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let id = "external"
+        if forgetChild {
+            XCTAssertTrue(cache.save(profileID: profileID, records: [
+                makeCachedRecord(id: id, projectID: child.id, recencyAt: now)
+            ], capturedAt: now))
+        }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.reloadRecentWorkspaces()
+        let row = AgentSession(
+            id: id, projectID: root.id, project: root.name, dir: forgetChild ? child.path : "/elsewhere/tree",
+            title: "Other tree", status: "idle", source: "codex", resumeID: id, createdAt: nil, updatedAt: now
+        )
+        func deliver() {
+            store.commitOrDeferControlledGlobalSessions(
+                [SessionsPage(sessions: [row])], ids: [id], revokedSessionIDs: [],
+                settledControlledGlobalIDs: [id], hostScope: app.activeHostScope, generation: app.connectionGeneration
+            )
+        }
+        if forgetChild {
+            XCTAssertTrue(store.isCachedPreviewSession(id))
+        } else {
+            deliver()
+            XCTAssertTrue(store.controlledGlobalSessionIDs.contains(id))
+            XCTAssertTrue(store.directoryScopedSessions(workspaceID: root.id, runtimeProvider: "codex").isEmpty)
+        }
+        store.setWorkspaceHorizontalScrollActive(true)
+        deliver()
+        if forgetChild {
+            store.forgetWorkspace(child.project)
+            XCTAssertNil(store.sessionsByID[id])
+        } else {
+            store.markWorkspaceUnavailable(root.id)
+            store.clearWorkspaceUnavailable(root.id)
+        }
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertEqual(store.controlledGlobalSessionIDs.contains(id), !forgetChild)
+        XCTAssertTrue(store.directoryScopedSessions(workspaceID: root.id, runtimeProvider: "codex").isEmpty)
+        if forgetChild {
+            XCTAssertNil(store.sessionsByID[id])
+            deliver()
+            XCTAssertTrue(store.controlledGlobalSessionIDs.contains(id))
+        }
+    }
+
     func testGlobalRevocationCannotReplayOldDirectoryPage() async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "revoked")
         let now = Date()
@@ -891,6 +1051,21 @@ extension SessionIndexDiskCacheTests {
         await store.persistSessionIndexSnapshotNow()
         XCTAssertNil(disk.load(profileID: profileID))
 
+        // 重连与刷新历史的点读都会先投影到工作区。补齐的显示目录仍不是后端确认。
+        var active = try XCTUnwrap(store.selectedSession)
+        active.status = "running"
+        await store.reconcileSessionStateAfterHistoryRefresh(active, selection: store.currentSelectionLease())
+        XCTAssertTrue(try XCTUnwrap(store.selectedSession).hasInferredNotificationDirectory)
+        await store.persistSessionIndexSnapshotNow()
+        XCTAssertNil(disk.load(profileID: profileID))
+        let refreshed = await store.refreshSessionSnapshotBeforeReconnect(
+            sessionID: target.id, reconnectGeneration: store.webSocketReconnectGeneration
+        )
+        XCTAssertEqual(refreshed?.id, target.id)
+        XCTAssertTrue(try XCTUnwrap(store.selectedSession).hasInferredNotificationDirectory)
+        await store.persistSessionIndexSnapshotNow()
+        XCTAssertNil(disk.load(profileID: profileID))
+
         // 即使上游行仍然缺少 cwd，按工作区精确查询返回该 ID 也足以确认归属。
         await store.refreshSelectedProjectSessions()
         await store.sessionIndexDiskCachePersistTask?.value
@@ -1097,7 +1272,15 @@ extension SessionIndexDiskCacheTests {
         try await invalidateSelectedPreview(next: .live)
     }
 
-    private func invalidateSelectedPreview(next: NextAction) async throws {
+    func testWorkspaceRevocationKeepsSelectedPreviewReadOnlyAfterReconnectPointRead() async throws {
+        try await invalidateSelectedPreview(next: .pointRead, pointReadBeforeRevocation: true)
+    }
+
+    func testQueuedSubmissionDoesNotReuseStaleAbilityAfterAReadOnlyReplacement() async throws {
+        try await invalidateSelectedPreview(next: .live, pointReadBeforeRevocation: true)
+    }
+
+    private func invalidateSelectedPreview(next: NextAction, pointReadBeforeRevocation: Bool = false) async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "selected")
         let stale = AgentWorkspace(id: "old", name: "Old", path: "/work/old", lastOpenedAt: Date())
         let other = AgentWorkspace(id: "new", name: "New", path: "/work/new", lastOpenedAt: Date())
@@ -1109,9 +1292,16 @@ extension SessionIndexDiskCacheTests {
             profileID: profileID, records: [makeCachedRecord(id: "preview", projectID: stale.id, recencyAt: now)],
             capturedAt: now
         ))
+        var writable = cachedWorkspaceRow("preview", in: stale)
+        writable.canAcceptDirectInput = true
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [],
+            sessionResponses: pointReadBeforeRevocation ? [writable.id: SessionResponse(session: writable)] : [:]
+        )
+        let socket = MockWebSocketClient()
         let store = SessionStore(
             appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
-            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            recentWorkspaceStore: recent, clientFactory: { client }, webSocketFactory: { socket },
             sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
         )
         let preview = try XCTUnwrap(store.sessionsByID["preview"])
@@ -1133,7 +1323,27 @@ extension SessionIndexDiskCacheTests {
         let subscribed = [NextAction.lateSnapshot, .foreignSnapshot, .lateRow, .afterExit].contains(next)
         if subscribed { store.connectedSessionID = preview.id }
         let lease = HostSessionLease(hostScope: app.activeHostScope, sessionID: preview.id)
+        if pointReadBeforeRevocation {
+            let response = await store.refreshSessionSnapshotBeforeReconnect(
+                sessionID: preview.id, reconnectGeneration: store.webSocketReconnectGeneration
+            )
+            XCTAssertEqual(response?.id, preview.id)
+            XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+        }
+        let prior = store.captureTurnSubmissionContext()
         store.markWorkspaceUnavailable(stale.id)
+        XCTAssertFalse(store.canControlSession(store.selectedSession))
+        XCTAssertFalse(store.canSendInSelectedSession)
+        if pointReadBeforeRevocation {
+            let earlier = try XCTUnwrap(prior.session)
+            XCTAssertTrue(earlier.canAcceptDirectInput == true)
+            XCTAssertTrue(store.isProtocolReadOnlySession(earlier))
+            let submitted = await store.sendTurn(CodexAppServerTurnPayload(prompt: "later"), submissionContext: prior)
+            XCTAssertFalse(submitted)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            XCTAssertTrue(store.queuedTurns(sessionID: preview.id).isEmpty)
+            XCTAssertTrue(client.createPayloads.isEmpty)
+        }
         XCTAssertTrue(store.isSelectionLeaseCurrent(intent))
         XCTAssertEqual(store.selectedSessionID, preview.id)
         XCTAssertFalse(try XCTUnwrap(store.selectedSession).allowsDirectInput)
@@ -1177,6 +1387,7 @@ extension SessionIndexDiskCacheTests {
             }
             await store.sessionIndexDiskCachePersistTask?.value
             XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+            XCTAssertFalse(store.canSendInSelectedSession)
             XCTAssertTrue(try XCTUnwrap(store.selectedSession).isUnavailableSessionPreview)
             XCTAssertFalse(try XCTUnwrap(store.selectedSession).allowsDirectInput)
             XCTAssertNil(store.sessionIndexConfirmedAtByID[preview.id])
@@ -1185,6 +1396,17 @@ extension SessionIndexDiskCacheTests {
             XCTAssertEqual(disk.load(profileID: profileID, now: Date())?.sessions.map(\.id), [live.id])
             store.returnToSessionList()
         case .live:
+            if pointReadBeforeRevocation {
+                var readOnly = writable
+                readOnly.canAcceptDirectInput = false
+                store.mergeSessionPage([readOnly])
+                XCTAssertFalse(store.isCachedPreviewSession(preview.id))
+                XCTAssertFalse(store.canSendInSelectedSession)
+                let sent = await store.sendTurn(CodexAppServerTurnPayload(prompt: "new"), submissionContext: prior)
+                XCTAssertFalse(sent)
+                XCTAssertTrue(client.createPayloads.isEmpty)
+                XCTAssertTrue(socket.sentTurns.isEmpty)
+            }
             store.mergeSessionPage([cachedWorkspaceRow(preview.id, in: stale)])
             XCTAssertFalse(store.isCachedPreviewSession(preview.id))
             XCTAssertEqual(store.sessionLibrarySessions.count, 2)
@@ -1489,7 +1711,7 @@ extension SessionIndexDiskCacheTests {
                 await store.refreshSessionLibraryIndex()
                 await MainActor.run {
                     XCTAssertTrue(store.deferredSessionLibraryCommits.contains { commit in
-                        guard case let .controlledGlobal(_, _, revoked, _, _, _) = commit else { return false }
+                        guard case let .controlledGlobal(_, _, revoked, _, _, _, _) = commit else { return false }
                         return revoked.contains(old.id)
                     })
                     XCTAssertNotNil(store.sessionsByID[old.id])
@@ -1912,7 +2134,23 @@ extension SessionIndexDiskCacheTests {
 
     private enum PreviewQueueDetail { case timeout, active, idle, directoryRevoked, accessRevoked }
 
-    private func checkPreviewQueue(_ detail: PreviewQueueDetail) async throws {
+    func testPreviewQueueWaitsWhenConfirmedIndexReportsMissingDirectory() async throws {
+        try await checkPreviewQueue(.idle, missingWhenConfirmed: true)
+    }
+
+    func testPreviewQueueResumesOnNextListWithoutManualReconciliation() async throws {
+        try await checkPreviewQueue(.idle, missingWhenConfirmed: true, automaticRecovery: .page)
+    }
+
+    func testPreviewQueueResumesOnNextPushWithoutManualReconciliation() async throws {
+        try await checkPreviewQueue(.idle, missingWhenConfirmed: true, automaticRecovery: .push)
+    }
+
+    private enum QueueRecoveryEvent { case page, push }
+
+    private func checkPreviewQueue(
+        _ detail: PreviewQueueDetail, missingWhenConfirmed: Bool = false, automaticRecovery: QueueRecoveryEvent? = nil
+    ) async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "preview-queue")
         let workspace = AgentWorkspace(id: "root", name: "Root", path: "/tmp/root", lastOpenedAt: Date())
         let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
@@ -1987,6 +2225,28 @@ extension SessionIndexDiskCacheTests {
             XCTAssertNil(store.sessionIndexConfirmedAtByID[id])
             return
         }
+        if missingWhenConfirmed {
+            var missing = live
+            missing.cwdMissing = true
+            store.mergeSessionPage([missing])
+            await store.reconcilePersistedQueuedTurns()
+            await Task.yield()
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: id)
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            XCTAssertEqual(store.queuedTurns(sessionID: id).first?.dispatchState, .waiting)
+        }
+        if let automaticRecovery {
+            switch automaticRecovery {
+            case .page: store.mergeSessionPage([live])
+            case .push: store.applyLiveSessionIndexUpdate(live)
+            }
+            try await waitForSentTurnCount(1, socket: socket)
+            store.mergeSessionPage([live])
+            await Task.yield()
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [waiting.clientMessageID])
+            XCTAssertTrue(store.queuedPreviewRecoveryIDs.isEmpty)
+            return
+        }
         store.mergeSessionPage([live])
         XCTAssertFalse(store.isCachedPreviewSession(id))
         // 这一分支模拟正常首屏在索引确认后也会同步发起一次对账。
@@ -1996,5 +2256,167 @@ extension SessionIndexDiskCacheTests {
         XCTAssertEqual(client.requestedSessionIDs, [id])
         XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [waiting.clientMessageID])
         await store.sessionIndexDiskCachePersistTask?.value
+    }
+}
+
+extension SessionIndexDiskCacheTests {
+    func testHostLimitSurvivesMissingCorruptAndReplacedManifests() throws {
+        let directory = makeTempDirectory()
+        let cache = SessionIndexDiskCache(directoryURL: directory, configuration: .init(maxRetainedHosts: 1))
+        let manifest = directory.appendingPathComponent(SessionIndexDiskCache.manifestFileName)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        var previous = String(repeating: "x", count: 160)
+        XCTAssertTrue(cache.save(profileID: previous, records: rows, capturedAt: now))
+        let original = try Data(contentsOf: manifest)
+        let replacements: [Data?] = [nil, Data("{".utf8), Data(repeating: 0x20, count: 128 * 1_024), original]
+
+        for (index, replacement) in replacements.enumerated() {
+            if let replacement {
+                try replacement.write(to: manifest, options: .atomic)
+            } else {
+                try FileManager.default.removeItem(at: manifest)
+            }
+            let id = "next-\(index)"
+            let date = now.addingTimeInterval(TimeInterval(index + 1))
+            XCTAssertTrue(cache.save(profileID: id, records: rows, capturedAt: date))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cache.snapshotFileURL(for: previous).path))
+            XCTAssertNotNil(cache.load(profileID: id, now: date))
+            previous = id
+        }
+    }
+
+    func testColdReadReconcilesInterruptedHostAdditionAndPreservesKnownLRU() throws {
+        let directory = makeTempDirectory()
+        let config = SessionIndexDiskCache.Configuration(maxRetainedHosts: 2)
+        let cache = SessionIndexDiskCache(directoryURL: directory, configuration: config)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        XCTAssertTrue(cache.save(profileID: "a", records: rows, capturedAt: now))
+        XCTAssertTrue(cache.save(profileID: "b", records: rows, capturedAt: now.addingTimeInterval(1)))
+        XCTAssertNotNil(cache.load(profileID: "a", now: now.addingTimeInterval(2)))
+
+        // 复现写完 C 的原子快照、尚未裁剪及替换 A/B 清单时进程退出。
+        let staged = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        XCTAssertTrue(staged.save(profileID: "c", records: rows, capturedAt: now.addingTimeInterval(3)))
+        try FileManager.default.copyItem(at: staged.snapshotFileURL(for: "c"), to: cache.snapshotFileURL(for: "c"))
+
+        let restarted = SessionIndexDiskCache(directoryURL: directory, configuration: config)
+        XCTAssertNotNil(restarted.load(profileID: "c", now: now.addingTimeInterval(4)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.snapshotFileURL(for: "b").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: restarted.snapshotFileURL(for: "a").path))
+        XCTAssertTrue(restarted.save(profileID: "d", records: rows, capturedAt: now.addingTimeInterval(5)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.snapshotFileURL(for: "a").path))
+        XCTAssertNotNil(restarted.load(profileID: "c", now: now.addingTimeInterval(6)))
+        XCTAssertNotNil(restarted.load(profileID: "d", now: now.addingTimeInterval(6)))
+    }
+
+    func testFailedManifestWriteIsReconciledEvenIfOldManifestReturns() throws {
+        let directory = makeTempDirectory()
+        let cache = SessionIndexDiskCache(directoryURL: directory, configuration: .init(maxRetainedHosts: 1))
+        let manifest = directory.appendingPathComponent(SessionIndexDiskCache.manifestFileName)
+        let oldManifest = directory.appendingPathComponent("original")
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        XCTAssertTrue(cache.save(profileID: "a", records: rows, capturedAt: now))
+        try FileManager.default.moveItem(at: manifest, to: oldManifest)
+        try FileManager.default.createDirectory(at: manifest, withIntermediateDirectories: false)
+        XCTAssertTrue(cache.save(profileID: "b", records: rows, capturedAt: now.addingTimeInterval(1)))
+        try FileManager.default.removeItem(at: manifest)
+        try FileManager.default.moveItem(at: oldManifest, to: manifest)
+
+        XCTAssertTrue(cache.save(profileID: "c", records: rows, capturedAt: now.addingTimeInterval(2)))
+        for id in ["a", "b"] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cache.snapshotFileURL(for: id).path))
+        }
+        XCTAssertNotNil(cache.load(profileID: "c", now: now.addingTimeInterval(3)))
+    }
+
+    func testReconciliationIgnoresUntrustedPathsAndFilesWithoutMatchingSnapshotOwnership() throws {
+        let directory = makeTempDirectory()
+        let cache = SessionIndexDiskCache(directoryURL: directory, configuration: .init(maxRetainedHosts: 1))
+        let manifest = directory.appendingPathComponent(SessionIndexDiskCache.manifestFileName)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        XCTAssertTrue(cache.save(profileID: "old", records: rows, capturedAt: now))
+        let unrelated = directory.appendingPathComponent("unrelated.json")
+        let mismatched = cache.snapshotFileURL(for: "wrong-owner")
+        let folder = cache.snapshotFileURL(for: "folder")
+        let link = cache.snapshotFileURL(for: "link")
+        let original = try Data(contentsOf: cache.snapshotFileURL(for: "old"))
+        try original.write(to: unrelated)
+        try original.write(to: mismatched)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        var entries: [String: Any] = [:]
+        for file in [unrelated, mismatched, folder, link] {
+            let key = file.deletingPathExtension().lastPathComponent
+            entries[key] = ["fileName": file.lastPathComponent, "lastAccessedAt": 0, "capturedAt": 0]
+        }
+        try JSONSerialization.data(withJSONObject: [
+            "schemaVersion": SessionIndexDiskCacheSnapshot.currentSchemaVersion, "hostsByKey": entries
+        ]).write(to: manifest, options: .atomic)
+
+        XCTAssertTrue(cache.save(profileID: "new", records: rows, capturedAt: now.addingTimeInterval(1)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.snapshotFileURL(for: "old").path))
+        XCTAssertEqual(try Data(contentsOf: unrelated), original)
+        XCTAssertEqual(try Data(contentsOf: mismatched), original)
+        XCTAssertTrue(try folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
+        XCTAssertTrue(try link.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true)
+    }
+
+    func testInterruptedHostReplacementRecoversFreshCaptureBeforeNewEviction() throws {
+        let directory = makeTempDirectory()
+        let config = SessionIndexDiskCache.Configuration(maxRetainedHosts: 2)
+        let original = SessionIndexDiskCache(directoryURL: directory, configuration: config)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        XCTAssertTrue(original.save(profileID: "a", records: rows, capturedAt: now))
+        XCTAssertTrue(original.save(profileID: "b", records: rows, capturedAt: now.addingTimeInterval(1)))
+
+        let staged = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let replacement = now.addingTimeInterval(2)
+        XCTAssertTrue(staged.save(profileID: "a", records: rows, capturedAt: replacement))
+        let data = try Data(contentsOf: staged.snapshotFileURL(for: "a"))
+        try data.write(to: original.snapshotFileURL(for: "a"), options: .atomic)
+
+        let restarted = SessionIndexDiskCache(directoryURL: directory, configuration: config)
+        let date = now.addingTimeInterval(3)
+        XCTAssertTrue(restarted.save(profileID: "c", records: rows, capturedAt: date))
+        XCTAssertEqual(restarted.load(profileID: "a", now: date)?.capturedAt, replacement)
+        XCTAssertNil(restarted.load(profileID: "b", now: date))
+        XCTAssertNotNil(restarted.load(profileID: "c", now: date))
+    }
+
+    func testHealthyHostReadsAndWritesDoNotRepeatedlyScanDirectory() throws {
+        final class CountingFileManager: FileManager {
+            private(set) var scans = 0
+
+            override func contentsOfDirectory(
+                at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?,
+                options mask: DirectoryEnumerationOptions = []
+            ) throws -> [URL] {
+                scans += 1
+                return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+            }
+        }
+
+        let files = CountingFileManager()
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory(), fileManager: files)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let rows = [makeCachedRecord(id: "row", projectID: "ws", recencyAt: now)]
+        for _ in 0..<5 {
+            XCTAssertNil(cache.load(profileID: "absent", now: now))
+        }
+        XCTAssertTrue(cache.save(profileID: "a", records: rows, capturedAt: now))
+        XCTAssertLessThanOrEqual(files.scans, 1)
+        let initialScans = files.scans
+        for index in 1...5 {
+            let date = now.addingTimeInterval(TimeInterval(index))
+            XCTAssertTrue(cache.save(profileID: "b", records: rows, capturedAt: date))
+            XCTAssertNotNil(cache.load(profileID: "a", now: date))
+            XCTAssertNil(cache.load(profileID: "absent", now: date))
+        }
+        XCTAssertEqual(files.scans, initialScans)
     }
 }

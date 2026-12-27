@@ -253,6 +253,8 @@ final class SessionIndexDiskCache: @unchecked Sendable {
     private var mutationGenerationByProfileKey: [String: UInt64] = [:]
     // 局部删除必须作用在已登记的最新快照上，否则会把其它工作区一并退回上次落盘的版本。
     private var pendingSnapshots: [String: SessionIndexDiskCacheSnapshot] = [:]
+    // 仅复用本实例核对并成功落盘的清单。上次进程可能在写入快照后、更新清单前退出。
+    private var verifiedManifestData: Data?
 
     init(
         directoryURL: URL? = nil,
@@ -294,13 +296,13 @@ final class SessionIndexDiskCache: @unchecked Sendable {
                 return nil
             }
 
-            var manifest = loadManifestLocked()
+            guard var manifest = loadManifestLocked() else { return snapshot }
             manifest.hostsByKey[profileKey] = ManifestEntry(
                 fileName: "\(profileKey).json",
                 lastAccessedAt: now,
                 capturedAt: snapshot.capturedAt
             )
-            saveManifestLocked(manifest)
+            pruneAndSaveManifestLocked(&manifest, now: now)
             return snapshot
         }
     }
@@ -456,6 +458,7 @@ final class SessionIndexDiskCache: @unchecked Sendable {
                 mutationGenerationByProfileKey[key] = (mutationGenerationByProfileKey[key] ?? 0) &+ 1
             }
             pendingSnapshots.removeAll()
+            verifiedManifestData = nil
             try? fileManager.removeItem(at: directoryURL)
         }
     }
@@ -565,7 +568,7 @@ final class SessionIndexDiskCache: @unchecked Sendable {
             deleteSnapshotLocked(profileKey: profileKey)
             return false
         }
-        guard ensureDirectoryLocked() else {
+        guard ensureDirectoryLocked(), var manifest = loadManifestLocked() else {
             return false
         }
         let fileURL = directoryURL.appendingPathComponent("\(profileKey).json", isDirectory: false)
@@ -573,75 +576,134 @@ final class SessionIndexDiskCache: @unchecked Sendable {
             return false
         }
 
-        var manifest = loadManifestLocked()
         manifest.hostsByKey[profileKey] = ManifestEntry(
             fileName: "\(profileKey).json",
             lastAccessedAt: now,
             capturedAt: capturedAt
         )
-        pruneAndEvictManifestLocked(&manifest, now: now)
-        saveManifestLocked(manifest)
+        pruneAndSaveManifestLocked(&manifest, now: now)
         return true
     }
 
     private func deleteSnapshotLocked(profileKey: String) {
         let fileURL = directoryURL.appendingPathComponent("\(profileKey).json", isDirectory: false)
-        if fileManager.fileExists(atPath: fileURL.path) {
+        if (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
             try? fileManager.removeItem(at: fileURL)
         }
         removeManifestEntryLocked(profileKey: profileKey)
     }
 
     private func removeManifestEntryLocked(profileKey: String) {
-        var manifest = loadManifestLocked()
-        guard manifest.hostsByKey.removeValue(forKey: profileKey) != nil else {
-            return
+        guard var manifest = loadManifestLocked() else { return }
+        if manifest.hostsByKey.removeValue(forKey: profileKey) != nil || verifiedManifestData == nil {
+            saveManifestLocked(manifest)
+        }
+    }
+
+    private func pruneAndSaveManifestLocked(_ manifest: inout Manifest, now: Date) {
+        var victims = Set(manifest.hostsByKey.compactMap { key, entry in
+            isExpired(capturedAt: entry.capturedAt, now: now) ? key : nil
+        })
+        if manifest.hostsByKey.count - victims.count > configuration.maxRetainedHosts {
+            let survivors = manifest.hostsByKey.filter { !victims.contains($0.key) }
+            let overflow = survivors.sorted { lhs, rhs in
+                if lhs.value.lastAccessedAt != rhs.value.lastAccessedAt {
+                    return lhs.value.lastAccessedAt > rhs.value.lastAccessedAt
+                }
+                return lhs.key > rhs.key
+            }.dropFirst(configuration.maxRetainedHosts)
+            victims.formUnion(overflow.map(\.key))
+        }
+
+        for key in victims {
+            manifest.hostsByKey.removeValue(forKey: key)
+            // 不用清单提供的路径删除。即便目录内容在核对后被替换，也只清理本模块的快照。
+            let url = directoryURL.appendingPathComponent("\(key).json", isDirectory: false)
+            guard snapshotHeaderLocked(at: url) != nil else {
+                verifiedManifestData = nil
+                return
+            }
+            do {
+                try fileManager.removeItem(at: url)
+            } catch {
+                verifiedManifestData = nil
+                return
+            }
         }
         saveManifestLocked(manifest)
     }
 
-    private func pruneAndEvictManifestLocked(_ manifest: inout Manifest, now: Date) {
-        let expiredKeys = manifest.hostsByKey.compactMap { key, entry -> String? in
-            isExpired(capturedAt: entry.capturedAt, now: now) ? key : nil
-        }
-        for key in expiredKeys {
-            if let entry = manifest.hostsByKey.removeValue(forKey: key) {
-                try? fileManager.removeItem(at: directoryURL.appendingPathComponent(entry.fileName, isDirectory: false))
-            }
-        }
-
-        while manifest.hostsByKey.count > configuration.maxRetainedHosts {
-            guard let victim = manifest.hostsByKey.min(by: { lhs, rhs in
-                if lhs.value.lastAccessedAt != rhs.value.lastAccessedAt {
-                    return lhs.value.lastAccessedAt < rhs.value.lastAccessedAt
-                }
-                return lhs.key < rhs.key
-            }) else {
-                break
-            }
-            manifest.hostsByKey.removeValue(forKey: victim.key)
-            try? fileManager.removeItem(at: directoryURL.appendingPathComponent(victim.value.fileName, isDirectory: false))
-        }
-    }
-
-    private func loadManifestLocked() -> Manifest {
+    private func loadManifestLocked() -> Manifest? {
         let url = directoryURL.appendingPathComponent(Self.manifestFileName, isDirectory: false)
-        guard let data = try? Data(contentsOf: url),
-              let manifest = try? Self.makeDecoder().decode(Manifest.self, from: data),
-              manifest.schemaVersion == SessionIndexDiskCacheSnapshot.currentSchemaVersion
-        else {
-            return Manifest()
+        let data = manifestDataLocked(at: url)
+        let stored = data.flatMap { try? Self.makeDecoder().decode(Manifest.self, from: $0) }
+        if let data, data == verifiedManifestData, let stored { return stored }
+
+        verifiedManifestData = nil
+        guard fileManager.fileExists(atPath: directoryURL.path) else { return nil }
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: directoryURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        var manifest = Manifest()
+        for file in files {
+            guard let header = snapshotHeaderLocked(at: file) else { continue }
+            let key = file.deletingPathExtension().lastPathComponent
+            var lastAccess = header.capturedAt
+            if stored?.schemaVersion == manifest.schemaVersion, let prior = stored?.hostsByKey[key],
+               prior.fileName == file.lastPathComponent, prior.capturedAt == header.capturedAt {
+                lastAccess = prior.lastAccessedAt
+            }
+            manifest.hostsByKey[key] = ManifestEntry(
+                fileName: file.lastPathComponent, lastAccessedAt: lastAccess, capturedAt: header.capturedAt
+            )
         }
         return manifest
     }
 
+    private func manifestDataLocked(at url: URL) -> Data? {
+        // 正常的清单每台主机不足 512 字节。损坏的超大清单走快照头恢复，不在读取时整份解码。
+        let maxBytes = max(64 * 1_024, min(configuration.maxRetainedHosts, Int.max / 512) * 512)
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize, size <= maxBytes
+        else { return nil }
+        return try? Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    private func snapshotHeaderLocked(at url: URL) -> SessionIndexDiskCacheSnapshot? {
+        let name = url.lastPathComponent
+        guard name.utf8.count == 69, name.hasSuffix(".json"),
+              name.utf8.prefix(64).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let file = try? FileHandle(forReadingFrom: url)
+        else { return nil }
+        defer { try? file.close() }
+        // v3 使用 sortedKeys，最长 160 字节的 profileID 和时间、版本都在 sessions 前。
+        // 只解析固定长度的头部，避免冷启动同步解码其它主机的会话。
+        guard let prefix = try? file.read(upToCount: 512),
+              let start = prefix.range(of: Data(#""sessions":["#.utf8))
+        else { return nil }
+        let data = prefix[..<start.upperBound] + Data("]}".utf8)
+        guard let header = try? Self.makeDecoder().decode(SessionIndexDiskCacheSnapshot.self, from: data),
+              header.schemaVersion == SessionIndexDiskCacheSnapshot.currentSchemaVersion,
+              CachedSessionIndexRecord.isOpaqueID(header.profileID),
+              Self.profileFileName(for: header.profileID) == name
+        else { return nil }
+        return header
+    }
+
     private func saveManifestLocked(_ manifest: Manifest) {
+        verifiedManifestData = nil
         guard ensureDirectoryLocked(),
               let data = try? Self.makeEncoder().encode(manifest) else {
             return
         }
         let url = directoryURL.appendingPathComponent(Self.manifestFileName, isDirectory: false)
-        _ = writeProtectedAtomicallyLocked(data, to: url)
+        if writeProtectedAtomicallyLocked(data, to: url) {
+            verifiedManifestData = data
+        }
     }
 
     private func ensureDirectoryLocked() -> Bool {

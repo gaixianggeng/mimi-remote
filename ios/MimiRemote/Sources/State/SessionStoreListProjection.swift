@@ -349,7 +349,11 @@ extension SessionStore {
         )
         projected.sessionIndexPreviewOrigin = item.sessionIndexPreviewOrigin
         projected.isUnavailableSessionPreview = item.isUnavailableSessionPreview
-        projected.hasInferredNotificationDirectory = item.hasInferredNotificationDirectory
+        // 点读可能先后经历史、重连与 upsert 投影。需在填入展示路径时保留原始来源。
+        projected.hasInferredNotificationDirectory = item.hasInferredNotificationDirectory || (
+            item.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && sessionsByID[item.id]?.hasInferredNotificationDirectory == true
+        )
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
@@ -793,7 +797,7 @@ extension SessionStore {
 
             do {
                 let client = try self.clientFactory()
-                let read = self.beginSessionSearchRead()
+                let read = self.beginWorkspaceTrackingRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: nil, limit: 50)
                 // 部分 transport 在取消后仍可能交付已完成响应；generation 是最终防线，禁止旧查询污染新结果。
                 guard !Task.isCancelled,
@@ -838,16 +842,17 @@ extension SessionStore {
         isLoadingMoreSessionSearchResults = false
     }
 
-    func beginSessionSearchRead() -> SessionListRead {
+    // 全局发现与搜索要等收到结果才能将每一行关联到工作区。
+    func beginWorkspaceTrackingRead() -> SessionListRead {
         let read = SessionListRead(key: WorkspaceSessionFirstPageKey(
             hostScope: appStore.activeHostScope, workspaceID: "", workspacePath: "", runtimeProvider: ""
-        ), tracksReturnedWorkspace: true)
+        ), tracksReturnedWorkspace: true, originalWorkspaces: recentWorkspaces)
         pendingSessionListReads.add(read)
         return read
     }
 
     // 远端搜索命中不直接修改会话索引。只有用户点开当前搜索的真实同目录行时才恢复。
-    func recoverSearchedPreview(_ item: AgentSession) -> AgentSession? {
+    func canRecoverSearchedPreview(_ item: AgentSession) -> Bool {
         guard let read = previewRecoverySearchReads[item.id],
               read.key.hostScope == appStore.activeHostScope, read.canSeed(item.id),
               read.invalidatedWorkspaces?.contains(item.projectID) != true,
@@ -856,9 +861,24 @@ extension SessionStore {
               !deferredGlobalRevocations(for: read.key.hostScope).contains(item.id),
               let workspace = workspacesByID[item.projectID],
               matchesSessionIndexDirectory(item.dir, workspace.path),
-              isSessionSearchActive, remoteSessionSearchResults.contains(item) else { return nil }
+              isSessionSearchActive, remoteSessionSearchResults.contains(item) else { return false }
+        return true
+    }
+
+    func recoverSearchedPreview(_ item: AgentSession) -> AgentSession? {
+        guard canRecoverSearchedPreview(item) else { return nil }
         mergeSessionPage([item])
         return sessionsByID[item.id]
+    }
+
+    func removeSearchResults(inWorkspace projectID: String) {
+        let removedIDs = Set(remoteSessionSearchResults.lazy.filter { $0.projectID == projectID }.map(\.id))
+        guard !removedIDs.isEmpty else { return }
+        for id in removedIDs {
+            previewRecoverySearchReads.removeValue(forKey: id)
+            remoteSessionSearchSnippetByID.removeValue(forKey: id)
+        }
+        remoteSessionSearchResults.removeAll { removedIDs.contains($0.id) }
     }
 
     func applyRemoteSessionSearchPage(
@@ -886,10 +906,11 @@ extension SessionStore {
         for result in page.results {
             let alignedSession = alignSessionToKnownWorkspace(result.session)
             let id = alignedSession.id
+            if let read, !canApplyDiscoveredSession(result.session, from: read)
+                || read.invalidatedWorkspaces?.contains(alignedSession.projectID) == true { continue }
             if invalidatedSessionPreviewIDs.contains(id) {
                 previewRecoverySearchReads.removeValue(forKey: id)
-                guard let read, read.key.hostScope == appStore.activeHostScope, read.canSeed(id),
-                      read.invalidatedWorkspaces?.contains(alignedSession.projectID) != true,
+                guard let read, read.key.hostScope == appStore.activeHostScope,
                       !unavailableWorkspaceIDs.contains(alignedSession.projectID),
                       let workspace = workspacesByID[alignedSession.projectID],
                       result.session.cwdMissing != true,
@@ -958,7 +979,7 @@ extension SessionStore {
             session.preview,
             session.project,
             session.dir,
-            session.displayStatusText,
+            SessionListPresentation.rowStatus(for: session, isCachedPreview: isCachedPreviewSession(session.id)).title,
             session.id,
             session.resumeID
         ].contains { value in

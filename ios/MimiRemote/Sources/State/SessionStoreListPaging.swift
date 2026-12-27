@@ -11,9 +11,14 @@ final class SessionListRead {
 
     // 通知直读和远端搜索需要等响应的 cwd 才能确定工作树。普通分页不记录其它目录。
     private(set) var invalidatedWorkspaces: Set<String>?
+    let originalWorkspaces: [AgentWorkspace]
 
-    init(key: WorkspaceSessionFirstPageKey, lineage: UUID? = nil, tracksReturnedWorkspace: Bool = false) {
+    init(
+        key: WorkspaceSessionFirstPageKey, lineage: UUID? = nil,
+        tracksReturnedWorkspace: Bool = false, originalWorkspaces: [AgentWorkspace] = []
+    ) {
         self.key = key
+        self.originalWorkspaces = originalWorkspaces
         self.lineage = lineage
         invalidatedWorkspaces = tracksReturnedWorkspace ? [] : nil
     }
@@ -38,6 +43,22 @@ final class SessionListRead {
     func accepts(_ page: SessionsPage) -> Bool {
         guard workspaceIsValid else { return false }
         return revokedIDs.isEmpty || !page.sessions.contains { revokedIDs.contains($0.id) }
+    }
+}
+
+extension SessionStore {
+    /// 全局发现可能在请求期间或横滑缓交期间遇到工作区撤销。只过滤过时行，
+    /// 不丢掉同页其它工作区，也不把本轮结果留作下次发现的授权依据。
+    func canApplyDiscoveredSession(_ item: AgentSession, from read: SessionListRead) -> Bool {
+        guard read.canSeed(item.id) else { return false }
+        guard let invalid = read.invalidatedWorkspaces, !invalid.isEmpty else { return true }
+        if invalid.contains(item.projectID) { return false }
+        // 忘记子工作树后，同一个路径在新目录表里可能只匹配根项目。
+        if let original = workspaceForPath(item.dir, in: read.originalWorkspaces),
+           invalid.contains(original.id) || invalid.contains(retainedWorkspaceID(for: original.id)) { return false }
+        if let current = sessionsByID[item.id], invalid.contains(current.projectID) { return false }
+        if let workspace = workspaceForPath(item.dir), invalid.contains(workspace.id) { return false }
+        return true
     }
 }
 
@@ -405,6 +426,7 @@ extension SessionStore {
             }
         }
         guard let workspaceID else { return }
+        removeSearchResults(inWorkspace: workspaceID)
         for (key, request) in sessionListFirstPageInFlightByKey
         where matchesHost(key) && key.workspaceID == workspaceID {
             request.traversalControl.stopAfterCurrentPage()

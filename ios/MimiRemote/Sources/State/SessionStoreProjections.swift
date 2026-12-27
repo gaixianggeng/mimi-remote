@@ -455,7 +455,8 @@ extension SessionStore {
     }
 
     func isProtocolReadOnlySession(_ session: AgentSession) -> Bool {
-        !session.allowsDirectInput
+        // 发送准备可能持有目录失效前捕获的可写行，不能只看旧快照的能力。
+        !session.allowsDirectInput || invalidatedSessionPreviewIDs.contains(session.id)
     }
 
     func settleInitialSessionLibrary(profileID: String) {

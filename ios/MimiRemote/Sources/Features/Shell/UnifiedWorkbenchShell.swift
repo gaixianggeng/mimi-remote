@@ -154,6 +154,7 @@ struct UnifiedWorkbenchShell: View {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),
                     allSessions: SessionStore.sortedSessions(sessionStore.openedWorkspaceSessionLibrarySessions),
+                    cachedPreviewSessionIDs: sessionStore.cachedPreviewSessionIDs,
                     onOpen: { openSession($0, source: .sessions, layout: layout) }
                 )
                 .environmentObject(themeStore)

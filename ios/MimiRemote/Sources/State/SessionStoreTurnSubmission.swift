@@ -113,6 +113,13 @@ extension SessionStore {
         )
     }
 
+    // 发送准备期间可以切换页面。只复核原会话的当前能力，不把请求改投到新选择。
+    func isReadOnlyForSubmission(_ captured: AgentSession) -> Bool {
+        if isProtocolReadOnlySession(captured) { return true }
+        guard let current = sessionsByID[captured.id] else { return false }
+        return isProtocolReadOnlySession(current)
+    }
+
     func isSubmissionHostCurrent(_ context: TurnSubmissionContext) -> Bool {
         appStore.activeHostScope == context.hostScope
     }

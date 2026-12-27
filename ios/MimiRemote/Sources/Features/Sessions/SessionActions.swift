@@ -6,6 +6,7 @@ import UIKit
 /// 避免每条会话行各自通过 `@EnvironmentObject` 订阅整个 `SessionStore` 并挂载独立 `.sheet`。
 struct SessionRowActionState: Equatable {
     let session: AgentSession
+    let isCachedPreview: Bool
     let isPinned: Bool
     let isArchived: Bool
     let isUnread: Bool
@@ -22,6 +23,7 @@ struct SessionRowActionState: Equatable {
 
     init(
         session: AgentSession,
+        isCachedPreview: Bool = false,
         isPinned: Bool = false,
         isArchived: Bool = false,
         isUnread: Bool = false,
@@ -37,6 +39,7 @@ struct SessionRowActionState: Equatable {
         claudeComputerHandoff: ClaudeComputerHandoffDetails? = nil
     ) {
         self.session = session
+        self.isCachedPreview = isCachedPreview
         self.isPinned = isPinned
         self.isArchived = isArchived
         self.isUnread = isUnread
@@ -56,6 +59,7 @@ struct SessionRowActionState: Equatable {
     init(session: AgentSession, sessionStore: SessionStore) {
         self.init(
             session: session,
+            isCachedPreview: sessionStore.isCachedPreviewSession(session.id),
             isPinned: sessionStore.isSessionPinned(session.id),
             isArchived: sessionStore.isSessionArchived(session.id),
             isUnread: sessionStore.isHistorySessionUnread(session),
@@ -69,6 +73,12 @@ struct SessionRowActionState: Equatable {
             isCreatingWorktree: sessionStore.isCreatingWorktree,
             reminder: sessionStore.sessionReminder(for: session.id),
             claudeComputerHandoff: sessionStore.claudeComputerHandoffDetails(for: session)
+        )
+    }
+
+    func displayStatus(foregroundActivity: SessionForegroundActivity? = nil) -> AgentSessionDisplayStatus {
+        SessionListPresentation.rowStatus(
+            for: session, isCachedPreview: isCachedPreview, foregroundActivity: foregroundActivity
         )
     }
 
@@ -717,7 +727,7 @@ struct SessionRowContextMenuPreviewCard: View {
         let shape = RoundedRectangle(cornerRadius: SessionRowContextMenuPreviewStyle.cornerRadius, style: .continuous)
         let title = Self.displayedTitle(for: state.session)
         let subtitle = Self.displayedSubtitle(for: state.session)
-        let displayStatus = state.session.displayStatus(foregroundActivity: nil)
+        let displayStatus = state.displayStatus()
         let showsStatus = shouldShowStatus(displayStatus)
         let timestamp = timestampText
         let cardWidth = previewWidth ?? SessionRowContextMenuPreviewStyle.currentWindowPreviewWidth()

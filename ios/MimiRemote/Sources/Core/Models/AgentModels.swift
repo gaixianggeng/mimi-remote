@@ -198,7 +198,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// 旧 App Server 的普通顶层 thread 没有 capability 字段，继续沿用既有可写行为；
     /// 子会话缺字段或原目录已缺失则 fail-closed，避免把协议未知或目录失效误当成可直接输入。
     var allowsDirectInput: Bool {
-        if cwdMissing == true {
+        if isUnavailableSessionPreview || cwdMissing == true {
             return false
         }
         return canAcceptDirectInput ?? !isSubagentThread

@@ -116,7 +116,8 @@ enum DeferredSessionLibraryCommit {
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
         hostScope: HostScope,
-        generation: Int
+        generation: Int,
+        read: SessionListRead
     )
 }
 
@@ -154,6 +155,7 @@ struct SessionLibraryProjectionRevisionSnapshot: Hashable {
     let hostScope: HostScope
     let sessionsRevision: UInt64
     let remoteSessionSearchResultsRevision: UInt64
+    let cachedPreviewRevision: UInt64
     let archivedSessionIDsRevision: UInt64
     let pinnedSessionIDsRevision: UInt64
     let unreadHistorySessionIDsRevision: UInt64
@@ -240,6 +242,7 @@ private final class SessionStoreWorkspaceProjectionCache {
         let hostScope: HostScope
         let sessionsRevision: UInt64
         let remoteSessionSearchResultsRevision: UInt64
+        let cachedPreviewRevision: UInt64
         let archivedSessionIDsRevision: UInt64
         let pinnedSessionIDsRevision: UInt64
         let selectedSessionID: SessionID?
@@ -491,6 +494,7 @@ private final class SessionStoreWorkspaceProjectionCache {
             hostScope: store.appStore.activeHostScope,
             sessionsRevision: base.sessionsRevision,
             remoteSessionSearchResultsRevision: remoteSessionSearchResultsRevision,
+            cachedPreviewRevision: store.cachedPreviewRevision,
             archivedSessionIDsRevision: base.archivedSessionIDsRevision,
             pinnedSessionIDsRevision: base.pinnedSessionIDsRevision,
             unreadHistorySessionIDsRevision: base.unreadHistorySessionIDsRevision,
@@ -512,6 +516,7 @@ private final class SessionStoreWorkspaceProjectionCache {
             hostScope: revisions.hostScope,
             sessionsRevision: revisions.sessionsRevision,
             remoteSessionSearchResultsRevision: revisions.remoteSessionSearchResultsRevision,
+            cachedPreviewRevision: revisions.normalizedSearchQuery.isEmpty ? 0 : revisions.cachedPreviewRevision,
             archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
             pinnedSessionIDsRevision: revisions.pinnedSessionIDsRevision,
             selectedSessionID: revisions.selectedSessionID,
@@ -537,6 +542,7 @@ private final class SessionStoreWorkspaceProjectionCache {
             hostScope: revisions.hostScope,
             sessionsRevision: revisions.sessionsRevision,
             remoteSessionSearchResultsRevision: revisions.remoteSessionSearchResultsRevision,
+            cachedPreviewRevision: revisions.normalizedSearchQuery.isEmpty ? 0 : revisions.cachedPreviewRevision,
             archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
             pinnedSessionIDsRevision: revisions.pinnedSessionIDsRevision,
             selectedSessionID: revisions.selectedSessionID,
@@ -1049,7 +1055,7 @@ extension SessionStore {
         guard !isWorkspaceHorizontalScrollActive else { return }
         if isVerticalScrollActive {
             guard deferredSessionLibraryCommits.contains(where: { commit in
-                guard case let .controlledGlobal(_, _, revoked, settled, _, _) = commit else { return false }
+                guard case let .controlledGlobal(_, _, revoked, settled, _, _, _) = commit else { return false }
                 return removesGlobalAccess(revoked: revoked, settled: settled)
             }) else { return }
         }
@@ -1115,7 +1121,8 @@ extension SessionStore {
                 revokedSessionIDs,
                 settledControlledGlobalIDs,
                 hostScope,
-                generation
+                generation,
+                read
             ):
                 commitControlledGlobalSessions(
                     discovered,
@@ -1123,7 +1130,8 @@ extension SessionStore {
                     revokedSessionIDs: revokedSessionIDs,
                     settledControlledGlobalIDs: settledControlledGlobalIDs,
                     hostScope: hostScope,
-                    generation: generation
+                    generation: generation,
+                    discoveryRead: read
                 )
             }
         }
@@ -1345,7 +1353,8 @@ extension SessionStore {
         settledControlledGlobalIDs: Set<SessionID>?,
         hostScope: HostScope,
         generation: Int,
-        authoritative: Bool = false
+        authoritative: Bool = false,
+        discoveryRead: SessionListRead? = nil
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
@@ -1366,11 +1375,12 @@ extension SessionStore {
                 revokedSessionIDs: revokedSessionIDs,
                 settledControlledGlobalIDs: settledControlledGlobalIDs,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                read: discoveryRead ?? beginWorkspaceTrackingRead()
             )
             // 同一轮全局发现的中间首轮快照（无撤权/未结算）会被后续累计快照完整超集覆盖，避免停稳后重复落库。
             if let lastIndex = deferredSessionLibraryCommits.indices.last,
-               case let .controlledGlobal(_, _, previousRevoked, previousSettled, previousHostScope, previousGeneration) = deferredSessionLibraryCommits[lastIndex],
+               case let .controlledGlobal(_, _, previousRevoked, previousSettled, previousHostScope, previousGeneration, _) = deferredSessionLibraryCommits[lastIndex],
                previousRevoked.isEmpty,
                previousSettled == nil,
                previousHostScope == hostScope,
@@ -1387,7 +1397,8 @@ extension SessionStore {
             revokedSessionIDs: revokedSessionIDs,
             settledControlledGlobalIDs: settledControlledGlobalIDs,
             hostScope: hostScope,
-            generation: generation
+            generation: generation,
+            discoveryRead: discoveryRead
         )
     }
 
@@ -1398,13 +1409,28 @@ extension SessionStore {
         revokedSessionIDs: Set<SessionID>,
         settledControlledGlobalIDs: Set<SessionID>?,
         hostScope: HostScope,
-        generation: Int
+        generation: Int,
+        discoveryRead: SessionListRead? = nil
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
             return
         }
-        let targetControlledIDs = settledControlledGlobalIDs ?? controlledGlobalSessionIDs.union(ids)
+        var superseded = Set<SessionID>()
+        if let read = discoveryRead, !read.canShare || read.invalidatedWorkspaces?.isEmpty == false {
+            for page in discovered {
+                for row in page.sessions where !canApplyDiscoveredSession(row, from: read) {
+                    superseded.insert(row.id)
+                }
+            }
+            for id in settledControlledGlobalIDs ?? ids where !read.canSeed(id) {
+                superseded.insert(id)
+            }
+        }
+        // 过时行既不能授予新资格，也不能把原来只在全局可见的工作树降为普通目录行。
+        let retained = controlledGlobalSessionIDs.intersection(superseded).subtracting(revokedSessionIDs)
+        let targetControlledIDs = (settledControlledGlobalIDs ?? controlledGlobalSessionIDs.union(ids))
+            .subtracting(superseded).union(retained)
         if targetControlledIDs != controlledGlobalSessionIDs {
             controlledGlobalSessionIDs = targetControlledIDs
         }
@@ -1427,7 +1453,8 @@ extension SessionStore {
         var indexByID = sessionIndexByID
         var lookup = DirectorySessionLookup()
         let preparedDiscovered = discovered.flatMap { page in
-            page.sessions.map { row in
+            page.sessions.compactMap { row -> AgentSession? in
+                guard !superseded.contains(row.id) else { return nil }
                 var latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
                 if controlledGlobalSessionIDs.contains(latest.id),
                    let workspace = lookup.workspace(for: latest, in: self) {

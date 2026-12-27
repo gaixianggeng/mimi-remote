@@ -3136,10 +3136,9 @@ extension SessionStore {
 
     func upsert(_ session: AgentSession) {
         guard !invalidatedSessionPreviewIDs.contains(session.id) else { return }
-        let lacksDirectory = session.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         var session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
-        if lacksDirectory, sessionsByID[session.id]?.hasInferredNotificationDirectory == true {
-            session.hasInferredNotificationDirectory = true
+        if isCachedPreviewSession(session.id) {
+            session.sessionIndexPreviewOrigin = sessionIndexPreviewOrigin
         }
         syncRuntimeActivity(with: session)
         contextStore.upsert(from: session)

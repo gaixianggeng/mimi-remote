@@ -847,6 +847,7 @@ struct WorkbenchSessionOpen {
     private let id: SessionID
     private let preferred: AgentSession?
     private let preview: AgentSession?
+    private let searchOnly: Bool
     private let navigation: WorkbenchNavigationState
     private let lease: WorkbenchNavigationLease
 
@@ -859,6 +860,7 @@ struct WorkbenchSessionOpen {
         self.preferred = preferred?.id == id ? preferred : nil
         let row = self.preferred ?? store.sessionsByID[id]
         preview = row?.sessionIndexPreviewOrigin != nil ? row : nil
+        searchOnly = store.sessionsByID[id] == nil && store.remoteSessionSearchResults.contains { $0.id == id }
         self.navigation = navigation
         lease = WorkbenchNavigationLease(store)
     }
@@ -885,8 +887,19 @@ struct WorkbenchSessionOpen {
             missing()
             return
         }
-        let candidate = preview ?? row
-        if candidate.sessionIndexPreviewOrigin != nil, store.sessionForExplicitSelection(candidate) == nil {
+        // 只在远端搜索中的候选被撤销后，即使调用方仍保留 preferred，也不能用它恢复详情。
+        let candidate = preview ?? (searchOnly ? store.sessionsByID[id] : nil) ?? row
+        if searchOnly, store.sessionsByID[id] == nil, !store.remoteSessionSearchResults.contains(candidate) {
+            missing()
+            return
+        }
+        // 收回目录时搜索行也可能刚从投影消失。先复核，未通过时不发布空详情或恢复路由。
+        if candidate.sessionIndexPreviewOrigin != nil {
+            guard store.sessionForExplicitSelection(candidate) != nil else {
+                missing()
+                return
+            }
+        } else if store.invalidatedSessionPreviewIDs.contains(id), !store.canRecoverSearchedPreview(candidate) {
             missing()
             return
         }

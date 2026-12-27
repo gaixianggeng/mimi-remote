@@ -1108,7 +1108,7 @@ extension SessionStore {
             return false
         }
         if let session = targetSession,
-           isProtocolReadOnlySession(session) {
+           isReadOnlyForSubmission(session) {
             threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
             return false
         }
@@ -1243,7 +1243,7 @@ extension SessionStore {
             correlation: diagnosticCorrelation
         )
         if let session = targetSession,
-           isProtocolReadOnlySession(session) {
+           isReadOnlyForSubmission(session) {
             setErrorMessage(L10n.text("ui.read_only"))
             return false
         }
@@ -1286,6 +1286,10 @@ extension SessionStore {
             : payload
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let targetSession, isReadOnlyForSubmission(targetSession) {
+            setErrorMessage(L10n.text("ui.read_only"))
+            return false
+        }
         if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
             setErrorMessage(error)
             return false

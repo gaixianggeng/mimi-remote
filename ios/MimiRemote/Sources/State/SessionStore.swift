@@ -310,6 +310,7 @@ final class SessionStore: ObservableObject {
     var nextConnectionWarmUpToken = 0
     /// 磁盘缓存冷启动回放中的会话 ID 集合；联机列表返回后按工作区×运行时逐一清除。
     @Published private(set) var cachedPreviewSessionIDs: Set<SessionID> = []
+    private(set) var cachedPreviewRevision: UInt64 = 0
     /// 当前展示的本地磁盘会话索引快照捕获时间。
     @Published private(set) var cachedSessionIndexCapturedAt: Date?
     var cachedSessionIndexProfileID: String?
@@ -332,6 +333,7 @@ final class SessionStore: ObservableObject {
             return
         }
         cachedPreviewSessionIDs = value
+        cachedPreviewRevision &+= 1
     }
 
     func setCachedSessionIndexCapturedAt(_ value: Date?) {
@@ -1129,7 +1131,7 @@ final class SessionStore: ObservableObject {
 
             do {
                 let client = try self.clientFactory()
-                let read = self.beginSessionSearchRead()
+                let read = self.beginWorkspaceTrackingRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: requestedCursor, limit: 50)
                 guard !Task.isCancelled,
                       self.sessionSearchGeneration == generation,

@@ -378,6 +378,21 @@ enum SessionListPresentation {
         }
     }
 
+    /// 磁盘预览把运行和等待降级为空闲，只有联机确认后才能把空闲当作当前状态。
+    static func rowStatus(
+        for session: AgentSession,
+        isCachedPreview: Bool,
+        foregroundActivity: SessionForegroundActivity? = nil
+    ) -> AgentSessionDisplayStatus {
+        guard isCachedPreview, session.status == SessionStatus.idle.rawValue else {
+            return session.displayStatus(foregroundActivity: foregroundActivity)
+        }
+        return AgentSessionDisplayStatus(
+            title: L10n.text("ui.turn_progress_sync"), systemImage: "clock.arrow.circlepath",
+            tone: .neutral, showsSpinner: false
+        )
+    }
+
     static func cachedSessionTitle(at date: Date?, ordinal: Int? = nil) -> String {
         let label = L10n.text(date == nil ? "ui.unnamed_session" : "ui.session")
         let numbered = ordinal.map { label + " " + $0.formatted() } ?? label
