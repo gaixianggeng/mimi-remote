@@ -401,6 +401,46 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         }
     }
 
+    func testExpiredExternalPairingCannotCommitWhileCredentialWriteIsBlocked() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ExpiredExternalPairing", preparationTimeout: 2)
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let oldScope = app.activeHostScope
+        let profiles = app.connectionProfiles
+        let targetID = FakeHost.b.profileID
+        let storage = TokenStore(keychain: fixture.keychain)
+        let prior = try storage.load(profileID: targetID)
+        XCTAssertFalse(prior.isEmpty)
+
+        // 此时已完成真实预热和首次租约校验，写入仍停在 Vault 中。
+        let opening = try await suspendExternalPairingCommit(to: .b, in: fixture)
+        do {
+            XCTAssertEqual(fixture.gateway.connectCount(.b), 1)
+            // 以候选连接实际关闭为准，不能只等一个估计的剩余时长。
+            try await waitUntil(timeout: 5) { fixture.gateway.openConnectionCount(.b) == 0 }
+            XCTAssertTrue(fixture.keychain.isBlocking)
+        } catch {
+            fixture.keychain.release()
+            await opening.value
+            throw error
+        }
+        fixture.keychain.release()
+        await opening.value
+
+        XCTAssertEqual(app.lastError, ConnectionProfileError.preparedContextExpired.localizedDescription)
+        XCTAssertEqual(app.activeHostScope, oldScope)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0)
+        XCTAssertEqual(fixture.store.selectedSessionID, FakeHost.a.sessionID)
+        XCTAssertNil(fixture.store.inFlightConnectionChangeGeneration)
+        let restored = try await app.credentialVault.token(for: targetID)
+        XCTAssertTrue(restored == prior)
+        XCTAssertTrue(try storage.load(profileID: targetID) == prior)
+        let reopened = AppStore(defaults: fixture.defaults, tokenStore: storage, prefersLocalConnection: false)
+        XCTAssertEqual(reopened.activeConnectionProfileID, oldScope.profileID)
+        XCTAssertEqual(reopened.connectionProfiles, profiles)
+    }
+
     func testExternalPairingKeepsPlatformRefreshDuringCommit() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "PairingPlatformDuringCommit")
         defer { fixture.tearDown() }

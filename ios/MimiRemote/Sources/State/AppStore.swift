@@ -702,24 +702,18 @@ final class AppStore: ObservableObject {
         )
         let preparedHostDeviceName = acceptsHostDeviceName ? prepared.hostDeviceName : nil
         let installationID = Self.normalizedInstallationID(prepared.installationID)
-        let preparedLease = installationID.map {
-            PreparedHostLease(
+        func validatedCandidate() throws -> AppServerRuntimeBundle? {
+            guard let context = prepared.hostContext else { return nil }
+            guard let installationID else { throw ConnectionProfileError.preparedContextMismatch }
+            return try context.validatedRuntimeBundle(matching: PreparedHostLease(
                 endpoint: normalizedActiveEndpoint,
-                installationID: $0,
+                installationID: installationID,
                 profileTarget: prepared.profileTarget,
                 profileRevision: profileRevision(for: prepared.profileTarget),
                 tokenFingerprint: Self.tokenFingerprint(prepared.token)
-            )
+            ))
         }
-        let candidateRuntime: AppServerRuntimeBundle?
-        if let hostContext = prepared.hostContext {
-            guard let preparedLease else {
-                throw ConnectionProfileError.preparedContextMismatch
-            }
-            candidateRuntime = try hostContext.validatedRuntimeBundle(matching: preparedLease)
-        } else {
-            candidateRuntime = nil
-        }
+        _ = try validatedCandidate()
         var targetProfile: ConnectionProfile
         switch prepared.profileTarget {
         case .currentOrNew(let displayName):
@@ -891,6 +885,7 @@ final class AppStore: ObservableObject {
                 usesEphemeralLocalCredential = true
             }
         }
+        let candidateRuntime: AppServerRuntimeBundle?
         do {
             guard credentialLifecycle == credentialLifecycleGeneration, !Task.isCancelled, isStillCurrent() else {
                 throw CancellationError()
@@ -904,6 +899,8 @@ final class AppStore: ObservableObject {
                 }
                 (nextProfiles, encodedProfiles) = try profilesForCommit()
             }
+            // 等待钥匙串时，候选连接可能已到期并关闭。复核后连续发布档案和运行时。
+            candidateRuntime = try validatedCandidate()
         } catch {
             // App 在 Keychain await 期间进入后台或切换被取消时，候选提交必须回滚，A 的元数据和 Runtime 不变。
             if usesEphemeralLocalCredential {
@@ -944,11 +941,6 @@ final class AppStore: ObservableObject {
         connectionProfiles = nextProfiles
         activeConnectionProfileID = targetProfile.id
         hasPendingKeychainRecovery = false
-        if let previousEphemeralProfileID,
-           previousEphemeralProfileID != targetProfile.id {
-            // 旧临时档案没有 Keychain 项，只清理进程内 Token，避免 entitlement 错误扩大失败面。
-            await credentialVault.forgetMemory(profileID: previousEphemeralProfileID)
-        }
         connectionTermination = nil
         // 每次提交都开启新的连接代次。即使地址没变，旧异步结果也必须失效。
         connectionGeneration += 1
@@ -991,6 +983,11 @@ final class AppStore: ObservableObject {
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
         HostSwitchSignpost.event("host_commit")
+        if let previousEphemeralProfileID,
+           previousEphemeralProfileID != targetProfile.id {
+            // 旧临时档案没有 Keychain 项，只清理进程内 Token，避免 entitlement 错误扩大失败面。
+            await credentialVault.forgetMemory(profileID: previousEphemeralProfileID)
+        }
 
         if let previousRuntimeBundle,
            candidateRuntime.map({ previousRuntimeBundle === $0 }) != true {

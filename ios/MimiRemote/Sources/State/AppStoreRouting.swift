@@ -347,6 +347,102 @@ extension AppStore {
     }
 }
 
+/// 地址先于主机凭据写入。只持久化每个地址的写入标记，未提交或未恢复的地址不能用于启动隧道。
+struct TailcatProfileRoutes {
+    enum Kind: String {
+        case primary, free
+    }
+
+    struct Change {
+        let kind: Kind
+        let previous: String
+        let previousMarker: String?
+        let owner = UUID().uuidString
+    }
+
+    let profileID: String
+    let defaults: UserDefaults
+    let tokenStore: TokenStore
+
+    private func key(_ kind: Kind) -> String {
+        "tailcatAddress.pending.v1.\(kind.rawValue)." + profileID
+    }
+
+    func address(_ kind: Kind) throws -> String {
+        guard defaults.object(forKey: key(kind)) == nil else { throw HostCredentialRecoveryRequired.blockedRead }
+        return try stored(kind)
+    }
+
+    private func stored(_ kind: Kind) throws -> String {
+        switch kind {
+        case .primary: return try tokenStore.loadTailcatAddress(profileID: profileID)
+        case .free: return try tokenStore.loadFreeTailcatAddress(profileID: profileID)
+        }
+    }
+
+    private func write(_ value: String, to kind: Kind) throws {
+        switch kind {
+        case .primary:
+            if value.isEmpty { try tokenStore.deleteTailcatAddress(profileID: profileID) }
+            else { try tokenStore.saveTailcatAddress(value, profileID: profileID) }
+        case .free:
+            if value.isEmpty { try tokenStore.deleteFreeTailcatAddress(profileID: profileID) }
+            else { try tokenStore.saveFreeTailcatAddress(value, profileID: profileID) }
+        }
+    }
+
+    func stage(primary: String, free: String?) throws -> [Change] {
+        guard !primary.isEmpty else { throw PairingLinkError.missingTailcatAddress }
+        var changes = [Change]()
+        func stageAddress(_ value: String, as kind: Kind) throws {
+            let change = Change(kind: kind, previous: try stored(kind), previousMarker: defaults.string(forKey: key(kind)))
+            if change.previous != value || change.previousMarker != nil {
+                changes.append(change)
+                defaults.set(change.owner, forKey: key(kind))
+            }
+            try write(value, to: kind)
+            guard try stored(kind) == value else { throw URLError(.cannotWriteToFile) }
+        }
+        do {
+            if let free, !free.isEmpty { try stageAddress(free, as: .free) }
+            try stageAddress(primary, as: .primary)
+            return changes
+        } catch {
+            try rollback(changes)
+            throw error
+        }
+    }
+
+    func commit(_ changes: [Change]) {
+        for change in changes where defaults.string(forKey: key(change.kind)) == change.owner {
+            defaults.removeObject(forKey: key(change.kind))
+        }
+    }
+
+    func rollback(_ changes: [Change]) throws {
+        var failed = false
+        for change in changes.reversed() {
+            let marker = key(change.kind)
+            guard defaults.string(forKey: marker) == change.owner else { continue }
+            // 钥匙串可能从第一次写入起就拒写。只有读回旧值才可解除隔离，每条地址分别恢复。
+            if (try? stored(change.kind)) != change.previous {
+                try? write(change.previous, to: change.kind)
+            }
+            guard (try? stored(change.kind)) == change.previous else {
+                failed = true
+                continue
+            }
+            defaults.set(change.previousMarker, forKey: marker)
+        }
+        if failed { throw HostCredentialRecoveryRequired.rollbackFailed }
+    }
+
+    func removeMarkers() {
+        defaults.removeObject(forKey: key(.primary))
+        defaults.removeObject(forKey: key(.free))
+    }
+}
+
 extension TailcatExperimentController {
     struct StartupRoute {
         let address: String
@@ -369,7 +465,9 @@ extension TailcatExperimentController {
         var legacyAddress = ""
         let canUseLegacy = appStore.connectionProfiles.count <= 1
         do {
-            profileAddress = try appStore.activeConnectionProfileID.map { try tokenStore.loadTailcatAddress(profileID: $0) } ?? ""
+            profileAddress = try appStore.activeConnectionProfileID.map {
+                try TailcatProfileRoutes(profileID: $0, defaults: defaults, tokenStore: tokenStore).address(.primary)
+            } ?? ""
             if canUseLegacy && profileAddress.isEmpty {
                 legacyAddress = try tokenStore.loadTailcatExperimentAddress()
             }

@@ -792,7 +792,7 @@ extension SessionStore {
             if let preparedCandidate {
                 await preparedCandidate.hostContext?.discard()
             }
-            await tailcatExperimentController?.discardPreparedRouteIfNeeded(
+            try await tailcatExperimentController?.discardPreparedRouteIfNeeded(
                 preparedCandidate,
                 appStore: appStore
             )

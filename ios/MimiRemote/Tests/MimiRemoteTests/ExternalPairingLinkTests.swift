@@ -419,6 +419,114 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(keychain.updateCallCount, writes)
     }
 
+    func testRejectedTailcatRollbackNeverReplaysCandidateRoutesAfterRelaunch() async throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let backend = PairingWriteFaultKeychain()
+        let storage = TokenStore(keychain: backend)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingIdentityURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        func launch() -> AppStore {
+            AppStore(
+                defaults: defaults, tokenStore: storage, prefersLocalConnection: false,
+                agentAPISession: session, gatewayProbeTransportFactory: makeAutoInitializingGatewayTransport,
+                gatewayTransportFactory: makeAutoInitializingGatewayTransport
+            )
+        }
+
+        func controller(_ app: AppStore, runtime: TailcatExperimentRuntimeStub) -> TailcatExperimentController {
+            TailcatExperimentController(
+                appStore: app, defaults: defaults, tokenStore: storage, runtime: runtime,
+                localEndpointProbe: { _ in true },
+                bridge: .init(
+                    isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+                ),
+                networkKind: { .cellular }
+            )
+        }
+
+        let app = launch()
+        let target = try await saveProfile("b", in: app)
+        try app.setActiveConnectionProfileRoute(.managedTailcat)
+        let stable = UUID().uuidString
+        let free = UUID().uuidString
+        try storage.saveTailcatAddress(stable, profileID: target.id)
+        try storage.saveFreeTailcatAddress(free, profileID: target.id)
+        let original = try await saveProfile("a", in: app)
+        let profiles = app.connectionProfiles
+        let prior = try storage.load(profileID: target.id)
+        let runtime = TailcatExperimentRuntimeStub(startResults: [.success(original.endpoint), .success(original.endpoint)])
+        let store = makeSessionStore(app, controller: controller(app, runtime: runtime))
+        let url = try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL))
+
+        // 同一后端先接受候选线路，写主机凭据时开始持续拒写，直到配对和回滚全部结束。
+        backend.rejectFromCredentialUpdate(profileID: target.id)
+        await store.openPairingLink(url)
+        let reachedCredentialUpdate = backend.resumeWrites()
+        XCTAssertTrue(reachedCredentialUpdate)
+        XCTAssertNotNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertEqual(app.connectionProfiles, profiles)
+        XCTAssertTrue(try storage.load(profileID: target.id) == prior)
+
+        let reopened = launch()
+        XCTAssertEqual(reopened.activeConnectionProfileID, original.id)
+        XCTAssertEqual(reopened.connectionProfiles, profiles)
+        let unaffected = try await reopened.hostProbeDescriptor(profileID: original.id)
+        XCTAssertEqual(unaffected.profileID, original.id)
+        let replay = TailcatExperimentRuntimeStub(startResults: [.success(original.endpoint), .success(original.endpoint)])
+        let restoredStore = makeSessionStore(reopened, controller: controller(reopened, runtime: replay))
+
+        do {
+            _ = try await restoredStore.switchConnectionProfile(id: target.id)
+            XCTFail("候选线路未能恢复，不能直接切回")
+        } catch {
+            XCTAssertEqual(error as? HostCredentialRecoveryRequired, .blockedRead)
+            XCTAssertEqual(reopened.activeConnectionProfileID, original.id)
+        }
+        let attempted = await replay.preparedAddresses()
+        XCTAssertTrue(attempted.isEmpty)
+        let routes = TailcatProfileRoutes(profileID: target.id, defaults: defaults, tokenStore: storage)
+        XCTAssertThrowsError(try routes.address(.primary))
+        XCTAssertThrowsError(try routes.address(.free))
+
+        // 用同一安装的新验证修复，两条地址都能正常加载，不能另建一份档案。
+        await restoredStore.openPairingLink(url)
+        XCTAssertEqual(reopened.activeConnectionProfileID, target.id)
+        XCTAssertEqual(Set(reopened.connectionProfiles.map(\.id)), Set(profiles.map(\.id)))
+        XCTAssertFalse(try routes.address(.primary).isEmpty)
+        XCTAssertFalse(try routes.address(.free).isEmpty)
+        XCTAssertEqual(launch().activeConnectionProfileID, target.id)
+    }
+
+    func testInterruptedRouteRepairCannotExposeUnverifiedBackupOrUndoNewerPairing() throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let storage = TokenStore(keychain: TestKeychainOperations())
+        let id = UUID().uuidString
+        let first = TailcatProfileRoutes(profileID: id, defaults: defaults, tokenStore: storage)
+        let old = try first.stage(primary: "pending", free: "pending-backup")
+        let second = TailcatProfileRoutes(profileID: id, defaults: defaults, tokenStore: storage)
+        XCTAssertThrowsError(try second.address(.primary))
+        XCTAssertThrowsError(try second.address(.free))
+        let cancelled = try second.stage(primary: "cancelled", free: "cancelled-backup")
+        try second.rollback(cancelled)
+        XCTAssertThrowsError(try second.address(.primary))
+        XCTAssertThrowsError(try second.address(.free))
+
+        // 只修复主线路不应意外开放中断的备用线路。旧操作迟到时不能动新一轮结果。
+        let repaired = try second.stage(primary: "verified", free: nil)
+        second.commit(repaired)
+        XCTAssertTrue(try second.address(.primary) == "verified")
+        XCTAssertThrowsError(try second.address(.free))
+        let complete = try second.stage(primary: "latest", free: "latest-backup")
+        second.commit(complete)
+        try first.rollback(old)
+        XCTAssertTrue(try second.address(.primary) == "latest")
+        XCTAssertTrue(try second.address(.free) == "latest-backup")
+    }
+
     func testExternalTailcatPairingRollsBackBothRoutesWhenCredentialCommitFails() async throws {
         let defaults = isolatedDefaults()
         let (_, app, keychain) = makeIdentityStores(defaults: defaults)
@@ -1722,6 +1830,48 @@ private final class PairingMemoryDefaults: UserDefaults {
     }
     override func removeObject(forKey defaultName: String) {
         lock.withLock { values[defaultName] = nil }
+    }
+}
+
+/// 在指定档案的凭据更新处模拟钥匙串转为只读，之后的地址恢复和删除也必须失败。
+private final class PairingWriteFaultKeychain: KeychainOperating, @unchecked Sendable {
+    private let lock = NSLock()
+    private let memory = TestKeychainOperations()
+    private var trigger: String?
+    private var readOnly = false
+
+    func rejectFromCredentialUpdate(profileID: String) {
+        lock.withLock { trigger = "agentd-profile." + profileID }
+    }
+
+    func resumeWrites() -> Bool {
+        lock.withLock {
+            let triggered = readOnly
+            trigger = nil
+            readOnly = false
+            return triggered
+        }
+    }
+
+    func copyMatching(_ query: CFDictionary, result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus {
+        lock.withLock { memory.copyMatching(query, result: result) }
+    }
+
+    func update(_ query: CFDictionary, attributesToUpdate: CFDictionary) -> OSStatus {
+        lock.withLock {
+            let account = (query as NSDictionary)[kSecAttrAccount as String] as? String
+            if let trigger, trigger == account { readOnly = true }
+            guard !readOnly else { return errSecInteractionNotAllowed }
+            return memory.update(query, attributesToUpdate: attributesToUpdate)
+        }
+    }
+
+    func add(_ attributes: CFDictionary) -> OSStatus {
+        lock.withLock { readOnly ? errSecInteractionNotAllowed : memory.add(attributes) }
+    }
+
+    func delete(_ query: CFDictionary) -> OSStatus {
+        lock.withLock { readOnly ? errSecInteractionNotAllowed : memory.delete(query) }
     }
 }
 
