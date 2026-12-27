@@ -270,7 +270,7 @@ struct ComposerTextView: UIViewRepresentable {
         submitBridge.attach(textView)
         textView.onCommandSubmit = onSubmit
         textView.onContentLayoutChanged = { textView in
-            context.coordinator.reportContentHeight(for: textView)
+            context.coordinator.reportContentHeight(for: textView, widthChanged: true)
         }
         textView.onVoiceShortcutPressChanged = onVoiceShortcutPressChanged
         textView.isSkillAutocompleteActive = skillAutocompleteActive
@@ -324,7 +324,7 @@ struct ComposerTextView: UIViewRepresentable {
             uiView.onCommandSubmit = onSubmit
             uiView.onPasteImages = onPasteImages
             uiView.onContentLayoutChanged = { textView in
-                coordinator.reportContentHeight(for: textView)
+                coordinator.reportContentHeight(for: textView, widthChanged: true)
             }
             uiView.onVoiceShortcutPressChanged = onVoiceShortcutPressChanged
             uiView.isSkillAutocompleteActive = skillAutocompleteActive
@@ -535,13 +535,13 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
-        func reportContentHeight(for textView: UITextView) {
+        func reportContentHeight(for textView: UITextView, widthChanged: Bool = false) {
             guard !isRetiredFromComposer,
                   (textView as? CommandSubmitTextView)?.isRetiredFromComposer != true
             else {
                 return
             }
-            let height = visibleContentHeight(for: textView)
+            let height = visibleContentHeight(for: textView, widthChanged: widthChanged)
             guard abs(lastReportedContentHeight - height) > 0.5 else {
                 // 快速拖动分屏可能在同一轮布局里恢复原高度，取消排队中的过期测量。
                 pendingContentHeight = nil
@@ -618,9 +618,11 @@ struct ComposerTextView: UIViewRepresentable {
             pendingSkillQuery = nil
         }
 
-        private func visibleContentHeight(for textView: UITextView) -> CGFloat {
+        private func visibleContentHeight(for textView: UITextView, widthChanged: Bool) -> CGFloat {
+            // 转屏布局时 contentSize 可能仍是上一方向的高度，即使宽度已经更新。
+            // 只在宽度变化时按当前宽度重测，逐字输入仍直接读取 TextKit 的测量值。
             let contentHeight = ceil(textView.contentSize.height)
-            if contentHeight > 0 {
+            if !widthChanged, contentHeight > 0 {
                 return clampedVisibleHeight(contentHeight)
             }
             let width = max(textView.bounds.width, 1)
@@ -662,7 +664,7 @@ final class CommandSubmitTextView: UITextView {
     var isSkillAutocompleteActive = false
     private(set) var isRetiredFromComposer = false
     private var isVoiceShortcutPressed = false
-    private var lastReportedLayoutWidth: CGFloat = 0
+    private var lastReportedLayoutSize: CGSize = .zero
     private struct Viewport {
         let selection: NSRange
         let readingAnchor: ComposerReadingAnchor?
@@ -694,11 +696,11 @@ final class CommandSubmitTextView: UITextView {
     }
 
     override var frame: CGRect {
-        willSet { captureViewportBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.size) }
     }
 
     override var bounds: CGRect {
-        willSet { captureViewportBeforeResize(to: newValue.width) }
+        willSet { captureViewportBeforeResize(to: newValue.size) }
     }
 
     fileprivate var canRestoreViewport: Bool {
@@ -752,9 +754,14 @@ final class CommandSubmitTextView: UITextView {
 
     // 手动翻阅时保留正在阅读的段落，其余情况跟随原本可见的选区末端。
     // 组词时也只滚动视口，不改候选文本、选区或焦点。
-    private func captureViewportBeforeResize(to width: CGFloat) {
-        guard abs(width - bounds.width) > 0.5, bounds.width > 0,
-              abs(bounds.width - lastReportedLayoutWidth) <= 0.5 else { return }
+    private func captureViewportBeforeResize(to size: CGSize) {
+        let changesWidth = abs(size.width - bounds.width) > 0.5
+        // iPad 键盘升高也会单独压缩编辑区。只在缩小时交接视口，逐行增高仍由 UIKit 跟随输入。
+        let shrinksEditor = size.height < bounds.height - 0.5 && isFirstResponder
+            && traitCollection.userInterfaceIdiom == .pad
+        guard changesWidth || shrinksEditor, bounds.width > 0,
+              abs(bounds.width - lastReportedLayoutSize.width) <= 0.5,
+              abs(bounds.height - lastReportedLayoutSize.height) <= 0.5 else { return }
         viewportBeforeResize = nil
         guard canRestoreViewport, !bounds.isEmpty else { return }
         // iPad 收起键盘后仍能在展开的输入区翻阅长稿。此时仅保存视口，不恢复焦点。
@@ -775,16 +782,20 @@ final class CommandSubmitTextView: UITextView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard abs(bounds.width - lastReportedLayoutWidth) > 0.5 else {
-            return
-        }
-        lastReportedLayoutWidth = bounds.width
+        let widthChanged = abs(bounds.width - lastReportedLayoutSize.width) > 0.5
+        lastReportedLayoutSize = bounds.size
+        guard widthChanged || viewportBeforeResize != nil else { return }
         let viewport = viewportBeforeResize
         viewportBeforeResize = nil
         if let viewport, viewport.selection == selectedRange,
            viewport.wasEditing == isFirstResponder, canRestoreViewport {
             restoreViewport(readingAnchor: viewport.readingAnchor)
             if viewport.wasEditing, let anchor = viewport.readingAnchor {
+                if !widthChanged {
+                    // 键盘动画结束时，系统可能再次请求显示原光标。沿用换树时的选区和段落校验，
+                    // 用户已移动光标、滚动或继续输入时不再拦截。
+                    rememberReadingAfterHandoff()
+                }
                 // 系统在窗口过渡结束时可能才开始把文末光标滚回视野。
                 // 仅在本轮重排且选区、阅读位置和编辑状态仍一致时制止这次自动滚动。
                 DispatchQueue.main.async { [weak self] in
@@ -794,7 +805,9 @@ final class CommandSubmitTextView: UITextView {
                 }
             }
         }
-        onContentLayoutChanged?(self)
+        if widthChanged {
+            onContentLayoutChanged?(self)
+        }
     }
 
     override var keyCommands: [UIKeyCommand]? {
