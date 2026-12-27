@@ -800,6 +800,7 @@ extension View {
 }
 
 struct OperationFeedbackToastHost: ViewModifier {
+    @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @Binding var showsHostSwitchNotice: Bool
     @Binding var presentedHostSwitchNoticeID: UUID?
@@ -808,6 +809,7 @@ struct OperationFeedbackToastHost: ViewModifier {
     func body(content: Content) -> some View {
         let toast = Self.visibleToast(
             in: sessionStore,
+            profiles: appStore.connectionProfiles,
             showsHostSwitchNotice: showsHostSwitchNotice,
             inSettingsSheet: inSettingsSheet
         )
@@ -834,15 +836,17 @@ struct OperationFeedbackToastHost: ViewModifier {
 
     static func visibleToast(
         in sessionStore: SessionStore,
+        profiles: [ConnectionProfile]? = nil,
         showsHostSwitchNotice: Bool,
         inSettingsSheet: Bool
     ) -> InAppToast? {
         if showsHostSwitchNotice, let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
-            let title = L10n.format("ui.host_switch_completed", notice.targetName)
+            let names = ConnectionProfileDisplayNames(profiles ?? sessionStore.appStore.connectionProfiles)
+            let title = L10n.format("ui.host_switch_completed", names[notice.targetProfileID] ?? notice.targetName)
             let summary = HostSwitchConnectionSummary(
                 thisTimeMethod: notice.thisTimeMethod,
                 thisTimeFailedToConnect: false,
-                previous: notice.previous,
+                previous: notice.previous?.resolvingDisplayName(in: names),
                 previousStillConnected: false
             )
             return InAppToast(

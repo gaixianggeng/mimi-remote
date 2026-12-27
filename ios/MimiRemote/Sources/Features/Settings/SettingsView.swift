@@ -296,9 +296,9 @@ struct SettingsView: View {
                         onOpenDevices: openDevices,
                         onRefreshQuota: refreshAccountUsage,
                         showsHostSwitcher: appStore.activeConnectionProfile != nil && appStore.connectionProfiles.count > 1,
-                        switchingToName: appStore.connectionProfiles.first {
-                            $0.id == sessionStore.connectionSwitchTargetProfileID
-                        }?.displayName
+                        switchingToName: ConnectionProfileDisplayNames(appStore.connectionProfiles)[
+                            sessionStore.connectionSwitchTargetProfileID
+                        ]
                     )
                     .listRowInsets(
                         appStore.hasNoConfiguredHost
@@ -621,7 +621,8 @@ struct SettingsView: View {
     }
 
     private var settingsDeviceCardName: String {
-        let trimmed = appStore.activeConnectionProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let current = appStore.connectionProfileSettingsModel.current
+        let trimmed = current?.displayName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? L10n.text("ui.current_mac") : trimmed
     }
 
@@ -671,7 +672,7 @@ struct SettingsView: View {
     private var quotaComputerDisplayName: String? {
         Self.quotaHeaderComputerName(
             isConfigured: appStore.isConfigured,
-            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.profile.displayName
+            currentProfileDisplayName: appStore.connectionProfileSettingsModel.current?.displayName
         )
     }
 
@@ -1258,6 +1259,7 @@ struct SettingsConnectionCard: View {
                         .font(themeStore.uiFont(.body))
                         .foregroundStyle(tokens.primaryText)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                        .truncationMode(.middle)
 
                     HStack(spacing: 5) {
                         Circle()

@@ -842,10 +842,15 @@ final class AppStore: ObservableObject {
         let previousEphemeralProfileID = ephemeralLocalProfileID
         let profilesBeforeWrite = connectionProfiles
         func profilesForCommit() throws -> ([ConnectionProfile], Data) {
+            // 存盘位置决定同名电脑的显示序号。已有档案原位更新，切走的临时档案仍要淘汰。
             var profiles = connectionProfiles.filter {
-                $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+                $0.id != previousEphemeralProfileID || $0.id == targetProfile.id
             }
-            profiles.append(targetProfile)
+            if let index = profiles.firstIndex(where: { $0.id == targetProfile.id }) {
+                profiles[index] = targetProfile
+            } else {
+                profiles.append(targetProfile)
+            }
             return (profiles, try JSONEncoder().encode(profiles))
         }
         var (nextProfiles, encodedProfiles) = try profilesForCommit()

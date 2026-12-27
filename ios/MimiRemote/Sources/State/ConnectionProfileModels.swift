@@ -503,9 +503,46 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
     }
 }
 
+/// 只按存盘顺序和切换菜单使用的连接方式编号。编号不写进档案，也不能作为改名初值。
+struct ConnectionProfileDisplayNames {
+    private var names: [String: String] = [:]
+    private var methods: [String: HostSwitchConnectionMethod] = [:]
+
+    init(_ profiles: [ConnectionProfile]) {
+        let groups = Dictionary(grouping: profiles, by: \.displayName)
+        for (name, group) in groups {
+            var counts: [HostSwitchConnectionMethod: Int] = [:]
+            for profile in group {
+                guard group.count > 1 else {
+                    names[profile.id] = name
+                    continue
+                }
+                let method = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+                var ordinal = counts[method, default: 0] + 1
+                // 同一路线先保留所有原名，即使带编号的名字排在后面。
+                while ordinal > 1, let reserved = groups["\(name) (\(ordinal))"],
+                      reserved.contains(where: { HostSwitchConnectionMethod.forHostSwitch(profile: $0) == method }) {
+                    ordinal += 1
+                }
+                counts[method] = ordinal
+                names[profile.id] = ordinal == 1 ? name : "\(name) (\(ordinal))"
+                methods[profile.id] = method
+            }
+        }
+    }
+
+    subscript(id: String?) -> String? { id.flatMap { names[$0] } }
+
+    func methodTitle(for id: String) -> String? {
+        methods[id]?.displayTitle
+    }
+}
+
 struct ConnectionProfileSettingsItem: Identifiable, Equatable {
     let profile: ConnectionProfile
     let isCurrent: Bool
+    let displayName: String
+    let methodTitle: String?
 
     var id: String { profile.id }
     var canSwitch: Bool { !isCurrent }
@@ -518,6 +555,7 @@ struct ConnectionProfileSettingsModel: Equatable {
     let savedCount: Int
 
     init(profiles: [ConnectionProfile], activeProfileID: String?) {
+        let names = ConnectionProfileDisplayNames(profiles)
         let items = profiles
             .sorted { lhs, rhs in
                 let lhsDate = lhs.lastSuccessfulAt ?? .distantPast
@@ -525,7 +563,14 @@ struct ConnectionProfileSettingsModel: Equatable {
                 if lhsDate != rhsDate { return lhsDate > rhsDate }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            .map { ConnectionProfileSettingsItem(profile: $0, isCurrent: $0.id == activeProfileID) }
+            .map { profile in
+                ConnectionProfileSettingsItem(
+                    profile: profile,
+                    isCurrent: profile.id == activeProfileID,
+                    displayName: names[profile.id] ?? profile.displayName,
+                    methodTitle: names.methodTitle(for: profile.id)
+                )
+            }
         current = items.first(where: \.isCurrent)
         others = items.filter { !$0.isCurrent }
         // 设置概览展示所有已保存设备；当前仍只有一个激活连接。
@@ -589,17 +634,17 @@ struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
     let target: Target
     let displayName: String?
 
-    static func forgettingCurrent(_ profile: ConnectionProfile?) -> Self {
+    static func forgettingCurrent(_ profile: ConnectionProfile?, displayName: String? = nil) -> Self {
         Self(
             target: .current(profileID: profile?.id),
-            displayName: profile?.displayName
+            displayName: displayName ?? profile?.displayName
         )
     }
 
-    static func deletingSavedProfile(_ profile: ConnectionProfile) -> Self {
+    static func deletingSavedProfile(_ profile: ConnectionProfile, displayName: String? = nil) -> Self {
         Self(
             target: .savedProfile(profileID: profile.id),
-            displayName: profile.displayName
+            displayName: displayName ?? profile.displayName
         )
     }
 

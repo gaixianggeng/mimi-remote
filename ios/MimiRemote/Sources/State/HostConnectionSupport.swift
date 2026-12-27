@@ -1430,6 +1430,10 @@ struct HostSwitchPreviousHost: Equatable {
     let profileID: String
     let displayName: String
     let method: HostSwitchConnectionMethod
+
+    func resolvingDisplayName(in names: ConnectionProfileDisplayNames) -> Self {
+        Self(profileID: profileID, displayName: names[profileID] ?? displayName, method: method)
+    }
 }
 
 /// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
@@ -1489,7 +1493,37 @@ struct HostSwitchFailure: Equatable {
     let targetProfileID: String
     let targetName: String
     let summary: HostSwitchConnectionSummary
-    let guidance: String
+    private enum Guidance: Equatable {
+        case targetIdentityMismatch
+        case text(String)
+    }
+
+    private let detail: Guidance
+
+    var guidance: String {
+        switch detail {
+        case .targetIdentityMismatch:
+            return ConnectionProfileError.installationIdentityMismatch(profileName: targetName).localizedDescription
+        case .text(let message):
+            return message
+        }
+    }
+
+    /// 提示显示期间也可能改名。只更新当前可见名称，保留切换时记录的实际线路和连接状态。
+    func resolvingDisplayNames(in profiles: [ConnectionProfile]) -> Self {
+        let names = ConnectionProfileDisplayNames(profiles)
+        return Self(
+            targetProfileID: targetProfileID,
+            targetName: names[targetProfileID] ?? targetName,
+            summary: HostSwitchConnectionSummary(
+                thisTimeMethod: summary.thisTimeMethod,
+                thisTimeFailedToConnect: summary.thisTimeFailedToConnect,
+                previous: summary.previous?.resolvingDisplayName(in: names),
+                previousStillConnected: summary.previousStillConnected
+            ),
+            detail: detail
+        )
+    }
 
     var title: String {
         L10n.format("ui.host_switch_failed_title", targetName)
@@ -1511,17 +1545,23 @@ struct HostSwitchFailure: Equatable {
         hasActiveMimiEntitlement: Bool
     ) -> HostSwitchFailure {
         let isReachability = ConnectionFailureGuidance.isReachabilityFailure(error)
-        let guidance = isReachability
-            ? ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
+        let detail: Guidance
+        if let profileError = error as? ConnectionProfileError, case .installationIdentityMismatch = profileError {
+            // 身份不符指向本次目标。重复配对错误指向另一份档案，不能套用目标名称。
+            detail = .targetIdentityMismatch
+        } else if isReachability {
+            detail = .text(ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
                 for: targetRoute,
                 hasActiveMimiEntitlement: hasActiveMimiEntitlement
-            )
-            : ConnectionFailureGuidance.message(
+            ))
+        } else {
+            detail = .text(ConnectionFailureGuidance.message(
                 for: error,
                 route: targetRoute,
                 tailcatExperimentEnabled: targetRoute?.usesTailcat == true,
                 hasActiveMimiEntitlement: hasActiveMimiEntitlement
-            )
+            ))
+        }
         return HostSwitchFailure(
             targetProfileID: targetProfileID,
             targetName: targetName,
@@ -1531,7 +1571,7 @@ struct HostSwitchFailure: Equatable {
                 previous: previous,
                 previousStillConnected: previousStillConnected
             ),
-            guidance: guidance
+            detail: detail
         )
     }
 }

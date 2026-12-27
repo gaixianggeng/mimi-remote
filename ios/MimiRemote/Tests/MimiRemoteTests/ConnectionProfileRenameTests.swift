@@ -5,6 +5,120 @@ import XCTest
 
 @MainActor
 final class ConnectionProfileRenameTests: XCTestCase {
+    func testLegacyNamesUseSavedOrderBeforeMenuAndSettingsSort() throws {
+        let suite = "LegacyDuplicateNames.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let data = Data("""
+        [
+          {"id":"z","displayName":"Studio","endpoint":"http://127.0.0.1:8781","lastSuccessfulAt":4},
+          {"id":"m","displayName":"Studio","endpoint":"http://studio.local:8787","lastSuccessfulAt":1},
+          {"id":"b","displayName":"Studio","endpoint":"http://127.0.0.1:8782","lastSuccessfulAt":2},
+          {"id":"a","displayName":"Studio","endpoint":"http://127.0.0.1:8783","lastSuccessfulAt":3}
+        ]
+        """.utf8)
+        defaults.set(data, forKey: "agentd.connectionProfiles.v1")
+        let profiles = AppStore.loadConnectionProfiles(from: defaults)
+        let model = ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "b")
+        let menu = HostSwitchMenuOption.menuProfiles(profiles)
+        let names = ConnectionProfileDisplayNames(profiles)
+
+        XCTAssertEqual(menu.map(\.id), ["m", "b", "a", "z"])
+        XCTAssertEqual(menu.compactMap { names[$0.id] }, ["Studio", "Studio (2)", "Studio (3)", "Studio"])
+        XCTAssertEqual(model.current?.displayName, "Studio (2)")
+        XCTAssertEqual(model.current?.methodTitle, HostSwitchConnectionMethod.local.displayTitle)
+        XCTAssertEqual(model.others.map(\.id), ["z", "a", "m"])
+        XCTAssertEqual(model.others.map(\.displayName), ["Studio", "Studio (3)", "Studio"])
+        XCTAssertNotEqual(model.others.last?.methodTitle, model.current?.methodTitle)
+        XCTAssertNil(names["missing"])
+        XCTAssertNil(names[nil])
+        XCTAssertEqual(profiles.map(\.displayName), Array(repeating: "Studio", count: 4))
+        XCTAssertEqual(defaults.data(forKey: "agentd.connectionProfiles.v1"), data)
+        XCTAssertNil(defaults.data(forKey: "agentd.connectionProfiles.v2"))
+    }
+
+    func testOrdinalsReserveLiteralNamesOnlyForTheSameMethod() {
+        var profiles = ["a", "b", "c"].map { makeProfile(id: $0, displayName: "Studio") }
+        profiles.append(makeProfile(id: "d", displayName: "Studio (2)"))
+        profiles.append(makeProfile(id: "e", displayName: "Studio (3)"))
+        let names = ConnectionProfileDisplayNames(profiles)
+        XCTAssertEqual(profiles.compactMap { names[$0.id] }, [
+            "Studio", "Studio (4)", "Studio (5)", "Studio (2)", "Studio (3)"
+        ])
+        let current = ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "b").current
+        XCTAssertEqual(current?.displayName, "Studio (4)")
+        XCTAssertEqual(current?.profile.displayName, "Studio")
+
+        profiles[3].displayName = "Office"
+        profiles[4] = ConnectionProfile(
+            id: "e", displayName: "Studio (3)", endpoint: "https://other.example.invalid", lastSuccessfulAt: nil
+        )
+        let updated = ConnectionProfileDisplayNames(profiles)
+        XCTAssertEqual(updated["b"], "Studio (2)")
+        XCTAssertEqual(updated["c"], "Studio (3)")
+        XCTAssertEqual(updated["e"], "Studio (3)")
+    }
+
+    func testSwitchFailureResolvesBothNamesForAlertInlineRowAndVoiceOver() {
+        var profiles = ["a", "b", "c"].map { makeProfile(id: $0, displayName: "Studio") }
+        let failure = HostSwitchFailure.make(
+            targetProfileID: "c",
+            targetName: "Studio",
+            targetRoute: .tailscale,
+            targetMethod: .tailscale,
+            error: URLError(.timedOut),
+            previous: HostSwitchPreviousHost(profileID: "b", displayName: "Studio", method: .mimiRelay),
+            previousStillConnected: true,
+            hasActiveMimiEntitlement: false
+        )
+        let numbered = failure.resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(numbered.targetProfileID, "c")
+        XCTAssertEqual(numbered.title, L10n.format("ui.host_switch_failed_title", "Studio (3)"))
+        XCTAssertTrue(numbered.alertMessage.contains("Studio (2)"))
+        XCTAssertTrue(numbered.summary.accessibilityText.contains("Studio (2)"))
+        XCTAssertEqual(numbered.summary.previous?.method, .mimiRelay)
+        XCTAssertTrue(numbered.summary.previousStillConnected)
+        XCTAssertEqual(numbered.guidance, failure.guidance)
+        XCTAssertEqual(failure.resolvingDisplayNames(in: []), failure)
+
+        profiles[0].displayName = "Office"
+        let updated = failure.resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(updated.targetName, "Studio (2)")
+        XCTAssertEqual(updated.summary.previous?.displayName, "Studio")
+        profiles[1].displayName = "Travel"
+        let unique = failure.resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(unique.targetName, "Studio")
+        XCTAssertEqual(unique.summary.previous?.displayName, "Travel")
+        XCTAssertFalse(unique.summary.accessibilityText.contains("(2)"))
+    }
+
+    func testIdentityMismatchGuidanceFollowsTargetNameOnly() {
+        var profiles = ["a", "b"].map { makeProfile(id: $0, displayName: "Studio") }
+        func failure(_ error: ConnectionProfileError) -> HostSwitchFailure {
+            HostSwitchFailure.make(
+                targetProfileID: "b",
+                targetName: "Studio",
+                targetRoute: .tailscale,
+                targetMethod: .tailscale,
+                error: error,
+                previous: nil,
+                previousStillConnected: false,
+                hasActiveMimiEntitlement: false
+            )
+        }
+
+        let mismatch = failure(.installationIdentityMismatch(profileName: "Studio"))
+        let numbered = mismatch.resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(numbered.guidance, L10n.format("ui.mac_installation_identity_mismatch", "Studio (2)"))
+        XCTAssertTrue(numbered.alertMessage.contains(numbered.guidance))
+        profiles[1].displayName = "Office"
+        let renamed = mismatch.resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(renamed.guidance, L10n.format("ui.mac_installation_identity_mismatch", "Office"))
+
+        let duplicate = failure(.duplicateInstallation(profileName: "Studio"))
+        XCTAssertEqual(duplicate.resolvingDisplayNames(in: profiles).guidance, duplicate.guidance)
+    }
+
     func testPresentationKeepsOneRouteUntilExplicitDismissal() {
         let first = makeProfile(id: "mac-a", displayName: "Mac A")
         let second = makeProfile(id: "mac-b", displayName: "Mac B")

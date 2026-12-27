@@ -17,10 +17,8 @@ struct ConnectionWarmUpView: View {
 
     /// 连接目标写在标题里。用户同时配对多台电脑时，"正在连接" 本身并不足以说明发生了什么。
     private var resolvedHeadline: String {
-        let targetName = appStore.connectionProfiles.first {
-            $0.id == sessionStore.connectionSwitchTargetProfileID
-        }?.displayName
-        guard let displayName = targetName ?? appStore.activeConnectionProfile?.displayName,
+        let names = ConnectionProfileDisplayNames(appStore.connectionProfiles)
+        guard let displayName = names[sessionStore.connectionSwitchTargetProfileID] ?? names[appStore.activeConnectionProfileID],
               !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return L10n.text("ui.connecting_to_your_mac")
         }
