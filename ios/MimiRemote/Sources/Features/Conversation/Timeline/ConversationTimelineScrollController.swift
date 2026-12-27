@@ -532,6 +532,36 @@ final class ConversationTimelineScrollController {
         return true
     }
 
+    struct ReadingPosition {
+        let scope: ScopedSessionID
+        let anchor: ConversationTimelineViewport.Anchor
+        let hasUnseenTail: Bool
+    }
+
+    func readingPositionForLayoutChange() -> ReadingPosition? {
+        guard isActive, isReadable, mode == .readingHistory, !isInteracting, let scope,
+              let position = viewport.captureVisibleAnchor(preferText: true) else { return nil }
+        return ReadingPosition(scope: scope, anchor: position, hasUnseenTail: hasUnseenTail)
+    }
+
+    /// 新列表尚未挂载。先取消首屏贴尾，再用历史补页的原文定位与行 ID 回退完成交接。
+    func resumeLayoutReading(_ position: ReadingPosition, in snapshot: ConversationTimelineSnapshot) {
+        guard mode == .initialPositioning, isActive, scope == position.scope,
+              snapshot.scope == position.scope,
+              snapshot.rows.contains(where: { row in
+                  position.anchor.candidates.contains { row.anchorMessageIDs.contains($0.id) }
+              }) else { return }
+        beginInput()
+        mode = .readingHistory
+        isReadable = true
+        isNearBottom = false
+        hasUnseenTail = position.hasUnseenTail
+        anchor = position.anchor
+        isHistoryAnchor = true
+        updateAnchorFallback(in: snapshot.rows)
+        pending = .anchor
+    }
+
     func beginLoadingEarlierHistory() {
         mode = .readingHistory
         beginInput()
@@ -717,6 +747,8 @@ final class ConversationTimelineScrollController {
             reason = mode == .initialPositioning ? .initial : source
         case .anchor:
             guard mode == .readingHistory, let anchor else { self.pending = nil; return }
+            // 换树时首个执行器可能迟于旧表的保位时限才可用，从新表能实际定位时开始计时。
+            if isHistoryAnchor, anchorExpiration == nil { scheduleAnchorExpiration() }
             if let offset = viewport.correctedOffset(for: anchor), let native = viewport.metrics {
                 guard abs(offset - native.contentOffsetY) >= 0.5 else { self.pending = nil; return }
                 target = .offset((offset * 2).rounded() / 2)

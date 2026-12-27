@@ -16,6 +16,7 @@ final class WorkbenchLayoutModeCommitGate {
     typealias Scheduler = (@escaping @MainActor () -> Void) -> Void
 
     let composerHandoff = ComposerLayoutHandoff()
+    let timelineHandoff = TimelineLayoutHandoff()
     private let schedule: Scheduler
     /// 观察者控制器的视图，用来找到所在窗口。
     weak var hostView: UIView?
@@ -72,6 +73,61 @@ final class WorkbenchLayoutModeCommitGate {
               !composerHandoff.hasActiveComposition else { return }
         pendingCommit = nil
         commit()
+    }
+}
+
+/// 导航容器切换时，只把当前工作台的阅读位置交给同一台电脑上的同一会话。
+@MainActor
+final class TimelineLayoutHandoff {
+    private struct ReadingContext: Equatable {
+        let lease: SessionSelectionLease
+        let lifetime: UInt64
+        let localSubmission: UInt64
+    }
+
+    private weak var current: ConversationTimelineScrollController?
+    private var rendered: ReadingContext?
+    private var pending: (
+        position: ConversationTimelineScrollController.ReadingPosition,
+        context: ReadingContext, capturedAt: Date
+    )?
+
+    func capture(lease: SessionSelectionLease, now: Date = Date()) {
+        pending = nil
+        guard let rendered, rendered.lease == lease,
+              let position = current?.readingPositionForLayoutChange(),
+              position.scope.sessionID == lease.sessionID,
+              position.scope.profileID == lease.hostScope.profileID else { return }
+        pending = (position, rendered, now)
+    }
+
+    func attach(
+        _ controller: ConversationTimelineScrollController, snapshot: ConversationTimelineSnapshot,
+        lease: SessionSelectionLease, versions: ConversationTimelineSourceVersions, now: Date = Date()
+    ) {
+        // 新树的首轮投影也会报告早先的发送。只让换树期间的新发送覆盖原阅读位置。
+        let context = ReadingContext(
+            lease: lease, lifetime: versions.lifetime, localSubmission: versions.localSubmission
+        )
+        rendered = context
+        guard current !== controller else { return }
+        current = controller
+        guard let saved = pending else { return }
+        pending = nil
+        guard saved.context == context,
+              (0...ComposerLayoutHandoff.restoreWindow).contains(now.timeIntervalSince(saved.capturedAt)) else { return }
+        controller.resumeLayoutReading(saved.position, in: snapshot)
+    }
+}
+
+private struct TimelineLayoutHandoffKey: EnvironmentKey {
+    static let defaultValue: TimelineLayoutHandoff? = nil
+}
+
+extension EnvironmentValues {
+    var timelineLayoutHandoff: TimelineLayoutHandoff? {
+        get { self[TimelineLayoutHandoffKey.self] }
+        set { self[TimelineLayoutHandoffKey.self] = newValue }
     }
 }
 

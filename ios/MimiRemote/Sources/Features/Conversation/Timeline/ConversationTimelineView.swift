@@ -21,6 +21,7 @@ struct ConversationTimelineView: View {
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
+    @Environment(\.timelineLayoutHandoff) private var timelineLayoutHandoff
     @Environment(\.locale) private var locale
     @Environment(\.workbenchHeaderEmbedsDraftTargetMenu) private var headerEmbedsDraftTargetMenu
     @Environment(\.openSubagentSession) private var openSubagentSession
@@ -1056,6 +1057,11 @@ struct ConversationTimelineView: View {
                 presentedCanLoadEarlierHistory = nextCanLoadEarlier
             }
             return
+        }
+        if explicitSessionID == nil, isPhoneDetailActive, !snapshot.rows.isEmpty {
+            timelineLayoutHandoff?.attach(
+                scrollController, snapshot: snapshot, lease: sessionStore.currentSelectionLease(), versions: source.versions
+            )
         }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
