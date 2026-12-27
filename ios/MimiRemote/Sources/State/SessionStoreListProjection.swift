@@ -48,7 +48,7 @@ extension SessionStore {
     }
 
     func replaceSessionsIfChanged(with fresh: [AgentSession], projectID: String?, runtimeProvider: String? = nil) {
-        let nextFresh = fresh.map(sessionPreparedForStorage)
+        let nextFresh = fresh.map { sessionPreparedForStorage($0) }
         let next = SessionIndexStore.replacingSessions(
             sessions, with: nextFresh, projectID: projectID, runtimeProvider: runtimeProvider
         )
@@ -259,6 +259,15 @@ extension SessionStore {
     // AGY 可能在结束前取到 running，等其它目录读完或滚动停下才提交。
     // 只忽略跨过这次结束且无更新证据的旧行，后续请求仍能发现同秒启动的新任务。
     func sessionPreservingObservedCompletion(_ incoming: AgentSession, requestedAt: Date?) -> AgentSession {
+        // 即使没有回执，也能用取页时间识别晚于同连接运行探测才提交的旧占用结论。
+        if incoming.writerHeldElsewhere == false, let connection = incoming.codexStateConnection,
+           let requestedAt, let current = sessionsByID[incoming.id], current.codexStateConnection == connection,
+           let checkedAt = codexSessionSync.confirmedRun(for: current)?.checkedAt ?? codexSessionSync.lastSuccess[incoming.id],
+           requestedAt < checkedAt, current.writerHeldElsewhere == true {
+            var row = incoming
+            row.writerHeldElsewhere = true
+            return row
+        }
         guard incoming.runtimeProvider == "agy", incoming.activityState.isRunning, incoming.activeTurnID == nil,
               let requestedAt, let finishedAt = historyCompletionObservedAtBySessionID[incoming.id],
               requestedAt < finishedAt, let current = sessionsByID[incoming.id],
@@ -320,7 +329,10 @@ extension SessionStore {
             context: item.context
         )
         projected.codexReceipt = item.codexReceipt
-        projected.codexStateConnection = item.codexStateConnection
+        projected.codexPageNotices = item.codexPageNotices
+        projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
+        projected.codexPageFirstManual = item.codexPageFirstManual
+        projected.copyCodexConnection(from: item)
         projected.desktopTurn = item.desktopTurn
         return projected
     }
@@ -371,22 +383,34 @@ extension SessionStore {
         path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).count
     }
 
+    // 同批内重复行必须接着前一次已合并的状态处理，尤其是前一行刚消费的推送。
+    func mergeSessionIntoBatch(
+        _ incoming: AgentSession, preservingScan: Bool = false,
+        sessions next: inout [AgentSession], indexByID: inout [SessionID: Int]
+    ) -> AgentSession {
+        if let index = indexByID[incoming.id], next.indices.contains(index) {
+            let previous = next[index]
+            let row = preservingScan ? preservingScannedContent(previous, refreshing: incoming) : incoming
+            let prepared = sessionPreparedForStorage(row, previousCodexRow: previous)
+            next[index] = prepared
+            return prepared
+        }
+        let prepared = sessionPreparedForStorage(incoming)
+        indexByID[incoming.id] = next.count
+        next.append(prepared)
+        return prepared
+    }
+
     func mergeSessionPage(_ pageSessions: [AgentSession]) {
         guard !pageSessions.isEmpty else {
             return
         }
-        let pageSessions = pageSessions.map(sessionPreparedForStorage)
-        ingestSessionContexts(pageSessions)
         var next = sessions
         var indexByID = sessionIndexByID
-        for session in pageSessions {
-            if let index = indexByID[session.id], next.indices.contains(index) {
-                next[index] = session
-            } else {
-                indexByID[session.id] = next.count
-                next.append(session)
-            }
+        let prepared = pageSessions.map {
+            mergeSessionIntoBatch($0, sessions: &next, indexByID: &indexByID)
         }
+        ingestSessionContexts(prepared)
         guard next != sessions else {
             return
         }
@@ -929,6 +953,7 @@ extension SessionStore {
         }
         historyLoadJobTokenBySessionID = historyLoadJobTokenBySessionID.filter { validSessionIDs.contains($0.key) }
         historyLoadedSignatureBySessionID = historyLoadedSignatureBySessionID.filter { validSessionIDs.contains($0.key) }
+        historyReadEvidenceBySessionID = historyReadEvidenceBySessionID.filter { validSessionIDs.contains($0.key) }
         historyLoadedQualityBySessionID = historyLoadedQualityBySessionID.filter { validSessionIDs.contains($0.key) }
         let staleItemEnrichmentIDs = historyItemEnrichmentBySessionID.keys.filter { !validSessionIDs.contains($0) }
         for sessionID in staleItemEnrichmentIDs {

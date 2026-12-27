@@ -161,16 +161,18 @@ func (p *appServerGatewayPolicy) desktopProbeResponse(frame appServerGatewayFram
 		Data []struct {
 			ID          string          `json:"id"`
 			Status      string          `json:"status"`
-			StartedAt   int64           `json:"startedAt"`
+			StartedAt   *int64          `json:"startedAt"`
 			CompletedAt json.RawMessage `json:"completedAt"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(frame.Result, &page) == nil && len(page.Data) == 1 {
 		t := page.Data[0]
 		var end int64
-		validEnd := json.Unmarshal(t.CompletedAt, &end) == nil && end > 0 && end >= t.StartedAt
+		// A missing start is unknown. Zero would turn a valid completion into a rejected release on iOS.
+		validStart := t.StartedAt == nil || *t.StartedAt > 0
+		validEnd := json.Unmarshal(t.CompletedAt, &end) == nil && end > 0 && (t.StartedAt == nil || end >= *t.StartedAt)
 		open := bytes.Equal(bytes.TrimSpace(t.CompletedAt), []byte("null"))
-		if validReceiptField(t.ID) && ((open && (t.Status == "interrupted" || t.Status == "inProgress")) ||
+		if validStart && validReceiptField(t.ID) && ((open && (t.Status == "interrupted" || t.Status == "inProgress")) ||
 			(validEnd && (t.Status == "completed" || t.Status == "failed" || t.Status == "interrupted"))) {
 			result["data"] = []any{map[string]any{"id": t.ID, "status": t.Status, "startedAt": t.StartedAt, "completedAt": t.CompletedAt}}
 		}

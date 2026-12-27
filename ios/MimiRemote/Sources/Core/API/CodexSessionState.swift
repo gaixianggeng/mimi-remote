@@ -13,6 +13,8 @@ struct CodexReadReceipt: Hashable, Sendable {
     let revision: String
     let connectionID: UUID
     let observed: UInt64
+    // 快照请求可能横跨一次打开。另记本机投影时间，用于区分已经返回的旧页与打开后才看到的新标记。
+    let projectedAt = DispatchTime.now().uptimeNanoseconds
 
     var unread: Bool { position != .read }
 
