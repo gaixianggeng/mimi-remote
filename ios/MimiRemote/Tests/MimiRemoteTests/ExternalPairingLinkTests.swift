@@ -939,6 +939,65 @@ final class ExternalPairingLinkTests: XCTestCase {
         }
     }
 
+    func testFailedInAppAddCannotResurrectCancelledCurrentPreflight() async throws {
+        try await checkFailedInAppAdd(preflightFinishesFirst: true)
+    }
+
+    func testFailedInAppAddDoesNotInvalidatePendingCurrentPreflight() async throws {
+        try await checkFailedInAppAdd(preflightFinishesFirst: false)
+    }
+
+    private func checkFailedInAppAdd(preflightFinishesFirst: Bool) async throws {
+        let current = RouteProbeGate()
+        let candidate = RouteProbeGate()
+        defer {
+            current.fail(CancellationError())
+            candidate.fail(CancellationError())
+        }
+        let target = "https://candidate.example.invalid"
+        let (store, app, _) = makeIdentityStores(routeProbe: { endpoint, _, _ in
+            if endpoint == target {
+                try await candidate.wait()
+            } else {
+                try await current.wait()
+            }
+        })
+        let original = try await saveProfile("a", in: app)
+        app.connectionStatus = .failed("timeout")
+        app.lastError = "timeout"
+        let preflight = Task { await app.preflightConnection(force: true) }
+        try await waitUntil { current.isWaiting }
+        XCTAssertEqual(app.connectionStatus, .testing)
+        let adding = Task {
+            try await store.addConnectionProfile(endpoint: target, token: UUID().uuidString, displayName: "Candidate")
+        }
+        try await waitUntil { candidate.isWaiting }
+        func finishPreflight() async {
+            preflight.cancel()
+            current.fail(CancellationError())
+            _ = await preflight.value
+            XCTAssertEqual(app.connectionStatus, .failed("timeout"))
+        }
+        if preflightFinishesFirst { await finishPreflight() }
+        let revision = app.connectionStatusRevision
+        candidate.fail(URLError(.cannotConnectToHost))
+        do {
+            _ = try await adding.value
+            XCTFail("不可达的候选不应提交")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cannotConnectToHost)
+        }
+        XCTAssertNil(store.inFlightConnectionChangeGeneration)
+        XCTAssertEqual(app.activeConnectionProfile, original)
+        XCTAssertEqual(app.connectionStatusRevision, revision, "新增失败不能改写原机预检的版本")
+        if !preflightFinishesFirst {
+            XCTAssertEqual(app.connectionStatus, .testing)
+            await finishPreflight()
+        }
+        XCTAssertEqual(app.connectionStatus, .failed("timeout"), "原机预检已退出，不能恢复到检测中")
+        XCTAssertEqual(app.lastError, "timeout")
+    }
+
     func testFailedExternalPairingKeepsCurrentProbeAndCredentialTermination() async throws {
         let failure = URLError(.cannotConnectToHost)
         for terminated in [false, true] {

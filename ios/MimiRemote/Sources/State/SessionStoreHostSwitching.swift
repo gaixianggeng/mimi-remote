@@ -753,11 +753,6 @@ extension SessionStore {
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
         }
-        let previousStatus = appStore.connectionStatus
-        let previousError = appStore.lastError
-        let previousDuration = appStore.lastConnectionTestDurationMillis
-        let previousReport = appStore.lastConnectionTestReport
-        let previousRecentReports = appStore.recentConnectionTestReports
         let previousSessionTermination = connectionTermination
         let previousAppTermination = appStore.connectionTermination
         var preparedCandidate: PreparedConnectionSettings?
@@ -803,15 +798,8 @@ extension SessionStore {
             )
             let terminationChanged = connectionTermination != previousSessionTermination
                 || appStore.connectionTermination != previousAppTermination
-            // 切换已配对电脑和打开外部链接只验证候选，提交前不写当前电脑的测速和连接状态。
-            // 回写快照会吞掉原机的新结论，甚至让在途预检因版本号变化无法退出 .testing。
-            if switchTargetProfileID == nil, pairingLinkAttemptID == nil, !terminationChanged {
-                appStore.connectionStatus = previousStatus
-                appStore.lastError = previousError
-                appStore.lastConnectionTestDurationMillis = previousDuration
-                appStore.lastConnectionTestReport = previousReport
-                appStore.recentConnectionTestReports = previousRecentReports
-            }
+            // 验证候选不会发布原机的连接状态。失败时保留原机预检的最新结论，
+            // 即使回写相同的 .testing 也会增加版本号，阻止取消中的预检恢复状态。
             // 回滚失败需要重新配对，不能被普通取消吞掉。外链仍由调用方按操作标识判断归属。
             if case HostCredentialRecoveryRequired.rollbackFailed = error { throw error }
             // 失效代次不能再上报；仍有效的外部配对由调用方区分取消与明确失败。
