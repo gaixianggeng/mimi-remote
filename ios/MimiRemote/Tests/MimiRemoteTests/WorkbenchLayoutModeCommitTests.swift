@@ -1268,6 +1268,53 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(rebuilds, 3)
     }
 
+    func testSidebarSnapshotSharesCountsAndInvalidatesAcrossScopeAndTimeChanges() {
+        let cache = WorkbenchSidebarShortcutCache()
+        let store = makeShortcutStore()
+        let now = Date(timeIntervalSince1970: 1_700_000_100)
+        let sample = makeSampleSession(id: "one", title: "Original")
+        store.sessions = [sample]
+        let layout = WorkbenchLayout(containerWidth: 1200, horizontalSizeClass: .regular, isPad: true)
+        var builds = 0
+        func sections(at time: Date) -> [SessionSidebarSection] {
+            builds += 1
+            return SessionListPresentation.sidebarSections(
+                store.openedWorkspaceSessionLibrarySessions,
+                completionObservedAtByID: store.historyCompletionObservedAtBySessionID,
+                now: time
+            )
+        }
+        func snapshot(_ time: Date) -> WorkbenchSidebarShortcutCache.Snapshot {
+            cache.snapshot(sessionStore: store, now: time) { sections(at: time) }
+        }
+        XCTAssertEqual(snapshot(now).workspaceCounts, ["project-a": 1])
+        let keys = cache.shortcuts(
+            layout: layout, hasConfiguredHost: true, sessionStore: store, now: now, monitorSections: { sections(at: now) }
+        )
+        XCTAssertEqual(keys.map(\.id), ["one"])
+        XCTAssertEqual(builds, 1)
+        store.controlledGlobalSessionIDs = [sample.id]
+        XCTAssertEqual(store.sessionLibrarySessions(workspaceID: "all").count, 1)
+        XCTAssertTrue(snapshot(now).workspaceCounts.isEmpty)
+        XCTAssertTrue(snapshot(now).sections.isEmpty)
+        XCTAssertEqual(builds, 2)
+        store.recordWorkspaceDirectorySessionPage(
+            [sample], in: store.recentWorkspaces[0], runtimeProvider: "codex", replacing: true
+        )
+        XCTAssertEqual(snapshot(now).workspaceCounts, ["project-a": 1])
+        XCTAssertEqual(builds, 3)
+        store.setHistoryCompletionObservedAtBySessionID([sample.id: now])
+        let expires = now.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow)
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(expires).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(expires.addingTimeInterval(1)).sections.map(\.kind), [.recent])
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        XCTAssertEqual(snapshot(now.addingTimeInterval(-1)).sections.map(\.kind), [.recent])
+        XCTAssertEqual(snapshot(now).sections.map(\.kind), [.justCompleted])
+        let other = makeShortcutStore()
+        XCTAssertTrue(cache.snapshot(sessionStore: other, now: now, monitorSections: { [] }).workspaceCounts.isEmpty)
+    }
+
     func testCompactNavigationSkipsSidebarLifecycleObservations() {
         let sampleSessions = (1...12).map { index in
             makeSampleSession(id: "session-\(index)", title: "Session \(index)")

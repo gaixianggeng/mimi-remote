@@ -405,6 +405,16 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         )
     }
 
+    static func batchDifference(
+        from oldIDs: [String], to newIDs: [String], idsChanged: Bool, canBatchUpdate: () -> Bool
+    ) -> CollectionDifference<String>? {
+        // 纯内容更新不需要检查列表结构，也不需要为新旧行分别建集合判重。
+        guard idsChanged, canBatchUpdate(),
+              Set(newIDs).count == newIDs.count,
+              Set(oldIDs).count == oldIDs.count else { return nil }
+        return newIDs.difference(from: oldIDs)
+    }
+
     private func applyIncrementalRowUpdate(
         rows: [ConversationTimelineCollectionRow],
         tailSentinelHeight: CGFloat,
@@ -435,14 +445,12 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             : nil
 
         let oldIDs = displayedRowIDs
-        let canBatchUpdate = hasLoadedInitialData
-            && collectionView.window != nil
-            && collectionView.numberOfSections == 2
-            && collectionView.numberOfItems(inSection: 0) == oldIDs.count
-            && Set(newIDs).count == newIDs.count
-            && Set(oldIDs).count == oldIDs.count
-
-        let diff = idsChanged && canBatchUpdate ? newIDs.difference(from: oldIDs) : nil
+        let diff = Self.batchDifference(from: oldIDs, to: newIDs, idsChanged: idsChanged) {
+            hasLoadedInitialData
+                && collectionView.window != nil
+                && collectionView.numberOfSections == 2
+                && collectionView.numberOfItems(inSection: 0) == oldIDs.count
+        }
 
         let oldContentHeight = layout.collectionViewContentSize.height
         currentEnvironmentToken = environmentToken

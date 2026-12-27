@@ -116,6 +116,139 @@ extension ConversationScrollStabilityTests {
         XCTAssertTrue(collectionView.collectionViewLayout === layout)
     }
 
+    private func timelineEstimate(_ item: ConversationTimelineItem) -> CGFloat {
+        ConversationTimelineView.estimatedRowHeight(
+            for: item, hasTimestamp: false, insets: EdgeInsets(), minimumHeight: 0
+        )
+    }
+
+    func testTimelineEstimateTracksUnicodeAndSplitMarkersAcrossCopies() {
+        let prefix = String(repeating: "👩🏽‍💻", count: 23)
+        let original = ConversationMessage(role: .assistant, content: prefix + "e")
+        var reply = original
+        XCTAssertEqual(timelineEstimate(.message(original)), 54)
+        reply.appendContent("\u{301}")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 54)
+        let decomposed = reply
+        reply.content = prefix + "é"
+        XCTAssertEqual(reply.content, decomposed.content)
+        XCTAssertNotEqual(reply.contentByteCount, decomposed.contentByteCount)
+#if DEBUG
+        XCTAssertTrue(decomposed.hasCachedTimelineTextMetricsForTesting)
+        XCTAssertFalse(reply.hasCachedTimelineTextMetricsForTesting)
+#endif
+        XCTAssertEqual(timelineEstimate(.processMessage(reply)), 54)
+
+        reply.appendContent("!")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 76)
+        reply.appendContent("[")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 296)
+        XCTAssertEqual(timelineEstimate(.message(original)), 54)
+        XCTAssertEqual(timelineEstimate(.message(decomposed)), 54)
+        reply.content = "agentd-history-media:/"
+        XCTAssertEqual(timelineEstimate(.message(reply)), 54)
+        reply.appendContent("/")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 274)
+        reply.content = "AGENTD-HISTORY-MEDIA://"
+        XCTAssertEqual(timelineEstimate(.message(reply)), 54)
+    }
+
+    func testTimelineEstimateSurvivesSameIDReplacementAndReselection() throws {
+        let plain = ConversationMessage(role: .assistant, content: "xx")
+        let image = ConversationMessage(id: plain.id, role: .assistant, content: "![", createdAt: plain.createdAt)
+        XCTAssertEqual(plain.contentRevision, image.contentRevision)
+        XCTAssertEqual(plain.contentByteCount, image.contentByteCount)
+        let cache = ConversationTimelineItemCache()
+        let a = ScopedSessionID(profileID: "test", sessionID: "a")
+        let b = ScopedSessionID(profileID: "test", sessionID: "b")
+        func estimate(_ message: ConversationMessage, in scope: ScopedSessionID) throws -> CGFloat {
+            let snapshot = cache.snapshot(from: [message], scope: scope)
+            return timelineEstimate(try XCTUnwrap(snapshot.rows.first))
+        }
+        XCTAssertEqual(try estimate(plain, in: a), 54)
+        XCTAssertEqual(try estimate(image, in: a), 274)
+        XCTAssertEqual(try estimate(plain, in: b), 54)
+        XCTAssertEqual(try estimate(image, in: a), 274)
+    }
+
+    func testTimelineEstimateCapsUnicodeLinesButFindsImagesBeyondTheCap() {
+        var reply = ConversationMessage(role: .assistant, content: String(repeating: "👩🏽‍💻", count: 840))
+        XCTAssertEqual(timelineEstimate(.message(reply)), 802)
+        reply.appendContent("字")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 824)
+        reply.appendContent(String(repeating: "x", count: 5000) + "![alt](image)")
+        XCTAssertEqual(timelineEstimate(.message(reply)), 1044)
+    }
+
+    func testTimelineEstimateUsesCurrentAttachmentsAndLayout() {
+        var message = ConversationMessage(role: .user, content: "", turnPayload: .init(input: [.text("x")]))
+        XCTAssertEqual(timelineEstimate(.message(message)), 54)
+        message.turnPayload?.input = [.localImage(path: "sample.png")]
+        XCTAssertEqual(timelineEstimate(.message(message)), 214)
+        message.turnPayload?.input += Array(repeating: .image(url: "sample"), count: 4)
+        XCTAssertEqual(timelineEstimate(.message(message)), 694)
+        message.turnPayload = nil
+        let insets = EdgeInsets(top: 3, leading: 8, bottom: 5, trailing: 8)
+        XCTAssertEqual(ConversationTimelineView.estimatedRowHeight(
+            for: .message(message), hasTimestamp: true, insets: insets, minimumHeight: 44
+        ), 90)
+        XCTAssertEqual(ConversationTimelineView.estimatedRowHeight(
+            for: .processMessage(message), hasTimestamp: false, insets: insets, minimumHeight: 100
+        ), 100)
+    }
+
+    func testTimelineBatchDifferenceSkipsStableIDsAndRejectsDuplicates() throws {
+        func difference(_ old: [String], _ new: [String], ready: Bool = true) -> CollectionDifference<String>? {
+            ConversationTimelineCollectionViewController.batchDifference(from: old, to: new, idsChanged: old != new) {
+                XCTAssertNotEqual(old, new, "仅正文改变时不应检查批更新条件")
+                return ready
+            }
+        }
+        let before = ["a", "b"]
+        let after = ["c", "a"]
+        XCTAssertNil(difference(before, before))
+        XCTAssertNil(difference(before, after, ready: false))
+        XCTAssertNil(difference(["a", "a"], after))
+        XCTAssertNil(difference(before, ["c", "c"]))
+        let diff = try XCTUnwrap(difference(before, after))
+        XCTAssertEqual(before.applying(diff), after)
+    }
+
+    func testTimelineEstimateStreamingTimingComparison() {
+        // 对照旧版无附件行的完整正文扫描。预热历史行，每轮只追加最后一条消息。
+        func uncached(_ message: ConversationMessage) -> CGFloat {
+            let lines = max(1, min(36, (message.content.count + 23) / 24))
+            let image = message.content.contains("![") || message.content.contains("agentd-history-media://")
+            return CGFloat(lines) * 22 + 32 + (image ? 220 : 0)
+        }
+        let text = String(repeating: "长会话 e\u{301} 👨‍👩‍👧‍👦\r\n", count: 128)
+        let history = (0..<96).map { index in
+            let marker = ["", "![", "agentd-history-media://"][index % 3]
+            return ConversationMessage(role: .assistant, content: "\(index) \(text)\(marker)")
+        }
+        XCTAssertEqual(history.map(uncached), history.map { timelineEstimate(.message($0)) })
+#if DEBUG
+        XCTAssertTrue(history.allSatisfy { $0.hasCachedTimelineTextMetricsForTesting })
+#endif
+        var reply = ConversationMessage(role: .assistant, content: String(repeating: "a", count: 23))
+        var samples = ["iteration,uncached_ns,cached_ns"]
+        for (index, delta) in ["e", "\u{301}", "!", "[", "图", "]", "(", ")"].enumerated() {
+            reply.appendContent(delta)
+            let messages = history + [reply]
+            let start = DispatchTime.now().uptimeNanoseconds
+            let expected = messages.map(uncached)
+            let middle = DispatchTime.now().uptimeNanoseconds
+            let actual = messages.map { timelineEstimate(.message($0)) }
+            let end = DispatchTime.now().uptimeNanoseconds
+            XCTAssertEqual(actual, expected)
+            samples.append("\(index),\(middle - start),\(end - middle)")
+        }
+        let attachment = XCTAttachment(string: samples.joined(separator: "\n"))
+        attachment.name = "timeline-row-estimates"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     func testUpwardSelfSizingAboveViewportAtomicallyCompensatesContentOffset() {
         let (layout, collectionView) = makeLayoutAndCollectionView(height: 800)
         let items = (0..<30).map { makeItem(id: "row-\($0)", estimatedHeight: 100) }
