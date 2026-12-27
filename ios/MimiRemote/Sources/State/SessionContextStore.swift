@@ -3,7 +3,16 @@ import Foundation
 @MainActor
 final class SessionContextStore: ObservableObject {
     @Published private var activeProfileID = ""
-    @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
+    // Keep a single owner of the dictionary. Publishing the collection itself
+    // forces a copy on each subscript write, even when importing one list page.
+    private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
+    private enum Publication { case immediate, batching, notified }
+    private var publication = Publication.immediate
+
+    // Only list projections can be rebuilt by revisiting a page. Keep the last
+    // transcript-sized window after those rows leave the canonical collection.
+    private var listOrder: [String: [SessionID: UInt64]] = [:]
+    private var nextListOrder: UInt64 = 0
 
     let turnProgress = TurnProgressStore()
     var onHarnessRevocation: ((HarnessMemberOwner?, Set<SessionID>) -> Void)?
@@ -33,9 +42,13 @@ final class SessionContextStore: ObservableObject {
                 return row.harnessMember || status.isTerminal || (row.isHistory && status == .unknown)
             }
             context.harnessTeam = nil
-            self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
-            if !context.subagents.isEmpty { self.turnProgress.directory(for: key).update(context.subagents) }
-            if self.contextsBySessionID[key] != context { self.contextsBySessionID[key] = context }
+            if context.subagents.isEmpty {
+                self.memberIndices[key] = nil
+            } else {
+                self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
+                self.turnProgress.directory(for: key).update(context.subagents)
+            }
+            if self.contextsBySessionID[key] != context { self.setContext(context, for: key) }
         }
     }
 
@@ -68,6 +81,7 @@ final class SessionContextStore: ObservableObject {
 
     func remove(profileID: String) {
         turnProgress.remove(profileID: profileID)
+        listOrder[profileID] = nil
         harnessLedgers = harnessLedgers.filter { $0.key.profileID != profileID }
         harnessDirectory = harnessDirectory.filter { $0.key.profileID != profileID }
         installations[profileID] = nil
@@ -76,6 +90,7 @@ final class SessionContextStore: ObservableObject {
         memberIndices = memberIndices.filter { $0.key.profileID != profileID }
         let filteredContexts = contextsBySessionID.filter { $0.key.profileID != profileID }
         if filteredContexts.count != contextsBySessionID.count {
+            notifyContextChange()
             contextsBySessionID = filteredContexts
         }
     }
@@ -85,6 +100,102 @@ final class SessionContextStore: ObservableObject {
             return nil
         }
         return contextsBySessionID[scopedSessionID(for: sessionID)]
+    }
+
+    private func notifyContextChange() {
+        switch publication {
+        case .immediate: break
+        case .batching: publication = .notified
+        case .notified: return
+        }
+        objectWillChange.send()
+    }
+
+    private func setContext(_ context: SessionContextSnapshot?, for key: ScopedSessionID) {
+        notifyContextChange()
+        contextsBySessionID[key] = context
+        // A later live event, member attachment or history read may be richer
+        // than the list projection. Only a new list row can nominate it again.
+        listOrder[key.profileID]?[key.sessionID] = nil
+    }
+
+    // Merge in order so later rows see earlier ownership and member updates.
+    // Publish before the first actual change, including in nested callbacks.
+    func upsertSessions(_ sessions: [AgentSession]) {
+        let startsBatch = publication == .immediate
+        if startsBatch { publication = .batching }
+        defer { if startsBatch { publication = .immediate } }
+        // Language lookup reads preferences. Share it within this synchronous
+        // page only, so a later language change still updates the projection.
+        lazy var localLabel = L10n.text("ui.local")
+        for session in sessions {
+            mergeSession(session, localLabel: localLabel)
+            if Self.requiresLiveState(session)
+                || session.context?.sessionID.map({ $0 != session.id }) == true
+                || contextsBySessionID[scopedSessionID(for: session.id)]?.git != session.context?.git {
+                listOrder[activeProfileID]?[session.id] = nil
+                continue
+            }
+            nextListOrder &+= 1
+            listOrder[activeProfileID, default: [:]][session.id] = nextListOrder
+        }
+    }
+
+    func trimListSummaries(keeping current: Set<SessionID>, isProtected: (SessionID) -> Bool) {
+        let limit = ConversationStore.retainedSessionLimit
+        guard let order = listOrder[activeProfileID], order.count > limit else { return }
+        let outside = order.filter { !current.contains($0.key) }
+        guard outside.count > limit else { return }
+
+        // A sparse child may name a parent without contributing a member row.
+        // Preserve both spellings even when that parent looks like plain history.
+        var parents = Set<SessionID>()
+        for (key, context) in contextsBySessionID where key.profileID == activeProfileID {
+            guard let parent = context.parentThreadID, !parent.isEmpty else { continue }
+            parents.insert(parent)
+            if !parent.hasPrefix("codex_") { parents.insert("codex_" + parent) }
+        }
+        let reusable = outside.filter { id, _ in
+            guard !parents.contains(id), !isProtected(id) else { return false }
+            let key = scopedSessionID(for: id)
+            guard let context = contextsBySessionID[key], Self.isListSummary(context) else { return false }
+            return historyOrdinals[key] == nil && harnessLedgers[key] == nil && harnessDirectory[key] == nil
+                && memberIndices[key] == nil && !turnProgress.hasState(for: key)
+        }
+        guard reusable.count > limit else { return }
+        let expired = reusable.sorted { $0.value > $1.value }.dropFirst(limit)
+        notifyContextChange()
+        for (id, _) in expired {
+            let key = scopedSessionID(for: id)
+            contextsBySessionID[key] = nil
+            providers[key] = nil
+            listOrder[activeProfileID]?[id] = nil
+        }
+    }
+
+    private static func requiresLiveState(_ session: AgentSession) -> Bool {
+        session.isRunning || session.activeTurnID != nil || session.pendingApproval != nil
+            || session.pendingUserInput != nil || session.isLocalDraft || session.writerHeldElsewhere == true
+    }
+
+    private static func isListSummary(_ context: SessionContextSnapshot) -> Bool {
+        guard let status = context.status, status.activeFlags.isEmpty,
+              context.parentThreadID == nil, context.isSubagent != true, context.subagents.isEmpty,
+              context.tasks.isEmpty, context.goal == nil, context.harnessTeam == nil,
+              context.harnessFacts.isEmpty, context.progressChanges.isEmpty, context.tokenUsage == nil,
+              !context.refreshHarnessDirectory else { return false }
+        switch status.type {
+        case "notLoaded", "idle", "history", "closed", "completed": break
+        default: return false
+        }
+        // These are the source IDs emitted by thread/list and the local fallback.
+        // Unknown, incremental sources must not disappear with a sparse update.
+        return context.sources.allSatisfy {
+            switch $0.id {
+            case "session_source", "thread_source", "forked_from", "project": return true
+            default: return false
+            }
+        }
     }
 
     func upsert(_ context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
@@ -102,7 +213,7 @@ final class SessionContextStore: ObservableObject {
                 if provider != "deepseek" { harnessDirectory[scopedSessionID] = nil }
                 memberIndices[scopedSessionID] = nil
                 historyOrdinals[scopedSessionID] = nil
-                contextsBySessionID[scopedSessionID] = nil
+                setContext(nil, for: scopedSessionID)
             }
             providers[scopedSessionID] = provider
         }
@@ -130,6 +241,14 @@ final class SessionContextStore: ObservableObject {
                 }
             }
         }
+        // Replayed list rows may only have a new retrieval time. Skip the
+        // environment/source merge, but always process progress and member deltas.
+        if context.progressChanges.isEmpty, next.subagents.isEmpty, next.tasks.isEmpty,
+           let existing = contextsBySessionID[scopedSessionID] {
+            var replay = next
+            replay.updatedAt = existing.updatedAt
+            if replay == existing, Self.hasUniqueSourceIDs(next.sources) { return }
+        }
         let merged = mergeContext(next, key: scopedSessionID)
         if !context.progressChanges.isEmpty || !next.subagents.isEmpty {
             let accepted = context.progressChanges.map { change in
@@ -149,7 +268,7 @@ final class SessionContextStore: ObservableObject {
         guard contextsBySessionID[scopedSessionID] != merged else {
             return
         }
-        contextsBySessionID[scopedSessionID] = merged
+        setContext(merged, for: scopedSessionID)
         attachSubagentsToParents(changes: next.subagents, merged: merged)
     }
 
@@ -248,7 +367,7 @@ final class SessionContextStore: ObservableObject {
             turnProgress.directory(for: key).update(ledger.rows)
             memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })
         }
-        contextsBySessionID[key] = context
+        setContext(context, for: key)
     }
 
     func recoverHarnessTeam(
@@ -263,6 +382,14 @@ final class SessionContextStore: ObservableObject {
     }
 
     func upsert(from session: AgentSession) {
+        // Pending work can change without altering the context projection.
+        if Self.requiresLiveState(session) {
+            listOrder[activeProfileID]?[session.id] = nil
+        }
+        mergeSession(session, localLabel: L10n.text("ui.local"))
+    }
+
+    private func mergeSession(_ session: AgentSession, localLabel: @autoclosure () -> String) {
         if var context = session.context {
             if context.goal == nil {
                 context.goal = session.goal
@@ -288,7 +415,7 @@ final class SessionContextStore: ObservableObject {
             environment: SessionContextEnvironment(
                 id: "local",
                 kind: "local",
-                label: L10n.text("ui.local"),
+                label: localLabel(),
                 cwd: session.dir,
                 provider: session.runtimeProvider ?? session.source,
                 runtimeProvider: session.runtimeProvider
@@ -322,7 +449,7 @@ final class SessionContextStore: ObservableObject {
         }
         context.goal = nil
         context.updatedAt = Date()
-        contextsBySessionID[scopedSessionID] = context
+        setContext(context, for: scopedSessionID)
     }
 
     func clearPendingApprovalTasks(sessionID: SessionID) {
@@ -342,7 +469,7 @@ final class SessionContextStore: ObservableObject {
         }
         context.tasks = filtered
         context.updatedAt = Date()
-        contextsBySessionID[scopedSessionID] = context
+        setContext(context, for: scopedSessionID)
     }
 
     /// 把子 Agent 审批副本挂到父会话目录，或在解决后显式清除。
@@ -429,7 +556,7 @@ final class SessionContextStore: ObservableObject {
                     }
                 }
                 if contextsBySessionID[key] != next {
-                    contextsBySessionID[key] = next
+                    setContext(next, for: key)
                 }
             }
         }
@@ -486,7 +613,7 @@ final class SessionContextStore: ObservableObject {
                 changed = true
             }
         }
-        if changed { contextsBySessionID[key] = context }
+        if changed { setContext(context, for: key) }
     }
 
     func clearLiveApprovals(parent: SessionID) {
@@ -516,7 +643,8 @@ final class SessionContextStore: ObservableObject {
                 guard let index = memberIndices[key]?[row.id] else { return false }
                 return base?.subagents[index].displayName != members[index].displayName
             }) {
-                turnProgress.directory(for: key).update(members)
+                let appendedOne = update.subagents.count == 1 && members.count == (base?.subagents.count ?? 0) + 1
+                turnProgress.directory(for: key).update(members, appendedOne: appendedOne)
             }
         }
         var merged = Self.merged(base: base, update: update, maxTasks: maxTasks, members: members)
@@ -604,11 +732,23 @@ final class SessionContextStore: ObservableObject {
         return out
     }
 
+    // A new snapshot can still contain duplicate source IDs. Replaying it
+    // must apply the normal de-duplication, including the anonymous fallback.
+    private static func hasUniqueSourceIDs(_ sources: [SessionContextSource]) -> Bool {
+        guard sources.count > 1 else { return true }
+        var ids = Set<String>()
+        return sources.allSatisfy { !$0.id.isEmpty && ids.insert($0.id).inserted }
+    }
+
     private static func mergeSources(
         _ base: [SessionContextSource],
         _ update: [SessionContextSource]
     ) -> [SessionContextSource] {
-        mergeUnique(update + base) { source in
+        if update.isEmpty, hasUniqueSourceIDs(base) { return base }
+        if base.count == 1, update.count == 1, !base[0].id.isEmpty, base[0].id == update[0].id {
+            return update
+        }
+        return mergeUnique(update + base) { source in
             source.id.isEmpty ? "\(source.kind):\(source.label)" : source.id
         }
     }

@@ -903,8 +903,28 @@ extension SessionStore {
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
     }
 
+    func trimListContexts(keeping current: Set<SessionID>) {
+        // Build a lookup only when enough rows actually left the loaded list.
+        lazy var searchIDs = Set(remoteSessionSearchResults.map(\.id))
+        contextStore.trimListSummaries(keeping: current) { id in
+            searchIDs.contains(id) || retainsContextOutsideList(id)
+        }
+    }
+
+    private func retainsContextOutsideList(_ id: SessionID) -> Bool {
+        if id == selectedSessionID || id == connectedSessionID || id == relatedSessionSocketID
+            || pinnedSessionIDs.contains(id) || id == selectedCarStatusSession?.sessionID { return true }
+        if queuedRunningTurnsBySessionID[id] != nil || pendingPermissionTurnBoundariesBySessionID[id] != nil
+            || queuedSessionSockets[id] != nil || pendingGuidanceBySessionID[id] != nil
+            || pendingApprovalDecisionIDsBySessionID[id] != nil || pendingUserInputRequestsBySessionID[id] != nil
+            || pendingUserInputResponseIDsBySessionID[id] != nil { return true }
+        return missingRunningSessionStateByID[id] != nil || missingRunningSessionReconciliationTasksByID[id] != nil
+            || conversationStore.hasLoadedHistory(sessionID: id) || !conversationStore.messages(for: id).isEmpty
+    }
+
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
         codexSessionSync.prune(validSessionIDs)
+        trimListContexts(keeping: validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity
         // 继续留在字典里没有业务价值，长时间浏览大量历史时还会慢慢堆内存。
         historyPreviousCursorBySessionID = historyPreviousCursorBySessionID.filter { validSessionIDs.contains($0.key) }

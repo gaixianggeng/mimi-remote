@@ -3098,9 +3098,7 @@ extension SessionStore {
     }
 
     func ingestSessionContexts(_ items: [AgentSession]) {
-        for session in items {
-            contextStore.upsert(from: session)
-        }
+        contextStore.upsertSessions(items)
     }
 
     func ingestHistoryContext(_ context: SessionContextSnapshot?, fallbackSessionID: SessionID) {

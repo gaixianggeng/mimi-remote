@@ -177,3 +177,75 @@ final class SessionHistoryReadStateTests: XCTestCase {
         )
     }
 }
+
+extension SessionHistoryReadStateTests {
+    func testReadStateStoreFollowsAnotherWriterRemovalAndReset() throws {
+        let other = SessionHistoryReadStateStore(defaults: defaults)
+        func read(_ profileID: String) -> [SessionID: SessionHistoryReadState] {
+            SessionHistoryReadStateStore(defaults: defaults).load(
+                profileID: profileID, legacyEndpoint: "", profiles: []
+            )
+        }
+        var first = SessionHistoryReadState()
+        first.observedRunning = true
+        var second = SessionHistoryReadState()
+        second.pendingTurnID = "other-turn"
+        readStateStore.save(["same": first], profileID: "first")
+        other.save(["same": second], profileID: "second")
+        first.pendingTurnID = "updated-turn"
+        readStateStore.save(["same": first], profileID: "first")
+        XCTAssertEqual(read("first")["same"], first)
+        XCTAssertEqual(read("second")["same"], second)
+        other.remove(profileID: "second")
+        readStateStore.save(["same": first], profileID: "first")
+        XCTAssertTrue(read("second").isEmpty)
+        defaults.removeObject(forKey: readStateStore.key)
+        readStateStore.save(["same": second], profileID: "second")
+        XCTAssertTrue(read("first").isEmpty)
+        XCTAssertEqual(read("second")["same"], second)
+    }
+
+    func testReadStateStorePreservesUnreadableBytesUntilRecovery() throws {
+        let damaged = Data(#"{"byProfileID":{"other":"#.utf8)
+        let key = readStateStore.key
+        var state = SessionHistoryReadState()
+        state.observedRunning = true
+        readStateStore.save(["row": state], profileID: "first")
+        defaults.set(damaged, forKey: key)
+        let result = readStateStore.load(profileID: "first", legacyEndpoint: "", profiles: [])
+        XCTAssertTrue(result.isEmpty)
+        readStateStore.save(["row": state], profileID: "first")
+        readStateStore.remove(profileID: "first")
+        XCTAssertEqual(defaults.data(forKey: key), damaged)
+        defaults.set("unexpected value", forKey: key)
+        readStateStore.save(["row": state], profileID: "first")
+        XCTAssertEqual(defaults.string(forKey: key), "unexpected value")
+        defaults.removeObject(forKey: key)
+        readStateStore.save(["row": state], profileID: "first")
+        XCTAssertEqual(
+            SessionHistoryReadStateStore(defaults: defaults).load(
+                profileID: "first", legacyEndpoint: "", profiles: []
+            )["row"], state
+        )
+    }
+
+    func testReadStateStoreKeepsUniqueLegacyMigrationAcrossRepeatedSaves() throws {
+        let endpoint = "https://offline.invalid"
+        let first = ConnectionProfile(id: "first", displayName: "A", endpoint: endpoint, lastSuccessfulAt: nil)
+        let second = ConnectionProfile(id: "second", displayName: "B", endpoint: endpoint, lastSuccessfulAt: nil)
+        var storage = SessionHistoryReadStateStore.Storage()
+        var state = SessionHistoryReadState()
+        state.pendingTurnID = "prior"
+        storage.byEndpoint[AgentAPIClient.normalizedEndpoint(endpoint)] = ["shared": state]
+        defaults.set(try JSONEncoder().encode(storage), forKey: readStateStore.key)
+        let ambiguous = readStateStore.load(profileID: first.id, legacyEndpoint: endpoint, profiles: [first, second])
+        XCTAssertTrue(ambiguous.isEmpty)
+        let migrated = readStateStore.load(profileID: first.id, legacyEndpoint: endpoint, profiles: [first])
+        XCTAssertEqual(migrated["shared"], state)
+        state.pendingTurnID = "next"
+        readStateStore.save(["shared": state], profileID: first.id)
+        readStateStore.remove(profileID: first.id)
+        let fresh = SessionHistoryReadStateStore(defaults: defaults)
+        XCTAssertTrue(fresh.load(profileID: second.id, legacyEndpoint: endpoint, profiles: [second]).isEmpty)
+    }
+}

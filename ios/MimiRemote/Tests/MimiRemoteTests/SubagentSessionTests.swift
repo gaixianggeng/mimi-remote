@@ -1342,3 +1342,437 @@ extension ConversationDataFlowTests {
         XCTAssertNil(store.relatedSessionSocket)
     }
 }
+
+extension ConversationDataFlowTests {
+    private func makeBatchContextStore() -> SessionStore {
+        SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+    }
+
+    func testThousandSessionPagePublishesOnlyForChanges() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        var page = (0..<1_000).map { index in
+            makeSession(id: "row-\(index)", projectID: "sample", title: "Row", status: "history", source: "codex")
+        }
+        var publications = 0
+        var priorStatus: [String?] = []
+        let observation = contexts.objectWillChange.sink {
+            publications += 1
+            priorStatus.append(contexts.context(for: "row-998")?.status?.type)
+        }
+        defer { observation.cancel() }
+
+        func ingest() -> UInt64 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            store.ingestSessionContexts(page)
+            return (DispatchTime.now().uptimeNanoseconds - start) / 1_000
+        }
+
+        store.ingestSessionContexts([])
+        XCTAssertEqual(publications, 0)
+        let first = ingest()
+        let initialCount = publications
+        XCTAssertEqual(initialCount, 1)
+        XCTAssertEqual(page.filter { contexts.context(for: $0.id) != nil }.count, page.count)
+        let replay = ingest()
+        let replayCount = publications - initialCount
+        XCTAssertEqual(replayCount, 0)
+        page[998].status = "running"
+        page[999].status = "waiting_for_input"
+        let refresh = ingest()
+        let changeCount = publications - initialCount - replayCount
+        print("MIMI_CONTEXT_BATCH rows=\(page.count) first_us=\(first) replay_us=\(replay) refresh_us=\(refresh) " +
+              "notifications=\(initialCount),\(replayCount),\(changeCount)")
+        XCTAssertEqual(changeCount, 1)
+        XCTAssertEqual(priorStatus, [nil, "notLoaded"])
+        XCTAssertEqual(contexts.context(for: "row-998")?.status?.type, "active")
+        XCTAssertEqual(contexts.context(for: "row-999")?.status?.type, "active")
+
+        contexts.updateStatus(sessionID: "row-998", status: "failed")
+        XCTAssertEqual(publications, 3)
+        XCTAssertEqual(priorStatus, [nil, "notLoaded", "active"])
+        XCTAssertEqual(contexts.context(for: "row-998")?.status?.type, "systemError")
+    }
+
+    func testBatchPreservesOwnershipAcrossSparseRowsAndProfileSwitches() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        contexts.activate(profileID: "first")
+        let member = SessionContextSubagent(
+            id: "child", parentThreadID: "parent", nickname: "Worker", status: "running"
+        )
+        let child = AgentSession(
+            id: "child", projectID: "sample", project: "Sample", dir: "/sample", title: "Child",
+            status: "running", source: "codex", resumeID: nil, createdAt: Date(timeIntervalSince1970: 3),
+            updatedAt: nil, parentThreadID: "parent", context: SessionContextSnapshot(subagents: [member])
+        )
+        let sparse = makeSession(id: "child", projectID: "sample", title: "Child", status: "history", source: "codex")
+        var publications = 0
+        let observation = contexts.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        store.ingestSessionContexts([child, sparse])
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(contexts.context(for: child.id)?.createdAt, child.createdAt)
+        XCTAssertEqual(contexts.context(for: child.id)?.parentThreadID, "parent")
+        XCTAssertEqual(contexts.context(for: child.id)?.isSubagent, true)
+        XCTAssertEqual(contexts.context(for: child.id)?.status?.type, "notLoaded")
+        XCTAssertEqual(contexts.context(for: "parent")?.subagents.first?.nickname, "Worker")
+        XCTAssertEqual(contexts.context(for: "codex_parent")?.subagents.first?.id, child.id)
+
+        contexts.activate(profileID: "second")
+        XCTAssertNil(contexts.context(for: "parent"))
+        store.ingestSessionContexts([sparse])
+        XCTAssertNil(contexts.context(for: child.id)?.parentThreadID)
+        contexts.activate(profileID: "first")
+        XCTAssertEqual(contexts.context(for: child.id)?.parentThreadID, "parent")
+        let beforeRemoval = publications
+        contexts.remove(profileID: "first")
+        XCTAssertEqual(publications, beforeRemoval + 1)
+        XCTAssertNil(contexts.context(for: "codex_parent"))
+        XCTAssertNil(contexts.context(for: child.id))
+        contexts.activate(profileID: "second")
+        XCTAssertNotNil(contexts.context(for: child.id))
+    }
+
+    func testRebuildMemberIndexAfterTranscriptEviction() {
+        let contexts = SessionContextStore()
+        contexts.activate(profileID: "profile")
+        let key = ScopedSessionID(profileID: "profile", sessionID: "parent")
+        func apply(_ id: String, _ status: String) {
+            let member = SessionContextSubagent(id: id, parentThreadID: key.sessionID, status: status)
+            contexts.upsert(.init(sessionID: key.sessionID, subagents: [member]), fallbackSessionID: nil)
+        }
+        apply("old", "completed")
+        contexts.turnProgress.remove(scope: key)
+        XCTAssertEqual(contexts.context(for: key.sessionID)?.subagents.count, 0)
+        apply("replacement", "running")
+        apply("replacement", "completed")
+        let members = contexts.context(for: key.sessionID)?.subagents
+        XCTAssertEqual(members?.map(\.id), ["replacement"])
+        XCTAssertEqual(members?.first?.status, "completed")
+    }
+}
+
+extension ConversationDataFlowTests {
+    private func historyRow(_ id: String, status: String = "history",
+                            context: SessionContextSnapshot? = nil) -> AgentSession {
+        AgentSession(
+            id: id, projectID: "sample", project: "Sample", dir: "/sample", title: id, status: status,
+            source: "codex", runtimeProvider: "codex", resumeID: id,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 2), context: context
+        )
+    }
+
+    func testContextWindowBoundsListSummariesAndRestoresEvictedRows() throws {
+        let store = makeBatchContextStore()
+        var identifiers: [String] = []
+        let contexts = store.contextStore
+        var first: SessionContextSnapshot?
+        var original: AgentSession?
+        for window in 0..<20 {
+            let rows = (0..<100).map { row -> AgentSession in
+                let id = "window-\(window)-\(row)"
+                let snapshot = SessionContextSnapshot(
+                    sessionID: id, threadID: id, isSubagent: false, status: .init(type: "notLoaded"),
+                    sources: [.init(id: "session_source", kind: "session", label: "cli", subtitle: nil)],
+                    updatedAt: Date(timeIntervalSince1970: 2)
+                )
+                return historyRow(id, context: row.isMultiple(of: 2) ? snapshot : nil)
+            }
+            identifiers += rows.map(\.id)
+            store.replaceSessionsIfChanged(with: rows, projectID: nil)
+            XCTAssertEqual(rows.filter { contexts.context(for: $0.id) != nil }.count, 100)
+            if window == 0 {
+                original = rows[0]
+                first = try XCTUnwrap(contexts.context(for: rows[0].id))
+            }
+        }
+        let retained = identifiers.compactMap { contexts.context(for: $0) }
+        XCTAssertEqual(retained.count, 100 + ConversationStore.retainedSessionLimit)
+        XCTAssertNil(contexts.context(for: identifiers[0]))
+        XCTAssertNotNil(contexts.context(for: "window-18-99"))
+        let row = try XCTUnwrap(original)
+        store.replaceSessionsIfChanged(with: [row], projectID: nil)
+        XCTAssertEqual(contexts.context(for: row.id), first)
+        contexts.upsert(.init(sessionID: row.id, status: .init(type: "active")), fallbackSessionID: nil)
+        XCTAssertEqual(contexts.context(for: row.id)?.createdAt, row.createdAt)
+        XCTAssertEqual(contexts.context(for: row.id)?.threadID, row.resumeID)
+        XCTAssertEqual(contexts.context(for: row.id)?.sources.first?.label, "cli")
+    }
+
+    func testContextWindowKeepsSelectedQueuedLiveAndParentScopes() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let child = SessionContextSnapshot(sessionID: "child", parentThreadID: "root", isSubagent: true,
+                                           status: .init(type: "notLoaded"))
+        let task = SessionContextTask(id: "item", kind: "pending", title: "Check", status: "running")
+        let protected = [
+            historyRow("selected"), historyRow("connected"), historyRow("queued"),
+            historyRow("running", status: "running"), historyRow("approval", status: "waiting_for_approval"),
+            historyRow("input", status: "waiting_for_input"), historyRow("root"), historyRow("codex_root"),
+            historyRow("child", context: child), historyRow("task"), historyRow("live"), historyRow("transcript"),
+            historyRow("search"), historyRow("progress"), historyRow("pinned")
+        ]
+        store.replaceSessionsIfChanged(with: protected, projectID: nil)
+        store.selectedSessionID = "selected"
+        store.connectedSessionID = "connected"
+        store.pinnedSessionIDs = ["pinned"]
+        store.remoteSessionSearchResults = [historyRow("search")]
+        store.queuedRunningTurnsBySessionID["queued"] = [
+            QueuedTurnEntry(sessionID: "queued", payload: .init(prompt: "sample"), clientMessageID: "local", intent: .standard)
+        ]
+        store.conversationStore.replaceMessagesWithoutEquivalenceCheck(
+            [ConversationMessage(role: .user, content: "text", createdAt: Date())], sessionID: "transcript"
+        )
+        contexts.upsert(.init(sessionID: "task", tasks: [task]), fallbackSessionID: nil)
+        contexts.updateStatus(sessionID: "live", status: "running")
+        _ = contexts.prepareHistory(nil, parent: "progress", earlier: false)
+        store.replaceSessionsIfChanged(with: (0..<200).map { historyRow("new-\($0)") }, projectID: nil)
+        store.replaceSessionsIfChanged(with: [historyRow("last")], projectID: nil)
+        for row in protected {
+            XCTAssertNotNil(contexts.context(for: row.id), row.id)
+        }
+        XCTAssertEqual(contexts.context(for: "task")?.tasks.first?.id, task.id)
+        XCTAssertNil(contexts.context(for: "new-0"))
+        contexts.upsert(.init(sessionID: "child", tasks: [task]), fallbackSessionID: nil)
+        XCTAssertEqual(contexts.context(for: "child")?.parentThreadID, "root")
+        XCTAssertEqual(contexts.context(for: "child")?.isSubagent, true)
+    }
+
+    func testContextWindowIsScopedAndDoesNotRecycleRicherUpdates() {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        let first = (0..<128).map { historyRow("common-\($0)") }
+        contexts.activate(profileID: "one")
+        store.replaceSessionsIfChanged(with: first, projectID: nil)
+        let custom = SessionContextSource(id: "source_custom", kind: "custom", label: "External", subtitle: nil)
+        contexts.upsert(.init(sessionID: "common-0", sources: [custom]), fallbackSessionID: nil)
+        store.ingestSessionContexts(first)
+        contexts.activate(profileID: "two")
+        store.ingestSessionContexts(first)
+        store.replaceSessionsIfChanged(with: [], projectID: nil)
+        XCTAssertNil(contexts.context(for: "common-0"))
+        contexts.activate(profileID: "one")
+        XCTAssertEqual(contexts.context(for: "common-0")?.sources.last, custom)
+        store.replaceSessionsIfChanged(with: [historyRow("new")], projectID: nil)
+        XCTAssertNil(contexts.context(for: "common-1"))
+        XCTAssertEqual(contexts.context(for: "common-0")?.sources.last, custom)
+        contexts.remove(profileID: "one")
+        XCTAssertNil(contexts.context(for: "common-0"))
+        contexts.activate(profileID: "two")
+        XCTAssertNotNil(contexts.context(for: "common-127"))
+        contexts.activate(profileID: "one")
+        store.replaceSessionsIfChanged(with: first, projectID: nil)
+        XCTAssertEqual(contexts.context(for: "common-0")?.sources.count, 1)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testStableMessageEvictionKeepsOtherSessionsAndProfilesIndependent() throws {
+        let messages = ConversationStore()
+        func receive(_ text: String, session: String = "one", revision: ModelRevision) {
+            messages.applyAssistantDelta(
+                AgentDelta(text: text, role: .assistant, kind: .message),
+                metadata: AgentEventMetadata(
+                    seq: nil, sessionID: session, turnID: "same-turn", itemID: "same-item",
+                    messageID: nil, clientMessageID: nil, revision: revision, createdAt: nil
+                ),
+                fallbackSessionID: session
+            )
+        }
+        messages.activate(profileID: "first")
+        receive("a", revision: 10)
+        receive("b", session: "two", revision: 10)
+        let one = try XCTUnwrap(messages.messages(for: "one").first?.id)
+        let two = try XCTUnwrap(messages.messages(for: "two").first?.id)
+        XCTAssertNotEqual(one, two)
+
+        messages.activate(profileID: "second")
+        receive("c", revision: 10)
+        let otherHost = try XCTUnwrap(messages.messages(for: "one").first?.id)
+        XCTAssertNotEqual(one, otherHost)
+        messages.activate(profileID: "first")
+        messages.reset(sessionID: "one")
+        receive("new", revision: 1)
+        receive("stale", session: "two", revision: 1)
+        XCTAssertEqual(messages.messages(for: "one").first?.content, "new")
+        XCTAssertNotEqual(messages.messages(for: "one").first?.id, one)
+        XCTAssertEqual(messages.messages(for: "two").first?.content, "b")
+        XCTAssertEqual(messages.messages(for: "two").first?.id, two)
+        messages.activate(profileID: "second")
+        messages.remove(profileID: "first")
+        receive("stale", revision: 1)
+        XCTAssertEqual(messages.messages(for: "one").first?.content, "c")
+        XCTAssertEqual(messages.messages(for: "one").first?.id, otherHost)
+        messages.activate(profileID: "first")
+        receive("replacement", session: "two", revision: 1)
+        XCTAssertEqual(messages.messages(for: "two").first?.content, "replacement")
+        XCTAssertNotEqual(messages.messages(for: "two").first?.id, two)
+    }
+
+    func testHistoryEvictionRebuildsStableIDsButLiveSessionKeepsItsIdentity() throws {
+        let messages = ConversationStore()
+        let page = (0..<100).map { i in
+            CodexHistoryMessage(id: "item-\(i)", role: "assistant", content: "history-\(i)",
+                                createdAt: Date(timeIntervalSince1970: TimeInterval(i + 1)), revision: 2)
+        }
+        messages.replaceHistorySnapshot(page, sessionID: "first")
+        let oldIDs = messages.messages(for: "first").map(\.id)
+        XCTAssertEqual(oldIDs.count, page.count)
+        for i in 0..<ConversationStore.retainedSessionLimit {
+            messages.setHistory(page, sessionID: "window-\(i)")
+        }
+        XCTAssertFalse(messages.hasLoadedHistory(sessionID: "first"))
+        XCTAssertTrue(messages.messages(for: "first").isEmpty)
+        let live = "window-1"
+        let liveIDs = messages.messages(for: live).map(\.id)
+        messages.replaceHistorySnapshot(page, sessionID: "first")
+        messages.replaceHistorySnapshot(page, sessionID: live)
+        XCTAssertEqual(messages.messages(for: live).map(\.id), liveIDs)
+        let freshIDs = messages.messages(for: "first").map(\.id)
+        XCTAssertEqual(freshIDs.count, page.count)
+        XCTAssertTrue(Set(freshIDs).isDisjoint(with: oldIDs))
+        XCTAssertTrue(Set(freshIDs).isDisjoint(with: liveIDs))
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testSwitchingAwayBoundsOldSummariesAndRestoresWarmSelection() async throws {
+        let store = makeBatchContextStore()
+        let first = "first"
+        let second = "second"
+        let sampleKey = UUID().uuidString
+        let a = PreparedConnectionSettings(
+            endpoint: "https://first.invalid", token: sampleKey,
+            profileTarget: .newProfile(id: first, displayName: "First")
+        )
+        let b = PreparedConnectionSettings(
+            endpoint: "https://second.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: second, displayName: "Second")
+        )
+        _ = try await store.commitPreparedConnection(a)
+        let rows = (0..<400).map { historyRow("row-\($0)") }
+        store.replaceSessionsIfChanged(with: rows, projectID: nil)
+        store.selectedSessionID = rows[0].id
+        let prior = try XCTUnwrap(store.contextStore.context(for: rows[0].id))
+        _ = try await store.commitPreparedConnection(b)
+        XCTAssertNil(store.contextStore.context(for: rows[0].id))
+        store.replaceSessionsIfChanged(with: [historyRow(rows[0].id, status: "running")], projectID: nil)
+        XCTAssertEqual(store.contextStore.context(for: rows[0].id)?.status?.type, "active")
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while store.hostWarmSnapshotCache.snapshot(for: first) == nil, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertNotNil(store.hostWarmSnapshotCache.snapshot(for: first))
+        _ = try await store.commitPreparedConnection(.init(
+            endpoint: a.endpoint, token: sampleKey, profileTarget: .existingProfile(id: first)
+        ))
+        XCTAssertEqual(store.selectedSessionID, rows[0].id)
+        XCTAssertEqual(store.contextStore.context(for: rows[0].id), prior)
+        XCTAssertEqual(store.sessions.count, SessionStore.initialSessionPageLimit)
+        XCTAssertEqual(store.sessions.filter { store.contextStore.context(for: $0.id) != nil }.count, store.sessions.count)
+        let count = rows.filter { store.contextStore.context(for: $0.id) != nil }.count
+        XCTAssertLessThanOrEqual(count, store.sessions.count + ConversationStore.retainedSessionLimit)
+        XCTAssertNil(store.contextStore.context(for: "row-200"))
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testListReplayIgnoresDeliveryTimeButPreservesNewDetailsAndUnknownGitState() throws {
+        let store = makeBatchContextStore()
+        let contexts = store.contextStore
+        var summary = SessionContextSnapshot(
+            sessionID: "sample", threadID: "sample", status: .init(type: "notLoaded"),
+            git: .init(branch: "main"),
+            sources: [.init(id: "session_source", kind: "session", label: "cli", subtitle: nil)],
+            updatedAt: Date(timeIntervalSince1970: 10)
+        )
+        store.replaceSessionsIfChanged(with: [historyRow("sample", context: summary)], projectID: nil)
+        let initial = try XCTUnwrap(contexts.context(for: "sample"))
+        var notifications = 0
+        let token = contexts.objectWillChange.sink { notifications += 1 }
+        defer { token.cancel() }
+        summary.updatedAt = Date(timeIntervalSince1970: 20)
+        store.ingestSessionContexts([historyRow("sample", context: summary)])
+        XCTAssertEqual(notifications, 0)
+        XCTAssertEqual(contexts.context(for: "sample"), initial)
+        summary.git?.branch = "feature"
+        store.ingestSessionContexts([historyRow("sample", context: summary)])
+        XCTAssertEqual(notifications, 1)
+        XCTAssertEqual(contexts.context(for: "sample")?.git?.branch, "feature")
+        XCTAssertEqual(contexts.context(for: "sample")?.updatedAt, summary.updatedAt)
+
+        // Fresh list data cannot reconstruct Git details omitted on a sparse row.
+        summary.git = nil
+        store.ingestSessionContexts([historyRow("sample", context: summary)])
+        store.replaceSessionsIfChanged(with: (0..<200).map { historyRow("row-\($0)") }, projectID: nil)
+        store.replaceSessionsIfChanged(with: [], projectID: nil)
+        XCTAssertEqual(contexts.context(for: "sample")?.git?.branch, "feature")
+        XCTAssertNil(contexts.context(for: "row-0"))
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testIncrementalMemberNamesPreserveNumberingAndApprovalOwners() throws {
+        let store = SessionContextStore()
+        store.activate(profileID: "first")
+        let names: [String?] = [
+            "Ada", "Ada", "Ada #1", "Ada", "Ada #1 #1", "Ada #1", "Ada #8", "Ada",
+            nil, nil, "Ada #11", "Ada #11", "Ada", "林", "林", "/root/draft_notes"
+        ]
+        func checkDirectory() throws {
+            let members = try XCTUnwrap(store.context(for: "parent")?.subagents)
+            let labels = store.memberNames(parent: "parent")
+            XCTAssertEqual(labels, MemberDirectoryNames.makeLabels(members))
+            XCTAssertEqual(Set(labels.values).count, members.count)
+        }
+        for (index, name) in names.enumerated() {
+            let member = SessionContextSubagent(id: "worker-\(index)", parentThreadID: "parent", nickname: name)
+            store.upsert(.init(sessionID: "parent", subagents: [member]), fallbackSessionID: nil)
+            if index == 1 {
+                store.setSubagentPendingApproval(
+                    parentSessionID: "parent", childSessionID: "worker-1",
+                    approval: .init(id: "approval", title: "Review", kind: "command", count: nil)
+                )
+            }
+            try checkDirectory()
+        }
+        XCTAssertEqual(store.memberNames(parent: "parent")["worker-7"], "Ada #8 #8")
+        let rename = SessionContextSubagent(id: "worker-0", parentThreadID: "parent", nickname: "Renamed")
+        let extra = SessionContextSubagent(id: "extra", parentThreadID: "parent", nickname: "Renamed")
+        store.upsert(.init(sessionID: "parent", subagents: [rename, extra]), fallbackSessionID: nil)
+        try checkDirectory()
+        XCTAssertEqual(store.memberNames(parent: "parent")["worker-0"], "Renamed #1")
+        let members = try XCTUnwrap(store.context(for: "parent")?.subagents)
+        XCTAssertEqual(members.compactMap(\.pendingApproval).map(\.owningSessionID), ["worker-1"])
+        store.activate(profileID: "second")
+        XCTAssertTrue(store.memberNames(parent: "parent").isEmpty)
+        store.activate(profileID: "first")
+        try checkDirectory()
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testReplayedListNormalizesDuplicateAndAnonymousSourcesBeforeSkipping() throws {
+        let store = SessionContextStore()
+        store.activate(profileID: "first")
+        let a = SessionContextSource(id: "thread_source", kind: "thread", label: "CLI", subtitle: nil)
+        let b = SessionContextSource(id: "thread_source", kind: "thread", label: "old", subtitle: nil)
+        let c = SessionContextSource(id: "", kind: "session", label: "editor", subtitle: nil)
+        let d = SessionContextSource(id: "session:editor", kind: "session", label: "duplicate", subtitle: nil)
+        let row = SessionContextSnapshot(sessionID: "example", sources: [a, b, c, d])
+        store.upsert(row, fallbackSessionID: nil)
+        store.upsert(row, fallbackSessionID: nil)
+        XCTAssertEqual(store.context(for: "example")?.sources, [a, c])
+        let updated = SessionContextSnapshot(sessionID: "example", sources: [b, d])
+        store.upsert(updated, fallbackSessionID: nil)
+        store.upsert(updated, fallbackSessionID: nil)
+        XCTAssertEqual(store.context(for: "example")?.sources, [b, d])
+    }
+}
