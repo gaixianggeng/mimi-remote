@@ -24,6 +24,18 @@ const (
 	brokerResolvedFrame    = `{"jsonrpc":"2.0","method":"serverRequest/resolved","params":{"requestId":"approval-1","threadId":"thread-1"}}`
 )
 
+func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
+	b.observeLifecycleFrame(messageType, decodeGatewayUpstreamFrame(payload))
+}
+
+func (b *codexGatewayBroker) observeQueuedResponse(messageType int, payload []byte) bool {
+	return b.observeQueuedReply(messageType, decodeGatewayUpstreamFrame(payload).rpc)
+}
+
+func (b *codexGatewayBroker) observeTurnResponse(messageType int, payload []byte) bool {
+	return b.observeTurnReply(messageType, decodeGatewayUpstreamFrame(payload).rpc)
+}
+
 // brokerUpstream 把上游连接交给用例本身。gateway 的客户端方法白名单会挡掉自造的
 // 触发帧，所以事件必须由上游侧主动推送，才能复现「客户端离线后上游继续说话」。
 type brokerUpstream struct {
@@ -748,9 +760,8 @@ func TestCodexGatewayBrokerRewritesInitializeResponseForReplacementSink(t *testi
 	if handled, response := broker.interceptClientFrame(second); !handled || len(response) != 0 {
 		t.Fatalf("上游响应飞行期间的重复 initialize 应被本地吞掉：handled=%v response=%s", handled, response)
 	}
-	rewritten := broker.rewriteInitializeResponse(
-		[]byte(`{"jsonrpc":"2.0","id":"init-1","result":{"userAgent":"broker-test"}}`),
-	)
+	response := []byte(`{"jsonrpc":"2.0","id":"init-1","result":{"userAgent":"broker-test"}}`)
+	rewritten := broker.rewriteInitializeResponse(decodeGatewayUpstreamFrame(response)).payload
 	var frame struct {
 		ID     string          `json:"id"`
 		Result json.RawMessage `json:"result"`

@@ -1061,14 +1061,14 @@ export class AgyHistoryStore {
     return turns.map((turn) => {
       const mappings = this.toolMappingsForTurn!(sessionId, turn.id);
       if (mappings.length === 0) return turn;
-      const knownIds = new Set(mappings.map((m) => m.itemId));
-      const usedMappingIdx = new Set<number>();
+      // 精确 ID 优先。相同 ID 可能出现多次，按原映射顺序逐个抵扣。
+      const exactMatches = new Map<string, number>();
+      for (const mapping of mappings) exactMatches.set(mapping.itemId, 0);
       const reassignedIds = new Map<number, string>();
 
       interface PendingTranscriptItem {
         itemIndex: number;
         item: Turn["items"][number];
-        groupKey: string;
         outputFingerprint?: string;
       }
 
@@ -1078,9 +1078,9 @@ export class AgyHistoryStore {
         if (item.type !== "commandExecution" && item.type !== "fileChange" && item.type !== "dynamicToolCall") {
           return;
         }
-        if (knownIds.has(item.id)) {
-          const exactIdx = mappings.findIndex((m, idx) => !usedMappingIdx.has(idx) && m.itemId === item.id);
-          if (exactIdx >= 0) usedMappingIdx.add(exactIdx);
+        const matches = exactMatches.get(item.id);
+        if (matches !== undefined) {
+          exactMatches.set(item.id, matches + 1);
           return;
         }
         const fp = toolItemFingerprint(item);
@@ -1090,45 +1090,55 @@ export class AgyHistoryStore {
         list.push({
           itemIndex,
           item,
-          groupKey,
           outputFingerprint: toolItemOutputFingerprint(item),
         });
         pendingByGroup.set(groupKey, list);
       });
 
-      for (const [groupKey, groupItems] of pendingByGroup) {
-        const candidateIndices: number[] = [];
-        mappings.forEach((m, idx) => {
-          if (!usedMappingIdx.has(idx) && `${m.itemType}\x00${m.fingerprint}` === groupKey) {
-            candidateIndices.push(idx);
-          }
-        });
-        if (candidateIndices.length === 0) continue;
+      if (pendingByGroup.size === 0) return turn;
+      const candidates = new Map<string, number[]>();
+      mappings.forEach((mapping, idx) => {
+        const count = exactMatches.get(mapping.itemId)!;
+        if (count > 0) {
+          exactMatches.set(mapping.itemId, count - 1);
+          return;
+        }
+        const key = `${mapping.itemType}\x00${mapping.fingerprint}`;
+        if (!pendingByGroup.has(key)) return;
+        const indices = candidates.get(key) ?? [];
+        indices.push(idx);
+        candidates.set(key, indices);
+      });
 
-        const unmatchedItems = [...groupItems];
+      for (const [groupKey, groupItems] of pendingByGroup) {
+        const candidateIndices = candidates.get(groupKey);
+        if (!candidateIndices) continue;
+        if (groupItems.length === 1 && candidateIndices.length === 1) {
+          reassignedIds.set(groupItems[0]!.itemIndex, mappings[candidateIndices[0]!]!.itemId);
+          continue;
+        }
+        const usedMappingIdx = new Set<number>();
 
         // 1) 同签名多调用优先按规范化输出指纹 1-to-1 精确关联（防止逆序完成时冷读互换 ID，B15/C05）。
         const itemOutCounts = new Map<string, number>();
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           if (entry.outputFingerprint) {
             itemOutCounts.set(entry.outputFingerprint, (itemOutCounts.get(entry.outputFingerprint) ?? 0) + 1);
           }
         }
-        const mapOutCounts = new Map<string, number>();
+        const uniqueOutputIndex = new Map<string, number | null>();
         for (const idx of candidateIndices) {
           const outFp = mappings[idx]?.outputFingerprint;
           if (outFp) {
-            mapOutCounts.set(outFp, (mapOutCounts.get(outFp) ?? 0) + 1);
+            uniqueOutputIndex.set(outFp, uniqueOutputIndex.has(outFp) ? null : idx);
           }
         }
         const remainingItems: PendingTranscriptItem[] = [];
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           const outFp = entry.outputFingerprint;
-          if (outFp && itemOutCounts.get(outFp) === 1 && mapOutCounts.get(outFp) === 1) {
-            const matchIdx = candidateIndices.find(
-              (idx) => !usedMappingIdx.has(idx) && mappings[idx]?.outputFingerprint === outFp,
-            );
-            if (matchIdx !== undefined) {
+          if (outFp && itemOutCounts.get(outFp) === 1) {
+            const matchIdx = uniqueOutputIndex.get(outFp);
+            if (matchIdx != null) {
               usedMappingIdx.add(matchIdx);
               reassignedIds.set(entry.itemIndex, mappings[matchIdx]!.itemId);
               continue;
@@ -1145,7 +1155,6 @@ export class AgyHistoryStore {
         // 2) 该签名只剩唯一一对候选时直接绑定。
         if (remainingItems.length === 1 && remainingMappingIndices.length === 1) {
           const onlyIdx = remainingMappingIndices[0]!;
-          usedMappingIdx.add(onlyIdx);
           reassignedIds.set(remainingItems[0]!.itemIndex, mappings[onlyIdx]!.itemId);
           continue;
         }
@@ -1177,7 +1186,6 @@ export class AgyHistoryStore {
             : [...remainingMappingIndices];
           for (let i = 0; i < remainingItems.length; i += 1) {
             const mapIdx = ordered[i]!;
-            usedMappingIdx.add(mapIdx);
             reassignedIds.set(remainingItems[i]!.itemIndex, mappings[mapIdx]!.itemId);
           }
         }
