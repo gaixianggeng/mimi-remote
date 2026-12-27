@@ -1426,8 +1426,8 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
-                if verified.agyStartFailed {
-                    finishAgyListObservation(observation, message: L10n.text("ui.workspace_agy_adapter_start_failed"))
+                if let message = verified.agyFailureMessage {
+                    finishAgyListObservation(observation, message: message)
                 }
                 if let negotiation = verified.negotiation {
                     replaceCapabilityNegotiation(negotiation, preserving: activeHostState)

@@ -1776,15 +1776,18 @@ extension CodexAppServerSessionWebSocketClient {
 }
 
 extension CodexAppServerConnectionError {
-    static func isAgyAdapterStartFailure(_ error: Error) -> Bool {
-        guard case CodexAppServerConnectionError.appServer(let rpc) = error else { return false }
-        return rpc.code == -32081 && rpc.data?.objectValue?["code"]?.stringValue == "AGY_ADAPTER_START_FAILED"
+    /// 只接受网关明确归属于 AGY 的适配器错误，不将鉴权失败、断网或其他通道的错误降级。
+    static func isAgyAdapterFailure(_ error: Error) -> Bool {
+        guard case CodexAppServerConnectionError.appServer(let rpc) = error,
+              rpc.code == -32081, let code = rpc.data?.objectValue?["code"]?.stringValue else { return false }
+        return code == "AGY_ADAPTER_START_FAILED" || code == "AGY_ADAPTER_LIMIT_EXCEEDED"
+            || code == "AGY_ADAPTER_UNAVAILABLE"
     }
 }
 
 private extension WebSocketStatus {
     static func appServerFailure(_ error: Error) -> Self {
-        CodexAppServerConnectionError.isAgyAdapterStartFailure(error)
-            ? .agyAdapterStartFailed : .failed(error.localizedDescription)
+        CodexAppServerConnectionError.isAgyAdapterFailure(error)
+            ? .agyAdapterFailed(UserFacingError(error).message) : .failed(error.localizedDescription)
     }
 }

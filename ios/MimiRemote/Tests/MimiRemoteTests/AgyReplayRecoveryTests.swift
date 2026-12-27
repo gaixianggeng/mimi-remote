@@ -51,7 +51,24 @@ final class AgyReplayRecoveryTests: XCTestCase {
         ))
         await runtime.acknowledgeAppliedReplayBoundary(1901, epoch: boundary.replayCursorEpoch)
         XCTAssertEqual(try cursor(), "0")
-        await runtime.acknowledgeAppliedReplayBoundary(3, epoch: 1)
+        // A reset can arrive before the session starts observing its pending buffer.
+        // A larger sequence from the previous epoch must not hide the new boundary.
+        await runtime.handle(CodexAppServerNotification(method: "turn/completed", params: .object([
+            "threadId": .string(thread),
+            "turn": .object(["id": .string("turn-after-reset"), "status": .string("completed")])
+        ]), replaySequence: 3))
+        let fresh = await runtime.bufferedEvents(sessionID: thread, replayPolicy: .all)
+        let session = makeSession(
+            id: thread, projectID: "project", title: "AGY", status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        let state = CodexAppServerBufferedEventReplay.stateOnly(
+            events + fresh, currentSession: session, pendingInteractionIDs: []
+        )
+        guard case .sessionStatus(_, let status) = state.last else { return XCTFail("Missing applied boundary") }
+        let sequence = try XCTUnwrap(status.replayBoundarySequence)
+        XCTAssertEqual(sequence, 3)
+        XCTAssertEqual(status.replayCursorEpoch, 1)
+        await runtime.acknowledgeAppliedReplayBoundary(sequence, epoch: status.replayCursorEpoch)
         XCTAssertEqual(try cursor(), "3")
     }
 
@@ -251,9 +268,21 @@ private func agyAdapterStartError() -> CodexAppServerConnectionError {
     ))
 }
 
+private func agyAdapterLimitError() -> CodexAppServerConnectionError {
+    .appServer(CodexAppServerError(
+        code: -32081, message: "busy", data: .object(["code": .string("AGY_ADAPTER_LIMIT_EXCEEDED")])
+    ))
+}
+
 extension AgyReplayRecoveryTests {
     @MainActor
     func testStartupFailureRequiresACompatibleVerifiedComputer() async throws {
+        try await checkPreflight(agyAdapterStartError(), expectedKey: "ui.workspace_agy_adapter_start_failed")
+        try await checkPreflight(agyAdapterLimitError(), expectedKey: "ui.workspace_agy_connection_limit")
+    }
+
+    @MainActor
+    private func checkPreflight(_ rejection: CodexAppServerConnectionError, expectedKey: String) async throws {
         let suite = "AgyGateway.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -268,7 +297,7 @@ extension AgyReplayRecoveryTests {
         for (identity, revision, expected) in [("expected-host", 2, true), ("wrong-host", 2, false), ("expected-host", 0, false)] {
             let app = AppStore(
                 defaults: defaults, tokenStore: vault, prefersLocalConnection: false,
-                routeProbe: { _, _, _ in throw agyAdapterStartError() },
+                routeProbe: { _, _, _ in throw rejection },
                 routeVersionProbe: { _, _, _ in
                     VersionResponse(name: "test", version: "1", installationID: identity, protocolRevision: revision)
                 }
@@ -276,19 +305,25 @@ extension AgyReplayRecoveryTests {
             let connected = await app.preflightConnection(force: true)
             XCTAssertEqual(connected, expected)
             XCTAssertEqual(app.connectionStatus.isConnected, expected)
-            XCTAssertEqual(app.currentAgyListError != nil, expected)
+            XCTAssertEqual(app.currentAgyListError, expected ? L10n.text(expectedKey) : nil)
         }
     }
 
     @MainActor
     func testAgyDetailFailureStopsTransportRetryAndManualHistoryRestoresSubscription() async throws {
+        try await checkDetailRetry(agyAdapterStartError(), key: "ui.workspace_agy_adapter_start_failed")
+        try await checkDetailRetry(agyAdapterLimitError(), key: "ui.workspace_agy_connection_limit")
+    }
+
+    @MainActor
+    private func checkDetailRetry(_ failure: CodexAppServerConnectionError, key: String) async throws {
         let project = makeProject(id: "agy-recovery")
         let session = makeSession(
             id: "recovery", projectID: project.id, title: "History", status: SessionStatus.history.rawValue,
             source: "agy", runtimeProvider: "agy", resumeID: "recovery"
         )
         let client = MockSessionStoreClient(
-            projects: [project], sessions: [session], messagesResult: [], messagesError: agyAdapterStartError(),
+            projects: [project], sessions: [session], messagesResult: [], messagesError: failure,
             runtimeChannelAvailability: ["agy": true]
         )
         let app = makeIsolatedAppStore()
@@ -310,15 +345,15 @@ extension AgyReplayRecoveryTests {
         store.connectWebSocket(session, allowNonRunning: true)
         store.webSocketReconnectAttemptBySessionID[session.id] = 1
         let socket = try XCTUnwrap(sockets.first)
-        socket.emitStatus(.agyAdapterStartFailed)
-        try await waitForWebSocketStatus(.agyAdapterStartFailed, store: store)
+        socket.emitStatus(.agyAdapterFailed(L10n.text(key)))
+        try await waitForWebSocketStatus(.agyAdapterFailed(L10n.text(key)), store: store)
         XCTAssertNil(store.webSocketReconnectTask)
         XCTAssertNil(store.webSocketReconnectAttemptBySessionID[session.id])
         XCTAssertTrue(app.connectionStatus.isConnected)
         XCTAssertEqual(store.errorPresentation?.category, .described)
         _ = await store.loadHistory(for: session, force: true)
         let notice = try XCTUnwrap(store.historySavingsNoticesBySessionID[session.id])
-        XCTAssertEqual(notice.message, L10n.text("ui.workspace_agy_adapter_start_failed"))
+        XCTAssertEqual(notice.message, L10n.text(key))
         XCTAssertEqual(notice.coveredErrorMessage, store.errorMessage)
         client.messagesPageHandler = { _ in HistoryMessagesPage(messages: []) }
         await store.loadFullHistoryForSelectedSession()
@@ -413,7 +448,7 @@ extension AgyReplayRecoveryTests {
             XCTFail("The resident connection should have been rejected")
         } catch CodexAppServerConnectionError.appServer(let rejection) {
             XCTAssertEqual(rejection.data?.objectValue?["code"]?.stringValue, "AGY_ADAPTER_LIMIT_EXCEEDED")
-            XCTAssertFalse(CodexAppServerConnectionError.isAgyAdapterStartFailure(failure))
+            XCTAssertTrue(CodexAppServerConnectionError.isAgyAdapterFailure(failure))
         }
         _ = try await store.requestSessionListPage(scope: app.activeHostScope, workspace: nil, runtime: "claude") {
             SessionsPage(sessions: [])
@@ -429,6 +464,49 @@ extension AgyReplayRecoveryTests {
         await all.retryAgyList(store: store, pages: pages, directory: nil)
         XCTAssertEqual(client.requestedControlledGlobalRuntimes, ["agy"])
         XCTAssertNil(app.currentAgyListError)
+    }
+
+    @MainActor
+    func testWideDirectoryAgyNoticeLeavesOtherFailuresAndTheirReloadAvailable() async throws {
+        let project = makeProject(id: "multiple-failures")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["claude": true, "agy": true]
+        )
+        let failure = URLError(.cannotConnectToHost)
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { throw agyAdapterLimitError() }
+            throw failure
+        }
+        let app = makeIsolatedAppStore()
+        app.endpoint = endpoint
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.availableRuntimeProviders = ["claude", "agy"]
+        let context = WideSessionListContext(
+            selectedWorkspaceID: project.id, selectedProject: project, projectIcon: nil,
+            browseScope: .constant(.all), enabledRuntimes: [.claude, .agy],
+            onOpenGitChanges: nil, onCustomizeWorkspaceIcon: nil, onRemoveWorkspace: nil,
+            onSelectWorkspace: { _ in }
+        )
+        let pages = WideWorkspaceSessionPages()
+        let key = try XCTUnwrap(context.directoryKey(hostScope: app.activeHostScope))
+        await pages.select(key, in: store)
+        XCTAssertNotNil(context.agyListNotice(store: store, pages: pages, directory: key))
+        XCTAssertEqual(pages.failure(for: key, in: store, excludingAgy: true), UserFacingError(failure).message)
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { throw agyAdapterLimitError() }
+            return SessionsPage(sessions: [])
+        }
+        await pages.reload(key, in: store)
+        XCTAssertNotNil(context.agyListNotice(store: store, pages: pages, directory: key))
+        XCTAssertNil(pages.failure(for: key, in: store, excludingAgy: true))
     }
 
     @MainActor

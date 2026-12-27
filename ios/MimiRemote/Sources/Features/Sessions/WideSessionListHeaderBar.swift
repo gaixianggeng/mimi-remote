@@ -501,7 +501,7 @@ struct WideWorkspacePageFooter: View {
     @EnvironmentObject private var sessionStore: SessionStore
     let pages: WideWorkspaceSessionPages
     let key: WorkspaceMergedPresentationKey
-    var showsFailure = true
+    let hasAgyNotice: Bool
 
     var body: some View {
         let status = pages.status(for: key)
@@ -510,7 +510,7 @@ struct WideWorkspacePageFooter: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("workspace.sessions.loading")
         } else {
-            if showsFailure, let message = pages.failure(for: key, in: sessionStore) {
+            if let message = pages.failure(for: key, in: sessionStore, excludingAgy: hasAgyNotice) {
                 VStack(spacing: 8) {
                     Text(message)
                         .font(.footnote)

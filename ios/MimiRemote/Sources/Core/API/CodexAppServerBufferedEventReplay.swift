@@ -273,7 +273,12 @@ enum CodexAppServerBufferedEventReplay {
                 return nil
             }
             return ReplayBoundary(sequence: sequence, metadata: metadata)
-        }.max { $0.sequence < $1.sequence }
+        }.max { lhs, rhs in
+            // 重置后的低序号属于新一轮回放，不能让之前缓存的高序号盖住它。
+            let left = lhs.metadata.replayCursorEpoch ?? 0
+            let right = rhs.metadata.replayCursorEpoch ?? 0
+            return left == right ? lhs.sequence < rhs.sequence : left < right
+        }
     }
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {

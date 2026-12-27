@@ -430,6 +430,23 @@ final class WorkspaceMergedSessionCoordinator {
     }
 
     /// 宽屏目录会直接显示已写入 Store 的所有行，只有仍有远端下一页时才提供翻页入口。
+    /// AGY 在列表顶部单列时，页尾仍要保留其他助手的错误和重新加载入口。
+    func otherRuntimeFailure(for key: WorkspaceMergedPresentationKey) -> String? {
+        _ = observationSlot(for: key).revision
+        guard let slot = slots[key] else { return nil }
+        for runtime in key.enabledRuntimes where runtime != .agy {
+            switch slot.engine.streams[runtime]?.status {
+            case .failed(let message), .unavailable(.some(let message)):
+                return message
+            case .unavailable(nil):
+                return L10n.text("ui.workspace_merged_all_unavailable_message")
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
     func directoryPageStatus(for key: WorkspaceMergedPresentationKey) -> (isBusy: Bool, hasMore: Bool) {
         _ = observationSlot(for: key).revision
         guard let slot = slots[key] else { return (false, false) }

@@ -1430,13 +1430,17 @@ enum WebSocketStatus: Equatable {
     case connecting
     case connected
     case failed(String)
-    case agyAdapterStartFailed
+    case agyAdapterFailed(String)
     case terminated(ConnectionTerminationStatus)
+
+    var requiresAgyRetry: Bool {
+        if case .agyAdapterFailed = self { return true }
+        return false
+    }
 
     var failureMessage: String? {
         switch self {
-        case .failed(let message): return message
-        case .agyAdapterStartFailed: return L10n.text("ui.workspace_agy_adapter_start_failed")
+        case .failed(let message), .agyAdapterFailed(let message): return message
         default: return nil
         }
     }
@@ -1449,7 +1453,7 @@ enum WebSocketStatus: Equatable {
             return L10n.text("ui.connecting_699ade16")
         case .connected:
             return L10n.text("ui.live_connection")
-        case .failed, .agyAdapterStartFailed:
+        case .failed, .agyAdapterFailed:
             return L10n.text("ui.connection_failed")
         case .terminated(let reason):
             return reason.title

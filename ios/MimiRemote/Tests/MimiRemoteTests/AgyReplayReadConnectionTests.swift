@@ -36,6 +36,12 @@ final class AgyReplayReadConnectionTests: XCTestCase {
 
     @MainActor
     func testEventClientKeepsAgyStartupFailureDistinctFromTransportLoss() async throws {
+        try await verifyHandshakeError("AGY_ADAPTER_START_FAILED", key: "ui.workspace_agy_adapter_start_failed")
+        try await verifyHandshakeError("AGY_ADAPTER_LIMIT_EXCEEDED", key: "ui.workspace_agy_connection_limit")
+    }
+
+    @MainActor
+    private func verifyHandshakeError(_ code: String, key: String) async throws {
         let (runtime, pool) = fixture()
         let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)
         defer { socket.disconnect() }
@@ -44,9 +50,9 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         socket.connect(sessionID: "agy-recovery")
         let transport = try await waitForFakeAppServerTransport(in: pool, index: 0)
         _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
-        transport.enqueue(#"{"id":null,"error":{"code":-32081,"message":"adapter failed","data":{"code":"AGY_ADAPTER_START_FAILED"}}}"#)
-        try await waitForStatus(.agyAdapterStartFailed, in: { statuses })
-        XCTAssertEqual(statuses.last, .agyAdapterStartFailed)
+        transport.enqueue(#"{"id":null,"error":{"code":-32081,"message":"adapter failed","data":{"code":"\#(code)"}}}"#)
+        try await waitForStatus(.agyAdapterFailed(L10n.text(key)), in: { statuses })
+        XCTAssertEqual(statuses.last, .agyAdapterFailed(L10n.text(key)))
     }
 
     func testReaderOmitsBothNamesAndIsLimitedToReads() throws {

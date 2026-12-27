@@ -352,7 +352,10 @@ final class WideWorkspaceSessionPages {
         coordinator.directoryPageStatus(for: key)
     }
 
-    func failure(for key: WorkspaceMergedPresentationKey, in store: SessionStore) -> String? {
+    func failure(
+        for key: WorkspaceMergedPresentationKey, in store: SessionStore, excludingAgy: Bool = false
+    ) -> String? {
+        if excludingAgy { return coordinator.otherRuntimeFailure(for: key) }
         if case let .failed(message) = coordinator.loadState(for: key) { return message }
         let projection = coordinator.projection(for: key, sessionStore: store)
         if projection.completeness == .allUnavailable {

@@ -156,7 +156,7 @@ extension AppStore {
         timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
         scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
-    ) async throws -> (negotiation: HostCapabilityNegotiation?, agyStartFailed: Bool) {
+    ) async throws -> (negotiation: HostCapabilityNegotiation?, agyFailureMessage: String?) {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
             ? versionProbe : nil
@@ -169,30 +169,30 @@ extension AppStore {
             guard scope.canVerify(self) else { throw CancellationError() }
             // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
             async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
-            var agyStartFailed = false
+            var agyFailureMessage: String?
             do {
                 try await probe(endpoint, token, timeout)
             } catch {
-                // 仅网关明确返回的适配器启动失败可与主机故障分开。不能跳过身份和协议校验，
+                // 仅网关明确返回的 AGY 适配器错误可与主机故障分开。不能跳过身份和协议校验，
                 // 也不能把未验证的本机候选当作已配对的电脑。
-                guard CodexAppServerConnectionError.isAgyAdapterStartFailure(error), route != .local,
+                guard CodexAppServerConnectionError.isAgyAdapterFailure(error), route != .local,
                       versionProbe != nil else { throw error }
-                agyStartFailed = true
+                agyFailureMessage = UserFacingError(error).message
             }
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
             if let version, let profile {
-                if agyStartFailed { try version.requireCompatible() }
+                if agyFailureMessage != nil { try version.requireCompatible() }
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
-                return (version.capabilityNegotiation, agyStartFailed)
+                return (version.capabilityNegotiation, agyFailureMessage)
             }
-            if agyStartFailed, let versionProbe {
+            if let agyFailureMessage, let versionProbe {
                 let verified = try await versionProbe(endpoint, token, identityTimeout)
                 try verified.requireCompatible()
                 try Task.checkCancellation()
                 guard scope.canVerify(self) else { throw CancellationError() }
-                return (verified.capabilityNegotiation, true)
+                return (verified.capabilityNegotiation, agyFailureMessage)
             }
             // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
             if identityProbe == nil,
@@ -200,9 +200,9 @@ extension AppStore {
                let bestEffortVersion = try? await versionProbe(endpoint, token, min(identityTimeout, 2)),
                (try? bestEffortVersion.requireCompatible()) != nil,
                scope.canVerify(self) {
-                return (bestEffortVersion.capabilityNegotiation, false)
+                return (bestEffortVersion.capabilityNegotiation, nil)
             }
-            return (nil, false)
+            return (nil, nil)
         }
     }
 

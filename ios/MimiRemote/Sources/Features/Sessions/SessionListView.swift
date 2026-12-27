@@ -380,7 +380,7 @@ struct SessionListView: View {
                             )
                             if let directoryKey, !presentationState.showsCenteredLoading {
                                 WideWorkspacePageFooter(
-                                    pages: workspacePages, key: directoryKey, showsFailure: agyNotice == nil
+                                    pages: workspacePages, key: directoryKey, hasAgyNotice: agyNotice != nil
                                 )
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
