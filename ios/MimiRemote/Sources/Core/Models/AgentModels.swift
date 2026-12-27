@@ -120,6 +120,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
     // 点击和真正选择之间可能已提交实时页。仅在内存中标记磁盘行的来源，不进入 CodingKeys。
     var sessionIndexPreviewOrigin: UUID?
+    // 只标记额度事件的临时副本，不写入运行时上下文或持久化数据。
+    var isRateLimitUpdateOnly = false
     // 目录已失效。只保留在当前详情中，切走即移除，真正的联机行仍可接替。
     var isUnavailableSessionPreview = false
     // 通知直读没有返回 cwd，界面沿用工作区路径。该路径本身不能证明离线归属。

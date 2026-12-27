@@ -2049,7 +2049,69 @@ private func prepareEmptySharedThread(
 }
 
 extension SessionIndexDiskCacheTests {
+    func testForgottenWorkspaceCannotBeReinsertedByPendingPreviewRecovery() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "queue-recovery")
+        let workspace = AgentWorkspace(id: "root", name: "Root", path: "/tmp/root")
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let id = "queued"
+        XCTAssertTrue(cache.save(profileID: profileID, records: [
+            makeCachedRecord(id: id, projectID: workspace.id, status: "running", recencyAt: Date())
+        ]))
+        let disk = FileQueuedTurnStore(directoryURL: makeTempDirectory())
+        let waiting = QueuedTurnEntry(
+            sessionID: id, projectID: workspace.id, payload: CodexAppServerTurnPayload(prompt: "next"),
+            clientMessageID: "queued-next", intent: .standard, expectedTurnID: "prior"
+        )
+        try disk.save(.init(profileID: app.notificationRoutingProfileID, queuesBySessionID: [id: [waiting]]))
+        var live = makeSession(id: id, projectID: workspace.id, title: "Live", status: "history", source: "codex")
+        live.canAcceptDirectInput = true
+        let socket = MockWebSocketClient()
+        // 忘记工作区只移除本地记录，服务器仍能返回详情。
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [], sessionResponses: [id: SessionResponse(session: live)]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, queuedTurnStore: disk,
+            clientFactory: { client }, webSocketFactory: { socket },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied),
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        store.mergeSessionPage([live])
+        XCTAssertTrue(store.queuedPreviewRecoveryIDs.contains(id))
+        // 用户的移除操作已在主线程排队，先于本轮确认安排的恢复 Task 生效。
+        store.forgetWorkspace(workspace.project)
+        XCTAssertNil(store.sessionsByID[id])
+        await store.sessionIndexDiskCachePersistTask?.value
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while store.queuedPreviewRecoveryIDs.contains(id), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.queuedPreviewRecoveryIDs.contains(id))
+        XCTAssertNil(store.sessionsByID[id], "旧预览触发的恢复不应重新插入已忘记的会话")
+        XCTAssertTrue(client.requestedSessionIDs.isEmpty)
+        XCTAssertTrue(socket.connectedSessionIDs.isEmpty)
+        XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+    }
+
     func testPreviewQueueIgnoresAccountQuotaUntilThreadStatusPush() async throws {
+        try await checkPreviewQueueQuota(.background)
+    }
+
+    func testPreviewQueueIgnoresBufferedQuotaAfterFailedHistory() async throws {
+        try await checkPreviewQueueQuota(.buffered)
+    }
+
+    func testPreviewQueueIgnoresQuotaWhileSubscribed() async throws {
+        try await checkPreviewQueueQuota(.subscribed)
+    }
+
+    private enum QuotaDelivery { case background, buffered, subscribed }
+
+    private func checkPreviewQueueQuota(_ delivery: QuotaDelivery) async throws {
         // 走真实 bundle、列表观察者与恢复流程，只替换 RPC 传输。
         let app = makeIsolatedAppStore()
         let project = makeProject(id: "quota-root")
@@ -2110,6 +2172,16 @@ extension SessionIndexDiskCacheTests {
         XCTAssertNotNil(observer)
         XCTAssertTrue(store.isCachedPreviewSession(id))
         XCTAssertNil(store.queuedSessionSockets[id])
+        // 历史读取失败时会订阅并回放全部事件；也覆盖先订阅、后收到额度的顺序。
+        func subscribe() async throws -> CodexAppServerEventStream {
+            _ = store.commitSelection(projectID: workspace.id, sessionID: id, reason: .userOpen)
+            let events = await bundle.codex.attachEvents(sessionID: id, replayPolicy: .all)
+            try await bundle.codex.connectForEvents(sessionID: id)
+            return events
+        }
+        var subscription: CodexAppServerEventStream?
+        defer { subscription?.cancel() }
+        if delivery == .subscribed { subscription = try await subscribe() }
         let refresh = await bundle.codex.rateLimitRefreshTask
         transportResponse(transport, id: quota.id, result: #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}}"#)
         let summary = await refresh?.value
@@ -2117,6 +2189,23 @@ extension SessionIndexDiskCacheTests {
         // 额度任务已经返回，等它此前投递的主线程列表回调执行，再打开真正的状态推送。
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
+        }
+        if delivery == .buffered { subscription = try await subscribe() }
+        if let subscription {
+            let opening = subscription.takeOpeningEvents()
+            XCTAssertTrue(opening.contains { event in
+                guard case let .session(row) = event else { return false }
+                return row.id == id && row.rateLimit?.primaryUsedPercent == 42
+            })
+            let requests = await appServerRequests(transport)
+            XCTAssertEqual(requests.filter { $0.method == "thread/read" }.count, 1)
+            XCTAssertFalse(requests.contains { $0.method == "thread/resume" || $0.method == "thread/list" })
+            await store.applyRuntimeEventBatch(
+                opening, lease: HostSessionLease(hostScope: app.activeHostScope, sessionID: id)
+            )
+            XCTAssertTrue(store.isCachedPreviewSession(id), "额度回包不能确认目录中的待同步行")
+            XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+            return
         }
         // 只在额度没有误唤醒队列时补发真正的线程状态，否则一路观察是否已经发出 turn/start。
         let stillPreview = store.isCachedPreviewSession(id)

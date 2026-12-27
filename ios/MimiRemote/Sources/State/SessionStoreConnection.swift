@@ -1063,6 +1063,14 @@ extension SessionStore {
             observeNativePromptSuggestion(event, lease: lease)
             return
         }
+        if let update = event.rateLimitOnlySession {
+            // 额度来自账号，实时投递或打开详情后的缓冲回放都不能改变线程状态、目录归属或队列。
+            guard update.id == lease.sessionID, let current = sessionsByID[update.id],
+                  SessionIndexStore.isSession(current, inRuntime: update.runtimeProvider ?? update.source)
+            else { return }
+            updateSession(update.id) { $0.rateLimit = update.rateLimit }
+            return
+        }
         let sessionID = lease.sessionID
         let replayAckSocket = replayBoundarySocket(for: event, fallbackSessionID: sessionID)
         defer {
@@ -3138,7 +3146,9 @@ extension SessionStore {
         guard !invalidatedSessionPreviewIDs.contains(session.id) else { return }
         var session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
         if isCachedPreviewSession(session.id) {
-            session.sessionIndexPreviewOrigin = sessionIndexPreviewOrigin
+            // 当前订阅已确认的行可跨切机恢复。仅本地更新的行仍须拒绝旧代次点击。
+            let confirmed = eventReducerSessionMutationBatch?.confirmedPreviewIDs.contains(session.id) == true
+            session.sessionIndexPreviewOrigin = confirmed ? nil : sessionIndexPreviewOrigin
         }
         syncRuntimeActivity(with: session)
         contextStore.upsert(from: session)

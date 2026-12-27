@@ -47,7 +47,8 @@ extension CodexAppServerSessionRuntime {
         return Date().timeIntervalSince(at) < historyDowngradeGraceInterval
     }
 
-    func emit(_ event: AgentEvent, updatesSessionIndexes: Bool = true) {
+    func emit(_ event: AgentEvent) {
+        let updatesSessionIndexes = event.rateLimitOnlySession == nil
         let sessionID = sessionID(from: event)
         guard let sessionID else {
             return
@@ -696,8 +697,9 @@ extension CodexAppServerSessionRuntime {
         for sessionID in Array(contextsBySessionID.keys) {
             // 额度是账号信息。点读的详情可以更新额度和回放缓冲，不能据此确认目录里的待同步行。
             contextsBySessionID[sessionID]?.session.rateLimit = summary
-            if let session = contextsBySessionID[sessionID]?.session {
-                emit(.session(session), updatesSessionIndexes: false)
+            if var session = contextsBySessionID[sessionID]?.session {
+                session.isRateLimitUpdateOnly = true
+                emit(.session(session))
             }
         }
     }

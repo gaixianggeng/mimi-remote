@@ -1759,6 +1759,56 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         XCTAssertFalse(encoded.contains("Live codex"))
     }
 
+    func testSubscribedFirstPreviewOpensAfterWarmHostRoundTrip() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "warm-a")
+        let ws = AgentWorkspace(id: "ws", name: "Demo", path: "/tmp/ws")
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([ws], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let row = makeSession(
+            id: "s-claude", projectID: ws.id, title: "Live", status: "history",
+            source: "claude", runtimeProvider: "claude"
+        )
+        XCTAssertTrue(disk.save(profileID: profileID, sessions: [row]))
+        let client = MockSessionStoreClient(
+            projects: [ws.project], sessions: [], workspaceSessionsError: [ws.id: URLError(.timedOut)]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        let oldPreview = try XCTUnwrap(store.sessionsByID[row.id])
+        XCTAssertTrue(store.isCachedPreviewSession(row.id))
+        store.selectedSessionID = row.id
+        store.connectedSessionID = row.id
+        let lease = HostSessionLease(hostScope: app.activeHostScope, sessionID: row.id)
+        await store.applyRuntimeEvent(.session(row), lease: lease, sendsNotification: false)
+        await store.sessionIndexDiskCachePersistTask?.value
+        XCTAssertFalse(store.isCachedPreviewSession(row.id))
+        XCTAssertEqual(store.sessionsByID[row.id]?.title, row.title)
+        store.selectedSessionID = nil
+
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8788", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "warm-b", displayName: "B"), installationID: "install-warm-b"
+        ))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while store.hostWarmSnapshotCache.snapshot(for: profileID) == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(store.hostWarmSnapshotCache.snapshot(for: profileID))
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .existingProfile(id: profileID), installationID: "install-warm-a"
+        ))
+        let current = try XCTUnwrap(store.sessionsByID[row.id])
+        XCTAssertEqual(current.title, row.title)
+        XCTAssertFalse(store.isCachedPreviewSession(row.id))
+        XCTAssertNil(store.sessionForExplicitSelection(oldPreview), "切机前的延迟点击仍须拒绝")
+        XCTAssertEqual(store.sessionForExplicitSelection(current)?.id, row.id, "切回后新点击必须能打开已确认的行")
+    }
+
     func testSubscribedSnapshotConfirmsPreviewWithoutSharedReceiptSupport() async throws {
         let (app, profileID) = try await makeConfiguredAppStore(profileID: "subscribed")
         let workspace = AgentWorkspace(id: "ws", name: "Demo", path: "/tmp/ws")

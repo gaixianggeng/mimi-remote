@@ -233,8 +233,9 @@ extension SessionStore {
             guard let self, host == self.appStore.activeHostScope,
                   origin == self.sessionIndexPreviewOrigin, profile == self.currentQueuedTurnProfileID,
                   pathGeneration == self.networkPathGeneration else { return }
-            let waiting = ids.intersection(self.queuedPreviewRecoveryIDs).filter {
-                self.sessionsByID[$0]?.cwdMissing != true
+            let waiting = ids.intersection(self.queuedPreviewRecoveryIDs).filter { id in
+                guard let session = self.sessionsByID[id] else { return false }
+                return session.cwdMissing != true
             }
             self.queuedPreviewRecoveryIDs.subtract(waiting)
             guard !waiting.isEmpty, !self.isAppInBackground else { return }
@@ -270,6 +271,9 @@ extension SessionStore {
     }
 
     func pruneCachedPreviewSessionIDs(validSessionIDs: Set<SessionID>) {
+        if !queuedPreviewRecoveryIDs.isEmpty {
+            queuedPreviewRecoveryIDs.formIntersection(validSessionIDs)
+        }
         if !sessionIndexWarmAliases.isEmpty {
             sessionIndexWarmAliases = sessionIndexWarmAliases.filter { validSessionIDs.contains($0.key) }
         }

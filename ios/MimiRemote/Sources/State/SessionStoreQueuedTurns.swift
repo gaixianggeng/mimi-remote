@@ -1376,7 +1376,11 @@ extension SessionStore {
         // 也不在 client_message_id 是否已落库不明确时盲目重放。
         for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
             guard isCurrentRecovery() else { return }
-            if let sessionIDs, !sessionIDs.contains(sessionID) { continue }
+            if let sessionIDs {
+                // 预览确认只唤醒仍存在的行。前一项核对期间，用户可能已经移除后一项目录。
+                guard sessionIDs.contains(sessionID), let live = sessionsByID[sessionID],
+                      canUseQueuedSessionIndex(live) else { continue }
+            }
             if sessionsByID[sessionID]?.cwdMissing != true {
                 queuedPreviewRecoveryIDs.remove(sessionID)
             }
@@ -1500,6 +1504,11 @@ extension SessionStore {
                 }
             }
 
+            if sessionIDs != nil {
+                // 历史分页可能让出主线程；旧行不能覆盖用户刚刚做出的移除或最新忙闲状态。
+                guard let live = sessionsByID[sessionID], canUseQueuedSessionIndex(live) else { continue }
+                authoritativeSession = live
+            }
             guard let authoritativeSession, canUseQueuedSessionIndex(authoritativeSession),
                   queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else {
                 ensureQueuedSessionMonitoring(sessionID: sessionID)

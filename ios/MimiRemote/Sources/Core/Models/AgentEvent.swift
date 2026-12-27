@@ -82,6 +82,11 @@ enum AgentEvent {
 }
 
 extension AgentEvent {
+    var rateLimitOnlySession: AgentSession? {
+        guard case let .session(row) = self, row.isRateLimitUpdateOnly else { return nil }
+        return row
+    }
+
     var contiguousPayloadByteCount: Int? {
         switch self {
         case .assistantDelta(let delta, _):
