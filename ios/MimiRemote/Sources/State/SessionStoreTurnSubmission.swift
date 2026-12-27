@@ -129,6 +129,124 @@ extension SessionStore {
         return Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
     }
 
+    func payloadResolvingRequiredModel(
+        _ payload: CodexAppServerTurnPayload,
+        submissionContext: TurnSubmissionContext? = nil
+    ) async -> CodexAppServerTurnPayload {
+        var resolved = payload
+        resolved.options.piBranchID = submissionContext?.piBranchID
+        let session = submissionContext.map(\.session) ?? selectedSession
+        let lockedRuntimeProvider = runtimeProviderForTurn(session: session)
+        if let lockedRuntimeProvider {
+            let requestedRuntimeProvider = Self.normalizedRuntimeProvider(resolved.options.runtimeProvider)
+            if requestedRuntimeProvider != lockedRuntimeProvider {
+                // 已有会话的 thread 授权只属于创建它的 runtime。历史 Codex/Claude 会话里如果残留了
+                // 另一条渠道的模型选择，必须清掉并回到当前会话 runtime 的默认模型，避免 resume 到错误 gateway。
+                resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
+                resolved.options.model = nil
+                resolved.options.modelProvider = nil
+                resolved.options.pendingModelOptionID = nil
+            } else if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
+            }
+        }
+        if RuntimeFeatureSupport.isPi(resolved.options.runtimeProvider) || RuntimeFeatureSupport.inheritsHarnessModel(resolved.options, for: session) {
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
+        if resolved.options.modelSelectionPolicy == .allowUnlisted,
+           let model = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !model.isEmpty {
+            // 开发者模式明确允许未列入 model/list 的自定义模型；普通模式才执行目录校验和回落。
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
+        let isLocalDraft = session?.isLocalDraft == true
+        // 草稿的 nil 是 Codex 的兼容写法；部分目录不能把它隐式改成其他 Runtime。
+        // 草稿仍允许用户显式选择 Runtime，没有会话的新入口保留原有默认项推断。
+        let targetRuntimeProvider = lockedRuntimeProvider
+            ?? Self.explicitRuntimeProvider(resolved.options.runtimeProvider)
+            ?? (isLocalDraft ? "codex" : nil)
+        if appServerModelOptions.isEmpty || targetRuntimeProvider != nil {
+            await prepareTurnModelOptions(
+                runtimeProvider: targetRuntimeProvider ?? "codex",
+                hostScope: submissionContext?.hostScope ?? appStore.activeHostScope
+            )
+        }
+        DefaultModelPreferences.resolvePendingModelPin(in: &resolved.options, allOptions: appServerModelOptions)
+        let unavailableHarnessPin = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            && resolved.options.pendingModelOptionID != nil
+        resolved.options.pendingModelOptionID = nil
+        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
+        let candidateOptions: [CodexAppServerModelOption]
+        if let targetRuntimeProvider {
+            candidateOptions = DefaultModelPreferences.options(for: targetRuntimeProvider, allOptions: appServerModelOptions)
+        } else {
+            // 没有关联会话且未指定助手的入口，沿用聚合目录给出的默认助手。
+            let visible = appServerModelOptions.filter { !$0.hidden }
+            candidateOptions = visible.isEmpty ? CodexAppServerModelOption.builtInFallback : visible
+        }
+        if candidateOptions.isEmpty || unavailableHarnessPin {
+            // 无目录或固定供应商失效时交给提交校验，不能转到其他助手或同名路由。
+            resolved.options.model = nil
+            resolved.options.modelProvider = requestedHarnessProvider
+            resolved.options.reasoningEffort = nil
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
+
+        if let requestedModel = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !requestedModel.isEmpty,
+           let matched = candidateOptions.first(where: {
+               $0.model.caseInsensitiveCompare(requestedModel) == .orderedSame
+                   && (!RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+                       || resolved.options.modelProvider == nil
+                       || $0.provider == resolved.options.modelProvider)
+           }) {
+            // 目录命中后使用服务端返回的 canonical id/provider，避免旧草稿或跨渠道残留
+            // 把不可识别 UUID/alias 直接送进 turn/start。
+            resolved.options.model = matched.model
+            resolved.options.modelProvider = matched.provider
+            validateReasoningEffort(&resolved.options, model: matched)
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
+
+        guard requestedHarnessProvider == nil,
+              let selected = CodexAppServerModelOption.catalogDefault(in: candidateOptions) else {
+            // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
+            if requestedHarnessProvider != nil { resolved.options.model = nil }
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
+
+        // app-server 的 turn/start 目前要求顶层 model 必填；模型来源必须优先使用
+        // model/list 的账号默认值，只有列表不可用时才使用内置兜底，避免 iPad 硬编码旧模型踩 rollout。
+        if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            resolved.options.runtimeProvider = Self.payloadRuntimeProvider(Self.normalizedRuntimeProvider(selected.runtimeProvider))
+        }
+        resolved.options.model = selected.model
+        resolved.options.modelProvider = selected.provider
+        validateReasoningEffort(&resolved.options, model: selected)
+        resolved.options = resolved.options.sanitizedForRuntimePolicy()
+        return resolved
+    }
+
+    private func validateReasoningEffort(
+        _ options: inout CodexAppServerTurnOptions,
+        model: CodexAppServerModelOption
+    ) {
+        // 只在最终型号不支持当前档位时回落，保留合法的高级选择。
+        if let effort = options.reasoningEffort, ModelReasoningGridCatalog.supports(effort, option: model) { return }
+        let runtime = Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider)
+        if runtime == "codex", options.reasoningEffort == nil { return }
+        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: runtime, options: [model])
+        options.reasoningEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
+            runtimeProvider: runtime, option: model, layout: layout
+        )
+    }
+
     @discardableResult
     func stagePendingGuidance(
         _ payload: CodexAppServerTurnPayload,
