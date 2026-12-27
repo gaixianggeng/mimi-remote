@@ -917,8 +917,9 @@ extension ComposerView {
         if !composerState.attachments.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
+                    let ids = composerState.attachmentIDs
                     ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
-                        attachmentChip(item, index: index)
+                        attachmentChip(item, id: ids[index], index: index)
                     }
                 }
             }
@@ -926,7 +927,7 @@ extension ComposerView {
     }
 
     @ViewBuilder
-    func attachmentChip(_ item: CodexAppServerUserInput, index: Int) -> some View {
+    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
         switch item {
         case .skill(let name, let path):
             let capability = enabledSkillShortcuts.first { $0.path == path || $0.name == name }
@@ -938,7 +939,7 @@ extension ComposerView {
             .environmentObject(themeStore)
         case .image(let url, _):
             ComposerImageAttachmentThumbnail(
-                id: item.id,
+                id: id,
                 source: .dataURL(url),
                 accessibilityLabel: item.previewText,
                 canPreview: canPreviewAttachment(item),
@@ -948,7 +949,7 @@ extension ComposerView {
             .environmentObject(themeStore)
         case .localImage(let path, _):
             ComposerImageAttachmentThumbnail(
-                id: item.id,
+                id: id,
                 source: .localPath(path),
                 accessibilityLabel: item.previewText,
                 canPreview: canPreviewAttachment(item),

@@ -59,6 +59,10 @@ export class ReplayRing {
   replayFrom(lastSeen: number): ReplayResult {
     if (lastSeen >= this.currentSeq) return { ok: true, frames: [] };
     if (lastSeen + 1 < this.floor) return { ok: false, drift: true };
+    // 正常入环的序号连续，只复制缺失的尾部。序列化失败会消耗序号，存在空洞时仍逐条核对。
+    if (Number.isSafeInteger(lastSeen) && this.nextSeq - this.floor === this.frames.length) {
+      return { ok: true, frames: this.frames.slice(lastSeen + 1 - this.floor) };
+    }
     return { ok: true, frames: this.frames.filter((entry) => entry.seq > lastSeen) };
   }
 }

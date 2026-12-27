@@ -55,14 +55,23 @@ type fileReadErrorResponse struct {
 	Action           string `json:"action,omitempty"`
 }
 
-type fileReadResponse struct {
+// 直接交给 encoding/json 写标准 Base64，避免先构造大字符串再做 JSON 转义扫描。
+type fileReadPayload struct {
 	Path              string `json:"path"`
 	Name              string `json:"name"`
 	ContentType       string `json:"content_type"`
 	Size              int64  `json:"size"`
-	ContentBase64     string `json:"content_base64"`
+	Content           []byte `json:"content_base64"`
 	OriginalByteCount int64  `json:"original_byte_count,omitempty"`
 	ContentVersion    string `json:"contentVersion,omitempty"`
+}
+
+// nil 切片会被编码为 null，空文件按既有协议必须是空字符串。
+func fileReadContent(data []byte) []byte {
+	if data == nil {
+		return []byte{}
+	}
+	return data
 }
 
 type fileReadResolvedPath struct {
