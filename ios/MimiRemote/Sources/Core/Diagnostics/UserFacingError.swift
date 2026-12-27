@@ -497,6 +497,9 @@ extension UserFacingError {
         if loweredMessage.contains("authentication required") {
             return L10n.text("ui.error_runtime_authentication_required")
         }
+        if code == "agy_adapter_unavailable", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_failed")
+        }
         return nil
     }
 

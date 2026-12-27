@@ -41,6 +41,11 @@ final class AgyReplayReadConnectionTests: XCTestCase {
     }
 
     @MainActor
+    func testAgyUnavailableWithoutBridgeStatusNamesTheAffectedAssistant() async throws {
+        try await verifyHandshakeError("AGY_ADAPTER_UNAVAILABLE", key: "ui.workspace_agy_connection_failed")
+    }
+
+    @MainActor
     private func verifyHandshakeError(_ code: String, key: String) async throws {
         let (runtime, pool) = fixture()
         let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)

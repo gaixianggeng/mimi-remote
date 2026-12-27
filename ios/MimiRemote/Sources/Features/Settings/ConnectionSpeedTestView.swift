@@ -505,14 +505,9 @@ struct ConnectionSpeedTestView: View {
     }
 
     private var selectedEndpoint: String? {
-        let value: String?
-        switch transientPreferences.speedTestRoute {
-        case .tailscale:
-            value = appStore.endpoint
-        case .tailcat:
-            value = tailcatController.isEnabled ? appStore.tailcatExperimentEndpoint : nil
-        }
-        guard let value else { return nil }
+        guard let value = transientPreferences.speedTestRoute.probeEndpoint(
+            in: appStore, tailcatEnabled: tailcatController.isEnabled
+        ) else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -733,6 +728,19 @@ extension ConnectionTestRoute: SettingsChoiceOption {
 
 extension ConnectionBenchmarkScenario: SettingsChoiceOption {
     var choiceTitle: String { title }
+}
+
+extension ConnectionTestRoute {
+    @MainActor
+    func probeEndpoint(in appStore: AppStore, tailcatEnabled: Bool) -> String? {
+        switch self {
+        case .tailscale:
+            // 当前线路可能使用验证过的 DNS 地址，不能以档案里的 IP 替代它。
+            return isActive(in: appStore) ? appStore.connectionEndpoint : appStore.endpoint
+        case .tailcat:
+            return tailcatEnabled ? appStore.tailcatExperimentEndpoint : nil
+        }
+    }
 }
 
 private extension ConnectionTestRoute {

@@ -610,11 +610,21 @@ final class AppServerRuntimeBundle {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
         if preferred == Self.nativeRuntimeProvider {
-            guard harness != nil else {
+            guard let harness else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
             guard try Self.nativeHarnessIsConfigured(in: config) else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
+            }
+            // AGY 已启用但未就绪时，原生入口存在并不代表有可用的备用助手。
+            if config.channels.contains(where: { channel in
+                channel.enabled == true && !channel.gatewayAvailable &&
+                    CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == "agy"
+            }) {
+                let remaining = deadline?.timeIntervalSinceNow
+                if let remaining, remaining <= 0 { throw URLError(.timedOut) }
+                try await Self.checkNativeAvailability(harness, remaining: remaining)
+                try Task.checkCancellation()
             }
             return nil
         }

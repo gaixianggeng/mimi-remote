@@ -1795,6 +1795,7 @@ final class AppStore: ObservableObject {
                 allowsA2UIArtifact: version.capabilityNegotiation.decision(for: CodexHTMLAccess.a2uiCapability) == .enabled,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
+                configProvider: { try await client.appServerConfig() },
                 transportFactory: gatewayTransportFactory
             )
             do {

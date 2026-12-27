@@ -439,17 +439,21 @@ final class ConnectionProfileRouteTests: XCTestCase {
         try await verify(store, test)
     }
 
-    private func agyProbeFixture(
-        installationID: String, withNative: Bool, withClaude: Bool = false
-    ) -> ConnectionProbeHTTPFixture {
-        let agy = CodexAppServerChannelMetadata(
+    private func agyChannel(available: Bool) -> CodexAppServerChannelMetadata {
+        CodexAppServerChannelMetadata(
             id: "agy", runtimeID: "agy", title: "Antigravity", provider: "agy",
             type: "agy_acp_adapter", protocolName: "app_server_jsonrpc_stdio_v1",
-            gatewayWSURL: "ws://localhost:8787/api/app-server/ws?runtime=agy",
-            gatewayAvailable: true, managed: false, experimental: true, lifecycle: nil, bridge: nil,
+            enabled: true, gatewayWSURL: "ws://localhost:8787/api/app-server/ws?runtime=agy",
+            gatewayAvailable: available, managed: false, experimental: true, lifecycle: nil, bridge: nil,
             methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"],
             capabilities: nil
         )
+    }
+
+    private func agyProbeFixture(
+        installationID: String, withNative: Bool, withClaude: Bool = false
+    ) -> ConnectionProbeHTTPFixture {
+        let agy = agyChannel(available: true)
         var channels = [agy]
         if withClaude { channels.append(makeClaudeChannelMetadata()) }
         if withNative { channels.append(makeNativeChannel(enabled: true)) }
@@ -557,6 +561,89 @@ final class ConnectionProfileRouteTests: XCTestCase {
         }
     }
 
+    func testSpeedTestUsesActiveDNSAndRetainsTheVerifiedHostWhenAgyIsFull() async throws {
+        let fixture = agyProbeFixture(installationID: "original", withNative: true)
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+        let dns = "studio.example.ts.net"
+        let activeEndpoint = "http://\(dns):8787"
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: store.endpoint, activeEndpoint: activeEndpoint, token: store.token,
+            profileTarget: .newProfile(id: "fixture", displayName: "Test"), installationID: "original",
+            tailscaleDNSName: dns
+        ))
+        XCTAssertNotEqual(store.endpoint, store.connectionEndpoint)
+        let endpoint = try XCTUnwrap(ConnectionTestRoute.tailscale.probeEndpoint(in: store, tailcatEnabled: false))
+        XCTAssertNil(ConnectionTestRoute.tailcat.probeEndpoint(in: store, tailcatEnabled: false))
+        XCTAssertEqual(endpoint, activeEndpoint)
+        let task = Task { await store.testConnection(endpoint: endpoint, token: store.token) }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        guard case .finished(let report) = await task.value else { return XCTFail("应保留测速结果") }
+        XCTAssertEqual(report?.failedStage?.kind, .appServerGateway)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertEqual(store.currentAgyListError, L10n.text("ui.workspace_agy_connection_limit"))
+        XCTAssertEqual(fixture.configRequestHosts, [dns])
+    }
+
+    func testRetryReadsFreshAgyConfigOnCommittedWarmConnection() async throws {
+        let claude = makeClaudeChannelMetadata()
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agyChannel(available: false), claude]
+        )
+        defer { fixture.invalidate() }
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+        let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
+        defer { task.cancel() }
+        let active = try await waitForFakeAppServerTransport(in: gateway, index: 0)
+        let initialize = try await waitForFakeAppServerRequest(active, method: "initialize")
+        transportResponse(active, id: initialize.id, result: #"{"userAgent":"fixture"}"#)
+        let prepared = try await task.value
+        _ = try await store.commitConnectionSettings(prepared)
+        let bundle = try XCTUnwrap(store.activeRuntimeBundle)
+        let before = try await bundle.channelAvailable(runtimeProvider: "agy")
+        XCTAssertFalse(before)
+        XCTAssertEqual(fixture.configRequestHosts.count, 1, "激活应复用预热配置")
+
+        fixture.setChannels([agyChannel(available: true), claude])
+        try await bundle.refreshConfiguration()
+        let available = try await bundle.channelAvailable(runtimeProvider: "agy")
+        XCTAssertEqual(fixture.configRequestHosts.count, 2)
+        guard available else { return XCTFail("重试必须反映刚恢复的通道") }
+        let runtime = try bundle.runtime(for: "agy")
+        let list = Task { try await runtime.sessionsPage(projectID: "claude-only-probe", cursor: nil, limit: 10) }
+        defer { list.cancel() }
+        let recovered = try await waitForFakeAppServerTransport(in: gateway, index: 1)
+        let start = try await waitForFakeAppServerRequest(recovered, method: "initialize")
+        transportResponse(recovered, id: start.id, result: #"{"userAgent":"fixture"}"#)
+        let request = try await waitForFakeAppServerRequest(recovered, method: "thread/list")
+        transportResponse(recovered, id: request.id, result: #"{"data":[],"nextCursor":null}"#)
+        let page = try await list.value
+        XCTAssertTrue(page.sessions.isEmpty)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+    }
+
+    func testOfflineAgyAndUnavailableNativeDoNotActivateEmptyHost() async throws {
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agyChannel(available: false), makeNativeChannel(enabled: true)]
+        )
+        defer { fixture.invalidate() }
+        let native = FakeHarnessSessionClient()
+        native.channelAvailableResult = .success(false)
+        let store = try makeConnectionDiagnosticStore(
+            fixture: fixture, transports: FakeCodexAppServerTransportPool(), harness: native
+        )
+        do {
+            let candidate = try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token)
+            await candidate.hostContext?.discard()
+            XCTFail("仅有原生入口不代表电脑可用")
+        } catch {
+            XCTAssertEqual(native.channelAvailableCallCount, 1)
+            XCTAssertNil(store.currentAgyListError)
+        }
+    }
+
     private func makeConnectionDiagnosticStore(
         fixture: ConnectionProbeHTTPFixture,
         transports: FakeCodexAppServerTransportPool,
@@ -598,7 +685,11 @@ private final class ConnectionProbeHTTPFixture: @unchecked Sendable {
     private var requestedConfigHosts: [String] = []
     private var heldRelayProbe: XCTestExpectation?
     private let installationID: String
-    private let channels: [CodexAppServerChannelMetadata]
+    private var channels: [CodexAppServerChannelMetadata]
+
+    func setChannels(_ value: [CodexAppServerChannelMetadata]) {
+        lock.withLock { channels = value }
+    }
     private let failingConfigHosts: Set<String>
     private let fixtureID: String
     let session: URLSession
@@ -664,7 +755,7 @@ private final class ConnectionProbeHTTPFixture: @unchecked Sendable {
             return (200, try JSONEncoder().encode(makeDirectAppServerConfig(
                 project: project,
                 gatewayAvailable: false,
-                channels: channels
+                channels: lock.withLock { channels }
             )))
         default:
             return (404, Data(#"{"error":"not found"}"#.utf8))
