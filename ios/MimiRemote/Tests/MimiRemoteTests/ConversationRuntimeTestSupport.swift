@@ -646,10 +646,14 @@ func makeDirectAppServerConfig(
 
 /// 默认方法集对应 #411 之前的 agentd：Claude 渠道没有 thread/items/list。
 /// 新 agentd 会声明该方法，测试用 `methods:` 覆盖。
-func makeClaudeChannelMetadata(methods: [String]? = nil) -> CodexAppServerChannelMetadata {
+func makeClaudeChannelMetadata(
+    methods: [String]? = nil,
+    id: String = "claude",
+    runtimeID: String? = "claude"
+) -> CodexAppServerChannelMetadata {
     CodexAppServerChannelMetadata(
-        id: "claude",
-        runtimeID: "claude",
+        id: id,
+        runtimeID: runtimeID,
         title: "Claude Code",
         provider: "anthropic",
         type: "claude_code_bridge",

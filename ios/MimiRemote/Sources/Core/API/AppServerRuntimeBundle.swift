@@ -352,10 +352,15 @@ final class AppServerRuntimeBundle {
         try runtime(for: routes.runtimeProvider(for: sessionID))
     }
 
+    /// 旧服务的通道 ID 不一定是运行时名称，识别方式和实际网关选择保持一致。
+    private static func matchesRuntime(_ runtime: String, channel: CodexAppServerChannelMetadata) -> Bool {
+        CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
+            CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime
+    }
+
     static func preferredAvailableRuntimeProvider(in config: CodexAppServerConfigResponse) -> String? {
         let codexChannel = config.channels.first {
-            CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+            matchesRuntime("codex", channel: $0)
         }
         if codexChannel?.gatewayAvailable == true
             || (config.channels.isEmpty && config.runtime.gatewayAvailable) {
@@ -485,16 +490,13 @@ final class AppServerRuntimeBundle {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(raw)
         if runtime == "codex" {
             let channel = config.channels.first {
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                    CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+                matchesRuntime("codex", channel: $0)
             }
             return channel?.gatewayAvailable
                 ?? (config.channels.isEmpty && config.runtime.gatewayAvailable)
         }
         return config.channels.contains { channel in
-            (CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime) &&
-                channel.gatewayAvailable
+            matchesRuntime(runtime, channel: channel) && channel.gatewayAvailable
         }
     }
 
@@ -616,10 +618,9 @@ final class AppServerRuntimeBundle {
             guard try Self.nativeHarnessIsConfigured(in: config) else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
-            // AGY 已启用但未就绪时，原生入口存在并不代表有可用的备用助手。
+            // 旧配置可能省略 enabled。只有明确禁用 AGY 才可跳过备用通道的实际握手。
             if config.channels.contains(where: { channel in
-                channel.enabled == true && !channel.gatewayAvailable &&
-                    CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == "agy"
+                channel.enabled != false && !channel.gatewayAvailable && Self.matchesRuntime("agy", channel: channel)
             }) {
                 let remaining = deadline?.timeIntervalSinceNow
                 if let remaining, remaining <= 0 { throw URLError(.timedOut) }
@@ -638,8 +639,7 @@ final class AppServerRuntimeBundle {
             if let remaining, remaining <= 0 { throw URLError(.timedOut) }
             if let alternate = appServerRuntimeOrder.first(where: { provider in
                 provider != preferred && config.channels.contains { channel in
-                    channel.enabled != false && channel.gatewayAvailable &&
-                        CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == provider
+                    channel.enabled != false && channel.gatewayAvailable && Self.matchesRuntime(provider, channel: channel)
                 }
             }) {
                 try await runtime(for: alternate).prepareForHostActivation(handshakeTimeout: remaining)

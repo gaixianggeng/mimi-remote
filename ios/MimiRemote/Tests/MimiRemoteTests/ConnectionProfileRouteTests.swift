@@ -511,6 +511,19 @@ final class ConnectionProfileRouteTests: XCTestCase {
 
     func testHostActivationInitializesAvailableClaudeAfterAgyFailure() async throws {
         let fixture = agyProbeFixture(installationID: "test-installation", withNative: false, withClaude: true)
+        try await checkClaudeFallbackAfterAgyFailure(fixture)
+    }
+
+    func testHostActivationUsesProviderWhenLegacyClaudeChannelHasOpaqueID() async throws {
+        let channel = makeClaudeChannelMetadata(id: "legacy-channel", runtimeID: nil)
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agyChannel(available: true), channel]
+        )
+        defer { fixture.invalidate() }
+        try await checkClaudeFallbackAfterAgyFailure(fixture)
+    }
+
+    private func checkClaudeFallbackAfterAgyFailure(_ fixture: ConnectionProbeHTTPFixture) async throws {
         let gateway = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
         let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
@@ -625,8 +638,22 @@ final class ConnectionProfileRouteTests: XCTestCase {
     }
 
     func testOfflineAgyAndUnavailableNativeDoNotActivateEmptyHost() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: true)
+    }
+
+    func testOfflineAgyWithoutLegacyEnabledFlagRequiresWorkingNative() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: nil)
+    }
+
+    func testExplicitlyDisabledAgyDoesNotRequireNativeFallbackProbe() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: false)
+    }
+
+    private func checkOfflineAgyWithUnavailableNative(enabled: Bool?) async throws {
+        var agy = agyChannel(available: false)
+        agy.enabled = enabled
         let fixture = ConnectionProbeHTTPFixture(
-            installationID: "first", channels: [agyChannel(available: false), makeNativeChannel(enabled: true)]
+            installationID: "first", channels: [agy, makeNativeChannel(enabled: true)]
         )
         defer { fixture.invalidate() }
         let native = FakeHarnessSessionClient()
@@ -637,11 +664,12 @@ final class ConnectionProfileRouteTests: XCTestCase {
         do {
             let candidate = try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token)
             await candidate.hostContext?.discard()
-            XCTFail("仅有原生入口不代表电脑可用")
+            XCTAssertEqual(enabled, false, "仅有原生入口不代表电脑可用")
         } catch {
-            XCTAssertEqual(native.channelAvailableCallCount, 1)
-            XCTAssertNil(store.currentAgyListError)
+            if enabled == false { throw error }
         }
+        XCTAssertEqual(native.channelAvailableCallCount, enabled == false ? 0 : 1)
+        XCTAssertNil(store.currentAgyListError)
     }
 
     private func makeConnectionDiagnosticStore(

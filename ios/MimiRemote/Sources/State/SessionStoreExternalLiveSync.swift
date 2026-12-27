@@ -88,7 +88,8 @@ final class AgyReleaseAlignment {
     let lease: HostSessionLease
     var latest: ExternalSessionSyncState?
     var completed: ExternalSessionSyncState?
-    var suspendedRelease: ExternalSessionSyncState?
+    // 旧主机可能只解除占用而不带 externalSyncState。nil 不能用来判断是否有待处理的释放。
+    var needsResume = false
     var nextRead = Date.distantPast
     var reconnect = false
 
@@ -188,10 +189,9 @@ extension SessionStore {
     /// 释放版本、限流截止时间和未完成的读取。旧任务不能继续修改新的对账状态。
     func suspendExternalLiveSync() {
         let prior = externalLiveSyncState.agyRelease
-        let pending = prior.flatMap { state in
-            externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] == nil
-                ? state.suspendedRelease : state.latest
-        }
+        let pending = prior.map { state in
+            state.needsResume || externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] != nil
+        } ?? false
         stopAllExternalLiveSync()
         guard let prior, let sessionID = selectedSessionID,
               prior.lease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID),
@@ -201,8 +201,9 @@ extension SessionStore {
         let paused = AgyReleaseAlignment(lease: prior.lease)
         paused.completed = prior.completed
         paused.nextRead = prior.nextRead
-        paused.suspendedRelease = pending
-        paused.reconnect = pending != nil && prior.reconnect
+        paused.latest = prior.latest
+        paused.needsResume = pending
+        paused.reconnect = pending && prior.reconnect
         externalLiveSyncState.agyRelease = paused
     }
 
@@ -231,10 +232,11 @@ extension SessionStore {
         guard isEligibleForExternalLiveSync(session: session, hostScope: hostScope) else {
             stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
             if !isAppInBackground, !isNetworkUnavailable, session.runtimeProvider == "agy",
-               !session.isExternallyHeldOnComputer, let pending = externalLiveSyncState.agyRelease?.suspendedRelease {
+               !session.isExternallyHeldOnComputer,
+               let pending = externalLiveSyncState.agyRelease, pending.needsResume {
                 handleExternalSessionReleased(
                     sessionID: sessionID, previous: nil, updated: session,
-                    signal: pending, hadWriterConflict: false, hostScope: hostScope
+                    signal: pending.latest, hadWriterConflict: false, hostScope: hostScope
                 )
             }
             return
@@ -351,8 +353,11 @@ extension SessionStore {
                 setWebSocketStatus(.disconnected)
             }
         }
-        let hadUnavailablePagination = externalLiveSyncState.trackersBySessionID[sessionID]?.paginatedHistoryUnavailable == true
-        let existingBackoffUntil = externalLiveSyncState.trackersBySessionID[sessionID]?.backoffUntil
+        let tracker = externalLiveSyncState.trackersBySessionID[sessionID].flatMap {
+            $0.hostScope == hostScope ? $0 : nil
+        }
+        let hadUnavailablePagination = tracker?.paginatedHistoryUnavailable == true
+        let existingBackoffUntil = tracker?.backoffUntil
         let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
         stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
 
@@ -360,9 +365,7 @@ extension SessionStore {
               appStore.activeHostScope == hostScope,
               appStore.isConfigured,
               connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isAppInBackground,
-              !isNetworkUnavailable
+              !appStore.requiresRePairing
         else {
             return
         }
@@ -377,10 +380,13 @@ extension SessionStore {
             let state = externalLiveSyncState.agyRelease.flatMap { $0.lease == lease ? $0 : nil }
                 ?? AgyReleaseAlignment(lease: lease)
             state.reconnect = state.reconnect || shouldReconnectForClaudeOrAgy
-            state.suspendedRelease = nil
+            if let existingBackoffUntil {
+                state.nextRead = max(state.nextRead, existingBackoffUntil)
+            }
+            state.needsResume = isAppInBackground || isNetworkUnavailable
             state.latest = signal
             externalLiveSyncState.agyRelease = state
-            if externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
+            if state.needsResume || externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
             if previous?.isExternallyHeldOnComputer != true, !hadWriterConflict,
                let signal, signal == state.completed,
                signal.transcriptRevision != nil || signal.transcriptUpdatedAt != nil {
@@ -388,6 +394,7 @@ extension SessionStore {
             }
             alignment = state
         } else {
+            guard !isAppInBackground, !isNetworkUnavailable else { return }
             alignment = nil
         }
 
@@ -399,7 +406,7 @@ extension SessionStore {
                 }
             }
             guard !Task.isCancelled else { return }
-            if let existingBackoffUntil {
+            if let existingBackoffUntil, alignment == nil || hadUnavailablePagination {
                 let remaining = existingBackoffUntil.timeIntervalSince(self.externalLiveSyncState.nowProvider())
                 if remaining > 0 {
                     let delayNs = UInt64(min(remaining, 15.0) * 1_000_000_000)
@@ -848,6 +855,14 @@ extension SessionStore {
         case complete, retry(UInt64?)
     }
 
+    /// 请求发出后才超时时，传输层会把它标为结果未知。只允许补读这里用到的只读历史方法。
+    private func canRetryAlignmentRead(_ error: Error) -> Bool {
+        if case let CodexAppServerConnectionError.outcomeUnknown(method, _, _) = error {
+            return method == "thread/turns/list" || method == "thread/items/list" || method == "thread/read"
+        }
+        return ConnectionFailureGuidance.isReachabilityFailure(error)
+    }
+
     @discardableResult
     private func performReleaseAlignmentSync(
         sessionID: SessionID,
@@ -870,7 +885,7 @@ extension SessionStore {
             if let policy = historyPolicyFailure(from: error) {
                 return .retry(policy.retryAfterNanoseconds ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds)
             }
-            if let transientReadDelay, ConnectionFailureGuidance.isReachabilityFailure(error) {
+            if let transientReadDelay, canRetryAlignmentRead(error) {
                 return .retry(transientReadDelay)
             }
             return .retry(nil)

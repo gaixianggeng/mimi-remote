@@ -235,6 +235,17 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ClaudeReplayCursorTests \
   -only-testing:MimiRemoteTests/AgyReplayRecoveryTests \
   -only-testing:MimiRemoteTests/AgyReplayReadConnectionTests \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testVerifiedHostActivationCanUseNativeAssistantWhenAgyIsFull \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationRequiresWorkingAlternativeAfterAgyFailure \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationInitializesAvailableClaudeAfterAgyFailure \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationUsesProviderWhenLegacyClaudeChannelHasOpaqueID \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testAgyOnlyHostCannotClaimAReadyAlternative \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testManualTestPreservesVerifiedHostAndKeepsAgyGatewayDiagnostic \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testSpeedTestUsesActiveDNSAndRetainsTheVerifiedHostWhenAgyIsFull \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testRetryReadsFreshAgyConfigOnCommittedWarmConnection \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testOfflineAgyAndUnavailableNativeDoNotActivateEmptyHost \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testOfflineAgyWithoutLegacyEnabledFlagRequiresWorkingNative \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testExplicitlyDisabledAgyDoesNotRequireNativeFallbackProbe \
   -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testAgyWorkspaceFailureWithAndWithoutSavedRows \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyHandshakeFailureIsSharedOnlyWithinOneLibraryTraversal \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyScopedRetrySkipsUnrelatedWorkspaceAndGlobalChannels \
