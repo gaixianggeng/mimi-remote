@@ -305,9 +305,9 @@ struct InitialConnectionSettingsSections: View {
         connectionPresentationSection {
             ConnectionHeroStatusCard(
                 profileID: item.id,
-                deviceName: item.profile.displayName,
+                deviceName: item.displayName,
                 hostPlatform: item.profile.hostPlatform,
-                statusTitle: devicePresentation.title,
+                statusTitle: item.methodTitle.map { "\($0) · \(devicePresentation.title)" } ?? devicePresentation.title,
                 statusTone: devicePresentation.status,
                 isConnecting: devicePresentation.isConnecting,
                 latencyDisplay: currentLatencyDisplay,
@@ -516,10 +516,11 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
+        let switchFailure = draft.hostSwitchFailure?.resolvingDisplayNames(in: appStore.connectionProfiles)
         let rows = Group {
             ForEach(items) { item in
                 otherComputerRow(item)
-                if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                if let failure = switchFailure, failure.targetProfileID == item.id {
                     HostSwitchFailureInlineRow(failure: failure)
                 }
             }
@@ -581,7 +582,7 @@ struct InitialConnectionSettingsSections: View {
                 onRequestProfileRename(item.profile)
             },
             onDelete: {
-                pendingRemovalConfirmation = .deletingSavedProfile(item.profile)
+                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.standaloneName)
             }
         ) {
             profileMenuItems(item)
@@ -625,12 +626,12 @@ struct InitialConnectionSettingsSections: View {
             .accessibilityIdentifier("settings.connection.repairQRCode")
             Divider()
             Button(L10n.text("ui.forget_this_mac"), role: .destructive) {
-                pendingRemovalConfirmation = .forgettingCurrent(item.profile)
+                pendingRemovalConfirmation = .forgettingCurrent(item.profile, displayName: item.standaloneName)
             }
             .accessibilityIdentifier("settings.connection.forget")
         } else {
             Button(L10n.text("ui.delete"), role: .destructive) {
-                pendingRemovalConfirmation = .deletingSavedProfile(item.profile)
+                pendingRemovalConfirmation = .deletingSavedProfile(item.profile, displayName: item.standaloneName)
             }
             .accessibilityIdentifier("settings.profile.delete.\(item.id)")
         }

@@ -43,13 +43,16 @@ struct CompactMeHeroStatusSummary: Equatable {
         sessionStore: SessionStore, presentation: DeviceConnectionPresentation, probeDetail: String?
     ) -> Self {
         let appStore = sessionStore.appStore
+        let current = appStore.connectionProfileSettingsModel.current
+        // 名字已经带线路时，紧凑卡片仍保留测速详情，避免再拼一次线路名。
+        let showsRouteInName = current?.standaloneName != current?.displayName
         return resolve(
             connectionStatus: presentation.status,
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             terminationTitle: (appStore.connectionTermination ?? sessionStore.connectionTermination)?.title,
             requiresRePairing: appStore.requiresRePairing,
             probeDetail: probeDetail,
-            routeTitle: appStore.activeConnectionProfile?.connectionRoute.title
+            routeTitle: showsRouteInName ? nil : appStore.activeConnectionProfile?.connectionRoute.title
         )
     }
 
