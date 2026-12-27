@@ -21,11 +21,13 @@ let leaf = entries.at(-1).type === "session" ? null : entries.at(-1).id;
 let counter = entries.length;
 const handlers = new Map();
 const rpc = arg("--mode") === "rpc";
+let shutdownRequested = false;
 let resumeInput;
 let deferredInput;
 let afterTree;
 const ctx = {
-  mode: "tui", cwd, isIdle: () => true, shutdown: () => process.exit(4), ui: { notify(message) { console.error(message); } },
+  mode: "tui", cwd, isIdle: () => true, shutdown: () => { shutdownRequested = true; },
+  ui: { notify(message) { console.error(message); } },
   model: { id: "initial", name: "Initial model", provider: "fixture", baseUrl: "local-only" },
   sessionManager: {
     getSessionId: () => sessionId, getSessionFile: () => file, getHeader: () => entries[0], getLeafId: () => leaf,
@@ -111,6 +113,12 @@ if (!rpc) {
     await new Promise((resolve) => process.stdin.once("data", resolve));
   }
   await handlers.get("session_start")({}, ctx);
+  // Pi 1.10 can process the first CLI prompt before acting on ctx.shutdown().
+  if (shutdownRequested) {
+    const text = process.env.TEST_INITIAL_PROMPT;
+    if (text && emit("input", { text, source: "interactive" })?.action !== "handled") prompt(text);
+    process.exit(4);
+  }
   console.log("ready");
 }
 for await (const line of createInterface({ input: process.stdin })) {

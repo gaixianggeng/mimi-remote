@@ -15,6 +15,7 @@ export class LiveSession {
   turn?: Turn;
   leaf?: string | null;
   selectedBranch?: string;
+  writerBranch?: string;
   model?: ReturnType<typeof modelInfo>;
   private opening?: Promise<void>;
   private submission?: Promise<Wire>;
@@ -35,8 +36,7 @@ export class LiveSession {
       const driver = this.driver;
       const state = await driver.call("get_state");
       if (driver === this.driver && !this.turn && this.selectedBranch !== state.selectedBranch) {
-        this.leaf = state.leafId;
-        this.selectedBranch = state.selectedBranch;
+        this.updateSelection(state);
         this.emit("_mimi/pi/branchChanged", {});
       }
     }
@@ -51,7 +51,9 @@ export class LiveSession {
       if (driver !== this.driver) return;
       this.driver = undefined;
       this.leaf = undefined;
-      void this.restoreModel();
+      const previousBranch = this.selectedBranch ? undefined : this.writerBranch;
+      this.writerBranch = undefined;
+      void this.restoreModel(previousBranch);
       // An uncommitted /tree selection lives only in the TUI. On exit Pi
       // resumes the last persisted entry, so the phone must do the same.
       if (this.selectedBranch) {
@@ -64,8 +66,7 @@ export class LiveSession {
     });
     if (!link) return;
     this.driver = link.driver;
-    this.leaf = link.state.leafId;
-    this.selectedBranch = link.state.selectedBranch;
+    this.updateSelection(link.state);
     this.setModel(modelInfo(link.state.model, "live"));
     if (link.driver.terminal && (link.state.running || (this.leaf && record.file && existsSync(record.file)))) this.discover();
     if (link.state.running && !this.turn) {
@@ -88,6 +89,12 @@ export class LiveSession {
     this.status();
   }
 
+  private updateSelection(state: Wire) {
+    this.leaf = state.leafId;
+    this.selectedBranch = state.selectedBranch;
+    this.writerBranch = this.driver?.terminal ? state.writerBranch : undefined;
+  }
+
   private discover() {
     this.onDiscover?.();
     this.onDiscover = undefined;
@@ -98,11 +105,15 @@ export class LiveSession {
     this.emit("_mimi/pi/modelChanged", { piModel: model ?? null });
   }
 
-  private async restoreModel() {
+  private async restoreModel(previousBranch?: string) {
     if (!this.subscribers.size) return;
     let snapshot;
     try { snapshot = await history(lookup(this.id)); } catch { /* No confirmed model. */ }
-    if (!this.driver) this.setModel(snapshot?.model);
+    if (this.driver) return;
+    this.setModel(snapshot?.model);
+    if (previousBranch && snapshot && previousBranch !== snapshot.branch.id) {
+      this.emit("_mimi/pi/branchChanged", {});
+    }
   }
 
   private emit(method: string, params: Wire) {
@@ -132,8 +143,7 @@ export class LiveSession {
     if (event.type === "model_select" || event.type === "session_tree") this.setModel(modelInfo(event.model, "live"));
     if (event.type === "session_tree" || event.type === "agent_settled" || (metadata && !this.turn)) {
       const changed = this.selectedBranch !== event.selectedBranch;
-      this.leaf = event.leafId;
-      this.selectedBranch = event.selectedBranch;
+      this.updateSelection(event);
       if (event.type === "session_tree" || (metadata && changed)) {
         this.emit("_mimi/pi/branchChanged", {});
         this.status();

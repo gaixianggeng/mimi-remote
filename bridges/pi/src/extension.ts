@@ -33,13 +33,17 @@ interface Api {
 
 function selection(sm: Context["sessionManager"]) {
   const leafId = sm.getLeafId();
-  const tail = sm.getEntries().at(-1)?.id ?? null;
-  return { leafId, selectedBranch: selectedBranch(leafId, tail) };
+  const entries = sm.getEntries();
+  const tail = entries.at(-1)?.id ?? null;
+  // Pi can append --name before an opening terminal loads extensions.
+  // Publish the same branch identity that will be checked at dispatch.
+  return { leafId, selectedBranch: selectedBranch(leafId, tail), writerBranch: branchIdentity(entries, leafId).id };
 }
 
 export default function mimi(pi: Api) {
   let server: Server | undefined;
   let activeId: string | undefined;
+  let refused = false;
   const clients = new Set<Socket>();
   let running: number | undefined;
   let user: unknown;
@@ -58,6 +62,9 @@ export default function mimi(pi: Api) {
   // without adding anything to the prompt or transcript. Never tag a later
   // callback: another input hook can submit even identical text recursively.
   pi.on("input", (event) => {
+    // shutdown() requests an exit. Pi can still dispatch the CLI prompt
+    // before it finishes closing the TUI.
+    if (refused) return { action: "handled" };
     if (!dispatching || event.source !== "extension" || event.images) return;
     const images: never[] = [];
     inputs.set(images, dispatching);
@@ -106,6 +113,7 @@ export default function mimi(pi: Api) {
   });
 
   pi.on("session_start", async (_, ctx) => {
+    refused = false;
     if (ctx.mode !== "tui") return;
     const sm = ctx.sessionManager;
     const nativeId = sm.getSessionId();
@@ -181,6 +189,7 @@ export default function mimi(pi: Api) {
       register({ id, nativeId, file, cwd: ctx.cwd, created: Date.parse(header.timestamp) });
       activeId = id;
     } catch (error) {
+      refused = true;
       server?.close();
       server = undefined;
       const message = error instanceof SocketPathTooLong ? error.message

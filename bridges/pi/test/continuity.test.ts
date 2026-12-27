@@ -375,6 +375,35 @@ test("phone and Pi terminal hand off one native transcript and preserve user IDs
     const finalPage = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
     expect(finalPage.data.slice(-2).map((t: { status: string }) => t.status)).toEqual(["failed", "completed"]);
     expect(finalPage.data.at(-1).error).toBeNull();
+
+    // A second Pi can append --name before loading extensions, but its
+    // initial prompt must never run after the writer has been refused.
+    desktop = spawn(pi, args, { cwd, env });
+    await once(desktop.stdout!, "data");
+    inbox.length = 0;
+    const currentBranch = async () => (await request("thread/read", { threadId: original })).thread.piBranchId;
+    const beforeTitle = await currentBranch();
+    appendFileSync(transcript, JSON.stringify({ type: "session_info", id: "renamed", parentId, name: "Office" }) + "\n");
+    const lengthAfterTitle = readFileSync(transcript).length;
+    const competing = spawnSync(pi, args, {
+      cwd, env: { ...env, TEST_INITIAL_PROMPT: "unaccepted input" }, timeout: 3000,
+    });
+    expect(competing.status).toBe(4);
+    expect(readFileSync(transcript).length).toBe(lengthAfterTitle);
+    for (const id of ["follow-up", "next"]) {
+      const branch = await currentBranch();
+      expect(branch).toBe(beforeTitle);
+      await request("turn/start", {
+        threadId: original, cwd, piBranchId: branch, clientUserMessageId: id,
+        input: [{ type: "text", text: id }],
+      });
+      expect((await receive("turn/completed")).params.turn.status).toBe("completed");
+    }
+    desktop.stdin!.end();
+    await once(desktop, "close");
+    const reopened = await request("thread/turns/list", { threadId: original, sortDirection: "asc" });
+    expect(reopened.data).toHaveLength(finalPage.data.length + 2);
+    expect(JSON.stringify(reopened.data)).not.toContain("unaccepted input");
   } finally {
     socket?.destroy();
     desktop?.kill();

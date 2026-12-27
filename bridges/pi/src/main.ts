@@ -103,7 +103,7 @@ async function readThread(id: string, includeTurns = false, cwd?: string, subscr
     cliVersion: "mimi-pi-adapter", originator: null, source: "cli", threadSource: null,
     agentNickname: null, agentRole: null, gitInfo: null, canAcceptDirectInput: true,
     turns: includeTurns ? turns : [],
-    piBranchId: selectedBranch ?? snapshot.branch.id,
+    piBranchId: selectedBranch ?? live.writerBranch ?? snapshot.branch.id,
   } satisfies Thread & { canAcceptDirectInput: boolean; piBranchId: string; piModel: typeof piModel };
 }
 
