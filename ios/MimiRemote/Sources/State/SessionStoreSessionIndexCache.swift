@@ -105,7 +105,9 @@ extension SessionStore {
                 sessionIndexConfirmedAtByID[record.id] = confirmedAt
                 continue
             }
-            hydratedSessions.append(record.hydratedSession(in: workspace))
+            var preview = record.hydratedSession(in: workspace)
+            preview.sessionIndexPreviewOrigin = sessionIndexPreviewOrigin
+            hydratedSessions.append(preview)
             sessionIndexConfirmedAtByID[record.id] = confirmedAt
         }
 
@@ -236,6 +238,8 @@ extension SessionStore {
     }
 
     func clearCachedSessionIndexPreviewState() {
+        // 普通联机确认要允许进行中的点击继续打开新行。撤权和切机则拒绝整批旧点击。
+        sessionIndexPreviewOrigin = UUID()
         hasObservedLiveSessionIndexForActiveScope = false
         sessionIndexConfirmedAtByID.removeAll()
         cancelPendingSessionIndexDiskCachePersist()
@@ -277,15 +281,14 @@ extension SessionStore {
     }
 
     /// 切机或进入后台前立刻落盘已有联机索引，避免在防抖窗口内杀进程丢失最新快照。
-    func flushPendingSessionIndexDiskCachePersist(for profileID: String? = nil) {
+    func flushPendingSessionIndexDiskCachePersist(for hostScope: HostScope? = nil) {
         let hadPendingTask = sessionIndexDiskCachePersistTask != nil
         cancelPendingSessionIndexDiskCachePersist()
         guard hadPendingTask || hasObservedLiveSessionIndexForActiveScope,
               canPersistSessionIndexToDisk() else {
             return
         }
-        let targetProfileID = profileID ?? appStore.activeHostScope.profileID
-        let payload = makeDiskCachePersistPayload(for: targetProfileID)
+        let payload = makeDiskCachePersistPayload(for: hostScope ?? appStore.activeHostScope)
         if payload.records.isEmpty {
             sessionIndexDiskCache.remove(profileID: payload.profileID)
         } else {
@@ -302,8 +305,9 @@ extension SessionStore {
         guard canPersistSessionIndexToDisk() else {
             return
         }
-        let targetProfileID = profileID ?? appStore.activeHostScope.profileID
-        let payload = makeDiskCachePersistPayload(for: targetProfileID)
+        let hostScope = appStore.activeHostScope
+        guard profileID == nil || profileID == hostScope.profileID else { return }
+        let payload = makeDiskCachePersistPayload(for: hostScope)
         if payload.records.isEmpty {
             sessionIndexDiskCache.remove(profileID: payload.profileID)
             return
@@ -413,13 +417,20 @@ extension SessionStore {
         return true
     }
 
-    private func makeDiskCachePersistPayload(for profileID: String) -> (
+    private func makeDiskCachePersistPayload(for hostScope: HostScope) -> (
         profileID: String,
         records: [CachedSessionIndexRecord],
         capturedAt: Date
     ) {
-        let knownWorkspaceIDs = Set(recentWorkspaces.map(\.id))
-            .subtracting(unavailableWorkspaceIDs)
+        let profileID = hostScope.profileID
+        // 切机提交后 AppStore 已指向新电脑，目录依据仍属于待保存的那一台。
+        // 全局 Worktree 可以与根目录共用项目 ID，只有精确目录查询才能确认归属。
+        var directoryIDs: [String: [String: Set<SessionID>]] = [:]
+        for (key, ids) in workspaceDirectorySessionIDsByKey where key.hostScope == hostScope {
+            guard let workspace = workspacesByID[key.workspaceID],
+                  standardizedSessionListPath(workspace.path) == key.workspacePath else { continue }
+            directoryIDs[key.workspaceID, default: [:]][key.runtimeProvider] = ids
+        }
         let preferences = committedSessionListPreferences(profileID: profileID)
         let now = sessionListNow()
         // 先按活动时间裁剪，再生成预算内的磁盘记录。
@@ -427,8 +438,13 @@ extension SessionStore {
             guard let confirmedAt = sessionIndexConfirmedAtByID[session.id],
                   now.timeIntervalSince(confirmedAt) <= sessionIndexDiskCache.configuration.ttl,
                   !preferences.archivedSessionIDs.contains(session.id),
-                  knownWorkspaceIDs.contains(session.projectID),
+                  !unavailableWorkspaceIDs.contains(session.projectID),
+                  workspacesByID[session.projectID] != nil,
                   CachedSessionIndexRecord.canCache(session) else { return nil }
+            if controlledGlobalSessionIDs.contains(session.id) {
+                let runtime = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
+                guard directoryIDs[session.projectID]?[runtime]?.contains(session.id) == true else { return nil }
+            }
 
             // 本地投影可能尚未提交，不能让它改变离线排序。
             var remote = session

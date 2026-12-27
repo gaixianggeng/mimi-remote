@@ -347,6 +347,7 @@ extension SessionStore {
             cwdMissing: item.cwdMissing,
             context: item.context
         )
+        projected.sessionIndexPreviewOrigin = item.sessionIndexPreviewOrigin
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions

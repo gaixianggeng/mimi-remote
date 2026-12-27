@@ -118,6 +118,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
+    // 点击和真正选择之间可能已提交实时页。仅在内存中标记磁盘行的来源，不进入 CodingKeys。
+    var sessionIndexPreviewOrigin: UUID?
     var codexStateConnection: UUID?
     var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?

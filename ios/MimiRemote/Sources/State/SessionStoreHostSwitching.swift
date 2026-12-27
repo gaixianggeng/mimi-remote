@@ -869,7 +869,7 @@ extension SessionStore {
         let didChange = try await appStore.commitConnectionSettings(prepared, isStillCurrent: isStillCurrent)
         // Keychain 写入期间，旧主机仍可能移除工作区或撤销单个会话。
         // 列表要在提交后、断开旧连接前读取，并继续归到原来的档案。
-        let previousWarmSnapshot = makeHostWarmSnapshot(profileID: previousProfileID)
+        let previousWarmSnapshot = makeHostWarmSnapshot(for: previousHostScope)
         if didChange {
             for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
                 markDispatchingQueuedTurnsNeedsConfirmation(
@@ -908,7 +908,7 @@ extension SessionStore {
             let mustDiscardPreviousIndex = previousIndexUnavailable
                 || previousIndexGeneration != activeSessionIndexInvalidationGeneration
             if !replacedInstallationForSameProfile && !mustDiscardPreviousIndex {
-                flushPendingSessionIndexDiskCachePersist(for: previousProfileID)
+                flushPendingSessionIndexDiskCachePersist(for: previousHostScope)
             }
             if replacedInstallationForSameProfile || mustDiscardPreviousIndex || !cachedPreviewSessionIDs.isEmpty {
                 // 尚未联机替换的预览不能晋升为暖快照，否则切回时会丢失标记并误判为刚完成。
@@ -968,7 +968,7 @@ extension SessionStore {
         return didChange
     }
 
-    private func makeHostWarmSnapshot(profileID: String) -> HostWarmSnapshot {
+    private func makeHostWarmSnapshot(for host: HostScope) -> HostWarmSnapshot {
         let liveSessions = cachedPreviewSessionIDs.isEmpty
             ? sessions
             : sessions.filter { !cachedPreviewSessionIDs.contains($0.id) }
@@ -984,12 +984,23 @@ extension SessionStore {
         }
         let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        let globalOnly = firstPageSessions.compactMap { session -> SessionID? in
+            guard controlledGlobalSessionIDs.contains(session.id) else { return nil }
+            guard let workspace = workspacesByID[session.projectID] else { return session.id }
+            let key = WorkspaceDirectorySessionScopeKey(
+                hostScope: host, workspaceID: workspace.id,
+                workspacePath: standardizedSessionListPath(workspace.path),
+                runtimeProvider: Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
+            )
+            return workspaceDirectorySessionIDsByKey[key]?.contains(session.id) == true ? nil : session.id
+        }
         return HostWarmSnapshot(
-            profileID: profileID,
+            profileID: host.profileID,
             projects: Array(projects.prefix(50)),
             recentWorkspaces: Array(recentWorkspaces.prefix(50)),
             sidebarProjects: Array(sidebarProjects.prefix(50)),
             sessions: firstPageSessions,
+            globalOnlySessionIDs: Set(globalOnly),
             selectedProjectID: selectedProjectID,
             selectedSessionID: selectedSessionID,
             selectedProjectCursor: selectedProjectID.flatMap { sessionPageCursorByProjectID[$0] },
@@ -1015,6 +1026,9 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
+        if !snapshot.globalOnlySessionIDs.isEmpty {
+            controlledGlobalSessionIDs = snapshot.globalOnlySessionIDs
+        }
         sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
         hydrateSessionIndexFromDiskCacheIfNeeded(restoringWarmSnapshot: true)
         if let projectID = snapshot.selectedProjectID {

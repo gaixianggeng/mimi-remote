@@ -86,7 +86,8 @@ struct CachedSessionIndexRecord: Codable, Equatable, Sendable {
             isSubagent: false,
             agentNickname: nil,
             agentRole: nil,
-            canAcceptDirectInput: nil,
+            // 预览没有当前目录和写入能力的证据。真实行抵达后仍按协议兼容缺少能力字段的旧服务端。
+            canAcceptDirectInput: false,
             claudeOwner: nil,
             writerHeldElsewhere: nil,
             externalSyncState: nil,
@@ -175,7 +176,8 @@ extension CachedSessionIndexRecord {
 }
 
 struct SessionIndexDiskCacheSnapshot: Codable, Equatable, Sendable {
-    static let currentSchemaVersion = 2
+    // v2 未区分全局发现与精确目录，不能据其 projectID 还原执行目录。
+    static let currentSchemaVersion = 3
 
     let schemaVersion: Int
     let profileID: String

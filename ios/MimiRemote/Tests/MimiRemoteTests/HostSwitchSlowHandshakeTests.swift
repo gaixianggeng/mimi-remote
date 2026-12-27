@@ -365,6 +365,42 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertNil(store.sessionsByID[previous.session.id])
     }
 
+    func testReturningToWarmHostKeepsExternalWorktreeOutOfDirectoryCacheAfterLivePush() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "GlobalOnlyDuringSwitch")
+        defer { fixture.tearDown() }
+        let store = fixture.store
+        await store.sessionLibraryIndexRefreshJob?.task.value
+        let previous = FakeHost.a
+        let workspace = AgentWorkspace(project: previous.project)
+        store.recentWorkspaces = [workspace]
+        store.recordWorkspaceDirectorySessionPage([previous.session], in: workspace, runtimeProvider: "codex", replacing: true)
+        var external = AgentSession(
+            id: "external", projectID: workspace.id, project: workspace.name, dir: "/work/elsewhere",
+            title: "External", status: "history", source: "codex", runtimeProvider: "codex",
+            resumeID: nil, createdAt: nil, updatedAt: nil, canAcceptDirectInput: false
+        )
+        let ids: Set<SessionID> = [previous.session.id, external.id]
+        store.commitControlledGlobalSessions(
+            [SessionsPage(sessions: [previous.session, external])], ids: ids, revokedSessionIDs: [],
+            settledControlledGlobalIDs: ids, hostScope: fixture.appStore.activeHostScope,
+            generation: fixture.appStore.connectionGeneration
+        )
+        try await switchWhileUpdatingIndex(fixture) {}
+        try await waitUntil { store.hostWarmSnapshotCache.snapshot(for: previous.profileID) != nil }
+        try await switchBackToPreviousHost(store)
+        XCTAssertEqual(store.sessionsByID[external.id]?.dir, external.dir)
+        XCTAssertTrue(store.sessionLibrarySessions.contains { $0.id == external.id })
+        let opened = store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "codex")
+        XCTAssertEqual(opened.map(\.id), [previous.session.id])
+        external.updatedAt = Date()
+        store.applyLiveSessionIndexUpdate(external)
+        XCTAssertEqual(store.sessionsByID[external.id]?.updatedAt, external.updatedAt)
+        store.cancelPendingSessionIndexDiskCachePersist()
+        await store.persistSessionIndexSnapshotNow()
+        let disk = try XCTUnwrap(store.sessionIndexDiskCache.load(profileID: previous.profileID))
+        XCTAssertEqual(disk.sessions.map(\.id), [previous.session.id])
+    }
+
     func testHostSwitchPreservesOnlyUnrevokedRowsDuringKeychainWrite() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "RevokeOneDuringSwitch")
         defer { fixture.tearDown() }

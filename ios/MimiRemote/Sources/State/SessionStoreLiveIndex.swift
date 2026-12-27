@@ -50,6 +50,7 @@ extension SessionStore {
         updateSession(incoming.id) { item in
             let previous = item
             if wasPreview {
+                item.sessionIndexPreviewOrigin = incoming.sessionIndexPreviewOrigin
                 // 实时索引可能早于列表响应。撤下缓存标记时也要替换离线占位文案。
                 if !incoming.title.isEmpty { item.title = incoming.title }
                 if listProjectionBySessionID[incoming.id] == nil {

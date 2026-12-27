@@ -863,7 +863,7 @@ extension SessionStore {
     ) async -> Bool {
         if case .userOpen = reason { notificationNavigation.userNavigated() }
         let previousSession = selectedSession
-        let session = sessionForExplicitSelection(candidate)
+        guard let session = sessionForExplicitSelection(candidate) else { return false }
         let isNotificationOpen = reason == .notification
         let wasNoOpSelection = !isNotificationOpen && isNoOpHistorySelection(session)
         let projectID = session.isLocalDraft && session.projectID == Self.unassignedDraftProjectID

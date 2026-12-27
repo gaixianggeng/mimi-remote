@@ -18,6 +18,7 @@ enum CodexReceiptSource {
 struct CodexReceiptOrder {
     private(set) var newest: UInt64 = 0
     private(set) var snapshotFloor: UInt64 = 0
+    private static let revisionLimit = 8
     private var replaced: [String] = []
     private var retiredConnection: UUID?
     var pendingConfirmation: CodexReadReceipt?
@@ -39,14 +40,28 @@ struct CodexReceiptOrder {
     static func remember(_ revision: String, in history: inout [String]) {
         history.removeAll { $0 == revision }
         history.append(revision)
-        if history.count > 8 { history.removeFirst() }
+        if history.count > revisionLimit { history.removeFirst() }
     }
 
     mutating func accept(
         _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource,
         pageReplaced: [String] = []
     ) -> Bool {
-        guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else { return false }
+        guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else {
+            // 停滚前，实时行可能已经用过这一页的末条回执，并收到了更新的通知。
+            // 旧页只补回同连接的早期版本，不改变水位、覆盖当前值或挤掉更新的记录。
+            // 这样无论重播在停滚前还是之后到达，都要重新查证。
+            if source == .snapshot, let prior, prior.connectionID == value.connectionID,
+               prior.revision == value.revision || replaced.contains(value.revision) {
+                for revision in pageReplaced.reversed() {
+                    guard replaced.count < Self.revisionLimit else { break }
+                    if revision != prior.revision, !replaced.contains(revision) {
+                        replaced.insert(revision, at: 0)
+                    }
+                }
+            }
+            return false
+        }
         if let prior, prior.connectionID == value.connectionID {
             if source == .notification, prior.revision == value.revision || replaced.contains(value.revision) {
                 // 回声仍会挡住更旧的列表页，不影响在途的编辑确认和 35 秒常规补查。
@@ -64,7 +79,7 @@ struct CodexReceiptOrder {
                 Self.remember(prior.revision, in: &replaced)
             }
         }
-        // 只有本页快照真正被采纳，才登记同连接先前页的版本。重播需要复核，不能直接撤销未读。
+        // 采纳本页快照时才批量登记同连接先前页的版本。重播需要复核，不能直接撤销未读。
         for revision in pageReplaced where revision != value.revision {
             Self.remember(revision, in: &replaced)
         }

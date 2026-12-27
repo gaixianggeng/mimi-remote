@@ -537,21 +537,36 @@ final class CodexSessionStateTests: XCTestCase {
         store.cancelPendingSessionIndexDiskCachePersist()
     }
 
+    private func deliverLiveRow(_ item: AgentSession, via runtime: CodexAppServerSessionRuntime) async throws {
+        let receive = try XCTUnwrap(app.sessionIndexObserver)
+        let delivered = expectation(description: "收到当前连接的实时行")
+        app.sessionIndexObserver = { row in
+            receive(row)
+            if row.id == item.id { delivered.fulfill() }
+        }
+        defer { app.sessionIndexObserver = receive }
+        await runtime.emit(.session(item))
+        await fulfillment(of: [delivered], timeout: 4)
+    }
+
+    private func queuePage(_ page: SessionsPage, in workspace: AgentWorkspace, settlement: SessionLibraryDirectorySettlement) {
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [SessionLibraryDirectoryBatchEntry(
+                workspace: workspace, runtimeProvider: "codex", page: page, requestedCursor: nil, requestLineage: nil
+            )],
+            hostScope: app.activeHostScope, generation: app.connectionGeneration, consistency: .authoritative,
+            restartsFromFirst: true, settlement: settlement
+        )
+    }
+
     func testLiveSnapshotBeforeDeferredDirectoryBindsOnlyTheVisibleReceiptVersion() async throws {
         let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
         let runtime = try XCTUnwrap(app.activeRuntimeBundle?.codex)
         let original = try XCTUnwrap(first.codexReceipt)
         _ = try showCachedReceiptPreview(first)
         let owner = deferFirstDirectoryPage(first)
-        let receive = try XCTUnwrap(app.sessionIndexObserver)
-        let delivered = expectation(description: "收到当前连接的实时行")
-        app.sessionIndexObserver = { row in
-            receive(row)
-            if row.id == first.id { delivered.fulfill() }
-        }
-        defer { app.sessionIndexObserver = receive }
-        await runtime.emit(.session(first))
-        await fulfillment(of: [delivered], timeout: 4)
+        try await deliverLiveRow(first, via: runtime)
         XCTAssertFalse(store.isCachedPreviewSession(first.id))
         let live = try XCTUnwrap(store.sessionsByID[first.id])
         XCTAssertEqual(live.codexStateConnection, original.connectionID)
@@ -581,7 +596,7 @@ final class CodexSessionStateTests: XCTestCase {
         store.cancelPendingSessionIndexDiskCachePersist()
     }
 
-    func testQueuedFillReplayCannotOvertakeLivePreviewConfirmation() async throws {
+    func checkQueuedReplay(newerTurn: Bool, replayAfterScroll: Bool = false) async throws {
         let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
         let workspace = try showCachedReceiptPreview(first)
         defer { store.cancelPendingSessionIndexDiskCachePersist() }
@@ -603,35 +618,28 @@ final class CodexSessionStateTests: XCTestCase {
             consistency: .authoritative, source: .libraryIndex, expectedHostScope: app.activeHostScope
         )
         XCTAssertEqual(page.sessions.first?.codexPageReplacedRevisions, ["z"])
-        store.setWorkspaceHorizontalScrollActive(true)
-        store.commitOrDeferSessionLibraryDirectoryBatch(
-            [SessionLibraryDirectoryBatchEntry(
-                workspace: workspace, runtimeProvider: "codex", page: page, requestedCursor: nil, requestLineage: nil
-            )],
-            hostScope: app.activeHostScope, generation: app.connectionGeneration, consistency: .authoritative,
-            restartsFromFirst: true, settlement: .firstUsablePage
-        )
+        queuePage(page, in: workspace, settlement: .firstUsablePage)
         XCTAssertTrue(store.isCachedPreviewSession(first.id))
         let replay = #"{"revision":"z","firstUnread":null}"#
         try await pushReceipt(replay, over: transport)
         // 额度等更新来自 Runtime 的单页快照，尚未携带 Store 补页时合并的替换记录。
         XCTAssertTrue(duplicate.codexPageReplacedRevisions.isEmpty)
-        let receive = try XCTUnwrap(app.sessionIndexObserver)
-        let delivered = expectation(description: "同连接实时行先于停滚到达")
-        app.sessionIndexObserver = { row in
-            receive(row)
-            if row.id == first.id { delivered.fulfill() }
-        }
-        defer { app.sessionIndexObserver = receive }
-        await runtime.emit(.session(duplicate))
-        await fulfillment(of: [delivered], timeout: 4)
+        try await deliverLiveRow(duplicate, via: runtime)
         XCTAssertFalse(store.isCachedPreviewSession(first.id))
         XCTAssertEqual(store.sessionsByID[first.id]?.codexReceipt?.position, .manual)
-        try await pushReceipt(replay, over: transport)
+        if newerTurn {
+            try await pushReceipt(#"{"revision":"b","firstUnread":{"type":"turn","turnId":"new-turn"}}"#, over: transport)
+        }
+        if !replayAfterScroll {
+            try await pushReceipt(replay, over: transport)
+        }
         XCTAssertTrue(store.unreadHistorySessionIDs.contains(first.id))
         store.setWorkspaceHorizontalScrollActive(false)
+        if replayAfterScroll {
+            try await pushReceipt(replay, over: transport)
+        }
         XCTAssertTrue(store.codexSessionSync.deferredNotices.isEmpty)
-        XCTAssertEqual(store.sessionsByID[first.id]?.codexReceipt?.position, .manual)
+        XCTAssertEqual(store.sessionsByID[first.id]?.codexReceipt?.position, newerTurn ? .turn("new-turn") : .manual)
         let pending = try XCTUnwrap(store.codexSessionSync.receiptOrder[first.id]?.pendingConfirmation)
         XCTAssertEqual(pending.revision, "z")
         store.desktopStatusRows.show(first.id)
@@ -645,15 +653,7 @@ final class CodexSessionStateTests: XCTestCase {
         var duplicate = first
         duplicate.title = "后页标题"
         duplicate.codexReceipt = nil
-        store.setWorkspaceHorizontalScrollActive(true)
-        store.commitOrDeferSessionLibraryDirectoryBatch(
-            [SessionLibraryDirectoryBatchEntry(
-                workspace: workspace, runtimeProvider: "codex", page: SessionsPage(sessions: [first, duplicate]),
-                requestedCursor: nil, requestLineage: nil
-            )],
-            hostScope: app.activeHostScope, generation: app.connectionGeneration,
-            consistency: .authoritative, restartsFromFirst: true, settlement: .completedDirectoryPhase
-        )
+        queuePage(SessionsPage(sessions: [first, duplicate]), in: workspace, settlement: .completedDirectoryPhase)
         try await pushReceipt(#"{"revision":"newer","firstUnread":{"type":"threadStart"}}"#, over: transport)
         XCTAssertTrue(store.isCachedPreviewSession(first.id))
         XCTAssertNil(store.sessionsByID[first.id]?.codexReceipt)

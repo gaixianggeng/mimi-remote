@@ -1356,9 +1356,15 @@ extension SessionStore {
         }
         let ownsSessionMutationBatch = beginEventReducerSessionMutationBatch()
         for session in output.upsertSessions {
-            // 已订阅的行经详情事件提交。只有当前连接的真实快照能撤下预览，普通 upsert 也可能来自本地选择。
-            if isCachedPreviewSession(session.id), let connection = session.codexStateConnection {
-                guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { continue }
+            // applyRuntimeEvent 已在归并前后核对主机和传输。Claude、AGY 和旧 Codex
+            // 没有共享回执连接，当前订阅返回的真实行同样可以确认预览。普通本地 upsert 仍不确认。
+            if isCachedPreviewSession(session.id) {
+                guard let preview = sessionsByID[session.id],
+                      SessionIndexStore.isSession(session, inRuntime: preview.runtimeProvider ?? preview.source)
+                else { continue }
+                if let connection = session.codexStateConnection {
+                    guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { continue }
+                }
                 eventReducerSessionMutationBatch?.confirmedPreviewIDs.insert(session.id)
             }
             upsert(session)
@@ -2619,7 +2625,18 @@ extension SessionStore {
         unavailableWorkspaceIDs.remove(id)
     }
 
-    func sessionForExplicitSelection(_ item: AgentSession) -> AgentSession {
+    func sessionForExplicitSelection(_ item: AgentSession) -> AgentSession? {
+        if let origin = item.sessionIndexPreviewOrigin {
+            // 点击时捕获的占位行不能覆盖新状态或复活已经消失的会话。
+            // 返回当前行，让选中即读的判断也使用当前连接与回执。
+            guard origin == sessionIndexPreviewOrigin,
+                  let current = sessionsByID[item.id],
+                  current.projectID == retainedWorkspaceID(for: item.projectID),
+                  SessionIndexStore.isSession(current, inRuntime: item.runtimeProvider ?? item.source),
+                  !unavailableWorkspaceIDs.contains(current.projectID),
+                  !archivedSessionIDs.contains(item.id) else { return nil }
+            return current
+        }
         if let workspace = workspaceForSession(item) {
             let aligned = session(item, in: workspace)
             upsert(aligned)

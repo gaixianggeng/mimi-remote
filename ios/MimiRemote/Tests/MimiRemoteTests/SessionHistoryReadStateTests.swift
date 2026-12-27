@@ -552,3 +552,69 @@ extension SessionHistoryReadStateTests {
         XCTAssertTrue(store.unreadHistorySessionIDs.contains(id))
     }
 }
+
+// 从缓存切到实时行时，补页、推送先后到达都不能直接消掉较新回合的未读。
+extension CodexSessionStateTests {
+    func testQueuedFillReplayCannotOvertakeLivePreviewConfirmation() async throws {
+        try await checkQueuedReplay(newerTurn: false)
+    }
+
+    func testQueuedReplayNeedsConfirmationWhenNewerTurnOvertakesPage() async throws {
+        try await checkQueuedReplay(newerTurn: true)
+    }
+
+    func testQueuedReplayAfterScrollStillWaitsForConfirmationOfNewerTurn() async throws {
+        try await checkQueuedReplay(newerTurn: true, replayAfterScroll: true)
+    }
+
+    func testLatePageCanRecoverOnlyRecognizedSameConnectionRevisions() throws {
+        let connection = UUID()
+        let mark = try pageReceipt("mark", on: connection, observed: 2)
+        let newer = try pageReceipt("newer", on: connection, observed: 5)
+        let replay = try pageReceipt("previous", on: connection, unread: false, observed: 6)
+        var order = CodexReceiptOrder()
+        XCTAssertTrue(order.accept(mark, after: nil, from: .snapshot))
+        XCTAssertTrue(order.accept(newer, after: mark, from: .notification))
+
+        var foreign = order
+        let other = try pageReceipt("mark", on: UUID(), observed: 2)
+        XCTAssertFalse(foreign.accept(other, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertTrue(foreign.accept(replay, after: newer, from: .notification))
+        var unknown = order
+        let unseen = try pageReceipt("unseen", on: connection, observed: 2)
+        XCTAssertFalse(unknown.accept(unseen, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertTrue(unknown.accept(replay, after: newer, from: .notification))
+
+        XCTAssertFalse(order.accept(mark, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertEqual(order.newest, 5)
+        XCTAssertEqual(order.snapshotFloor, 0)
+        XCTAssertNil(order.pendingConfirmation)
+        XCTAssertFalse(order.accept(replay, after: newer, from: .notification))
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: replay) == true)
+        let confirmed = try pageReceipt("previous", on: connection, unread: false, observed: 7)
+        XCTAssertTrue(order.accept(confirmed, after: newer, from: .snapshot))
+        XCTAssertNil(order.pendingConfirmation)
+    }
+
+    func testLatePageCannotEvictRecentVersionsOrReplacePendingCheck() throws {
+        let connection = UUID()
+        var order = CodexReceiptOrder()
+        var current = try pageReceipt("0", on: connection, observed: 1)
+        XCTAssertTrue(order.accept(current, after: nil, from: .snapshot))
+        for index in 1...8 {
+            let next = try pageReceipt(String(index), on: connection, observed: UInt64(index + 1))
+            XCTAssertTrue(order.accept(next, after: current, from: .snapshot))
+            current = next
+        }
+        let pending = try pageReceipt("4", on: connection, unread: false, observed: 10)
+        XCTAssertFalse(order.accept(pending, after: current, from: .notification))
+        let late = try pageReceipt("7", on: connection, observed: 2)
+        XCTAssertFalse(order.accept(late, after: current, from: .snapshot, pageReplaced: ["earlier"]))
+        XCTAssertEqual(order.newest, 9)
+        XCTAssertEqual(order.snapshotFloor, 10)
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: pending) == true)
+        let oldest = try pageReceipt("0", on: connection, unread: false, observed: 11)
+        XCTAssertFalse(order.accept(oldest, after: current, from: .notification))
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: oldest) == true)
+    }
+}
