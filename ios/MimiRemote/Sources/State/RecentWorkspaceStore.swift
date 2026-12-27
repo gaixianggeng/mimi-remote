@@ -19,7 +19,7 @@ enum WorkspacePathIdentity {
         guard let last = path.unicodeScalars.last,
               CharacterSet.whitespacesAndNewlines.contains(last) else { return path }
         if path.hasPrefix("/") { return path + "/" }
-        if path.hasPrefix(#"\\"#) { return path + #"\"# }
+        if path.hasPrefix("\\\\") { return path + "\\" }
         let prefix = Array(path.prefix(3))
         if prefix.count == 3, prefix[0].isLetter, prefix[1] == ":",
            prefix[2] == "/" || prefix[2] == "\\" {
