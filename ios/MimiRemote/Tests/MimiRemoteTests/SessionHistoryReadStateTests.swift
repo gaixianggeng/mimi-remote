@@ -508,3 +508,47 @@ extension SessionHistoryReadStateTests {
         XCTAssertFalse(store.unreadHistorySessionIDs.contains(id))
     }
 }
+
+extension SessionHistoryReadStateTests {
+    func testReplayedSameSecondDesktopEndDoesNotClearLaterUnreadWhileHeld() throws {
+        try checkSameSecondReplay(held: true)
+    }
+
+    func testReplayedSameSecondDesktopEndDoesNotClearLaterUnreadAtRelease() throws {
+        try checkSameSecondReplay(held: false)
+    }
+
+    private func checkSameSecondReplay(held: Bool) throws {
+        let store = makeStore()
+        let id = "desktop"
+        var row = makeSession(id: id, projectID: projectID, title: "同秒完成", status: "history",
+                              source: "codex", runtimeProvider: "codex", resumeID: id)
+        row.writerHeldElsewhere = true
+        row.codexStateConnection = UUID()
+        store.upsert(row)
+        store.desktopStatusRows.show(id)
+        func finish(_ turn: String, held: Bool = true) throws {
+            let probe = try XCTUnwrap(store.desktopProbes(now: store.sessionListNow()).first)
+            store.applyDesktopProbe(probe, result: .object([
+                "writerHeldElsewhere": .bool(held),
+                "data": .array([.object([
+                    "id": .string(turn), "status": .string("completed"), "completedAt": .int(1000)
+                ])])
+            ]))
+        }
+        try finish("one")
+        XCTAssertEqual(store.historyReadStateBySessionID[id]?.readCompletion?.turnID, "one")
+        try finish("two")
+        try finish("three")
+        try finish("three")
+        XCTAssertEqual(store.historyReadStateBySessionID[id]?.latestCompletion?.turnID, "three")
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(id))
+
+        try finish("one", held: held)
+
+        XCTAssertEqual(store.sessionsByID[id]?.writerHeldElsewhere, held)
+        XCTAssertEqual(store.sessionsByID[id]?.desktopTurn, held ? .ended("three") : nil)
+        XCTAssertEqual(store.historyReadStateBySessionID[id]?.latestCompletion?.turnID, "three")
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(id))
+    }
+}

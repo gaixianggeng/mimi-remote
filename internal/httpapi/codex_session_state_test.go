@@ -206,3 +206,49 @@ func TestCodexDesktopStatusProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopProbeOptionalStartTime(t *testing.T) {
+	for _, tc := range []struct {
+		name, start, want string
+	}{
+		{"omitted", "", "null"},
+		{"unknown", `,"startedAt":null`, "null"},
+		{"positive", `,"startedAt":2`, "2"},
+		{"sameSecond", `,"startedAt":10`, "10"},
+		{"zero", `,"startedAt":0`, ""},
+		{"negative", `,"startedAt":-1`, ""},
+		{"reversed", `,"startedAt":11`, ""},
+		{"wrongType", `,"startedAt":"bad"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newCodexInboundPolicyForTest(t)
+			p.router.codexWriterLocks = &stubGatewayWriterLocks{known: true}
+			request := []byte(`{"id":1,"method":"thread/turns/list","params":{"threadId":"allowed","itemsView":"notLoaded","limit":1,"sortDirection":"desc","mimiStatusProbe":true}}`)
+			if _, err := p.validateClientFrame(websocket.TextMessage, request); err != nil {
+				t.Fatalf("probe admission %v", err)
+			}
+			payload := []byte(`{"id":1,"result":{"data":[{"id":"sample","status":"completed","completedAt":10` + tc.start + `,"items":[{"text":"unused"}]}]}}`)
+			got, forward, err := p.observeUpstreamFrame(websocket.TextMessage, payload)
+			var reply struct {
+				Result struct {
+					Data []map[string]json.RawMessage `json:"data"`
+					Held *bool                        `json:"writerHeldElsewhere"`
+				} `json:"result"`
+			}
+			if err != nil || !forward || json.Unmarshal(got, &reply) != nil || reply.Result.Held == nil || *reply.Result.Held {
+				t.Fatal("expected a released writer and a valid probe response")
+			}
+			rows := reply.Result.Data
+			if tc.want == "" {
+				if len(rows) != 0 {
+					t.Fatal("invalid time exposed as a valid boundary")
+				}
+				return
+			}
+			if len(rows) != 1 || len(rows[0]) != 4 || string(rows[0]["startedAt"]) != tc.want ||
+				string(rows[0]["completedAt"]) != "10" || string(rows[0]["id"]) != `"sample"` || string(rows[0]["status"]) != `"completed"` {
+				t.Fatal("probe lost an optional start or included non-boundary data")
+			}
+		})
+	}
+}

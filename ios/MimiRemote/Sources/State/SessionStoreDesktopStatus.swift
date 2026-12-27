@@ -37,6 +37,29 @@ final class DesktopStatusRows {
     var visibleIDs: Set<SessionID> { Set(counts.keys) }
 }
 
+// 服务端时间精度是秒。只在同一秒保留已替换的回合，重放不能覆盖后来的结果。
+struct DesktopEndObservation {
+    let connection: UUID
+    let completedAt: Int
+    private var turnID: TurnID
+    private var replaced: Set<TurnID> = []
+
+    init(connection: UUID, completedAt: Int, turnID: TurnID) {
+        self.connection = connection
+        self.completedAt = completedAt
+        self.turnID = turnID
+    }
+
+    mutating func acceptSameSecond(_ next: TurnID) -> Bool {
+        if turnID == next { return true }
+        // 探测间隔至少 5 秒。异常地持续返回同一秒的新 ID 时也不无限累积历史。
+        guard !replaced.contains(next), replaced.count < 64 else { return false }
+        replaced.insert(turnID)
+        turnID = next
+        return true
+    }
+}
+
 /// A lock and an old unfinished turn are insufficient on first load. Wait for
 /// the same open turn to advance while this connection is observing it.
 struct DesktopTurnSample {
@@ -236,13 +259,21 @@ extension SessionStore {
     }
 
     /// 只比较同一连接上服务端提供的秒值。缺时间仍走回合身份判断，同秒可能完成多轮。
-    private func acceptDesktopEndTime(_ result: CodexAppServerJSONValue, for probe: Probe) -> Bool {
+    private func acceptDesktopEndTime(_ result: CodexAppServerJSONValue, turnID: TurnID, for probe: Probe) -> Bool {
         guard let end = result["data"]?.arrayValue?.first?["completedAt"]?.intValue, end > 0 else { return true }
         if let run = codexSessionSync.confirmedRunning[probe.id], run.connection == probe.connection,
            let start = run.startedAt, end < start { return false }
-        if let prior = codexSessionSync.lastDesktopEnd[probe.id], prior.connection == probe.connection,
-           end < prior.completedAt { return false }
-        codexSessionSync.lastDesktopEnd[probe.id] = (probe.connection, end)
+        if var prior = codexSessionSync.lastDesktopEnd[probe.id], prior.connection == probe.connection {
+            guard end >= prior.completedAt else { return false }
+            if end == prior.completedAt {
+                guard prior.acceptSameSecond(turnID) else { return false }
+                codexSessionSync.lastDesktopEnd[probe.id] = prior
+                return true
+            }
+        }
+        codexSessionSync.lastDesktopEnd[probe.id] = DesktopEndObservation(
+            connection: probe.connection, completedAt: end, turnID: turnID
+        )
         return true
     }
 
@@ -257,7 +288,7 @@ extension SessionStore {
         guard held else {
             guard !revisionChanged else { return }
             if let turnID = confirmedDesktopEndAtRelease(probe, session: current, result: result),
-               acceptDesktopEndTime(result, for: probe) {
+               acceptDesktopEndTime(result, turnID: turnID, for: probe) {
                 synchronizeHistoryReadStates(releasedDesktopEnd: (probe.id, turnID))
             }
             codexSessionSync.unconfirmed[probe.id] = nil
@@ -299,7 +330,7 @@ extension SessionStore {
                 break
             }
         }
-        if case .ended = next, !acceptDesktopEndTime(result, for: probe) { return }
+        if case let .ended(turnID) = next, !acceptDesktopEndTime(result, turnID: turnID, for: probe) { return }
         codexSessionSync.unconfirmed[probe.id] = next == .unknown ? sample : nil
         switch next {
         case .running(let turnID):

@@ -90,7 +90,7 @@ struct CodexSessionSync {
     /// 单独保存已在当前连接核实的运行回合身份，过期撤下展示态时不丢失，
     /// 以便超过 5 分钟的静默长任务在回前台复查后恢复「进行中」。
     var confirmedRunning: [SessionID: CodexConfirmedDesktopTurn] = [:]
-    var lastDesktopEnd: [SessionID: (connection: UUID, completedAt: Int)] = [:]
+    var lastDesktopEnd: [SessionID: DesktopEndObservation] = [:]
 
     func confirmedRun(for row: AgentSession) -> CodexConfirmedDesktopTurn? {
         guard let run = confirmedRunning[row.id], run.connection == row.codexStateConnection,
