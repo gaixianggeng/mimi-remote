@@ -57939,6 +57939,24 @@
         }
       }
     },
+    "ui.workspace_agy_connection_limit": {
+      "comment": "The computer has no free Antigravity connection slots.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity has reached its connection limit. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 连接数已达上限，请稍后重试。"
+          }
+        }
+      }
+    },
     "ui.workspace_agy_retry": {
       "comment": "Wide session list when only the Antigravity channel needs to recover.",
       "extractionState": "manual",

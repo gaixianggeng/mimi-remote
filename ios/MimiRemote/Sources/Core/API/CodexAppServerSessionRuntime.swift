@@ -772,6 +772,10 @@ actor CodexAppServerSessionRuntime {
             try Task.checkCancellation()
             do {
                 // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
+                // 首次搜索返回后已交还读连接。同页重试也要持有它，避免慢响应被空闲计时器中断。
+                var borrowedReader = false
+                if agyReads.connection === searchConnection { agyReads.begin(borrowed: &borrowedReader) }
+                defer { if borrowedReader { finishAgyRead() } }
                 let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
                     runtime: runtimeProvider,
                     mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,

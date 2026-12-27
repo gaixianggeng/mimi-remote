@@ -18,6 +18,7 @@ extension SessionStore {
         case .appServer(let rpc)?:
             guard rpc.code == -32081, let code = rpc.data?.objectValue?["code"]?.stringValue else { return false }
             return code == "AGY_ADAPTER_START_FAILED" || code == "AGY_ADAPTER_UNAVAILABLE"
+                || code == "AGY_ADAPTER_LIMIT_EXCEEDED"
         default:
             return false
         }

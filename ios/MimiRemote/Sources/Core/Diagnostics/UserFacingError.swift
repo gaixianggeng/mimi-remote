@@ -475,6 +475,9 @@ extension UserFacingError {
         if code == "agy_adapter_start_failed", appServerError.code == -32081 {
             return L10n.text("ui.workspace_agy_adapter_start_failed")
         }
+        if code == "agy_adapter_limit_exceeded", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_limit")
+        }
         if code == "agy_authentication_required" || bridgeStatus == "agy_signed_out" {
             return L10n.text("ui.runtime_diagnostic_agy_signed_out_message")
         }
