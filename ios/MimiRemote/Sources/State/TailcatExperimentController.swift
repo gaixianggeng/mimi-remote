@@ -339,15 +339,21 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     private struct PendingPairing {
-        let generation: UInt64
+        var generation: UInt64
         let previousActiveProfileID: String?
         let stableAddress: String
         let localEndpoint: String
+        let profileTarget: PreparedConnectionProfileTarget
         let connectionStartedAt: Date
         let previousRoute: PreviousPairingRoute
         var targetProfileID: String?
         var freeAddress: String? = nil
         var routeChanges: [TailcatProfileRoutes.Change] = []
+
+        func matches(_ prepared: PreparedConnectionSettings) -> Bool {
+            prepared.profileTarget == profileTarget && prepared.route.tailcatAddress == stableAddress
+                && AgentAPIClient.normalizedEndpoint(prepared.activeEndpoint) == AgentAPIClient.normalizedEndpoint(localEndpoint)
+        }
     }
 
     /// 唯一的任务负责启动、发布和回收代理；每个窗口只持有一份等待权。
@@ -409,6 +415,9 @@ final class TailcatExperimentController: ObservableObject {
     var routePreparationWaiterCountForTesting: Int { preparationTask?.waiterCount ?? 0 }
 #endif
     private var pendingPairing: PendingPairing?
+
+    // 准备阶段可以被改选取代。地址暂存后，只有本次凭据提交或回滚才能交还线路。
+    private var hasStagedRoute: Bool { pendingPairing?.targetProfileID != nil }
 
     init(
         appStore: AppStore,
@@ -488,6 +497,7 @@ final class TailcatExperimentController: ObservableObject {
 
     // 兼容早期实验数据和测试入口。正式产品配对只从二维码写入地址。
     func setAddress(_ value: String) {
+        guard !hasStagedRoute else { return }
         let nextAddress = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if isEnabled, nextAddress != address {
             // 地址代次改变后旧 loopback 可能随旧引擎关闭；新线路发布前必须保持 fail-closed。
@@ -507,6 +517,7 @@ final class TailcatExperimentController: ObservableObject {
 
     @discardableResult
     func setEnabled(_ enabled: Bool, appStore: AppStore) async -> Bool {
+        guard !hasStagedRoute else { return false }
         let scope = appStore.activeHostScope
         let activeProfileID = appStore.activeConnectionProfileID
         generation &+= 1
@@ -586,6 +597,7 @@ final class TailcatExperimentController: ObservableObject {
         _ route: ConnectionProfileRoute,
         appStore: AppStore
     ) async -> Bool {
+        guard !hasStagedRoute else { return false }
         if route == .customTailcat { return await useFreeRouteOnce(appStore: appStore) }
         guard !appStore.requiresRePairing, appStore.activeConnectionProfile?.connectionRoute.isManaged == true,
               appStore.canUseSavedFallback(route) else {
@@ -629,7 +641,8 @@ final class TailcatExperimentController: ObservableObject {
 
     @discardableResult
     func retryManagedConnection(appStore: AppStore) async -> Bool {
-        guard !appStore.requiresRePairing, appStore.activeConnectionProfile?.connectionRoute.isManaged == true else {
+        guard !hasStagedRoute, !appStore.requiresRePairing,
+              appStore.activeConnectionProfile?.connectionRoute.isManaged == true else {
             return false
         }
         let scope = appStore.activeHostScope
@@ -648,7 +661,7 @@ final class TailcatExperimentController: ObservableObject {
             // 主动重试临时线路时仍需启动 Tailcat，不能沿用前台恢复的临时线路豁免。
             routeReady = await prepareRoute(appStore: appStore)
         }
-        guard routeReady else { return false }
+        guard routeReady, !hasStagedRoute else { return false }
         let postRouteGeneration = generation
         guard ownsRouteOperation(
             generation: postRouteGeneration,
@@ -677,6 +690,7 @@ final class TailcatExperimentController: ObservableObject {
 
     @discardableResult
     func prepareRoute(appStore: AppStore, forStartup: Bool = false) async -> Bool {
+        guard !hasStagedRoute else { return false }
         let scope = ConnectionProbeScope(appStore)
         let routeGeneration = generation
         let ready = await prepareRoute(
@@ -700,6 +714,7 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     func recoverMissingRouteAfterNetworkChange(appStore: AppStore) async -> Bool {
+        guard !hasStagedRoute else { return false }
         if isUsingTemporaryFreeRoute(appStore: appStore) {
             return await useFreeRouteOnce(appStore: appStore)
         }
@@ -751,7 +766,7 @@ final class TailcatExperimentController: ObservableObject {
         appStore: AppStore,
         refreshPathDiagnosticAfterPreparation: Bool = true
     ) async -> Bool {
-        guard !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
+        guard !hasStagedRoute, !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
         guard isEnabled else { return true }
         if case .usingTemporaryRoute(let route) = state {
             // “仅本次使用”覆盖整个当前进程。前后台切换不应被当成用户主动重试。
@@ -759,11 +774,11 @@ final class TailcatExperimentController: ObservableObject {
             guard route.usesTailcat else { return true }
             return await recoverTemporaryFreeRoute(appStore: appStore)
         }
+        let capturedGeneration = generation
         if let inFlightPreparation = preparationTask {
             _ = await inFlightPreparation.task.value
         }
-        guard !Task.isCancelled else { return false }
-        let capturedGeneration = generation
+        guard !Task.isCancelled, capturedGeneration == generation else { return false }
         let capturedAddress = address
         if case .connected(let endpoint) = state,
            appStore.tailcatExperimentEndpoint == endpoint {
@@ -814,6 +829,7 @@ final class TailcatExperimentController: ObservableObject {
                 guard !Task.isCancelled, capturedGeneration == generation else { return false }
                 return true
             } catch {
+                guard !Task.isCancelled, capturedGeneration == generation else { return false }
                 recordConnectionFailure(stage: .foregroundProbe, error: error)
             }
         }
@@ -829,7 +845,7 @@ final class TailcatExperimentController: ObservableObject {
         verifyScope: Bool = false
     ) async -> Bool {
         let connectionStartedAt = now()
-        guard !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
+        guard !hasStagedRoute, !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
         let reportsManagedConnection = appStore.activeConnectionProfile?.connectionRoute.isManaged == true
         appStore.setTailcatExperimentModeEnabled(isEnabled)
         guard isAvailable else {
@@ -897,7 +913,7 @@ final class TailcatExperimentController: ObservableObject {
                     return try await self.runtime.start(address: capturedAddress, privateKey: privateKey)
                 }
                 guard !Task.isCancelled, isCurrent() else {
-                    if appStore.tailcatExperimentEndpoint != endpoint {
+                    if !hasStagedRoute, appStore.tailcatExperimentEndpoint != endpoint {
                         try? await runtime.stop(ifCurrentEndpoint: endpoint)
                     }
                     return nil
@@ -940,6 +956,7 @@ final class TailcatExperimentController: ObservableObject {
         requiresManagedAuthorization: Bool = false,
         preservingEndpoint: String? = nil
     ) async throws -> PreparedConnectionSettings {
+        guard !hasStagedRoute else { throw ConnectionProfileError.operationInProgress }
         let connectionStartedAt = now()
         guard let link = try TailcatPairingLink.parse(url) else {
             throw PairingLinkError.unsupportedURL
@@ -1064,6 +1081,7 @@ final class TailcatExperimentController: ObservableObject {
                 previousActiveProfileID: previousActiveProfileID,
                 stableAddress: stableAddress,
                 localEndpoint: stableEndpoint,
+                profileTarget: prepared.profileTarget,
                 connectionStartedAt: connectionStartedAt,
                 previousRoute: previousRoute,
                 targetProfileID: nil
@@ -1072,7 +1090,7 @@ final class TailcatExperimentController: ObservableObject {
             candidateEndpoint = nil
             return prepared
         } catch {
-            if let candidateEndpoint {
+            if let candidateEndpoint, !hasStagedRoute {
                 try? await runtime.discardPrepared(endpoint: candidateEndpoint)
             }
             await restoreAfterPairingFailure(
@@ -1197,7 +1215,7 @@ final class TailcatExperimentController: ObservableObject {
             }
             return response
         } catch {
-            try? await runtime.discardPrepared(endpoint: endpoint)
+            if !hasStagedRoute { try? await runtime.discardPrepared(endpoint: endpoint) }
             onPreparedEndpoint(nil)
             throw error
         }
@@ -1227,6 +1245,7 @@ final class TailcatExperimentController: ObservableObject {
         id: String,
         appStore: AppStore
     ) async throws -> PreparedConnectionSettings {
+        guard !hasStagedRoute else { throw ConnectionProfileError.operationInProgress }
         guard let profile = appStore.connectionProfiles.first(where: { $0.id == id }) else {
             throw ConnectionProfileError.notFound
         }
@@ -1246,6 +1265,7 @@ final class TailcatExperimentController: ObservableObject {
     /// 用户在手机上改回免费线路。走和切换电脑同一条准备路径：先在候选线路上确认连到的还是这台电脑，
     /// 通过后才提交；失败时托管线路和保存的地址都不变。免费地址继续保留，之后还能一键启用 Mimi。
     func prepareFreeRouteSwitch(appStore: AppStore) async throws -> PreparedConnectionSettings {
+        guard !hasStagedRoute else { throw ConnectionProfileError.operationInProgress }
         guard let profile = appStore.activeConnectionProfile, profile.connectionRoute.isManaged else {
             throw ConnectionProfileError.notFound
         }
@@ -1293,13 +1313,14 @@ final class TailcatExperimentController: ObservableObject {
                 previousActiveProfileID: previousActiveProfileID,
                 stableAddress: targetAddress,
                 localEndpoint: endpoint,
+                profileTarget: prepared.profileTarget,
                 connectionStartedAt: now(),
                 previousRoute: previousRoute,
                 targetProfileID: nil
             )
             return prepared
         } catch {
-            if let candidateEndpoint {
+            if let candidateEndpoint, !hasStagedRoute {
                 try? await runtime.discardPrepared(endpoint: candidateEndpoint)
             }
             await restoreAfterPairingFailure(
@@ -1313,11 +1334,11 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     func stagePreparedRouteIfNeeded(_ prepared: PreparedConnectionSettings, appStore: AppStore) async throws {
+        guard !hasStagedRoute else { throw ConnectionProfileError.operationInProgress }
         guard prepared.route.usesTailcat else { return }
         guard var pendingPairing,
               pendingPairing.generation == generation,
-              AgentAPIClient.normalizedEndpoint(pendingPairing.localEndpoint) ==
-                AgentAPIClient.normalizedEndpoint(prepared.activeEndpoint)
+              pendingPairing.matches(prepared)
         else { throw CancellationError() }
         guard await runtime.hasPrepared(endpoint: pendingPairing.localEndpoint) else {
             throw URLError(.cannotConnectToHost)
@@ -1363,12 +1384,16 @@ final class TailcatExperimentController: ObservableObject {
             )
             throw error
         }
+        // 使暂存前已经发出的探测和重建失效，迟到的回包不能接管候选隧道。
+        generation &+= 1
+        pendingPairing.generation = generation
         pendingPairing.targetProfileID = profileID
         self.pendingPairing = pendingPairing
     }
 
     func commitPreparedRouteIfNeeded(_ prepared: PreparedConnectionSettings, appStore: AppStore) async {
         guard prepared.route.usesTailcat else {
+            guard !hasStagedRoute else { return }
             let scope = appStore.activeHostScope
             let activeProfileID = appStore.activeConnectionProfileID
             pendingPairing = nil
@@ -1403,8 +1428,7 @@ final class TailcatExperimentController: ObservableObject {
                   expectedActiveProfileID: committedProfileID,
                   appStore: appStore
               ),
-              AgentAPIClient.normalizedEndpoint(pendingPairing.localEndpoint) ==
-                AgentAPIClient.normalizedEndpoint(prepared.activeEndpoint)
+              pendingPairing.matches(prepared)
         else { return }
         if let profileID = pendingPairing.targetProfileID {
             profileRoutes(profileID).commit(pendingPairing.routeChanges)
@@ -1426,7 +1450,7 @@ final class TailcatExperimentController: ObservableObject {
             activeProfileID: committedProfileID,
             appStore: appStore
         ), self.pendingPairing == nil else {
-            try? await runtime.stop(ifCurrentEndpoint: pendingPairing.localEndpoint)
+            if !hasStagedRoute { try? await runtime.stop(ifCurrentEndpoint: pendingPairing.localEndpoint) }
             return
         }
         let legacyWasAssigned = pendingPairing.previousRoute.legacyAddress == pendingPairing.stableAddress
@@ -1451,16 +1475,12 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     func discardPreparedRouteIfNeeded(_ prepared: PreparedConnectionSettings?, appStore: AppStore) async throws {
-        guard let pendingPairing,
-              ownsPendingPairing(
-                  pendingPairing,
-                  expectedActiveProfileID: pendingPairing.previousActiveProfileID,
-                  appStore: appStore
-              ) else { return }
-        if let prepared,
-           AgentAPIClient.normalizedEndpoint(pendingPairing.localEndpoint) !=
-            AgentAPIClient.normalizedEndpoint(prepared.activeEndpoint) {
-            return
+        guard let pendingPairing, pendingPairing.generation == generation else { return }
+        // 切走或退出后仍要回滚本次暂存的地址。只有恢复旧代理和界面时才要求原电脑仍在使用。
+        if let prepared {
+            guard pendingPairing.matches(prepared) else { return }
+        } else {
+            guard !hasStagedRoute, pendingPairing.previousActiveProfileID == appStore.activeConnectionProfileID else { return }
         }
         self.pendingPairing = nil
         // 在让出主线程之前处理地址，避免新一轮配对启动后再覆盖它的写入。
@@ -1485,6 +1505,7 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     func deleteProfileRoute(profileID: String) throws {
+        guard pendingPairing?.targetProfileID != profileID else { throw ConnectionProfileError.operationInProgress }
         try tokenStore.deleteTailcatAddress(profileID: profileID)
         try tokenStore.deleteFreeTailcatAddress(profileID: profileID)
         profileRoutes(profileID).removeMarkers()
@@ -1551,6 +1572,8 @@ final class TailcatExperimentController: ObservableObject {
 
     /// 先保留同一台电脑的免费授权，服务过期后仍可使用。旧托管档案只在已验证连接上补齐。
     func preserveFreeRoute(appStore: AppStore) async throws {
+        guard !hasStagedRoute else { throw ConnectionProfileError.operationInProgress }
+        let operationGeneration = generation
         guard let profile = appStore.activeConnectionProfile, !appStore.requiresRePairing else { throw CancellationError() }
         let scope = appStore.activeHostScope
         let freeAddress: String
@@ -1560,14 +1583,15 @@ final class TailcatExperimentController: ObservableObject {
             let clientKey = try bridge.publicKey(loadOrCreatePrivateKey())
             freeAddress = try await appStore.client().freeTailcatRoute(clientKey: clientKey)
         }
-        try Task.checkCancellation()
+        try ensureCurrent(operationGeneration)
         guard appStore.activeHostScope == scope, !freeAddress.isEmpty else { throw CancellationError() }
         try tokenStore.saveFreeTailcatAddress(freeAddress, profileID: profile.id)
     }
 
     /// 只使用已经保存并授权的地址，且验证 installationID 后才切换本次线路。
     func useFreeRouteOnce(appStore: AppStore) async -> Bool {
-        guard let profile = appStore.activeConnectionProfile, profile.connectionRoute.isManaged, !appStore.requiresRePairing,
+        guard !hasStagedRoute, let profile = appStore.activeConnectionProfile,
+              profile.connectionRoute.isManaged, !appStore.requiresRePairing,
               let freeAddress = try? profileRoutes(profile.id).address(.free), !freeAddress.isEmpty
         else { return false }
         let scope = ConnectionProbeScope(appStore)
@@ -1600,7 +1624,7 @@ final class TailcatExperimentController: ObservableObject {
             return true
         } catch {
             var restoredEndpoint: String?
-            if let candidate {
+            if let candidate, !hasStagedRoute {
                 if activated {
                     if appStore.tailcatExperimentEndpoint != candidate {
                         try? await runtime.stop(ifCurrentEndpoint: candidate)
@@ -1624,7 +1648,7 @@ final class TailcatExperimentController: ObservableObject {
         connectionStartedAt: Date? = nil,
         reconnectIfNeeded: Bool = false
     ) async -> TailcatPathMeasurement? {
-        guard isEnabled, appStore?.isTailcatExperimentModeEnabled != false else { return nil }
+        guard !hasStagedRoute, isEnabled, appStore?.isTailcatExperimentModeEnabled != false else { return nil }
         if case .usingTemporaryRoute(let route) = state, !route.usesTailcat { return nil }
         var capturedGeneration = generation
         var scope = appStore.map(ConnectionProbeScope.init)

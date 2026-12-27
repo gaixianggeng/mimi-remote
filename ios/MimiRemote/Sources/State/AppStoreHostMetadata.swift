@@ -6,6 +6,28 @@ import Foundation
 /// 凭据或数据分区判断。身份边界始终是 `installation_id`，任何一次刷新都必须先核对
 /// 档案 revision 与 installation_id 未变化，避免迟到探测覆盖用户刚改过的连接。
 extension AppStore {
+    struct DeferredHostMetadata {
+        let revision: UInt64
+        let credentialLifecycle: UInt64
+        let version: VersionResponse
+    }
+
+    /// 外链从等待前台到提交都核对档案快照。自动补名会递增修订号，留到外链结束再处理。
+    /// 接替中的外链共用这批结果，用户改名、删除档案或重新配对后，旧修订的探测自然失效。
+    func deferHostMetadataDuringPairing(_ active: Bool) {
+        if active {
+            if deferredHostMetadata == nil { deferredHostMetadata = [:] }
+            return
+        }
+        guard let updates = deferredHostMetadata else { return }
+        deferredHostMetadata = nil
+        for (profileID, update) in updates where update.credentialLifecycle == credentialLifecycleGeneration {
+            refreshConnectionProfileHostMetadata(
+                profileID: profileID, expectedRevision: update.revision, version: update.version
+            )
+        }
+    }
+
     /// 只放行探活补齐的平台。即使 revision 未变，也不能忽略安装身份、路由或档案集合的变化。
     func matchesProfilesIgnoringHostPlatform(_ profiles: [ConnectionProfile]) -> Bool {
         connectionProfiles.elementsEqual(profiles) { current, previous in
@@ -104,6 +126,12 @@ extension AppStore {
                 updated.tailscaleDeviceName != deviceName ||
                 updated.hostDeviceName != hostDeviceName ||
                 updated.displayName != nextDisplayName else {
+            return updated
+        }
+        if deferredHostMetadata != nil {
+            deferredHostMetadata?[profileID] = DeferredHostMetadata(
+                revision: expectedRevision, credentialLifecycle: credentialLifecycleGeneration, version: version
+            )
             return updated
         }
         updated.tailscaleDNSName = dnsName

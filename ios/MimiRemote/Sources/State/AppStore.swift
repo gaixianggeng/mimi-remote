@@ -12,6 +12,7 @@ final class AppStore: ObservableObject {
 
     @Published var endpoint: String
     @Published private(set) var connectionProfiles: [ConnectionProfile]
+    var deferredHostMetadata: [String: DeferredHostMetadata]?
     @Published private(set) var activeConnectionProfileID: String?
     @Published private(set) var connectionGeneration = 0
     @Published private(set) var activeHostState: ActiveHostState

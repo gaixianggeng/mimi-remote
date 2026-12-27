@@ -1742,7 +1742,7 @@ private func makeHostSwitchFixture(
 }
 
 /// 在指定账号的一次 Keychain 操作中暂停 Vault，便于从 MainActor 发起竞争操作。
-private final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
+final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
     enum Operation { case read, update, delete }
     private var blockedOperation: Operation = .read
     private let wrapped: TestKeychainOperations

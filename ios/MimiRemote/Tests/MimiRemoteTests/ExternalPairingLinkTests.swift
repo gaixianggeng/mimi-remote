@@ -527,6 +527,127 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertTrue(try second.address(.free) == "latest-backup")
     }
 
+    func testChangingConnectionMethodCannotStrandSavedRoutesDuringExternalCredentialWrite() async throws {
+        let defaults = try XCTUnwrap(PairingMemoryDefaults(suiteName: UUID().uuidString))
+        let backend = GatedKeychainOperations(wrapping: TestKeychainOperations())
+        let credentials = TokenStore(keychain: backend)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PairingIdentityURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let app = AppStore(
+            defaults: defaults, tokenStore: credentials, prefersLocalConnection: false,
+            agentAPISession: session, gatewayProbeTransportFactory: makeAutoInitializingGatewayTransport,
+            gatewayTransportFactory: makeAutoInitializingGatewayTransport
+        )
+        let saved = try await saveProfile("b", in: app)
+        try app.setActiveConnectionProfileRoute(.customTailcat)
+        let original = try await saveProfile("a", in: app)
+        let previous = try credentials.load(profileID: saved.id)
+        let addresses = TokenStore(keychain: TestKeychainOperations())
+        let routes = TailcatProfileRoutes(profileID: saved.id, defaults: defaults, tokenStore: addresses)
+        let primary = UUID().uuidString
+        let free = UUID().uuidString
+        try addresses.saveTailcatAddress(primary, profileID: saved.id)
+        try addresses.saveFreeTailcatAddress(free, profileID: saved.id)
+        try addresses.saveTailcatAddress(UUID().uuidString, profileID: original.id)
+        let runtime = TailcatExperimentRuntimeStub(startResults: (1...5).map { .success("http://127.0.0.1:980\($0)") })
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: addresses, runtime: runtime, localEndpointProbe: { _ in true },
+            bridge: .init(
+                isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let enabled = await controller.setEnabled(true, appStore: app)
+        XCTAssertTrue(enabled)
+        XCTAssertNotNil(app.savedFallbackConnectionRoute)
+        let store = makeSessionStore(app, controller: controller)
+        let url = try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL))
+
+        // 两条候选线路已暂存，钥匙串还没提交。此时从「连接方式」改直连，再取消外链。
+        backend.blockMutation(.update, profileID: saved.id)
+        defer { backend.release() }
+        let opening = Task { await store.openPairingLink(url) }
+        try await waitUntil { backend.isBlocking }
+        XCTAssertThrowsError(try routes.address(.primary))
+        XCTAssertThrowsError(try routes.address(.free))
+        let disabled = await controller.setEnabled(false, appStore: app)
+        XCTAssertFalse(disabled)
+        XCTAssertTrue(controller.isEnabled)
+        opening.cancel()
+        backend.release()
+        await opening.value
+
+        XCTAssertEqual(app.activeConnectionProfileID, original.id)
+        XCTAssertTrue(try credentials.load(profileID: saved.id) == previous)
+        XCTAssertTrue(try routes.address(.primary) == primary)
+        XCTAssertTrue(try routes.address(.free) == free)
+        let switched = try await store.switchConnectionProfile(id: saved.id)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        let attempted = await runtime.preparedAddresses()
+        XCTAssertTrue(attempted.last == primary)
+    }
+
+    func testStagedPairingRejectsTemporaryRoutesAndLateForegroundRecoveryUntilCommit() async throws {
+        let defaults = isolatedDefaults()
+        let (_, app, _) = makeIdentityStores(defaults: defaults)
+        let target = try await saveProfile("b", in: app)
+        let original = try await saveProfile("a", in: app)
+        try app.setActiveConnectionProfileRoute(.managedTailcat)
+        let fallback = try XCTUnwrap(app.savedFallbackConnectionRoute)
+        let addresses = TokenStore(keychain: TestKeychainOperations())
+        try addresses.saveTailcatAddress(UUID().uuidString, profileID: original.id)
+        try addresses.saveFreeTailcatAddress(UUID().uuidString, profileID: original.id)
+        let probe = RouteProbeGate()
+        defer { probe.fail(CancellationError()) }
+        let runtime = TailcatExperimentRuntimeStub(startResults: (1...3).map { .success("http://127.0.0.1:980\($0)") })
+        let controller = TailcatExperimentController(
+            appStore: app, defaults: defaults, tokenStore: addresses, runtime: runtime,
+            localEndpointProbe: { _ in
+                try? await probe.wait()
+                return false
+            },
+            bridge: .init(
+                isAvailable: true, generatePrivateKey: { UUID().uuidString }, publicKey: { _ in UUID().uuidString }
+            ),
+            networkKind: { .cellular }
+        )
+        let ready = await controller.prepareRoute(appStore: app)
+        XCTAssertTrue(ready)
+        let previousRecovery = Task { await controller.recoverRouteFromForeground(appStore: app) }
+        try await waitUntil { probe.isWaiting }
+
+        let url = try XCTUnwrap(URL(string: TailcatExperimentRoutingTests.freeTailcatPairingURL))
+        let prepared = try await controller.preparePairingURL(
+            url, appStore: app, selection: .externalPairing(expectedInstallationID: nil)
+        )
+        try await controller.stagePreparedRouteIfNeeded(prepared, appStore: app)
+        probe.pass()
+        let lateRecovery = await previousRecovery.value
+        let recovered = await controller.recoverRouteFromForeground(appStore: app)
+        let saved = await controller.useSavedRouteOnce(fallback, appStore: app)
+        let free = await controller.useFreeRouteOnce(appStore: app)
+        let restarted = await controller.prepareRoute(appStore: app, forStartup: true)
+        XCTAssertFalse(lateRecovery)
+        XCTAssertFalse(recovered)
+        XCTAssertFalse(saved)
+        XCTAssertFalse(free)
+        XCTAssertFalse(restarted)
+        let stillPrepared = await runtime.hasPrepared(endpoint: prepared.activeEndpoint)
+        XCTAssertTrue(stillPrepared)
+
+        let switched = try await app.commitConnectionSettings(prepared)
+        await controller.commitPreparedRouteIfNeeded(prepared, appStore: app)
+        XCTAssertTrue(switched)
+        XCTAssertEqual(app.activeConnectionProfileID, target.id)
+        XCTAssertTrue(app.tailcatExperimentEndpoint == prepared.activeEndpoint)
+        let routes = TailcatProfileRoutes(profileID: target.id, defaults: defaults, tokenStore: addresses)
+        XCTAssertTrue(try routes.address(.primary) == prepared.route.tailcatAddress)
+        XCTAssertTrue(try routes.address(.free) == prepared.route.tailcatAddress)
+    }
+
     func testExternalTailcatPairingRollsBackBothRoutesWhenCredentialCommitFails() async throws {
         let defaults = isolatedDefaults()
         let (_, app, keychain) = makeIdentityStores(defaults: defaults)
@@ -992,6 +1113,80 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.activeConnectionProfileID, saved.id)
         XCTAssertEqual(app.connectionProfiles.map(\.displayName), ["Edited"])
         XCTAssertNil(app.lastError)
+    }
+
+    func testCurrentComputerNameProbeDoesNotCancelExternalLinkForAnotherInstallation() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let saved = try await saveProfile("a", in: app)
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        app.refreshConnectionProfileHostMetadata(
+            profileID: saved.id, expectedRevision: saved.revision,
+            version: VersionResponse(
+                name: "agentd", version: "test", installationID: saved.installationID, deviceName: "Second Studio"
+            )
+        )
+        gate.pass()
+        await opening.value
+
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfile?.installationID, "fixture-installation")
+        XCTAssertEqual(app.connectionProfiles.count, 2)
+        let prior = try XCTUnwrap(app.connectionProfiles.first { $0.id == saved.id })
+        XCTAssertEqual(prior.installationID, saved.installationID)
+        XCTAssertEqual(prior.hostDeviceName, "Second Studio")
+    }
+
+    func testFailedExternalPairingAppliesDeferredNameWithoutLosingPlatformOrFailure() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let saved = try await saveProfile("a", in: app, displayName: "")
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        app.refreshConnectionProfileHostMetadata(
+            profileID: saved.id, expectedRevision: saved.revision,
+            version: VersionResponse(
+                name: "agentd", version: "test", installationID: saved.installationID, deviceName: "Current Studio"
+            )
+        )
+        app.rememberHostPlatform(.windows, profileID: saved.id, expectedRevision: saved.revision)
+        let failure = URLError(.cannotConnectToHost)
+        gate.fail(failure)
+        await opening.value
+
+        XCTAssertEqual(app.lastError, failure.localizedDescription)
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.activeConnectionProfile?.hostPlatform, .windows)
+        XCTAssertEqual(app.activeConnectionProfile?.hostDeviceName, "Current Studio")
+        XCTAssertEqual(app.activeHostState.displayName, "Current Studio")
+        XCTAssertEqual(app.activeConnectionProfile?.revision, saved.revision + 1)
+    }
+
+    func testDeferredNameCannotOverwriteManualEditDuringExternalPairing() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        let (store, app, _) = makeIdentityStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let saved = try await saveProfile("a", in: app)
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        app.refreshConnectionProfileHostMetadata(
+            profileID: saved.id, expectedRevision: saved.revision,
+            version: VersionResponse(
+                name: "agentd", version: "test", installationID: saved.installationID, deviceName: "Old Studio"
+            )
+        )
+        try app.renameConnectionProfile(id: saved.id, displayName: "Edited Studio")
+        gate.pass()
+        await opening.value
+
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(app.activeConnectionProfileID, saved.id)
+        XCTAssertEqual(app.activeConnectionProfile?.displayName, "Edited Studio")
+        XCTAssertEqual(app.activeConnectionProfile?.hostDeviceName, saved.hostDeviceName)
+        XCTAssertEqual(app.activeConnectionProfile?.revision, saved.revision + 1)
     }
 
     func testExternalPairingPreservesBackgroundPlatformUpdate() async throws {

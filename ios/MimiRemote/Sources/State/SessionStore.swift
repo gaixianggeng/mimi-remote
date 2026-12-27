@@ -290,7 +290,9 @@ final class SessionStore: ObservableObject {
     var lastPairingLinkRoute: ConnectionProfileRoute?
     var lastPairingOnboardingError: MappedPairingError?
     var lastReportedPairingLinkFailure: String?
-    var activePairingLinkAttempt: PairingLinkAttemptOwnership?
+    var activePairingLinkAttempt: PairingLinkAttemptOwnership? {
+        didSet { appStore.deferHostMetadataDuringPairing(activePairingLinkAttempt != nil) }
+    }
     var externalPairingPreparationGeneration: Int?
     @Published private(set) var latestFileUploadCompletion: FileUploadCompletionEvent?
     /// 首次连接这台电脑的预热窗口。冷启动的隧道建立、agentd 网关上游就绪都允许失败重试，
