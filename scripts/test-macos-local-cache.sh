@@ -48,7 +48,11 @@ cat > "$TEMP_DIR/bin/xcodebuild" <<'STUB'
 set -euo pipefail
 app="$MACOS_DERIVED_DATA_PATH/Build/Products/Release/Mimi Remote Mac.app"
 mkdir -p "$app/Contents/Resources"
-cp /usr/bin/true "$app/Contents/Resources/agentd"
+# 连续两次模拟构建会执行同一路径的 agentd。覆盖已执行的 Mach-O 会让 macOS
+# 按旧文件校验签名并终止第二次启动。用新文件替换，保留两次真实的 version 调用。
+agentd="$app/Contents/Resources/agentd"
+cp /usr/bin/true "$agentd.next"
+mv "$agentd.next" "$agentd"
 printf '%s\n' "$FIXTURE_REVISION" > "$app/revision"
 printf '%s\n' "$FIXTURE_REVISION" >> "$FIXTURE_BUILD_LOG"
 STUB
