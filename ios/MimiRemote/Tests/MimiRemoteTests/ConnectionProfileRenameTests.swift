@@ -88,6 +88,42 @@ final class ConnectionProfileRenameTests: XCTestCase {
         }
     }
 
+    func testPreviousLineCannotImpersonateLiteralNamesAcrossRoutes() {
+        func web(_ id: String) -> ConnectionProfile {
+            ConnectionProfile(id: id, displayName: "Studio", endpoint: "https://studio.example", lastSuccessfulAt: nil)
+        }
+        let local = makeProfile(id: "local", displayName: "Studio (2)")
+        let literal = makeProfile(id: "target", displayName: "Studio (2) · HTTPS")
+        let profiles = [web("first"), web("b"), local, literal]
+        let names = ConnectionProfileDisplayNames(profiles)
+        let previous = HostSwitchPreviousHost(profileID: "b", displayName: "Studio", method: .https)
+        let failure = HostSwitchFailure.make(
+            targetProfileID: literal.id, targetName: literal.displayName, targetRoute: .lan, targetMethod: .local,
+            error: URLError(.timedOut), previous: previous, previousStillConnected: true,
+            hasActiveMimiEntitlement: false
+        ).resolvingDisplayNames(in: profiles)
+        XCTAssertEqual(failure.targetName, literal.displayName)
+        XCTAssertEqual(failure.summary.previous?.method, .https)
+        XCTAssertEqual(failure.summary.previous?.methodTitle, "HTTPS (2)")
+        XCTAssertTrue(failure.summary.previousLine?.contains("Studio (2) · HTTPS (2)") == true)
+        XCTAssertTrue(failure.summary.accessibilityText.contains("HTTPS (2)"))
+        XCTAssertEqual(names.methodTitle(for: "b"), "HTTPS (2)")
+        XCTAssertEqual(names.standaloneName(for: "b"), "Studio (2) · HTTPS (2)")
+
+        // 即使原名互不相同，附加实际线路后的整行也不能重用另一台电脑的名称。
+        let via = L10n.format("ui.host_switch_effective_method", "HTTPS")
+        let pair = [web("b"), makeProfile(id: "d", displayName: "Studio · HTTPS")]
+        let more = pair + [makeProfile(id: "extra", displayName: "Studio · \(via)")]
+        for sample in [pair, more, Array(more.reversed())] {
+            let labels = ConnectionProfileDisplayNames(sample)
+            let resolved = previous.resolvingDisplayName(in: labels)
+            let description = "\(resolved.displayName) · \(resolved.methodTitle)"
+            XCTAssertFalse(sample.compactMap { labels.standaloneName(for: $0.id) }.contains(description))
+            XCTAssertEqual(resolved.method, .https)
+            XCTAssertEqual(resolved.displayName, "Studio")
+        }
+    }
+
     func testSwitchFailureResolvesBothNamesForAlertInlineRowAndVoiceOver() {
         var profiles = ["a", "b", "c"].map { makeProfile(id: $0, displayName: "Studio") }
         let failure = HostSwitchFailure.make(

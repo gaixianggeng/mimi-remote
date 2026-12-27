@@ -508,6 +508,7 @@ struct ConnectionProfileDisplayNames {
     private var names: [String: String] = [:]
     private var qualifiers: [String: String] = [:]
     private var methods: [String: HostSwitchConnectionMethod] = [:]
+    private var reserved = Set<String>()
 
     init(_ profiles: [ConnectionProfile]) {
         let groups = Dictionary(grouping: profiles, by: \.displayName)
@@ -532,9 +533,8 @@ struct ConnectionProfileDisplayNames {
         }
 
         // 不同线路分别编号后，自动编号仍可能和另一条线路的原名重合。
-        var seen = Set<String>()
         var ambiguousNames = Set<String>()
-        for name in names.values where !seen.insert(name).inserted {
+        for name in names.values where !reserved.insert(name).inserted {
             ambiguousNames.insert(name)
         }
         // 拼接线路后也可能撞上用户自己取的完整名字。保留所有现有名称，只给生成的提示补号。
@@ -542,15 +542,20 @@ struct ConnectionProfileDisplayNames {
             guard let name = names[profile.id], ambiguousNames.contains(name) else { continue }
             let method = methods[profile.id] ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile)
             methods[profile.id] = method
-            let route = method.displayTitle
-            var qualifier = route
-            var ordinal = 2
-            while !seen.insert("\(name) · \(qualifier)").inserted {
-                qualifier = "\(route) (\(ordinal))"
-                ordinal += 1
-            }
+            let qualifier = availableQualifier(method.displayTitle, after: name)
+            reserved.insert("\(name) · \(qualifier)")
             qualifiers[profile.id] = qualifier
         }
+    }
+
+    private func availableQualifier(_ route: String, after name: String) -> String {
+        var qualifier = route
+        var ordinal = 2
+        while reserved.contains("\(name) · \(qualifier)") {
+            qualifier = "\(route) (\(ordinal))"
+            ordinal += 1
+        }
+        return qualifier
     }
 
     /// 没有独立线路标签的提示和确认框，只有在最终显示名相同时才需要补上线路。
@@ -569,7 +574,16 @@ struct ConnectionProfileDisplayNames {
     subscript(id: String?) -> String? { id.flatMap { names[$0] } }
 
     func methodTitle(for id: String) -> String? {
-        methods[id]?.displayTitle
+        qualifiers[id] ?? methods[id]?.displayTitle
+    }
+
+    /// “之前”一行既要保留临时回退所用的线路，也不能在拼接后变成另一台电脑的完整名称。
+    func previousMethodTitle(for id: String, name: String, method: HostSwitchConnectionMethod) -> String {
+        if methods[id] == method, let qualifier = qualifiers[id] { return qualifier }
+        let route = method.displayTitle
+        if qualifiers[id] == nil, !reserved.contains("\(name) · \(route)") { return route }
+        let via = method == .unknown ? route : L10n.format("ui.host_switch_effective_method", route)
+        return availableQualifier(via, after: name)
     }
 }
 

@@ -247,7 +247,9 @@ struct HostSwitchMenuModifier: ViewModifier {
                 networkUnavailable: sessionStore.isNetworkUnavailable,
                 probe: hostStatusStore.status(for: profile).state
             )
-            let method = showsMethod ? HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle : nil
+            let method = showsMethod
+                ? names.methodTitle(for: profile.id) ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle
+                : nil
             let detail = option.menuDetail(compact: compact, method: method)
             Button {
                 switchToProfile(profile.id)

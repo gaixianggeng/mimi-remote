@@ -1434,11 +1434,9 @@ struct HostSwitchPreviousHost: Equatable {
     let method: HostSwitchConnectionMethod
 
     var qualifiedSpokenName: String?
+    var qualifiedMethodTitle: String?
 
-    var methodTitle: String {
-        guard qualifiedSpokenName != nil, method != .unknown else { return method.displayTitle }
-        return L10n.format("ui.host_switch_effective_method", method.displayTitle)
-    }
+    var methodTitle: String { qualifiedMethodTitle ?? method.displayTitle }
 
     var spokenName: String { qualifiedSpokenName ?? displayName }
 
@@ -1446,11 +1444,14 @@ struct HostSwitchPreviousHost: Equatable {
         // 中转临时回退后，实际线路可能和另一台同名电脑的存档线路相同。
         let spoken = names.spokenNameIfAmbiguous(for: profileID, alongside: method)
         let title = spoken == nil ? names[profileID] : names.standaloneName(for: profileID)
+        guard let title else { return self }
+        let route = names.previousMethodTitle(for: profileID, name: title, method: method)
         return Self(
             profileID: profileID,
-            displayName: title ?? displayName,
+            displayName: title,
             method: method,
-            qualifiedSpokenName: spoken
+            qualifiedSpokenName: spoken,
+            qualifiedMethodTitle: route == method.displayTitle ? nil : route
         )
     }
 }
