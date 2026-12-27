@@ -1163,7 +1163,7 @@ extension SessionStore {
         }
         if case .turnStarted(let metadata) = event {
             let id = metadata.sessionID ?? sessionID
-            _ = satisfyPendingPermissionTurnBoundary(
+            applyQueuedTurnStart(
                 sessionID: id,
                 clientMessageID: metadata.clientMessageID
             )

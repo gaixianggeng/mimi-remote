@@ -596,6 +596,8 @@ final class SessionStore: ObservableObject {
         30_000_000_000,
     ]
     var currentQueuedTurnProfileID: String?
+    var pendingQueueHistoryChecks: [UUID: Set<ClientMessageID>] = [:]
+    var unpersistedQueueReceipts: [SessionID: Set<ClientMessageID>] = [:]
     // A failed read leaves no trustworthy snapshot to edit. Keep it separate
     // from transient save errors, which roll back and are safe to retry.
     private var queuedTurnRestoreFailure: QueuedTurnRestoreFailure?
@@ -1143,7 +1145,10 @@ final class SessionStore: ObservableObject {
         guard let clientMessageID,
               let pending = pendingPermissionTurnBoundariesBySessionID[sessionID]?.first,
               pending.sessionID == sessionID,
-              pending.clientMessageID == clientMessageID
+              pending.clientMessageID == clientMessageID,
+              queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
+                  $0.id == clientMessageID && $0.retryState == .edited
+              }) != true
         else {
             return false
         }
@@ -1195,6 +1200,9 @@ final class SessionStore: ObservableObject {
         sessionID: SessionID,
         historyMessages: [CodexHistoryMessage]
     ) {
+        // A permission proof may immediately drain the queue. Process matching
+        // user receipts from this page before allowing that side effect.
+        guard reconcileQueuedReceipts(sessionID: sessionID, historyMessages: historyMessages) else { return }
         reconcilePendingPermissionTurnBoundaries(
             sessionID: sessionID,
             startedClientMessageIDs: Self.permissionStartClientMessageIDs(in: historyMessages)
@@ -1203,7 +1211,7 @@ final class SessionStore: ObservableObject {
 
     static func permissionStartClientMessageIDs(in historyMessages: [CodexHistoryMessage]) -> Set<ClientMessageID> {
         Set(historyMessages.compactMap { message -> ClientMessageID? in
-            guard let clientMessageID = message.clientMessageID,
+            guard message.role == "user", let clientMessageID = message.clientMessageID,
                   let turnID = message.turnID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !turnID.isEmpty
             else {
@@ -1376,6 +1384,8 @@ final class SessionStore: ObservableObject {
         }
         let item = queue[location.index]
         guard queue.permitsManualSteer(item),
+              !isCheckingQueuedDelivery(item),
+              unpersistedQueueReceipts[location.sessionID]?.contains(clientMessageID) != true,
               pendingPermissionTurnBoundariesBySessionID[location.sessionID]?.isEmpty != false,
               !hasActiveWriterConflict(sessionID: location.sessionID),
               let activeTurnID = session.activeTurnID,
@@ -1498,6 +1508,10 @@ final class SessionStore: ObservableObject {
 
     func reloadQueuedTurns() {
         let profileID = appStore.notificationRoutingProfileID
+        if currentQueuedTurnProfileID != profileID {
+            pendingQueueHistoryChecks.removeAll()
+            unpersistedQueueReceipts.removeAll()
+        }
         currentQueuedTurnProfileID = profileID
         queuedServerSubmissionAwaitingOutcomeBySessionID.removeAll()
         queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.removeAll()
@@ -1635,6 +1649,13 @@ final class SessionStore: ObservableObject {
         mutation()
         do {
             try persistQueuedTurns()
+            // A deletion, edit or successful recovery can retire a pending receipt.
+            for id in Array(unpersistedQueueReceipts.keys) {
+                let retained = Set((queuedRunningTurnsBySessionID[id] ?? []).lazy
+                    .filter { $0.retryState != .edited }.map(\.id))
+                unpersistedQueueReceipts[id]?.formIntersection(retained)
+                if unpersistedQueueReceipts[id]?.isEmpty == true { unpersistedQueueReceipts[id] = nil }
+            }
             if interruptedAtQueueLimit.isEmpty { queuedTurnStorageErrorMessage = nil }
             return true
         } catch QueuedTurnStoreError.storageTooLarge(let limit) where !interruptions.isEmpty {

@@ -1393,8 +1393,32 @@ struct QueuedTurnEntry: Codable, Equatable, Identifiable {
     let sessionID: SessionID
     let projectID: String?
     var payload: CodexAppServerTurnPayload
-    let clientMessageID: ClientMessageID
+    private(set) var clientMessageID: ClientMessageID
     var intent: QueuedTurnIntent
+
+    // A retry of the same payload can still receive proof of the first attempt.
+    // An edited draft keeps its UI identity until the user confirms sending it.
+    enum RetryState: String, Codable {
+        case confirmed, edited
+    }
+    var retryState: RetryState?
+
+    var acceptsDeliveryProof: Bool {
+        switch dispatchState {
+        case .needsConfirmation: retryState != .edited
+        case .waiting: retryState == .confirmed || lastAttemptAt != nil
+        case .dispatching: serverSubmissionID != nil
+        }
+    }
+
+    mutating func renewDeliveryIdentity() {
+        clientMessageID = UUID().uuidString
+        retryState = nil
+        lastAttemptAt = nil
+        serverSubmissionID = nil
+        serverStartedTurnID = nil
+    }
+
     let createdAt: Date
     var dispatchState: QueuedTurnDispatchState
     var expectedTurnID: TurnID?

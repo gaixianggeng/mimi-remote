@@ -938,7 +938,10 @@ extension ConversationDataFlowTests {
     }
 
     private func checkGuidanceDuringRepair(goal: Bool) async throws {
-        for path in ["read", "repair", "repaired", "healthy", "other", "ordinary", "fresh"] {
+        for path in [
+            "read", "corrupt", "future", "oversize", "owner", "decode",
+            "repair", "repaired", "healthy", "other", "ordinary", "fresh"
+        ] {
             let (store, disk, client, socket) = idleSubmissionFixture(
                 owner: "other", state: .dispatching, readError: nil, rejectRepair: true
             )
@@ -964,6 +967,13 @@ extension ConversationDataFlowTests {
                 disk.initial?.pendingPermissionTurnBoundariesBySessionID[owner] = [boundary]
             }
             if path == "read" { disk.readError = CocoaError(.fileReadNoPermission) }
+            if path == "corrupt" { disk.readError = CocoaError(.fileReadCorruptFile) }
+            if path == "future" { disk.readError = QueuedTurnStoreError.unsupportedVersion(99) }
+            if path == "oversize" { disk.readError = QueuedTurnStoreError.storageTooLarge(maximumBytes: 512) }
+            if path == "owner" { disk.readError = QueuedTurnStoreError.invalidProfile }
+            if path == "decode" {
+                disk.readError = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "invalid"))
+            }
             if path == "healthy" || path == "fresh" { disk.rejectWrites = false }
             store.reloadQueuedTurns()
             XCTAssertEqual(store.queuedTurnStorageErrorMessage == nil, path == "healthy" || path == "fresh", path)
@@ -1232,6 +1242,377 @@ extension ConversationDataFlowTests {
                 XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.expectedTurnID, path == "missing" ? "older" : "current", path)
             }
             XCTAssertTrue(socket.sentTurns.isEmpty)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testAppliedFirstPageCannotSendAConfirmedRetryDuringRecovery() async {
+        for order in ["same", "other", "rejected", "unrelated", "nextPage"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: "permission",
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            store.pendingPermissionTurnBoundariesBySessionID["active"] = [boundary]
+            let recovery = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id))
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            func proof(_ id: String) -> CodexHistoryMessage {
+                .init(role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                      clientMessageID: id, turnID: "older")
+            }
+            let message = proof(order == "unrelated" ? "other" : item.id)
+            let page = HistoryMessagesPage(
+                messages: order == "nextPage" ? [proof("permission")] : [proof("permission"), message],
+                previousCursor: order == "nextPage" ? "page2" : nil, hasMoreBefore: order == "nextPage"
+            )
+            if order == "rejected" { disk.rejectWrites = true }
+            store.applyHistoryFirstPage(page, sessionID: order == "other" ? "elsewhere" : "active")
+            if order != "unrelated" {
+                XCTAssertTrue(socket.sentTurns.isEmpty, order)
+            }
+            if order == "same" {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, order)
+                XCTAssertEqual(disk.savedQueues.last, [], order)
+            } else if order == "rejected" || order == "other" {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .waiting, order)
+                XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary], order)
+            }
+            if order == "rejected" { disk.rejectWrites = false }
+            history.resolveHistoryRequest(at: 0, with: .init(messages: [proof("permission"), message]))
+            await recovery.value
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), order == "unrelated" ? [item.id] : [], order)
+            if order != "unrelated" {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, order)
+                XCTAssertEqual(disk.savedQueues.last, [], order)
+            }
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testRetryMatchesDelayedUserEchoButNotAnotherSessionOrAssistant() async {
+        for event in ["same", "other", "assistant", "firstSend", "differentID", "rejected"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "running",
+                source: "codex", activeTurnID: "current"
+            )
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+                webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = event == "firstSend" ? .waiting : .needsConfirmation
+            if event != "firstSend" { item.lastAttemptAt = Date(timeIntervalSince1970: 4) }
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            if event != "firstSend" { XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id)) }
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            let id = event == "other" ? "elsewhere" : "active"
+            let key = event == "differentID" ? "another" : item.id
+            let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: id)
+            let message = AgentMessage(
+                id: "proof", sessionID: id, clientMessageID: key, turnID: "old",
+                role: event == "assistant" ? .assistant : .user, content: "next"
+            )
+            let meta = AgentEventMetadata(
+                seq: 1, sessionID: id, turnID: "old", itemID: nil,
+                messageID: "proof", clientMessageID: key, revision: nil, createdAt: nil
+            )
+            disk.rejectWrites = event == "rejected"
+            await store.applyRuntimeEvent(.messageCompleted(message, meta), lease: lease, sendsNotification: false)
+            disk.rejectWrites = false
+            if event == "same" {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, event)
+                XCTAssertEqual(disk.savedQueues.last, [], event)
+            } else {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active").map(\.id), [item.id], event)
+            }
+            let activeLease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+            await store.applyRuntimeEvent(.turnStarted(queueEventMetadata(2)), lease: activeLease, sendsNotification: false)
+            await store.applyRuntimeEvent(.turnCompleted(queueEventMetadata(3)), lease: activeLease, sendsNotification: false)
+            let accepted = event == "same" || event == "rejected"
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), accepted ? [] : [item.id], event)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testConfirmedEditsSurviveOldDeliveryProofAndSubmitUnderTheirOwnID() async throws {
+        for via in ["history", "realTime", "recovery", "reopen"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "running",
+                source: "codex", activeTurnID: "current"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var old = waitingEntry()
+            old.dispatchState = .needsConfirmation
+            old.lastAttemptAt = Date(timeIntervalSince1970: 8)
+            let next = waitingEntry("after")
+            store.queuedRunningTurnsBySessionID["active"] = [old, next]
+            let message = CodexHistoryMessage(
+                role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                clientMessageID: old.id, turnID: "older"
+            )
+            var recovery: Task<Void, Never>?
+            if via == "recovery" {
+                recovery = Task { await store.reconcilePersistedQueuedTurns() }
+                await history.waitForHistoryRequestCount(1)
+            }
+            XCTAssertTrue(store.updateQueuedTurn(clientMessageID: old.id, payload: .init(prompt: "replacement")))
+            if via == "reopen" {
+                let saved = try XCTUnwrap(disk.savedQueues.last)
+                let copy = try JSONDecoder().decode([QueuedTurnEntry].self, from: JSONEncoder().encode(saved))
+                store.queuedRunningTurnsBySessionID["active"] = copy
+            }
+            if via == "realTime" {
+                _ = store.handleServerQueueTurnStarted(clientMessageID: old.id, sessionID: "active", turnID: "older")
+            } else if let recovery {
+                history.resolveHistoryRequest(at: 0, with: .init(messages: [message]))
+                await recovery.value
+            } else {
+                store.applyHistoryFirstPage(.init(messages: [message]), sessionID: "active")
+            }
+            let queue = store.queuedTurns(sessionID: "active")
+            XCTAssertEqual(queue.count, 2, via)
+            XCTAssertEqual(queue.first?.payload.textPrompt, "replacement", via)
+            XCTAssertEqual(queue.first?.dispatchState, .needsConfirmation, via)
+            XCTAssertEqual(queue.last, next, via)
+            XCTAssertTrue(socket.sentTurns.isEmpty, via)
+            guard let edited = queue.first, edited.payload.textPrompt == "replacement" else { continue }
+            disk.rejectWrites = true
+            XCTAssertFalse(store.retryQueuedTurn(clientMessageID: edited.id), via)
+            XCTAssertEqual(store.queuedTurns(sessionID: "active"), queue, via)
+            disk.rejectWrites = false
+            XCTAssertTrue(store.retryQueuedTurn(clientMessageID: edited.id), via)
+            let item = try XCTUnwrap(store.queuedTurns(sessionID: "active").first)
+            XCTAssertNotEqual(item.id, old.id, via)
+            XCTAssertEqual(item.payload.textPrompt, "replacement", via)
+            XCTAssertTrue(socket.sentTurns.isEmpty, via)
+            let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+            await store.applyRuntimeEvent(.turnStarted(queueEventMetadata(2)), lease: lease, sendsNotification: false)
+            await store.applyRuntimeEvent(.turnCompleted(queueEventMetadata(3)), lease: lease, sendsNotification: false)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], via)
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testLateProofBeforeRetrySurvivesWriteFailureOrAnOlderPage() async {
+        for proof in ["start", "echo", "page", "earlier", "assistant", "wrongStart", "ack"] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "running",
+                source: "codex", activeTurnID: "current"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.lastAttemptAt = Date(timeIntervalSince1970: 5)
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+            let page = HistoryMessagesPage(messages: [
+                .init(role: proof == "assistant" ? "assistant" : "user",
+                      content: "next", createdAt: Date(timeIntervalSince1970: 8),
+                      clientMessageID: item.id, turnID: "current")
+            ])
+            disk.rejectWrites = ["echo", "ack", "page"].contains(proof)
+            switch proof {
+            case "start", "wrongStart":
+                let event = AgentEventMetadata(
+                    seq: 1, sessionID: "active", turnID: "current",
+                    itemID: nil, messageID: nil, clientMessageID: proof == "start" ? item.id : "another",
+                    revision: nil, createdAt: nil
+                )
+                await store.applyRuntimeEvent(.turnStarted(event), lease: lease, sendsNotification: false)
+            case "earlier":
+                store.historyHasMoreBeforeBySessionID["active"] = true
+                store.historyPreviousCursorBySessionID["active"] = "older"
+                let load = Task { await store.loadEarlierHistory(sessionID: "active") }
+                await history.waitForHistoryRequestCount(1)
+                history.resolveHistoryRequest(at: 0, with: page)
+                await load.value
+            case "echo":
+                _ = store.handleServerQueueTurnStarted(
+                    clientMessageID: item.id, sessionID: "active", turnID: "current"
+                )
+            case "ack":
+                _ = store.handleQueuedSendAccepted(
+                    clientMessageID: item.id, sessionID: "active", disposition: .guidance
+                )
+            default: store.applyHistoryFirstPage(page, sessionID: "active")
+            }
+            let expectRetry = ["wrongStart", "assistant"].contains(proof)
+            if disk.rejectWrites {
+                XCTAssertEqual(store.queuedTurns(sessionID: "active"), [item], proof)
+                disk.rejectWrites = false
+                _ = store.retryQueuedTurn(clientMessageID: item.id)
+            } else if expectRetry {
+                XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id), proof)
+            }
+            XCTAssertTrue(socket.sentTurns.isEmpty, proof)
+            if !expectRetry {
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty, proof)
+                XCTAssertEqual(disk.savedQueues.last?.count, 0, proof)
+            }
+            await store.applyRuntimeEvent(.turnStarted(queueEventMetadata(2)), lease: lease, sendsNotification: false)
+            await store.applyRuntimeEvent(.turnCompleted(queueEventMetadata(3)), lease: lease, sendsNotification: false)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), expectRetry ? [item.id] : [], proof)
+        }
+    }
+
+    func testEditedAttemptKeepsItsPermissionSnapshotAcrossRekeyAndRollback() throws {
+        for stage in ["unconfirmed", "confirmed", "unchanged", "normalized"] {
+            let (store, disk) = makeQueueWriteFixture()
+            store.sessions = [makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "running",
+                source: "codex", activeTurnID: "current"
+            )]
+            let socket = MockWebSocketClient()
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.payload = .init(prompt: "é")
+            item.requiresFreshTurn = true
+            item.lastError = "interrupted"
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let boundary = PendingPermissionTurnBoundary(
+                sessionID: "active", clientMessageID: item.id,
+                permissionSelection: ComposerState().permissionSelectionSnapshot()
+            )
+            store.pendingPermissionTurnBoundariesBySessionID["active"] = [boundary]
+            if stage == "confirmed" { XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id)) }
+            let text = stage == "normalized" ? "e\u{301}" : stage == "unchanged" ? "é" : "replacement"
+            let before = store.queuedTurns(sessionID: "active")
+            disk.rejectWrites = true
+            if stage != "unchanged" {
+                XCTAssertFalse(store.updateQueuedTurn(clientMessageID: item.id, payload: .init(prompt: text)))
+                XCTAssertEqual(store.queuedTurns(sessionID: "active"), before)
+                XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary])
+            }
+            disk.rejectWrites = false
+            XCTAssertTrue(store.updateQueuedTurn(clientMessageID: item.id, payload: .init(prompt: text)))
+            if stage == "unchanged" {
+                XCTAssertTrue(store.handleServerQueueTurnStarted(clientMessageID: item.id, sessionID: "active", turnID: "old"))
+                XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
+                continue
+            }
+            if stage != "confirmed" {
+                _ = store.handleQueuedSendAccepted(clientMessageID: item.id, sessionID: "active", disposition: .guidance)
+                _ = store.handleServerQueueReceiptAccepted(clientMessageID: item.id, sessionID: "active", submissionID: "old")
+                store.applyHistoryFirstPage(.init(messages: [
+                    .init(role: "user", content: "é", createdAt: Date(timeIntervalSince1970: 5),
+                          clientMessageID: item.id, turnID: "old")
+                ]), sessionID: "active")
+                XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary], stage)
+                disk.rejectWrites = true
+                XCTAssertFalse(store.retryQueuedTurn(clientMessageID: item.id))
+                XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [boundary], stage)
+                disk.rejectWrites = false
+                XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id))
+            }
+            let edited = try XCTUnwrap(store.queuedTurns(sessionID: "active").first)
+            XCTAssertNotEqual(edited.id, item.id, stage)
+            XCTAssertTrue(edited.payload.textPrompt.utf8.elementsEqual(text.utf8), stage)
+            XCTAssertEqual(edited.requiresFreshTurn, true, stage)
+            XCTAssertEqual(store.pendingPermissionTurnBoundariesBySessionID["active"], [
+                .init(sessionID: "active", clientMessageID: edited.id, permissionSelection: boundary.permissionSelection)
+            ], stage)
+            XCTAssertFalse(store.satisfyPendingPermissionTurnBoundary(sessionID: "active", clientMessageID: item.id))
+            XCTAssertTrue(store.satisfyPendingPermissionTurnBoundary(sessionID: "active", clientMessageID: edited.id))
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+        }
+    }
+
+    func testRetryWaitsForBothOverlappingHistoryChecksBeforeDraining() async {
+        for confirmed in [true, false] {
+            let session = makeSession(
+                id: "active", projectID: "project", title: "Queue", status: "completed", source: "codex"
+            )
+            let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+            let socket = MockWebSocketClient()
+            let disk = QueueWriteRecorder()
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+                networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            store.sessions = [session]
+            store.sessionControlStateByID["active"] = .takenOver
+            store.queuedSessionSockets["active"] = socket
+            store.queuedSessionReadyIDs.insert("active")
+            var item = waitingEntry()
+            item.dispatchState = .needsConfirmation
+            item.expectedTurnID = nil
+            store.queuedRunningTurnsBySessionID["active"] = [item]
+            let first = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            let second = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(2)
+            XCTAssertTrue(store.retryQueuedTurn(clientMessageID: item.id))
+            history.failHistoryRequest(at: 1, with: URLError(.timedOut))
+            await second.value
+            XCTAssertTrue(socket.sentTurns.isEmpty)
+            let proof = CodexHistoryMessage(
+                role: "user", content: "next", createdAt: Date(timeIntervalSince1970: 1),
+                clientMessageID: item.id, turnID: "old"
+            )
+            history.resolveHistoryRequest(at: 0, with: .init(messages: confirmed ? [proof] : []))
+            await first.value
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), confirmed ? [] : [item.id])
+            if confirmed { XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty) }
         }
     }
 }

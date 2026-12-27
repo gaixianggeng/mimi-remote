@@ -125,7 +125,7 @@ struct QueuedTurnRestoreFailure {
     func blocksGuidance(_ id: SessionID) -> Bool {
         // A read failure may conceal a permission change. When only a repair
         // write failed we know which turns have a pending permission boundary.
-        pendingPermissionSessionIDs?.contains(id) ?? blocksResume(id)
+        pendingPermissionSessionIDs?.contains(id) ?? true
     }
 
     func blocksResume(_ id: SessionID) -> Bool {
