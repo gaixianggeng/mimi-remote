@@ -506,7 +506,7 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
 /// 只按存盘顺序和切换菜单使用的连接方式编号。编号不写进档案，也不能作为改名初值。
 struct ConnectionProfileDisplayNames {
     private var names: [String: String] = [:]
-    private var qualifiedNames: [String: String] = [:]
+    private var qualifiers: [String: String] = [:]
     private var methods: [String: HostSwitchConnectionMethod] = [:]
 
     init(_ profiles: [ConnectionProfile]) {
@@ -542,21 +542,28 @@ struct ConnectionProfileDisplayNames {
             guard let name = names[profile.id], ambiguousNames.contains(name) else { continue }
             let method = methods[profile.id] ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile)
             methods[profile.id] = method
-            let base = "\(name) · \(method.displayTitle)"
-            var candidate = base
+            let route = method.displayTitle
+            var qualifier = route
             var ordinal = 2
-            while !seen.insert(candidate).inserted {
-                candidate = "\(base) (\(ordinal))"
+            while !seen.insert("\(name) · \(qualifier)").inserted {
+                qualifier = "\(route) (\(ordinal))"
                 ordinal += 1
             }
-            qualifiedNames[profile.id] = candidate
+            qualifiers[profile.id] = qualifier
         }
     }
 
     /// 没有独立线路标签的提示和确认框，只有在最终显示名相同时才需要补上线路。
     func standaloneName(for id: String?) -> String? {
-        guard let id else { return nil }
-        return qualifiedNames[id] ?? names[id]
+        guard let id, let name = names[id] else { return nil }
+        guard let qualifier = qualifiers[id] else { return name }
+        return "\(name) · \(qualifier)"
+    }
+
+    /// 同行已展示存档线路时用短名。实际线路不同时才需要额外读出存档线路和编号。
+    func spokenNameIfAmbiguous(for id: String, alongside method: HostSwitchConnectionMethod) -> String? {
+        guard methods[id] != method, let name = names[id], let qualifier = qualifiers[id] else { return nil }
+        return L10n.format("ui.host_switch_a11y_name_and_route", name, qualifier)
     }
 
     subscript(id: String?) -> String? { id.flatMap { names[$0] } }

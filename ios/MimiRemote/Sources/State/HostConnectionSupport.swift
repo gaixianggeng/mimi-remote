@@ -1433,8 +1433,25 @@ struct HostSwitchPreviousHost: Equatable {
     let displayName: String
     let method: HostSwitchConnectionMethod
 
+    var qualifiedSpokenName: String?
+
+    var methodTitle: String {
+        guard qualifiedSpokenName != nil, method != .unknown else { return method.displayTitle }
+        return L10n.format("ui.host_switch_effective_method", method.displayTitle)
+    }
+
+    var spokenName: String { qualifiedSpokenName ?? displayName }
+
     func resolvingDisplayName(in names: ConnectionProfileDisplayNames) -> Self {
-        Self(profileID: profileID, displayName: names[profileID] ?? displayName, method: method)
+        // 中转临时回退后，实际线路可能和另一台同名电脑的存档线路相同。
+        let spoken = names.spokenNameIfAmbiguous(for: profileID, alongside: method)
+        let title = spoken == nil ? names[profileID] : names.standaloneName(for: profileID)
+        return Self(
+            profileID: profileID,
+            displayName: title ?? displayName,
+            method: method,
+            qualifiedSpokenName: spoken
+        )
     }
 }
 
@@ -1456,9 +1473,9 @@ struct HostSwitchConnectionSummary: Equatable {
     var previousLine: String? {
         guard let previous else { return nil }
         if previousStillConnected {
-            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.method.displayTitle)
+            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.methodTitle)
         } else {
-            return L10n.format("ui.host_switch_before", previous.displayName, previous.method.displayTitle)
+            return L10n.format("ui.host_switch_before", previous.displayName, previous.methodTitle)
         }
     }
 
@@ -1482,9 +1499,9 @@ struct HostSwitchConnectionSummary: Equatable {
         guard let previous else { return thisTimeSpoken }
         let beforeSpoken: String
         if previousStillConnected {
-            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.displayName, previous.method.displayTitle)
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.spokenName, previous.methodTitle)
         } else {
-            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.displayName, previous.method.displayTitle)
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.spokenName, previous.methodTitle)
         }
         return L10n.format("ui.host_switch_a11y_pair", thisTimeSpoken, beforeSpoken)
     }
@@ -1516,7 +1533,7 @@ struct HostSwitchFailure: Equatable {
         let names = ConnectionProfileDisplayNames(profiles)
         return Self(
             targetProfileID: targetProfileID,
-            targetName: names[targetProfileID] ?? targetName,
+            targetName: names.standaloneName(for: targetProfileID) ?? targetName,
             summary: HostSwitchConnectionSummary(
                 thisTimeMethod: summary.thisTimeMethod,
                 thisTimeFailedToConnect: summary.thisTimeFailedToConnect,

@@ -121,6 +121,42 @@ final class ConnectionProfileRenameTests: XCTestCase {
         XCTAssertFalse(unique.summary.accessibilityText.contains("(2)"))
     }
 
+    func testPreviousHostAfterRelayFallbackDoesNotLookLikeTheBuiltInTarget() {
+        let profiles = [
+            ConnectionProfile(id: "a", displayName: "Studio", endpoint: "https://a.example",
+                              lastSuccessfulAt: nil, connectionRoute: .managedTailcat),
+            ConnectionProfile(id: "b", displayName: "Studio", endpoint: "https://b.example",
+                              lastSuccessfulAt: nil, connectionRoute: .customTailcat)
+        ]
+        let names = ConnectionProfileDisplayNames(profiles)
+        let previous = HostSwitchPreviousHost(profileID: "a", displayName: "Studio", method: .builtIn)
+        let failure = HostSwitchFailure.make(
+            targetProfileID: "b",
+            targetName: "Studio",
+            targetRoute: .customTailcat,
+            targetMethod: .builtIn,
+            error: ConnectionProfileError.installationIdentityMismatch(profileName: "Studio"),
+            previous: previous,
+            previousStillConnected: true,
+            hasActiveMimiEntitlement: false
+        ).resolvingDisplayNames(in: profiles)
+
+        let saved = "Studio · \(HostSwitchConnectionMethod.mimiRelay.displayTitle)"
+        XCTAssertEqual(previous.resolvingDisplayName(in: names).displayName, saved)
+        XCTAssertEqual(failure.summary.previous?.displayName, saved)
+        XCTAssertEqual(failure.summary.previous?.method, .builtIn)
+        let via = L10n.format("ui.host_switch_effective_method", HostSwitchConnectionMethod.builtIn.displayTitle)
+        XCTAssertTrue(failure.summary.accessibilityText.contains(HostSwitchConnectionMethod.mimiRelay.displayTitle))
+        XCTAssertTrue(failure.summary.accessibilityText.contains(via))
+        XCTAssertFalse(failure.summary.accessibilityText.contains("·"))
+        XCTAssertTrue(failure.summary.previousLine?.contains(via) == true)
+        XCTAssertTrue(failure.alertMessage.contains(saved))
+        XCTAssertEqual(failure.targetName, names.standaloneName(for: "b"))
+        XCTAssertTrue(failure.guidance.contains(names.standaloneName(for: "b") ?? "missing"))
+        let unchanged = HostSwitchPreviousHost(profileID: "a", displayName: "Studio", method: .mimiRelay)
+        XCTAssertEqual(unchanged.resolvingDisplayName(in: names).displayName, "Studio")
+    }
+
     func testIdentityMismatchGuidanceFollowsTargetNameOnly() {
         var profiles = ["a", "b"].map { makeProfile(id: $0, displayName: "Studio") }
         func failure(_ error: ConnectionProfileError) -> HostSwitchFailure {
