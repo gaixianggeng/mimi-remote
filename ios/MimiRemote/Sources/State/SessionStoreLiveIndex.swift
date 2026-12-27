@@ -55,7 +55,12 @@ extension SessionStore {
                   matchesSessionIndexDirectory(incoming.dir, workspace.path)
             else { return }
         }
-        clearCachedPreviewMarkers(for: [incoming.id])
+        // 普通状态推送只能刷新已有的同目录确认。目录撤权或清除后需要新的联机行。
+        if wasPreview || (sessionIndexConfirmedAtByID[existing.id] != nil
+            && existing.projectID == incoming.projectID
+            && matchesSessionIndexDirectory(existing.dir, incoming.dir)) {
+            clearCachedPreviewMarkers(for: [incoming.id])
+        }
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false

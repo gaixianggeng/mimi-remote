@@ -315,6 +315,10 @@ final class SessionStore: ObservableObject {
     var cachedSessionIndexProfileID: String?
     var sessionIndexPreviewOrigin = UUID()
     var sessionIndexConfirmedAtByID: [SessionID: Date] = [:]
+    // 只记录本轮磁盘预览失效的 ID。离开详情后旧订阅仍会排空，不能靠当前可见行判断。
+    var invalidatedSessionPreviewIDs: Set<SessionID> = []
+    var previewRecoverySearchReads: [SessionID: SessionListRead] = [:]
+    var queuedPreviewRecoveryIDs: Set<SessionID> = []
     // 仅供暖快照重用磁盘行已确认的目录别名，不能作为目录查询结果或新的路由授权。
     var sessionIndexWarmAliases: [SessionID: (scope: WorkspaceDirectorySessionScopeKey, dir: String)] = [:]
     var sessionIndexNextCursorByScope: [WorkspaceDirectorySessionScopeKey: String] = [:]
@@ -1125,6 +1129,7 @@ final class SessionStore: ObservableObject {
 
             do {
                 let client = try self.clientFactory()
+                let read = self.beginSessionSearchRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: requestedCursor, limit: 50)
                 guard !Task.isCancelled,
                       self.sessionSearchGeneration == generation,
@@ -1134,7 +1139,7 @@ final class SessionStore: ObservableObject {
                 else {
                     return
                 }
-                self.applyRemoteSessionSearchPage(page, replacing: false, requestedCursor: requestedCursor)
+                self.applyRemoteSessionSearchPage(page, replacing: false, requestedCursor: requestedCursor, read: read)
             } catch {
                 // 翻页失败只结束本次 loading，保留既有结果和 cursor，用户可显式重试。
                 // 搜索增强不应改写全局连接、鉴权或错误状态。

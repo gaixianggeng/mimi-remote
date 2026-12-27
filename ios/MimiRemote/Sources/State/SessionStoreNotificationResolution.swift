@@ -352,23 +352,49 @@ extension SessionStore {
     }
 
     /// thread/read 直读。取消、凭据失效以及需要等线路恢复的失败直接抛出；
-    /// 线程不存在、网关未授权等仍由调用方走列表兜底。
+    /// 仅普通未命中返回 nil 以允许列表兜底。已失效的读取以 .missing 结束本次通知。
     func readNotificationSession(
         _ route: SessionNotificationRoute,
         workspace: AgentWorkspace?,
         client: any SessionStoreAPIClient
-    ) async throws -> NotificationSessionRefreshResult {
+    ) async throws -> NotificationSessionRefreshResult? {
         let correlation = NotificationRouteDiagnostics.shortReference(route.sessionID)
         let startedAt = Date()
         let startedDuringWarmUp = isConnectionWarmUpActive
+        let host = appStore.activeHostScope
+        let runtime = route.runtimeProvider ?? client.rememberedRuntimeRoute(forSessionID: route.sessionID)
+        // 冷启动时可能还没有工作区，仍要接收按线程 ID 结算的全局撤权。
+        let read = SessionListRead(key: WorkspaceSessionFirstPageKey(
+            hostScope: host, workspaceID: workspace?.id ?? route.projectID,
+            workspacePath: workspace.map { standardizedSessionListPath($0.path) } ?? "",
+            runtimeProvider: Self.normalizedRuntimeProvider(runtime)
+        ), tracksReturnedWorkspace: true)
+        let originalWorkspaces = recentWorkspaces
+        pendingSessionListReads.add(read)
+        defer { pendingSessionListReads.remove(read) }
+
+        func invalidation() -> NotificationSessionRefreshResult? {
+            guard route.profileID == appStore.notificationRoutingProfileID else { return .profileSwitched }
+            guard host == appStore.activeHostScope, read.canSeed(route.sessionID) else { return .missing }
+            if let workspace {
+                let id = retainedWorkspaceID(for: workspace.id)
+                guard let current = workspacesByID[id],
+                      standardizedSessionListPath(current.path) == read.key.workspacePath,
+                      read.invalidatedWorkspaces?.contains(id) != true else { return .missing }
+            }
+            return nil
+        }
+
         let response: SessionResponse
         do {
             response = try await client.session(id: route.sessionID, afterSeq: nil)
         } catch {
             try Task.checkCancellation()
-            if isCancellationError(error) || appStore.acceptsCredentialInvalidation(error) {
-                throw error
-            }
+            if isCancellationError(error) { throw error }
+            guard route.profileID == appStore.notificationRoutingProfileID else { return .profileSwitched }
+            guard host == appStore.activeHostScope else { return .missing }
+            if appStore.acceptsCredentialInvalidation(error) { throw error }
+            if let result = invalidation() { return result }
             NotificationRouteDiagnostics.record(
                 stage: NotificationRouteDiagnostics.Stage.sessionOpen,
                 outcome: "read_failed",
@@ -379,18 +405,25 @@ extension SessionStore {
             if (startedDuringWarmUp || isConnectionWarmUpActive), Self.isTransientNotificationConnectionError(error) {
                 throw error
             }
-            return .missing
+            return nil
         }
-        guard route.profileID == appStore.notificationRoutingProfileID else {
-            return .profileSwitched
+        if let result = invalidation() { return result }
+        guard response.session.id.trimmingCharacters(in: .whitespacesAndNewlines) == route.sessionID else {
+            NotificationRouteDiagnostics.record(
+                stage: NotificationRouteDiagnostics.Stage.sessionOpen,
+                outcome: "read_rejected", reason: "read_id_mismatch", correlation: correlation
+            )
+            return nil
+        }
+        // 用户可能在等待时移除工作树。只按当前目录表重算会把旧线程重新挂到根项目。
+        if let revoked = read.invalidatedWorkspaces, !revoked.isEmpty,
+           let original = workspaceForPath(response.session.dir, in: originalWorkspaces),
+           revoked.contains(original.id) || revoked.contains(retainedWorkspaceID(for: original.id)) {
+            return .missing
         }
         guard let session = integrateNotificationReadSession(
-            response.session,
-            route: route,
-            workspace: workspace
-        ) else {
-            return .missing
-        }
+            response.session, route: route, workspace: workspace, read: read
+        ) else { return .missing }
         NotificationRouteDiagnostics.record(
             stage: NotificationRouteDiagnostics.Stage.sessionOpen,
             outcome: "read_hit",
@@ -405,19 +438,12 @@ extension SessionStore {
     func integrateNotificationReadSession(
         _ raw: AgentSession,
         route: SessionNotificationRoute,
-        workspace routeWorkspace: AgentWorkspace?
+        workspace routeWorkspace: AgentWorkspace?,
+        read: SessionListRead? = nil
     ) -> AgentSession? {
         let correlation = NotificationRouteDiagnostics.shortReference(route.sessionID)
         let rawID = raw.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard rawID == route.sessionID else {
-            NotificationRouteDiagnostics.record(
-                stage: NotificationRouteDiagnostics.Stage.sessionOpen,
-                outcome: "read_rejected",
-                reason: "read_id_mismatch",
-                correlation: correlation
-            )
-            return nil
-        }
+        guard rawID == route.sessionID else { return nil }
         let rawDir = WorkspacePathIdentity.hostDirectoryPath(raw.dir)
         // 等待网络期间工作区身份可能被去重合并；按 id / 路径重新取当前对象。
         var workspace = routeWorkspace.flatMap { workspacesByID[$0.id] ?? workspaceForPath($0.path) }
@@ -431,6 +457,9 @@ extension SessionStore {
                     correlation: correlation
                 )
                 workspace = nil
+            } else if let nested = workspaceForPath(rawDir), nested.id != current.id {
+                // worktree 也能建在根项目内，按实际 cwd 使用最深匹配。
+                workspace = nested
             }
         }
         if workspace == nil {
@@ -447,7 +476,9 @@ extension SessionStore {
                 ?? workspaceForPath(rawDir)
                 ?? routeWorkspace
         }
-        let relabelled = session(raw, in: workspace)
+        if let workspace, read?.invalidatedWorkspaces?.contains(workspace.id) == true { return nil }
+        var relabelled = session(raw, in: workspace)
+        relabelled.hasInferredNotificationDirectory = rawDir.isEmpty
         mergeSessionPage([relabelled])
         if let workspace {
             clearWorkspaceUnavailable(workspace.id)

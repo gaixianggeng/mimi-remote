@@ -806,7 +806,7 @@ extension SessionStore {
 
     /// 通知目标不在本地索引时的有界刷新：先解析工作区（未知时只补一次项目元数据），
     /// 登记 runtime 路由后 thread/read 直读；直读失败再退回首屏列表（最多两趟）。
-    /// 每次 await 之后都复核 Profile；连接代次的自动推进不视为取代。
+    /// 选路不会取代导航意图，但旧连接的响应不能提交到新主机。
     func refreshSessionForNotification(
         _ route: SessionNotificationRoute
     ) async throws -> NotificationSessionRefreshResult {
@@ -820,6 +820,7 @@ extension SessionStore {
             guard route.profileID == appStore.notificationRoutingProfileID else {
                 return .profileSwitched
             }
+            guard hostScope == appStore.activeHostScope else { return .missing }
             setProjectsIfChanged(fetchedProjects)
             reloadRecentWorkspaces()
             workspace = ensureWorkspaceForKnownProjectID(route.projectID)
@@ -829,13 +830,8 @@ extension SessionStore {
         // 未知时保持已记住的路由，不能把 Claude 会话改写成 Codex。
         client.rememberRuntimeRoute(route.runtimeProvider, forSessionID: route.sessionID)
 
-        switch try await readNotificationSession(route, workspace: workspace, client: client) {
-        case .found(let session):
-            return .found(session)
-        case .profileSwitched:
-            return .profileSwitched
-        case .missing:
-            break
+        if let result = try await readNotificationSession(route, workspace: workspace, client: client) {
+            return result
         }
 
         guard let workspace else {

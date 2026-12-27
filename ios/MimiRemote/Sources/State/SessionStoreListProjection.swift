@@ -349,6 +349,7 @@ extension SessionStore {
         )
         projected.sessionIndexPreviewOrigin = item.sessionIndexPreviewOrigin
         projected.isUnavailableSessionPreview = item.isUnavailableSessionPreview
+        projected.hasInferredNotificationDirectory = item.hasInferredNotificationDirectory
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
@@ -373,12 +374,12 @@ extension SessionStore {
         workspacesByID[session.projectID] ?? workspaceForPath(session.dir)
     }
 
-    func workspaceForPath(_ rawPath: String) -> AgentWorkspace? {
+    func workspaceForPath(_ rawPath: String, in candidates: [AgentWorkspace]? = nil) -> AgentWorkspace? {
         let path = WorkspacePathIdentity.hostDirectoryPath(rawPath)
         guard !path.isEmpty else {
             return nil
         }
-        return recentWorkspaces
+        return (candidates ?? recentWorkspaces)
             .filter { workspace in
                 let workspacePath = WorkspacePathIdentity.hostDirectoryPath(workspace.path)
                 return remoteHostPath(path, isWithin: workspacePath)
@@ -792,6 +793,7 @@ extension SessionStore {
 
             do {
                 let client = try self.clientFactory()
+                let read = self.beginSessionSearchRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: nil, limit: 50)
                 // 部分 transport 在取消后仍可能交付已完成响应；generation 是最终防线，禁止旧查询污染新结果。
                 guard !Task.isCancelled,
@@ -803,7 +805,7 @@ extension SessionStore {
                 else {
                     return
                 }
-                self.applyRemoteSessionSearchPage(page, replacing: true, requestedCursor: nil)
+                self.applyRemoteSessionSearchPage(page, replacing: true, requestedCursor: nil, read: read)
             } catch {
                 // 搜索属于列表增强：旧服务 method unavailable、弱网或临时鉴权失败都只回退本地过滤，
                 // 不能把普通搜索失败升级成全局连接/鉴权终态。
@@ -816,6 +818,7 @@ extension SessionStore {
         sessionSearchLoadMoreTask = nil
         sessionSearchLoadingCursor = nil
         remoteSessionSearchSnippetByID = [:]
+        previewRecoverySearchReads.removeAll()
         remoteSessionSearchResults = []
         remoteSessionSearchNotice = nil
         sessionSearchNextCursor = nil
@@ -835,11 +838,36 @@ extension SessionStore {
         isLoadingMoreSessionSearchResults = false
     }
 
+    func beginSessionSearchRead() -> SessionListRead {
+        let read = SessionListRead(key: WorkspaceSessionFirstPageKey(
+            hostScope: appStore.activeHostScope, workspaceID: "", workspacePath: "", runtimeProvider: ""
+        ), tracksReturnedWorkspace: true)
+        pendingSessionListReads.add(read)
+        return read
+    }
+
+    // 远端搜索命中不直接修改会话索引。只有用户点开当前搜索的真实同目录行时才恢复。
+    func recoverSearchedPreview(_ item: AgentSession) -> AgentSession? {
+        guard let read = previewRecoverySearchReads[item.id],
+              read.key.hostScope == appStore.activeHostScope, read.canSeed(item.id),
+              read.invalidatedWorkspaces?.contains(item.projectID) != true,
+              connectionTermination == nil, !appStore.requiresRePairing,
+              !archivedSessionIDs.contains(item.id), !unavailableWorkspaceIDs.contains(item.projectID),
+              !deferredGlobalRevocations(for: read.key.hostScope).contains(item.id),
+              let workspace = workspacesByID[item.projectID],
+              matchesSessionIndexDirectory(item.dir, workspace.path),
+              isSessionSearchActive, remoteSessionSearchResults.contains(item) else { return nil }
+        mergeSessionPage([item])
+        return sessionsByID[item.id]
+    }
+
     func applyRemoteSessionSearchPage(
         _ page: ThreadSearchPage,
         replacing: Bool,
-        requestedCursor: String?
+        requestedCursor: String?,
+        read: SessionListRead? = nil
     ) {
+        if replacing { previewRecoverySearchReads.removeAll() }
         if replacing || !page.unavailableRuntimeProviders.isEmpty {
             let providers = page.unavailableRuntimeProviders.map {
                 $0 == "deepseek" ? "DeepSeek" : $0.capitalized
@@ -857,7 +885,18 @@ extension SessionStore {
 
         for result in page.results {
             let alignedSession = alignSessionToKnownWorkspace(result.session)
-            sessionsByID[alignedSession.id] = alignedSession
+            let id = alignedSession.id
+            if invalidatedSessionPreviewIDs.contains(id) {
+                previewRecoverySearchReads.removeValue(forKey: id)
+                guard let read, read.key.hostScope == appStore.activeHostScope, read.canSeed(id),
+                      read.invalidatedWorkspaces?.contains(alignedSession.projectID) != true,
+                      !unavailableWorkspaceIDs.contains(alignedSession.projectID),
+                      let workspace = workspacesByID[alignedSession.projectID],
+                      result.session.cwdMissing != true,
+                      matchesSessionIndexDirectory(result.session.dir, workspace.path) else { continue }
+                previewRecoverySearchReads[id] = read
+            }
+            sessionsByID[id] = alignedSession
             let snippet = result.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
             if snippet.isEmpty {
                 snippetsByID.removeValue(forKey: alignedSession.id)

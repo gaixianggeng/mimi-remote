@@ -960,6 +960,10 @@ extension SessionStore {
             return
         }
 
+        let read = beginIndependentSessionListRequest(
+            for: workspace, hostScope: appStore.activeHostScope, runtimeProvider: "claude"
+        )
+        defer { pendingSessionListReads.remove(read) }
         var cursor: String?
         var visitedCursors = Set<String>()
         while true {
@@ -972,10 +976,22 @@ extension SessionStore {
             )
             guard !Task.isCancelled,
                   webSocketReconnectGeneration == reconnectGeneration,
-                  selectedSessionID == session.id else {
+                  selectedSessionID == session.id,
+                  read.key.hostScope == appStore.activeHostScope, read.canSeed(session.id),
+                  connectionTermination == nil, !appStore.requiresRePairing else {
                 throw CancellationError()
             }
-            if page.sessions.contains(where: { $0.id == session.id }) {
+            if let match = page.sessions.first(where: { $0.id == session.id }) {
+                // 重连授权页也是新联机依据。仅恢复此条，不能把授权分页当作列表末页。
+                if invalidatedSessionPreviewIDs.contains(session.id) {
+                    guard !unavailableWorkspaceIDs.contains(workspace.id),
+                          let current = workspacesByID[workspace.id],
+                          standardizedSessionListPath(current.path) == read.key.workspacePath,
+                          SessionIndexStore.isSession(match, inRuntime: "claude"),
+                          match.cwdMissing != true, matchesSessionIndexDirectory(match.dir, current.path)
+                    else { throw AgentAPIError.invalidResponse }
+                    mergeSessionPage([self.session(match, in: current)])
+                }
                 return
             }
             guard page.hasMore else {
@@ -1117,6 +1133,8 @@ extension SessionStore {
         )
         HostSwitchSignpost.event("runtime_event_reducer_finished")
         guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
+        // 订阅快照经 actor 返回时可能已失去目录依据。保留正文事件，不采纳失效的行及其附带状态。
+        if output.upsertSessions.contains(where: { invalidatedSessionPreviewIDs.contains($0.id) }) { return }
         // reducer 的 actor 跳转期间可能已收到新轮次。落地前重新校验，确保旧完成
         // 既不会清新 activeTurnID，也不会单独把新轮次的状态覆写为 completed。
         if case .turnCompleted(let metadata) = event,
@@ -1356,6 +1374,7 @@ extension SessionStore {
         }
         let ownsSessionMutationBatch = beginEventReducerSessionMutationBatch()
         for session in output.upsertSessions {
+            guard !invalidatedSessionPreviewIDs.contains(session.id) else { continue }
             // applyRuntimeEvent 已在归并前后核对主机和传输。Claude、AGY 和旧 Codex
             // 没有共享回执连接，当前订阅返回的真实行同样可以确认预览。普通本地 upsert 仍不确认。
             if isCachedPreviewSession(session.id) {
@@ -2637,6 +2656,9 @@ extension SessionStore {
             guard origin == sessionIndexPreviewOrigin else { return nil }
             return currentSessionMatchingPreview(item)
         }
+        if invalidatedSessionPreviewIDs.contains(item.id) {
+            return recoverSearchedPreview(item)
+        }
         if let workspace = workspaceForSession(item) {
             let aligned = session(item, in: workspace)
             upsert(aligned)
@@ -3113,7 +3135,12 @@ extension SessionStore {
     }
 
     func upsert(_ session: AgentSession) {
-        let session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
+        guard !invalidatedSessionPreviewIDs.contains(session.id) else { return }
+        let lacksDirectory = session.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
+        if lacksDirectory, sessionsByID[session.id]?.hasInferredNotificationDirectory == true {
+            session.hasInferredNotificationDirectory = true
+        }
         syncRuntimeActivity(with: session)
         contextStore.upsert(from: session)
         if let batch = eventReducerSessionMutationBatch {

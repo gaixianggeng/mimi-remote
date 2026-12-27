@@ -219,11 +219,36 @@ extension SessionStore {
         return stale
     }
 
+    // 网络恢复有时先对账，再拉列表。只唤醒刚获得联机确认的待发项，等本次索引提交完成。
+    // 如果正常首屏流程已开始对账，由它接管同一批 ID，避免重复读取历史。
+    func resumeQueueAfterPreviewConfirmation(_ confirmed: Set<SessionID>) {
+        let ids = confirmed.filter { queuedRunningTurnsBySessionID[$0]?.isEmpty == false }
+        guard !ids.isEmpty else { return }
+        queuedPreviewRecoveryIDs.formUnion(ids)
+        let host = appStore.activeHostScope
+        let profile = currentQueuedTurnProfileID
+        let pathGeneration = networkPathGeneration
+        let origin = sessionIndexPreviewOrigin
+        Task { @MainActor [weak self] in
+            guard let self, host == self.appStore.activeHostScope,
+                  origin == self.sessionIndexPreviewOrigin, profile == self.currentQueuedTurnProfileID,
+                  pathGeneration == self.networkPathGeneration else { return }
+            let waiting = ids.intersection(self.queuedPreviewRecoveryIDs)
+            self.queuedPreviewRecoveryIDs.subtract(waiting)
+            guard !waiting.isEmpty, !self.isAppInBackground else { return }
+            await self.reconcilePersistedQueuedTurns(only: waiting)
+        }
+    }
+
     /// 仅解除缓存预览标记（不直接改写 `sessions`，供批量目录提交在单次 `sessions` 赋值前使用）。
     func clearCachedPreviewMarkers(for liveIDs: Set<SessionID>) {
         guard connectionTermination == nil, !appStore.requiresRePairing,
               appStore.activeConnectionProfile?.id == appStore.activeHostScope.profileID,
               appStore.ephemeralLocalProfileID != appStore.activeHostScope.profileID else { return }
+        let previouslyCached = cachedPreviewSessionIDs.intersection(liveIDs)
+            .union(invalidatedSessionPreviewIDs.intersection(liveIDs))
+        invalidatedSessionPreviewIDs.subtract(liveIDs)
+        resumeQueueAfterPreviewConfirmation(previouslyCached)
         hasObservedLiveSessionIndexForActiveScope = true
         let now = sessionListNow()
         // 全局发现或状态推送可以更新内容，但不能替代目录查询给旧别名续期。
@@ -263,6 +288,9 @@ extension SessionStore {
         sessionIndexPreviewOrigin = UUID()
         hasObservedLiveSessionIndexForActiveScope = false
         sessionIndexConfirmedAtByID.removeAll()
+        invalidatedSessionPreviewIDs.removeAll()
+        previewRecoverySearchReads.removeAll()
+        queuedPreviewRecoveryIDs.removeAll()
         sessionIndexWarmAliases.removeAll()
         cancelPendingSessionIndexDiskCachePersist()
         setCachedSessionIndexState(previewIDs: [], capturedAt: nil, profileID: nil)
@@ -388,6 +416,7 @@ extension SessionStore {
                 sessionsByID[id]?.projectID != projectID
             }
             if remaining != cachedPreviewSessionIDs {
+                invalidatedSessionPreviewIDs.formUnion(cachedPreviewSessionIDs.subtracting(remaining))
                 setCachedSessionIndexState(
                     previewIDs: remaining,
                     capturedAt: remaining.isEmpty ? nil : cachedSessionIndexCapturedAt,
@@ -411,6 +440,7 @@ extension SessionStore {
             sessionIndexConfirmedAtByID.removeValue(forKey: row.id)
             sessionIndexWarmAliases.removeValue(forKey: row.id)
             if cachedPreviewSessionIDs.contains(row.id), !row.isUnavailableSessionPreview {
+                invalidatedSessionPreviewIDs.insert(row.id)
                 hasPreview = true
             }
         }
@@ -482,7 +512,7 @@ extension SessionStore {
     func sessionIndexDirectoryEvidence(
         for session: AgentSession, in workspace: AgentWorkspace, host: HostScope
     ) -> SessionIndexDirectoryEvidence {
-        if !controlledGlobalSessionIDs.contains(session.id),
+        if !session.hasInferredNotificationDirectory, !controlledGlobalSessionIDs.contains(session.id),
            matchesSessionIndexDirectory(session.dir, workspace.path) { return .local }
         let key = WorkspaceDirectorySessionScopeKey(
             hostScope: host, workspaceID: workspace.id, workspacePath: standardizedSessionListPath(workspace.path),

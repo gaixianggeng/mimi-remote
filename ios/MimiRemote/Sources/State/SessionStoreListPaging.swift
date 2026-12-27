@@ -9,15 +9,20 @@ final class SessionListRead {
     private(set) var workspaceIsValid = true
     private var revokedIDs: Set<SessionID> = []
 
-    init(key: WorkspaceSessionFirstPageKey, lineage: UUID? = nil) {
+    // 通知直读和远端搜索需要等响应的 cwd 才能确定工作树。普通分页不记录其它目录。
+    private(set) var invalidatedWorkspaces: Set<String>?
+
+    init(key: WorkspaceSessionFirstPageKey, lineage: UUID? = nil, tracksReturnedWorkspace: Bool = false) {
         self.key = key
         self.lineage = lineage
+        invalidatedWorkspaces = tracksReturnedWorkspace ? [] : nil
     }
 
     var canShare: Bool { workspaceIsValid && revokedIDs.isEmpty }
 
     func invalidate(workspaceID: String?, revoking ids: Set<SessionID>) {
         if workspaceID == key.workspaceID { workspaceIsValid = false }
+        if let workspaceID { invalidatedWorkspaces?.insert(workspaceID) }
         revokedIDs.formUnion(ids)
     }
 

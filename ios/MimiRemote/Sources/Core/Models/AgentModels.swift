@@ -122,6 +122,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     var sessionIndexPreviewOrigin: UUID?
     // 目录已失效。只保留在当前详情中，切走即移除，真正的联机行仍可接替。
     var isUnavailableSessionPreview = false
+    // 通知直读没有返回 cwd，界面沿用工作区路径。该路径本身不能证明离线归属。
+    var hasInferredNotificationDirectory = false
     var codexStateConnection: UUID?
     var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?
