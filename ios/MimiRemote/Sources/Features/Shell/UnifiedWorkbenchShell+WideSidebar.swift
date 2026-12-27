@@ -319,7 +319,8 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         now: Date
     ) -> some View {
-        let sections = sidebarMonitorSections(now: now)
+        let snapshot = sidebarSnapshot(now: now)
+        let sections = snapshot.sections
         let buckets = WideSidebarPolicy.splitDutyAndRecent(sections: sections)
         let projects = sessionStore.sidebarProjects
         let projectIcons = workspaceAppearanceStore.projectIconContents(
@@ -412,7 +413,7 @@ extension UnifiedWorkbenchShell {
                                 isViewingSession: isViewingSession
                             )
                         let signal = WideSidebarPolicy.workspaceSignal(for: project.id, sections: sections)
-                        let count = sessionStore.sessionLibrarySessions(workspaceID: project.id).count
+                        let count = project.id == "all" ? totalSessionCount : snapshot.workspaceCounts[project.id, default: 0]
                         wideWorkspaceProjectRow(
                             project: project,
                             icon: projectIcons[project.id] ?? .emoji("📁"),

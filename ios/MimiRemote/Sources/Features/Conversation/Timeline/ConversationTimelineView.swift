@@ -120,7 +120,6 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
-        let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
             hasTimelineContent: !timelineItems.isEmpty,
@@ -217,12 +216,10 @@ struct ConversationTimelineView: View {
             automaticPreviewMessageID: automaticPreviewMessageID
         )
         let collectionRows = buildCollectionRows(
-            timelineItems: timelineItems,
-            timestampSeparators: timestampSeparators,
+            snapshot: timelineSnapshot,
             rowContext: rowContext,
             tailStatus: tailStatus,
-            tokens: tokens,
-            snapshotRevision: timelineSnapshot.revision
+            tokens: tokens
         )
         let keyboardDismissMode: UIScrollView.KeyboardDismissMode =
             (phoneKeyboardVisible == nil && sessionStore.selectedWriterConflictLease != nil)
@@ -1187,13 +1184,12 @@ struct ConversationTimelineView: View {
     }
 
     private func buildCollectionRows(
-        timelineItems: [ConversationTimelineItem],
-        timestampSeparators: [String: String],
+        snapshot: ConversationTimelineSnapshot,
         rowContext: ConversationTimelineFrozenRowContext,
         tailStatus: ConversationLiveStatusRow.Content?,
-        tokens: ThemeTokens,
-        snapshotRevision: Int
+        tokens: ThemeTokens
     ) -> [ConversationTimelineCollectionRow] {
+        let timelineItems = snapshot.rows
         let failures = displayedSessionID.flatMap { sessionStore.historyItemFailures[$0] } ?? [:]
         if timelineItems.isEmpty && failures.isEmpty && !rowContext.canLoadEarlierHistory {
             let isLocalDraftEmpty = explicitSessionID == nil
@@ -1278,7 +1274,9 @@ struct ConversationTimelineView: View {
                ConversationTimelineItem.pairedChanges(after: index - 1, in: timelineItems) != nil {
                 continue
             }
-            let timestamp = timestampSeparators[item.id]
+            // 这里仍按原快照下标遍历，重试行与合并行只影响输出数组的下标。
+            let rowID = snapshot.rowIDs[index]
+            let timestamp = snapshot.timestampSeparators[rowID]
             let insets = layout.timelineRowInsets(
                 at: index, in: timelineItems, hasTimestamp: timestamp != nil
             )
@@ -1295,7 +1293,7 @@ struct ConversationTimelineView: View {
                 timestampPlacement: timestampPlacement,
                 insets: insets,
                 rowContext: rowContext,
-                snapshotRevision: snapshotRevision
+                snapshotRevision: snapshot.revision
             )
             let estimated = Self.estimatedRowHeight(
                 for: item,
@@ -1304,7 +1302,7 @@ struct ConversationTimelineView: View {
                 minimumHeight: minRowHeight
             )
             let descriptor = ConversationTimelineLayoutItem(
-                id: item.id,
+                id: rowID,
                 contentHash: contentHash,
                 estimatedHeight: estimated,
                 minimumHeight: minRowHeight,
@@ -1534,7 +1532,7 @@ struct ConversationTimelineView: View {
     }
 
     /// 静态单行估高：只依赖当前行自身元信息，绝不受其他超长行影响。
-    private static func estimatedRowHeight(
+    static func estimatedRowHeight(
         for item: ConversationTimelineItem,
         hasTimestamp: Bool,
         insets: EdgeInsets,
@@ -1551,10 +1549,9 @@ struct ConversationTimelineView: View {
         case .progress:
             base = 76
         case .message(let message), .processMessage(let message):
-            let charCount = message.content.count
-            let approxLines = max(1, min(36, (charCount + 23) / 24))
-            var estimate = CGFloat(approxLines) * 22 + 32
-            if message.content.contains("![") || message.content.contains("agentd-history-media://") {
+            let text = message.timelineTextMetrics
+            var estimate = CGFloat(text.approxLines) * 22 + 32
+            if text.hasImageMarker {
                 estimate += 220
             }
             if let payload = message.turnPayload {
