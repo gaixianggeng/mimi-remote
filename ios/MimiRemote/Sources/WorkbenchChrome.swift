@@ -1393,6 +1393,8 @@ struct SessionInspectorPresentation: ViewModifier {
     // 转屏时旧浮层的关闭回调可能晚于新检视器的展示。
     // 两个绑定都读取同一份当前布局，旧回调不能再关闭新面板。
     @State private var attachedHost: Bool?
+    // 浮层与右栏是同一个检视器的两种呈现方式，转屏时保留当前页。
+    @State private var selectedSection: SessionInspectorSection = .overview
 
     private var isAttached: Bool {
         attachedHost ?? layout.usesAttachedInspector
@@ -1408,8 +1410,15 @@ struct SessionInspectorPresentation: ViewModifier {
         )
     }
 
-    @ViewBuilder
     func body(content: Content) -> some View {
+        presenting(content)
+            .onChange(of: isPresented) { _, presented in
+                if !presented { selectedSection = .overview }
+            }
+    }
+
+    @ViewBuilder
+    private func presenting(_ content: Content) -> some View {
         if layout.usesFloatingSidebarSurface {
             // 大屏 iPad 转向时仍是同一双栏会话。只切换检视器的绑定，
             // 不用条件分支替换整页，否则会中断拼音组词并折叠消息过程。
@@ -1444,7 +1453,7 @@ struct SessionInspectorPresentation: ViewModifier {
                     onClose: onCloseRelatedSubagent
                 )
             } else {
-                SessionInspectorView()
+                SessionInspectorView(selectedSection: $selectedSection)
             }
         }
         .inspectorColumnWidth(
@@ -1473,7 +1482,7 @@ struct SessionInspectorPresentation: ViewModifier {
 
     private var inspectorSheet: some View {
         NavigationStack {
-            SessionInspectorView()
+            SessionInspectorView(selectedSection: $selectedSection)
                 .environment(
                     \.openSubagentSession,
                     OpenSubagentSessionAction(handler: onOpenSubagent)

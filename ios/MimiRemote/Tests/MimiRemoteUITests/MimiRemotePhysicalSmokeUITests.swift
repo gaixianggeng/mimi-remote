@@ -552,6 +552,41 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertTrue(inspectorContent.waitForNonExistence(timeout: 10), "关闭后不应残留 Sheet 或 attached Inspector")
     }
 
+    func testInspectorSectionFollowsIPadRotationUntilDismissed() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "仅覆盖 iPad 的检视器切换")
+        try rotate(to: .portrait)
+        try skipUnlessRegularWorkbenchWidth("独立 Inspector 入口")
+        try XCTSkipUnless(app.frame.width < 1180 && app.frame.height >= 1180, "窗口旋转需跨过检视器分栏阈值")
+        try openComposerIfNeeded()
+
+        let inspector = app.descendant(identifier: "sessionDetail.inspector")
+        let overview = app.descendant(identifier: "sessionInspector.content")
+        func section(_ labels: [String]) -> XCUIElement {
+            app.segmentedControls.buttons.matching(NSPredicate(format: "label IN %@", labels)).firstMatch
+        }
+        XCTAssertTrue(inspector.waitForExistence(timeout: 8))
+        inspector.tap()
+        XCTAssertTrue(overview.waitForExistence(timeout: 8))
+        let activity = section(["活动", "Activities"])
+        XCTAssertTrue(activity.waitForExistence(timeout: 5))
+        activity.tap()
+        XCTAssertTrue(activity.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        try rotate(to: .landscapeLeft)
+        XCTAssertTrue(activity.wait(for: \.isSelected, toEqual: true, timeout: 5), "浮层转右栏时应保留活动页")
+
+        let changes = section(["变更", "Change"])
+        changes.tap()
+        XCTAssertTrue(changes.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        try rotate(to: .portrait)
+        XCTAssertTrue(changes.wait(for: \.isSelected, toEqual: true, timeout: 5), "右栏转浮层时应保留变更页")
+
+        let done = try XCTUnwrap(firstExistingButton(labels: ["完成", "Complete"], timeout: 5))
+        done.tap()
+        XCTAssertTrue(changes.waitForNonExistence(timeout: 5))
+        inspector.tap()
+        XCTAssertTrue(overview.waitForExistence(timeout: 8), "关闭后重新打开仍从概览开始")
+    }
+
     func testComposerVisibleWhenInspectorAttachesDuringEditing() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "仅覆盖 iPad 的检视器切换")
         try rotate(to: .portrait)
