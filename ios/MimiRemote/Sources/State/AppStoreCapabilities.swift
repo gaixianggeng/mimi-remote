@@ -38,11 +38,7 @@ extension AppStore {
             }
             try version.requireCompatible()
             if let profile = activeConnectionProfile {
-                try Self.validateInstallationIdentity(
-                    actual: version.installationID,
-                    expected: profile.installationID,
-                    profileName: profile.displayName
-                )
+                try self.validateInstallationIdentity(actual: version.installationID, for: profile)
             }
             guard isCurrent() else {
                 CapabilityNegotiationLog.record(capability: capability, decision: .negotiationFailed)
@@ -149,11 +145,7 @@ extension AppStore {
                 let version = try await probe(capturedEndpoint, capturedToken, timeout)
                 try version.requireCompatible()
                 if let profile = self.activeConnectionProfile {
-                    try Self.validateInstallationIdentity(
-                        actual: version.installationID,
-                        expected: profile.installationID,
-                        profileName: profile.displayName
-                    )
+                    try self.validateInstallationIdentity(actual: version.installationID, for: profile)
                 }
                 guard isCurrent() else { return }
                 self.needsCapabilityRefreshAfterDisconnect = false

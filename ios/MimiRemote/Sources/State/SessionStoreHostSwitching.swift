@@ -47,6 +47,7 @@ struct ConnectionSwitchSupersession {
 
 struct HostSwitchNotice: Equatable {
     let id = UUID()
+    let targetProfileID: String
     let targetName: String
     let targetRoute: ConnectionProfileRoute?
     let thisTimeMethod: HostSwitchConnectionMethod
@@ -310,6 +311,7 @@ extension SessionStore {
                 committedMethod = .unknown
             }
             hostSwitchNotice = HostSwitchNotice(
+                targetProfileID: id,
                 targetName: appStore.activeConnectionProfile?.displayName ?? pendingTargetName,
                 targetRoute: pendingTargetRoute,
                 thisTimeMethod: committedMethod,

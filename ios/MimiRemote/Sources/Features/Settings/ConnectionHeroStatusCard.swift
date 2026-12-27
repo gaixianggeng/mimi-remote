@@ -159,7 +159,7 @@ struct ConnectionHeroStatusCard<MoreMenuContent: View>: View {
                         .settingsFont(size: 20, relativeTo: .title3, weight: .bold)
                         .foregroundStyle(tokens.primaryText)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
 
                     HStack(spacing: 6) {
                         Circle()
@@ -547,12 +547,19 @@ struct ConnectionOtherComputerRow<ContextMenuContent: View>: View {
                 .frame(width: SettingsLayoutMetrics.iconSlot, height: SettingsLayoutMetrics.iconSlot)
                 .accessibilityHidden(true)
 
-                Text(item.profile.displayName)
-                    .settingsTitleFont()
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.displayName)
+                        .settingsTitleFont()
+                        .foregroundStyle(tokens.primaryText)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                        .truncationMode(.middle)
+                    if let method = item.methodTitle {
+                        Text(method)
+                            .settingsFont(size: 13, relativeTo: .footnote)
+                            .foregroundStyle(tokens.secondaryText)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if isVerifying {
@@ -586,6 +593,8 @@ struct ConnectionOtherComputerRow<ContextMenuContent: View>: View {
                 .buttonStyle(.plain)
                 .opacity(isSwitchDisabled ? 0.45 : 1)
                 .disabled(isSwitchDisabled)
+                .accessibilityLabel(L10n.format("ui.host_switch_direct", item.displayName))
+                .accessibilityValue(item.methodTitle ?? "")
                 .accessibilityIdentifier("settings.profile.switch.\(item.id)")
                 .padding(.leading, dynamicTypeSize.isAccessibilitySize ? SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing : 0)
             }

@@ -24,7 +24,9 @@ struct HostSwitcherMenu: View {
 
     @ViewBuilder
     private var switcherLabel: some View {
-        let profileName = appStore.activeConnectionProfile?.displayName ?? L10n.text("ui.current_mac")
+        let profileName = ConnectionProfileDisplayNames(appStore.connectionProfiles)
+            .standaloneName(for: appStore.activeConnectionProfileID)
+            ?? L10n.text("ui.current_mac")
         // 状态行跟随预热窗口，而不是单看 connectionStatus：冷启动的首个 preflight 在隧道
         // 建好之前几乎必然失败，让状态行先亮红点等于把过程说成结论。菜单项的禁用仍只跟
         // 真正的切换操作走，普通冷启动不该锁住换电脑入口。
@@ -42,6 +44,7 @@ struct HostSwitcherMenu: View {
                     // 会被染成主题色；这里固定回正文色，任何预设下都保持中性可读。
                     .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -166,11 +169,12 @@ struct HostSwitchMenuModifier: ViewModifier {
     let manageConnections: () -> Void
 
     func body(content: Content) -> some View {
+        let failure = switchFailure?.resolvingDisplayNames(in: appStore.connectionProfiles)
         control(content)
             .alert(
-                switchFailure?.title ?? L10n.text("ui.switch_failed"),
+                failure?.title ?? L10n.text("ui.switch_failed"),
                 isPresented: errorPresentation,
-                presenting: switchFailure
+                presenting: failure
             ) { failure in
                 Button(L10n.text("ui.retry")) {
                     switchToProfile(failure.targetProfileID)
@@ -233,20 +237,24 @@ struct HostSwitchMenuModifier: ViewModifier {
     @ViewBuilder
     private var menuItems: some View {
         let compact = usesCompactMenu
-        let showsMethod = !compact || HostSwitchMenuOption.hasDifferentMethods(appStore.connectionProfiles)
-        ForEach(appStore.connectionProfiles) { profile in
+        let profiles = appStore.connectionProfiles
+        let names = ConnectionProfileDisplayNames(profiles)
+        let showsMethod = !compact || HostSwitchMenuOption.hasDifferentMethods(profiles)
+        ForEach(HostSwitchMenuOption.menuProfiles(profiles)) { profile in
             let option = HostSwitchMenuOption(
                 isCurrent: profile.id == appStore.activeConnectionProfileID,
                 isSwitching: profile.id == sessionStore.connectionSwitchTargetProfileID,
                 networkUnavailable: sessionStore.isNetworkUnavailable,
                 probe: hostStatusStore.status(for: profile).state
             )
-            let method = showsMethod ? HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle : nil
+            let method = showsMethod
+                ? names.methodTitle(for: profile.id) ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle
+                : nil
             let detail = option.menuDetail(compact: compact, method: method)
             Button {
                 switchToProfile(profile.id)
             } label: {
-                Text(profile.displayName)
+                Text(names[profile.id] ?? profile.displayName)
                 if let subtitle = detail.subtitle {
                     Text(subtitle)
                 }
@@ -378,6 +386,11 @@ struct HostSwitchMenuOption {
     }
 
     var systemImage: String { display.icon }
+
+    /// 菜单保留最近连接的电脑在末尾的顺序，显示序号始终来自原始档案数组。
+    static func menuProfiles(_ profiles: [ConnectionProfile]) -> [ConnectionProfile] {
+        profiles.sorted { ($0.lastSuccessfulAt ?? .distantPast) < ($1.lastSuccessfulAt ?? .distantPast) }
+    }
 
     static func hasDifferentMethods(_ profiles: [ConnectionProfile]) -> Bool {
         guard let first = profiles.first else { return false }
