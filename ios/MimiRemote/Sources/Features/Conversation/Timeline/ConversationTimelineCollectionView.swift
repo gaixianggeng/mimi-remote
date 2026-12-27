@@ -192,6 +192,14 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var currentEnvironmentToken: Int = 0
     private var currentTailSentinelHeight = ConversationMetrics.timelineTailSentinelHeight
     private var hasLoadedInitialData = false
+    private struct ReadingBeforeResize {
+        let anchor: CapturedLayoutAnchor
+        let width: CGFloat
+        let topInset: CGFloat
+        var fitEntireConversation = false
+    }
+
+    private var readingBeforeResize: ReadingBeforeResize?
     private var lastObservedOffsetY: CGFloat = 0
     private var lastObservedBoundsSize: CGSize = .zero
     private var lastObservedSafeAreaInsets: UIEdgeInsets = .zero
@@ -289,6 +297,10 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         onReachedHistoryStart: @escaping () -> Void = {},
         onTopEdgeSampleChanged: @escaping (ConversationTimelineTopEdgeSample) -> Void
     ) {
+        if !isDetailActive || currentEpoch != epoch || currentListResetKey != listResetKey
+            || self.scrollController !== scrollController || scrollController.mode != .readingHistory {
+            readingBeforeResize = nil
+        }
         self.scrollController = scrollController
         self.isDetailActive = isDetailActive
         self.reducesMotion = accessibilityReduceMotion
@@ -541,6 +553,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard isDetailActive else { return }
+        readingBeforeResize = nil
         layout.isUserScrolling = true
         layout.isTailPinned = false
         scrollController?.phaseChanged(.interacting, epoch: currentEpoch)
@@ -569,6 +582,14 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             syncLayoutInteractionState(with: controller)
         }
         flushDeferredRowUpdateIfNeeded()
+        // 同一双栏列表转到竖屏可能恰好放下全文。UIKit 会把 offset 夹到顶部，
+        // 因此在手势结束时记住实际阅读的行，避免把临时的顶部当成新落点。
+        if traitCollection.userInterfaceIdiom == .pad, scrollController?.mode == .readingHistory,
+           let anchor = captureVisibleLayoutAnchor() {
+            readingBeforeResize = ReadingBeforeResize(
+                anchor: anchor, width: collectionView.bounds.width, topInset: collectionView.adjustedContentInset.top
+            )
+        }
         if scrollController?.isTailVisible == true {
             // 快速划到底时，最后一次 didScroll 可能早于最新回复的 cell 挂载。
             scrollView.layoutIfNeeded()
@@ -800,11 +821,39 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         }
     }
 
+    private func restoreReadingAfterFit(
+        controller: ConversationTimelineScrollController, minY: CGFloat, maxY: CGFloat
+    ) {
+        guard let reading = readingBeforeResize else { return }
+        guard controller.mode == .readingHistory, !controller.isInteracting else {
+            readingBeforeResize = nil
+            return
+        }
+        guard !isApplyingProgrammaticBatch, !isUserScrollingNow, collectionView.window != nil else { return }
+        let widthChanged = abs(collectionView.bounds.width - reading.width) > 0.5
+        if widthChanged, maxY - minY < 0.5 {
+            readingBeforeResize?.fitEntireConversation = true
+            return
+        }
+        guard reading.fitEntireConversation, !widthChanged,
+              let proposed = resolvedTargetOffsetY(
+                  pinToBottom: false, capturedAnchor: reading.anchor, newRows: displayedRows
+              ) else { return }
+        // 键盘、草稿和视口分帧结算。等原行真正能落在可读位置，再消费本次往返。
+        let target = proposed + reading.topInset + minY
+        guard target <= maxY + 0.5, target >= minY - 0.5 else { return }
+        readingBeforeResize?.fitEntireConversation = false
+        if abs(collectionView.contentOffset.y - target) > 0.5 {
+            collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: target), animated: false)
+        }
+    }
+
     private func reportGeometryAndTailVisibility() {
         guard let controller = scrollController, currentEpoch >= 0 else { return }
         let contentHeight = layout.collectionViewContentSize.height
         let minY = -collectionView.adjustedContentInset.top
         let maxY = max(minY, contentHeight - collectionView.bounds.height + collectionView.adjustedContentInset.bottom)
+        restoreReadingAfterFit(controller: controller, minY: minY, maxY: maxY)
         let offsetY = collectionView.contentOffset.y
         let metrics = ConversationTimelineScrollMetrics(
             isNearBottom: maxY - offsetY <= 120,

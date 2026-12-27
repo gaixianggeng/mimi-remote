@@ -1272,8 +1272,21 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         try await exercisePadRoundTrip(reading: true, separateRows: true)
     }
 
+    func testLandscapeReadingReturnsWhenPortraitFitEntireConversation() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true)
+    }
+
+    func testLandscapeReadingInSeparateRowsSurvivesRepeatedPortraitFit() async throws {
+        try await exercisePadRoundTrip(reading: true, separateRows: true, fitsPortrait: true)
+    }
+
+    func testExplicitReturnToTailCancelsReadingAfterPortraitFit() async throws {
+        try await exercisePadRoundTrip(reading: true, fitsPortrait: true, returnInPortrait: true)
+    }
+
     private func exercisePadRoundTrip(
-        reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false
+        reading: Bool, priorSubmission: Bool = false, wrapping: Bool = false, separateRows: Bool = false,
+        fitsPortrait: Bool = false, returnInPortrait: Bool = false
     ) async throws {
         let suite = "WorkbenchReading.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1288,8 +1301,11 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             source: "codex", runtimeProvider: "codex", resumeID: "reading"
         )
         let suffix = wrapping ? String(repeating: "隔着窗看街上的人行道，雨点敲着玻璃。", count: 4) : ""
-        let paragraphs = (1...(wrapping ? 42 : 100)).map { "第 \($0) 段，在此阅读一条跨屏回复。" + suffix }
-        let marker = String(paragraphs[23].prefix(14))
+        let shortCount = separateRows ? 12 : 16
+        let paragraphCount = fitsPortrait ? shortCount : (wrapping ? 42 : 100)
+        let paragraphs = (1...paragraphCount).map { "第 \($0) 段，在此阅读一条跨屏回复。" + suffix }
+        let markerIndex = fitsPortrait ? shortCount / 2 + 1 : 23
+        let marker = String(paragraphs[markerIndex].prefix(14))
         let start = Date()
         let replies = separateRows ? paragraphs : [paragraphs.joined(separator: "\n\n")]
         let history = replies.enumerated().map { index, content in
@@ -1326,8 +1342,10 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.keyWindow
         let window = UIWindow(windowScene: scene)
-        let wide = CGSize(width: 1_158, height: 756)
-        let narrow = CGSize(width: wide.height, height: wide.width)
+        // 长草稿加软键盘只给横向时间线留下小块可用高度。竖屏能一次展示整段时，
+        // 列表会被系统夹到顶部。两边仍为双栏，保留原生列表实例。
+        let wide = fitsPortrait ? CGSize(width: 1_376, height: 436) : CGSize(width: 1_158, height: 756)
+        let narrow = fitsPortrait ? CGSize(width: 1_032, height: 1_376) : CGSize(width: wide.height, height: wide.width)
         window.frame = CGRect(origin: .zero, size: wide)
         let controllers = NSHashTable<ConversationTimelineScrollController>.weakObjects()
         var observed: ConversationTimelineScrollController? {
@@ -1396,9 +1414,10 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
                 let viewport = list.bounds.inset(by: list.adjustedContentInset)
                 let height = layout.collectionViewContentSize.height
                 guard abs(window.bounds.width - size.width) < 1, abs(window.bounds.height - size.height) < 1,
-                      (frame.minX >= WorkbenchSidebarSurfaceMetrics.overlayWidth - 2) == (size == wide),
-                      abs(frame.maxX - size.width) < 2, viewport.height > 200,
-                      height - viewport.height > 600, abs(height - list.contentSize.height) < 1 else {
+                      (frame.minX >= WorkbenchSidebarSurfaceMetrics.overlayWidth - 2) == (size == wide || fitsPortrait),
+                      abs(frame.maxX - size.width) < 2, viewport.height > (fitsPortrait ? 100 : 200),
+                      height > 400, fitsPortrait || height - viewport.height > 600,
+                      abs(height - list.contentSize.height) < 1 else {
                     stable = 0
                     continue
                 }
@@ -1432,13 +1451,14 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
 
         let list = try await settled(wide, "初次横屏")
         checkTail(list, "初次横屏")
+        var originalLineY: CGFloat?
         if reading {
             let viewport = list.bounds.inset(by: list.adjustedContentInset)
             let delegate = try XCTUnwrap(list.delegate)
             delegate.scrollViewWillBeginDragging?(list)
             await Task.yield()
             if separateRows {
-                XCTAssertNil(markerY(in: list))
+                if !fitsPortrait { XCTAssertNil(markerY(in: list)) }
                 let layout = try XCTUnwrap(list.collectionViewLayout as? ConversationTimelineCollectionLayout)
                 let message = try XCTUnwrap(store.conversationStore.messages(for: session.id).first {
                     $0.content.contains(marker)
@@ -1457,13 +1477,40 @@ extension WorkbenchLayoutModeCommitTests: HostedAccessibilityQuerying {
             let before = try await settled(wide, "上翻后")
             checkReading(before, "上翻后")
             guard observed?.mode == .readingHistory, distanceFromBottom(before) > 120 else { return }
+            if fitsPortrait {
+                originalLineY = try XCTUnwrap(markerY(in: before)) - before.bounds.inset(by: before.adjustedContentInset).minY
+            }
         }
 
-        for (size, stage) in [(narrow, "竖屏"), (wide, "恢复横屏")] {
-            let current = try await settled(size, stage)
-            if reading { checkReading(current, stage) } else { checkTail(current, stage) }
+        var turns = [(narrow, "竖屏"), (wide, "恢复横屏")]
+        if fitsPortrait, !returnInPortrait {
+            turns.append(contentsOf: [(narrow, "再次竖屏"), (wide, "再次横屏")])
         }
-        if reading {
+        for (size, stage) in turns {
+            let current = try await settled(size, stage)
+            if fitsPortrait, size == narrow {
+                let area = current.bounds.inset(by: current.adjustedContentInset)
+                XCTAssertLessThanOrEqual(current.contentSize.height, area.height)
+                XCTAssertEqual(observed?.mode, .readingHistory)
+                XCTAssertTrue(current === list)
+                XCTAssertNotNil(markerY(in: current))
+                if returnInPortrait {
+                    let action = try XCTUnwrap(button(), "整篇可见时也能明确回底")
+                    XCTAssertTrue(action.accessibilityActivate())
+                    let returned = try await settled(narrow, "竖屏主动回底")
+                    checkTail(returned, "竖屏主动回底")
+                }
+            } else if reading, !returnInPortrait {
+                checkReading(current, stage)
+                if let originalLineY {
+                    let lineY = try XCTUnwrap(markerY(in: current)) - current.bounds.inset(by: current.adjustedContentInset).minY
+                    XCTAssertEqual(lineY, originalLineY, accuracy: 3, stage)
+                }
+            } else {
+                checkTail(current, stage)
+            }
+        }
+        if reading, !returnInPortrait {
             let action = try XCTUnwrap(button(), "回横后应仍可主动返回末尾")
             XCTAssertTrue(action.accessibilityActivate())
             let returned = try await settled(wide, "主动回底")
