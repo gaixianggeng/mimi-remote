@@ -1474,6 +1474,53 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertTrue(store.unreadHistorySessionIDs.contains(first.id))
     }
 
+    func testWorkspaceFillRechecksReplayOfReceiptReplacedByDuplicateRow() async throws {
+        let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: true)
+        let workspace = AgentWorkspace(project: makeProject(id: "work"))
+        let active = try XCTUnwrap(first.codexStateConnection)
+        XCTAssertEqual(first.codexReceipt?.revision, "z")
+        var duplicate = first
+        duplicate.codexReceipt = try XCTUnwrap(CodexReadReceipt(
+            .object(["revision": .string("mark"), "firstUnread": manual]),
+            connectionID: active, observed: DispatchTime.now().uptimeNanoseconds
+        ))
+        let second = SessionsPage(sessions: [duplicate], nextCursor: "last", hasMore: true)
+        let client = MockSessionStoreClient(projects: [workspace.project], sessions: [])
+        store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults), clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+        client.workspacePageHandler = { [weak client, weak self] _, _ in
+            guard let client, let self else { throw CancellationError() }
+            switch client.requestedWorkspaceCursors.count {
+            case 1:
+                return SessionsPage(sessions: [first], nextCursor: "next", hasMore: true)
+            case 2:
+                return second
+            default:
+                // 同一行在首两页给出不同回执，第三页还没返回时重新收到最早的已读通知。
+                try await self.pushReceipt(#"{"revision":"z","firstUnread":null}"#, over: transport)
+                await MainActor.run { XCTAssertNil(self.store.sessionsByID[first.id]) }
+                return SessionsPage(sessions: [])
+            }
+        }
+
+        let page = try await store.workspaceRuntimeSessionsPage(
+            projectID: workspace.id, runtimeProvider: "codex", cursor: nil, limit: 3, preservesWireOrder: true
+        )
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "next", "last"])
+        XCTAssertEqual(page.sessions.first?.codexReceipt?.position, .manual)
+        XCTAssertEqual(store.sessionsByID[first.id]?.codexReceipt?.position, .manual)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(first.id))
+        let pending = try XCTUnwrap(store.codexSessionSync.receiptOrder[first.id]?.pendingConfirmation)
+        XCTAssertEqual(pending.revision, "z")
+
+        store.desktopStatusRows.show(first.id)
+        try await checkReceipt(over: transport, result: receiptPage(state: #"{"revision":"z","firstUnread":null}"#))
+        XCTAssertFalse(store.unreadHistorySessionIDs.contains(first.id), "权威复核仍可确认用户确实撤销了标记")
+    }
+
     func testPushWhileFetchingNextWorkspacePageReachesFirstPageRow() async throws {
         let (transport, first) = try await firstReceiptPage(pool: FakeCodexAppServerTransportPool(), withReceipt: false)
         let workspace = AgentWorkspace(project: makeProject(id: "work"))
@@ -1814,6 +1861,60 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertNotEqual(store.historyReadStateBySessionID["s"]?.readCompletion, latest)
     }
 
+    func testLocalCodexReadRechecksVisibleReplyWhenOnlyRecencyAdvances() async throws {
+        var row = session(nil)
+        row.updatedAt = now
+        row.recencyAt = now.addingTimeInterval(-60)
+        let first = CodexHistoryMessage(
+            id: "first", role: "assistant", content: "旧回复", createdAt: now, turnID: "early", itemID: "reply-1",
+            sendStatus: .confirmed, turnLifecycle: .completed
+        )
+        let latest = CodexHistoryMessage(
+            id: "latest", role: "assistant", content: "新回复", createdAt: now, turnID: "later", itemID: "reply-2",
+            sendStatus: .confirmed, turnLifecycle: .completed
+        )
+        let client = MockSessionStoreClient(projects: [makeProject(id: "work")], sessions: [row], messagesResult: [first])
+        let messages = ConversationStore()
+        store = SessionStore(
+            appStore: app, conversationStore: messages, logStore: LogStore(),
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults), clientFactory: { client }
+        )
+        store.upsert(row)
+        store.selectedSessionID = row.id
+        let loaded = await store.loadHistory(for: row, quiet: true)
+        XCTAssertTrue(loaded)
+        XCTAssertFalse(store.isHistorySessionUnread(row))
+
+        // 列表已认出另一轮活动，但两轮的 updatedAt 仍在同一秒。屏幕只保留了旧回复。
+        row.recencyAt = now
+        store.upsert(row)
+        let completion = try XCTUnwrap(store.historyReadStateBySessionID[row.id]?.latestCompletion)
+        XCTAssertNil(completion.turnID)
+        XCTAssertTrue(store.isHistorySessionUnread(row))
+        func target() throws -> VisibleSessionResult {
+            let source = messages.timelineSource(for: row.id)
+            let reply = try XCTUnwrap(source.messages.last)
+            return VisibleSessionResult(
+                lease: store.currentSelectionLease(), connectionID: connection, receipt: nil,
+                local: .init(completion: completion, revision: source.revision, replyID: try XCTUnwrap(reply.stableID)),
+                turnID: try XCTUnwrap(reply.turnID), messageID: ConversationTimelineItem.message(reply).id
+            )
+        }
+
+        client.messagesPageHandler = { _ in HistoryMessagesPage(messages: [first, latest]) }
+        let oldTarget = try target()
+        XCTAssertEqual(oldTarget.turnID, "early")
+        await store.acknowledgeVisibleResult(oldTarget) { true }
+        XCTAssertTrue(store.isHistorySessionUnread(row), "补回新回复后必须等待新的可见目标")
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2)
+
+        let newTarget = try target()
+        XCTAssertEqual(newTarget.turnID, "later")
+        await store.acknowledgeVisibleResult(newTarget) { true }
+        XCTAssertFalse(store.isHistorySessionUnread(row))
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2)
+    }
+
     func testLocalCodexReadRequiresCurrentVisibleReplyReturnedByHistory() async throws {
         var row = session(nil)
         let reply = CodexHistoryMessage(
@@ -1858,6 +1959,66 @@ final class CodexSessionStateTests: XCTestCase {
         XCTAssertTrue(loaded)
         await store.acknowledgeVisibleResult(try target()) { true }
         XCTAssertFalse(store.isHistorySessionUnread(row), "本次首屏确认且已显示的最新回复应能标已读")
+    }
+
+    func testExplicitLocalReadReleasesOnlyCurrentVisitMarkAndRespectsLaterMarkDuringRefresh() async throws {
+        var row = session(nil)
+        let reply = CodexHistoryMessage(
+            id: "answer", role: "assistant", content: "新回复", createdAt: now, turnID: "latest", itemID: "reply",
+            sendStatus: .confirmed, turnLifecycle: .completed
+        )
+        let client = MockSessionStoreClient(projects: [makeProject(id: "work")], sessions: [row], messagesResult: [reply])
+        let messages = ConversationStore()
+        store = SessionStore(
+            appStore: app, conversationStore: messages, logStore: LogStore(),
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults), clientFactory: { client }
+        )
+        store.upsert(row)
+        store.selectedSessionID = row.id
+        let lease = store.currentSelectionLease()
+        store.markHistorySessionUnread(row.id)
+        XCTAssertEqual(store.codexSessionSync.manualUnread[row.id], lease)
+        XCTAssertTrue(store.isHistorySessionUnread(row))
+        store.markHistorySessionRead(row.id)
+        XCTAssertNil(store.codexSessionSync.manualUnread[row.id])
+        XCTAssertFalse(store.isHistorySessionUnread(row))
+
+        row.updatedAt = now
+        store.upsert(row)
+        let loaded = await store.loadHistory(for: row, quiet: true)
+        XCTAssertTrue(loaded)
+        XCTAssertTrue(store.isHistorySessionUnread(row))
+        func target() throws -> VisibleSessionResult {
+            let source = messages.timelineSource(for: row.id)
+            let visible = try XCTUnwrap(source.messages.last)
+            let completion = try XCTUnwrap(store.historyReadStateBySessionID[row.id]?.latestCompletion)
+            return VisibleSessionResult(
+                lease: lease, connectionID: connection, receipt: nil,
+                local: .init(completion: completion, revision: source.revision, replyID: try XCTUnwrap(visible.stableID)),
+                turnID: try XCTUnwrap(visible.turnID), messageID: ConversationTimelineItem.message(visible).id
+            )
+        }
+        await store.acknowledgeVisibleResult(try target()) { true }
+        XCTAssertFalse(store.isHistorySessionUnread(row), "同一停留期间看到后续结果，应能自动确认")
+
+        // 列表再前进，自动确认正在补查正文。用户先主动读回再标未读，旧请求返回相同回复。
+        row.updatedAt = now.addingTimeInterval(10)
+        store.upsert(row)
+        client.messagesPageHandler = { [weak self] id in
+            if let self {
+                await MainActor.run {
+                    self.store.markHistorySessionRead(id)
+                    self.store.markHistorySessionUnread(id)
+                }
+            }
+            return HistoryMessagesPage(messages: [reply])
+        }
+        await store.acknowledgeVisibleResult(try target()) { true }
+        XCTAssertEqual(client.requestedMessageSessionIDs.count, 2)
+        XCTAssertEqual(store.currentSelectionLease(), lease)
+        XCTAssertEqual(store.codexSessionSync.manualUnread[row.id], lease)
+        XCTAssertTrue(store.isHistorySessionUnread(row), "在途补查不能撤销后来手动设置的未读")
+        XCTAssertNil(store.historyReadStateBySessionID[row.id]?.readCompletion)
     }
 
     func testLocalCodexReadCannotUseEarlierReplyWhenLatestTurnHasNoVisibleMessage() async throws {

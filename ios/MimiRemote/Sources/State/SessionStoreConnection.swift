@@ -2213,6 +2213,10 @@ extension SessionStore {
             return
         }
         if deferredNotificationRead?.lease.sessionID == sessionID { deferredNotificationRead = nil }
+        // 主动读回只解除这次停留的本机标记，后续回复仍须经过可见性校验。
+        if codexSessionSync.manualUnread[sessionID] == currentSelectionLease() {
+            codexSessionSync.manualUnread[sessionID] = nil
+        }
         state.readCompletion = latest
         state.manualUnreadCompletion = nil
         historyReadStateBySessionID[sessionID] = state

@@ -1254,9 +1254,16 @@ extension SessionStore {
                     // 普通字段以后页为准。只在同一连接内保留较新的显式回执，扫描不更新落库水位。
                     let previous = collectedSessions[index]
                     var merged = sessionPreservingSubagentOwnership(session, withKnown: previous)
-                    if let prior = previous.codexReceipt, prior.connectionID == merged.codexStateConnection,
-                       prior.observed > (merged.codexReceipt?.observed ?? 0) {
-                        merged.codexReceipt = prior
+                    if let prior = previous.codexReceipt, prior.connectionID == merged.codexStateConnection {
+                        merged.codexPageReplacedRevisions = previous.codexPageReplacedRevisions
+                        if let later = merged.codexReceipt, later.connectionID == prior.connectionID,
+                           later.observed >= prior.observed {
+                            if later.revision != prior.revision {
+                                CodexReceiptOrder.remember(prior.revision, in: &merged.codexPageReplacedRevisions)
+                            }
+                        } else {
+                            merged.codexReceipt = prior
+                        }
                     }
                     collectedSessions[index] = merged
                     if isListableSession(merged),

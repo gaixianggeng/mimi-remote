@@ -1,5 +1,21 @@
 import Foundation
 
+struct HistoryLoadSignature: Equatable {
+    let updatedAt: Date?
+    let revision: ModelRevision?
+    let lastSeq: EventSequence?
+    private let localCodexRecencyAt: Date?
+
+    init(session: AgentSession) {
+        // 本机完成水位优先比较 recencyAt。即使 updatedAt 同秒，旧首屏也不能替新一轮确认已读。
+        localCodexRecencyAt = session.codexStateConnection != nil && session.codexReceipt == nil
+            ? session.recencyAt : nil
+        self.updatedAt = session.updatedAt
+        self.revision = session.revision
+        self.lastSeq = session.lastSeq
+    }
+}
+
 // 加载会话历史，处理预算、进度、同步与翻页。
 extension SessionStore {
     func markEmptyHistoryLoaded(for session: AgentSession) {

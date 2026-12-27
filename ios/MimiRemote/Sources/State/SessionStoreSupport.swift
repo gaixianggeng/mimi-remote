@@ -314,18 +314,6 @@ enum HistoryLoadQuality: Equatable {
     case summary
 }
 
-struct HistoryLoadSignature: Equatable {
-    let updatedAt: Date?
-    let revision: ModelRevision?
-    let lastSeq: EventSequence?
-
-    init(session: AgentSession) {
-        self.updatedAt = session.updatedAt
-        self.revision = session.revision
-        self.lastSeq = session.lastSeq
-    }
-}
-
 // 会话首屏历史按 session 维度复用，而不是按选中动作复用。
 // 用户来回切会话、前台恢复、手动刷新可能同时触发 before=nil 请求；
 // 这里保留一轮加载的 task 和 session 快照，用来避免同一个大 session 反复请求。

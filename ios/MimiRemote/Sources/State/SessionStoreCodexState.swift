@@ -36,8 +36,15 @@ struct CodexReceiptOrder {
         return true
     }
 
+    static func remember(_ revision: String, in history: inout [String]) {
+        history.removeAll { $0 == revision }
+        history.append(revision)
+        if history.count > 8 { history.removeFirst() }
+    }
+
     mutating func accept(
-        _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource
+        _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource,
+        pageReplaced: [String] = []
     ) -> Bool {
         guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else { return false }
         if let prior, prior.connectionID == value.connectionID {
@@ -54,10 +61,12 @@ struct CodexReceiptOrder {
                 return false
             }
             if prior.revision != value.revision {
-                replaced.removeAll { $0 == prior.revision }
-                replaced.append(prior.revision)
-                if replaced.count > 8 { replaced.removeFirst() }
+                Self.remember(prior.revision, in: &replaced)
             }
+        }
+        // 只有本页快照真正被采纳，才登记同连接先前页的版本。重播需要复核，不能直接撤销未读。
+        for revision in pageReplaced where revision != value.revision {
+            Self.remember(revision, in: &replaced)
         }
         newest = value.observed
         if newest >= snapshotFloor { pendingConfirmation = nil }
@@ -140,6 +149,7 @@ extension SessionStore {
         base.copyCodexConnection(from: incoming)
         base.codexReceipt = incoming.codexReceipt
         base.codexPageNotices = incoming.codexPageNotices
+        base.codexPageReplacedRevisions = incoming.codexPageReplacedRevisions
         base.writerHeldElsewhere = incoming.writerHeldElsewhere ?? existing.writerHeldElsewhere
         return base
     }
@@ -150,6 +160,8 @@ extension SessionStore {
         let id = session.id
         var notices = session.codexPageNotices
         session.codexPageNotices = []
+        let pageReplaced = session.codexPageReplacedRevisions
+        session.codexPageReplacedRevisions = []
         if session.codexStateConnection == nil, let previous, previous.runtimeProvider == session.runtimeProvider {
             session.copyCodexConnection(from: previous)
         }
@@ -191,7 +203,7 @@ extension SessionStore {
             codexSessionSync.confirmedRunning[id] = nil
             codexSessionSync.changed.remove(id)
         }
-        reconcileReceipt(&session, after: previous?.codexReceipt, source: .snapshot)
+        reconcileReceipt(&session, after: previous?.codexReceipt, source: .snapshot, pageReplaced: pageReplaced)
         codexSessionSync.deferredNotices.removeAll { notice in
             guard notice.id == id, notice.value.connectionID == connection else { return false }
             notices.append(notice.value)
@@ -207,11 +219,14 @@ extension SessionStore {
         }
     }
 
-    private func reconcileReceipt(_ session: inout AgentSession, after prior: CodexReadReceipt?, source: CodexReceiptSource) {
+    private func reconcileReceipt(
+        _ session: inout AgentSession, after prior: CodexReadReceipt?, source: CodexReceiptSource,
+        pageReplaced: [String] = []
+    ) {
         let id = session.id
         if let value = session.codexReceipt, value.connectionID == session.codexStateConnection,
            codexSessionSync.receiptOrder[id, default: CodexReceiptOrder()].accept(
-               value, after: prior, from: source
+               value, after: prior, from: source, pageReplaced: pageReplaced
            ) {
             if let prior, prior.sameVersion(as: value) {
                 session.codexReceipt = prior
