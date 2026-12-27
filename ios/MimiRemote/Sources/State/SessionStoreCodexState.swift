@@ -3,6 +3,8 @@ import Foundation
 struct CodexConfirmedDesktopTurn: Equatable {
     let connection: UUID
     let turnID: String
+    /// 仅与本连接请求的本地单调时间比较，不使用远端回合时间。
+    var observed: UInt64?
 }
 
 enum CodexReceiptSource {
@@ -150,11 +152,17 @@ extension SessionStore {
                 return
             }
         }
-        if session.writerHeldElsewhere == nil, previous?.codexStateConnection == connection,
-           previous?.writerHeldElsewhere == true, codexSessionSync.lastSuccess[id] != nil {
-            // A list refresh can lack a verdict for the same reason as a probe.
-            // Do not drop a running row between two successful checks.
-            session.writerHeldElsewhere = true
+        if previous?.codexStateConnection == connection, previous?.writerHeldElsewhere == true,
+           codexSessionSync.lastSuccess[id] != nil {
+            // 稀疏列表可能没有占用结论。带回执的快照还可能在最近一次运行探测前就已发出。
+            if session.writerHeldElsewhere == nil {
+                session.writerHeldElsewhere = true
+            } else if let receipt = session.codexReceipt, receipt.connectionID == connection,
+                      let confirmed = codexSessionSync.confirmedRunning[id], confirmed.connection == connection,
+                      let observed = confirmed.observed, receipt.observed < observed,
+                      previous?.desktopTurn == .running(confirmed.turnID) {
+                session.writerHeldElsewhere = true
+            }
         }
         if session.writerHeldElsewhere == true {
             if previous?.codexStateConnection == connection, previous?.writerHeldElsewhere == true {
@@ -200,7 +208,7 @@ extension SessionStore {
                 session.codexReceipt = prior
             } else if value.position != .manual {
                 codexSessionSync.manualUnread[id] = nil
-            } else if selectedSessionID == id, prior != nil {
+            } else if selectedSessionID == id, prior != nil || source == .notification {
                 codexSessionSync.manualUnread[id] = currentSelectionLease()
             }
         } else {
@@ -300,14 +308,23 @@ extension SessionStore {
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
               isHistorySessionUnread(session), codexSessionSync.manualUnread[id] != target.lease {
-            if target.connectionID == nil {
-                // 本机水位没有服务端版本冲突保护。停留计时期间列表可能已经推进到下一轮。
-                guard let pending = deferredNotificationRead, pending.lease == target.lease, session.codexReceipt == nil,
+            if session.codexReceipt == nil {
+                // 有连接也可能没有共享回执。本机确认必须绑定本次停留期间的完成版本与实际可见的回复。
+                let source = conversationStore.timelineSource(for: id)
+                guard target.connectionID != nil || deferredNotificationRead?.lease == target.lease,
                       let local = target.local, local.completion == historyReadStateBySessionID[id]?.latestCompletion,
-                      local.revision == conversationStore.timelineSource(for: id).revision else { return nil }
+                      local.revision == source.revision,
+                      let reply = source.messages.last(where: {
+                          $0.role == .user || ($0.role == .assistant && $0.kind == .message)
+                      }),
+                      reply.role == .assistant, reply.turnID == target.turnID,
+                      (reply.stableID ?? reply.id.uuidString) == local.replyID,
+                      ConversationTimelineItem.message(reply).id == target.messageID else { return nil }
                 if let turn = local.completion.turnID { return turn == target.turnID ? session : nil }
                 if canReuseLoadedHistory(for: session, loadMode: .full) {
-                    return pending.replyID == local.replyID ? session : nil
+                    let loaded = target.connectionID == nil
+                        ? deferredNotificationRead?.replyID : historyLoadedReplyIDBySessionID[id]
+                    return loaded == local.replyID ? session : nil
                 }
                 // 列表可能只是晚于正文更新。只补查一次；正文变化须等新行实际可见后重新计时。
                 guard !checkedHistory, hasLoadedFullHistorySnapshot(sessionID: id),
@@ -316,9 +333,6 @@ extension SessionStore {
                 checkedHistory = true
                 continue
             }
-            // 连接已建立但还没有共享回执时，本机已知的新终态不能由旧回复代读。
-            if session.codexReceipt == nil, let turn = historyReadStateBySessionID[id]?.latestCompletion?.turnID,
-               turn != target.turnID { return nil }
             if !codexSessionSync.pendingEdits.contains(id) { return session }
             guard ContinuousClock.now < deadline else { return nil }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }

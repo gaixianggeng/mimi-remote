@@ -205,20 +205,30 @@ extension SessionStore {
         return Array(candidates.sorted { $0.lastCheck < $1.lastCheck }.prefix(8))
     }
 
-    // 释放占用时若明确给出另一轮终态，即使列表时间未变，也要在清除探测状态前记下它。
-    // 对同一轮仍只归并稀疏列表的更新时间，避免吞掉实际活动。
+    // 占用解除本身不代表完成。只认明确的终态和时间，先与同连接上观察到的运行回合核对。
     private func confirmedDesktopEndAtRelease(
         _ probe: Probe, session: AgentSession, result: CodexAppServerJSONValue
     ) -> TurnID? {
-        guard let previous = session.completedDesktopTurnID,
-              session.codexReceipt == nil, session.externalSyncState == nil,
-              !session.blocksHistoryRead, session.activeTurnID == nil,
+        guard session.activeTurnID == nil, !session.activityState.needsYou, !session.isLocalDraft,
               probe.version == SessionCompletionVersion(session: session),
-              let latest = historyReadStateBySessionID[probe.id]?.latestCompletion, latest.turnID == previous,
+              let state = historyReadStateBySessionID[probe.id],
               let last = result["data"]?.arrayValue?.first,
               let turnID = last["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !turnID.isEmpty,
               let status = last["status"]?.stringValue, ["completed", "failed", "interrupted"].contains(status),
               let completed = last["completedAt"]?.intValue, completed > 0 else { return nil }
+        if let started = last["startedAt"]?.intValue, started <= 0 || started > completed { return nil }
+        if state.observedRunning, state.pendingExternalTurn == true, state.pendingTurnID == turnID {
+            let confirmed = codexSessionSync.confirmedRunning[probe.id]
+            if session.desktopTurn == .running(turnID)
+                || (session.desktopTurn == .unknown && confirmed?.connection == probe.connection
+                    && confirmed?.turnID == turnID) {
+                return turnID
+            }
+        }
+        // 未观察到运行时，仍只在本机水位回退路径合并已知终态，避免吞掉实际活动。
+        guard let previous = session.completedDesktopTurnID,
+              session.codexReceipt == nil, session.externalSyncState == nil, !session.blocksHistoryRead,
+              let latest = state.latestCompletion, latest.turnID == previous else { return nil }
         if turnID != previous { return turnID }
         guard probe.version.recencyAt == nil, probe.version.revision == nil, probe.version.lastSeq == nil,
               let oldDate = latest.updatedAt, let date = probe.version.updatedAt, date > oldDate else { return nil }
@@ -261,6 +271,10 @@ extension SessionStore {
             result, previous: probe.previous, confirmedRunningTurnID: confirmedTurnID, now: now,
             observedProgress: sample?.advanced(since: codexSessionSync.unconfirmed[probe.id]) == true
         )
+        // 历史索引可能又返回上一轮的结束。它既不能结束新一轮，也不能续期运行证据。
+        if case let .ended(turnID) = next, let state = historyReadStateBySessionID[probe.id],
+           state.pendingExternalTurn == true, state.pendingTurnID != turnID,
+           state.latestCompletion?.turnID == turnID { return }
         // 探测期间若本地 transcriptRevision 已前进，拒绝可能滞后的结束或降级判断，
         // 但仍允许当前回合续期与进展采样，避免流式输出期间误触发 11 秒过期。
         if revisionChanged {
@@ -278,7 +292,7 @@ extension SessionStore {
         case .running(let turnID):
             codexSessionSync.lastSuccess[probe.id] = now
             codexSessionSync.confirmedRunning[probe.id] = CodexConfirmedDesktopTurn(
-                connection: probe.connection, turnID: turnID
+                connection: probe.connection, turnID: turnID, observed: DispatchTime.now().uptimeNanoseconds
             )
         case .ended:
             codexSessionSync.lastSuccess[probe.id] = nil

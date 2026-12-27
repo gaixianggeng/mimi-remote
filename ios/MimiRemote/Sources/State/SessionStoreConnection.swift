@@ -2079,8 +2079,10 @@ extension SessionStore {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
-            if session.desktopTurn == .unknown { continue }
-            if session.blocksHistoryRead {
+            // 释放探测已核对同一轮的终态，清除占用前列表行仍可能显示运行或等待复核。
+            let releasedTurn = releasedDesktopEnd?.id == session.id ? releasedDesktopEnd?.turnID : nil
+            if session.desktopTurn == .unknown, releasedTurn == nil { continue }
+            if session.blocksHistoryRead, releasedTurn == nil {
                 state.observedRunning = true
                 // 新一轮运行开始后，上一轮“刚完成”立即失效；终态快照不完整时也不能让旧时间重新泄漏。
                 state.completionObservedAt = nil
@@ -2093,7 +2095,6 @@ extension SessionStore {
                 }
             } else {
                 let readOnSelection = readsHistoryOnSelection(session)
-                let releasedTurn = releasedDesktopEnd?.id == session.id ? releasedDesktopEnd?.turnID : nil
                 let desktopEnd = releasedTurn ?? session.completedDesktopTurnID
                 // 列表可能先带回下一轮的时间，仍沿用上次探测的终态。保留上轮水位，
                 // 以便下一次直接释放占用而没探测到新终态时，仍能比较到这次进展。
@@ -3004,6 +3005,7 @@ extension SessionStore {
         historyLoadJobsBySessionID = [:]
         historyLoadJobTokenBySessionID = [:]
         historyLoadedSignatureBySessionID = [:]
+        historyLoadedReplyIDBySessionID = [:]
         historyLoadedQualityBySessionID = [:]
         cancelAllHistoryItemEnrichment()
         deferredFullHistorySessionIDs = []

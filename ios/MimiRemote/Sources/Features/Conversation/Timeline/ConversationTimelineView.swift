@@ -826,8 +826,8 @@ struct ConversationTimelineView: View {
         let lease = sessionStore.currentSelectionLease()
         let connection = session.codexStateConnection
         var local: VisibleSessionResult.Local?
-        if connection == nil {
-            guard sessionStore.deferredNotificationRead?.lease == lease,
+        if session.codexReceipt == nil {
+            guard connection != nil || sessionStore.deferredNotificationRead?.lease == lease,
                   let completion = sessionStore.historyReadStateBySessionID[id]?.latestCompletion else { return nil }
             local = .init(completion: completion, revision: revision, replyID: latest)
         }

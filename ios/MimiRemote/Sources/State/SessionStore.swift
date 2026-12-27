@@ -681,6 +681,7 @@ final class SessionStore: ObservableObject {
     }
     var historyLoadJobTokenBySessionID: [SessionID: Int] = [:]
     var historyLoadedSignatureBySessionID: [SessionID: HistoryLoadSignature] = [:]
+    var historyLoadedReplyIDBySessionID: [SessionID: MessageID] = [:]
     var historyLoadedQualityBySessionID: [SessionID: HistoryLoadQuality] = [:]
     var historyItemEnrichmentBySessionID: [SessionID: HistoryItemEnrichmentState] = [:]
     /// 运行中的 full 历史可能暂时携带大量过程输出。命中网关单包上限后先显示 summary，

@@ -5,6 +5,7 @@ extension SessionStore {
     func markEmptyHistoryLoaded(for session: AgentSession) {
         conversationStore.replaceHistorySnapshot([], sessionID: session.id)
         historyLoadedSignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
+        historyLoadedReplyIDBySessionID[session.id] = nil
         historyLoadedQualityBySessionID[session.id] = .full
         freshEmptyHistorySignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
         historySavingsNoticesBySessionID.removeValue(forKey: session.id)
@@ -389,14 +390,17 @@ extension SessionStore {
         if !current.invalidatedA2UIReuse {
             historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         }
-        if deferredNotificationRead?.lease.sessionID == sessionID {
+        let awaitingNotification = deferredNotificationRead?.lease.sessionID == sessionID
+        if awaitingNotification || sessionsByID[sessionID]?.codexStateConnection != nil {
             // 空首屏会保留屏幕上的旧气泡。只有本次首屏实际返回的最新回复才能佐证本机已读。
             let last = result.page.messages.last { $0.role == "user" || ($0.role == "assistant" && $0.kind == .message) }
-            deferredNotificationRead?.replyID = last.flatMap { message in
+            let replyID = last.flatMap { message -> MessageID? in
                 guard message.role == "assistant", message.turnLifecycle == .completed,
                       (message.sendStatus ?? .confirmed) == .confirmed, !message.content.isEmpty else { return nil }
                 return conversationStore.historyStableID(for: message)
             }
+            historyLoadedReplyIDBySessionID[sessionID] = current.invalidatedA2UIReuse ? nil : replyID
+            if awaitingNotification { deferredNotificationRead?.replyID = replyID }
         }
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
         // thread/items/list。这时快照不完整，既不能标 .full 也不能清掉提示。
