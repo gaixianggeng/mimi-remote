@@ -88,6 +88,7 @@ final class AgyReleaseAlignment {
     let lease: HostSessionLease
     var latest: ExternalSessionSyncState?
     var completed: ExternalSessionSyncState?
+    var suspendedRelease: ExternalSessionSyncState?
     var nextRead = Date.distantPast
     var reconnect = false
 
@@ -183,6 +184,28 @@ extension SessionStore {
         }
     }
 
+    /// 暂时离线或进入后台时取消在途操作。只有同一台电脑上仍选中的会话保留
+    /// 释放版本、限流截止时间和未完成的读取。旧任务不能继续修改新的对账状态。
+    func suspendExternalLiveSync() {
+        let prior = externalLiveSyncState.agyRelease
+        let pending = prior.flatMap { state in
+            externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] == nil
+                ? state.suspendedRelease : state.latest
+        }
+        stopAllExternalLiveSync()
+        guard let prior, let sessionID = selectedSessionID,
+              prior.lease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID),
+              let session = sessionsByID[sessionID], session.runtimeProvider == "agy",
+              !session.isExternallyHeldOnComputer, appStore.isConfigured,
+              connectionTermination == nil, !appStore.requiresRePairing else { return }
+        let paused = AgyReleaseAlignment(lease: prior.lease)
+        paused.completed = prior.completed
+        paused.nextRead = prior.nextRead
+        paused.suspendedRelease = pending
+        paused.reconnect = pending != nil && prior.reconnect
+        externalLiveSyncState.agyRelease = paused
+    }
+
     func stopAllExternalLiveSync() {
         externalLiveSyncState.agyRelease = nil
         for tracker in externalLiveSyncState.trackersBySessionID.values {
@@ -207,6 +230,13 @@ extension SessionStore {
         let hostScope = appStore.activeHostScope
         guard isEligibleForExternalLiveSync(session: session, hostScope: hostScope) else {
             stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
+            if !isAppInBackground, !isNetworkUnavailable, session.runtimeProvider == "agy",
+               !session.isExternallyHeldOnComputer, let pending = externalLiveSyncState.agyRelease?.suspendedRelease {
+                handleExternalSessionReleased(
+                    sessionID: sessionID, previous: nil, updated: session,
+                    signal: pending, hadWriterConflict: false, hostScope: hostScope
+                )
+            }
             return
         }
         var tracker = ensureExternalLiveSyncTracker(sessionID: sessionID, hostScope: hostScope)
@@ -347,6 +377,7 @@ extension SessionStore {
             let state = externalLiveSyncState.agyRelease.flatMap { $0.lease == lease ? $0 : nil }
                 ?? AgyReleaseAlignment(lease: lease)
             state.reconnect = state.reconnect || shouldReconnectForClaudeOrAgy
+            state.suspendedRelease = nil
             state.latest = signal
             externalLiveSyncState.agyRelease = state
             if externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
@@ -436,7 +467,11 @@ extension SessionStore {
                   connectionTermination == nil, !appStore.requiresRePairing,
                   sessionsByID[lease.sessionID]?.isExternallyHeldOnComputer == false else { return }
             let requested = state.latest
-            let outcome = await performReleaseAlignmentSync(sessionID: lease.sessionID, hostScope: lease.hostScope)
+            let outcome = await performReleaseAlignmentSync(
+                sessionID: lease.sessionID,
+                hostScope: lease.hostScope,
+                transientReadDelay: externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds.first
+            )
             guard !Task.isCancelled, externalLiveSyncState.agyRelease === state else { return }
             var interval = minimum
             switch outcome {
@@ -814,7 +849,11 @@ extension SessionStore {
     }
 
     @discardableResult
-    private func performReleaseAlignmentSync(sessionID: SessionID, hostScope: HostScope) async -> AlignmentOutcome {
+    private func performReleaseAlignmentSync(
+        sessionID: SessionID,
+        hostScope: HostScope,
+        transientReadDelay: UInt64? = nil
+    ) async -> AlignmentOutcome {
         do {
             let outcome = try await fetchAndMergeLatestExternalTurn(
                 sessionID: sessionID,
@@ -830,6 +869,9 @@ extension SessionStore {
         } catch {
             if let policy = historyPolicyFailure(from: error) {
                 return .retry(policy.retryAfterNanoseconds ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds)
+            }
+            if let transientReadDelay, ConnectionFailureGuidance.isReachabilityFailure(error) {
+                return .retry(transientReadDelay)
             }
             return .retry(nil)
         }

@@ -1609,7 +1609,7 @@ extension SessionStore {
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
             cancelWebSocketReconnect(resetAttempts: false)
-            stopAllExternalLiveSync()
+            suspendExternalLiveSync()
             // 访问码失效是更高优先级的确定性终态，离线提示不能覆盖重新配对指引。
             guard connectionTermination == nil, !appStore.requiresRePairing else {
                 return

@@ -2187,6 +2187,101 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
     }
 
     @MainActor
+    func testAgyNetworkLossPreservesCompletedReleaseAndLimitsOnlyForSameSelection() async throws {
+        var row = makeSession(
+            id: "agy-restore", projectID: "proj-1", title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        let (store, box, _) = makeTestStore(sessions: [row])
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        var reads: [Date] = []
+        box.handler = { _ in
+            reads.append(Date())
+            if reads.count == 2 {
+                throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                    code: -32080, message: "history budget limited",
+                    data: .object(["reason": .string("history_budget_limited"), "retryAfterMs": .int(400)])
+                ))
+            }
+            return HistoryMessagesPage(messages: [])
+        }
+        func release(_ revision: String) {
+            row.externalSyncState = ExternalSessionSyncState(
+                activity: .idle, transcriptRevision: revision, lastSyncReason: .released
+            )
+            store.applyLiveSessionIndexUpdate(row)
+        }
+        func reconnect(_ sequence: UInt64) async {
+            store.applyNetworkReachabilityStatus(.init(sequence: sequence, status: .unsatisfied))
+            XCTAssertTrue(store.isNetworkUnavailable)
+            XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+            store.applyNetworkReachabilityStatus(.init(sequence: sequence + 1, status: .satisfied))
+            await store.networkRecoveryTask?.value
+            XCTAssertEqual(store.selectedSessionID, row.id)
+        }
+        release("r1")
+        try await waitUntil { reads.count == 1 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        await reconnect(11)
+        release("r1")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(reads.count, 1, "系统在线后重放同一版本不应重复对账")
+        store.suspendForBackground()
+        await store.resumeFromForeground(resumesRemoteWork: false)
+        release("r1")
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(reads.count, 1, "回到前台不应重新读取已经完成的版本")
+        release("r2")
+        try await waitUntil { reads.count >= 2 }
+        await reconnect(13)
+        try await waitUntil { reads.count >= 3 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "r2")
+        XCTAssertGreaterThanOrEqual(reads[2].timeIntervalSince(reads[1]), 0.39, "恢复网络时仍要遵守电脑的限流")
+        release("r3")
+        try await waitUntil { reads.count >= 4 }
+        XCTAssertEqual(reads.count, 4)
+        store.setSelectedSessionID(nil)
+        XCTAssertNil(store.externalLiveSyncState.agyRelease)
+    }
+
+    @MainActor
+    func testAgyReleaseRetransmittedDuringTimeoutRetriesOnceAndCommitsLatest() async throws {
+        let (store, box, project) = makeTestStore()
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        var row = makeSession(
+            id: "agy-release-timeout", projectID: project.id, title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        row.externalSyncState = ExternalSessionSyncState(
+            activity: .idle, transcriptRevision: "r1", lastSyncReason: .released
+        )
+        var reads = 0
+        var resumeFirst: CheckedContinuation<Void, Never>?
+        box.handler = { _ in
+            reads += 1
+            if reads == 1 {
+                await withCheckedContinuation { resumeFirst = $0 }
+                throw URLError(.timedOut)
+            }
+            return HistoryMessagesPage(messages: [])
+        }
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { resumeFirst != nil }
+        for _ in 0..<10 { store.applyLiveSessionIndexUpdate(row) }
+        resumeFirst?.resume()
+        try await waitUntil { store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        XCTAssertEqual(reads, 2, "在途请求超时后不能丢掉重复到达的释放通知")
+        XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "r1")
+    }
+
+    @MainActor
     func testAgyReleaseSharesBackoffAndCancelsOnSelectionChange() async throws {
         let (store, box, project) = makeTestStore()
         store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
