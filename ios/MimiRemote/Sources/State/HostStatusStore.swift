@@ -50,7 +50,7 @@ final class HostStatusStore: ObservableObject {
     private let jitter: () -> Double
     private var refreshTask: Task<Void, Never>?
     private var epoch: UInt64 = 0
-    private var refreshScope: HostScope?
+    private var refreshScope: ConnectionProbeScope?
     private var roundRobinOffset = 0
 
     init(
@@ -89,10 +89,11 @@ final class HostStatusStore: ObservableObject {
     }
 
     func refreshIfNeeded(appStore: AppStore, sessionStore: SessionStore) {
-        if refreshScope != appStore.activeHostScope {
+        let currentScope = ConnectionProbeScope(appStore)
+        if refreshScope != currentScope {
             cancel()
             statusesByProfileID.removeAll()
-            refreshScope = appStore.activeHostScope
+            refreshScope = currentScope
         }
         guard refreshTask == nil,
               !appStore.hasNoConfiguredHost,
@@ -138,7 +139,8 @@ final class HostStatusStore: ObservableObject {
         sessionStore: SessionStore,
         requestedEpoch: UInt64
     ) async {
-        let scope = appStore.activeHostScope
+        let scope = ConnectionProbeScope(appStore)
+        guard scope == refreshScope else { return }
         // 仅探活能独立访问的主机。当前主机仅在旧 Profile 没有平台元数据时补探一次。
         // 这样升级后无需用户先切走再切回，入口也能自动获得正确系统图标。
         let profiles = appStore.connectionProfiles.filter {
@@ -173,7 +175,7 @@ final class HostStatusStore: ObservableObject {
             guard !Task.isCancelled, epoch == requestedEpoch else { return }
             do {
                 let descriptor = try await appStore.hostProbeDescriptor(profileID: profile.id)
-                guard epoch == requestedEpoch, scope == appStore.activeHostScope else { return }
+                guard epoch == requestedEpoch, scope == ConnectionProbeScope(appStore) else { return }
                 if descriptor.endpoints.isEmpty {
                     applyTerminal(.identityMismatch, profile: profile)
                 } else {
@@ -199,7 +201,7 @@ final class HostStatusStore: ObservableObject {
                         var finalError: Error?
                         for endpoint in descriptor.endpoints {
                             // 收集描述符、等待前一批或 DNS 回退期间都可能刚完成一次外链配对。
-                            guard !Task.isCancelled, await appStore.activeHostScope == scope else {
+                            guard !Task.isCancelled, await ConnectionProbeScope(appStore) == scope else {
                                 return HostProbeResult(descriptor: descriptor, version: nil, error: CancellationError())
                             }
                             do {
@@ -251,7 +253,7 @@ final class HostStatusStore: ObservableObject {
                 }
                 return values
             }
-            guard !Task.isCancelled, epoch == requestedEpoch, scope == appStore.activeHostScope else { return }
+            guard !Task.isCancelled, epoch == requestedEpoch, scope == ConnectionProbeScope(appStore) else { return }
             for result in results {
                 apply(result: result, appStore: appStore, requestedEpoch: requestedEpoch)
             }

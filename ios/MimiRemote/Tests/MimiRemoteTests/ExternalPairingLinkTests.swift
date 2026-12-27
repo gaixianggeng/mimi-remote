@@ -356,6 +356,25 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertFalse(active.endpoints.isEmpty)
     }
 
+    func testManagedUpgradeDoesNotReleaseVerifiedDirectFallbackForOtherHostProbes() async throws {
+        let (store, app, _) = makeIdentityStores()
+        let original = try await saveProfile("a", in: app)
+        await store.openPairingLink(try ticketLink(endpoint: original.endpoint))
+        let paired = try XCTUnwrap(app.activeConnectionProfile)
+        XCTAssertEqual(paired.installationID, "installation-b")
+        try app.setActiveConnectionProfileRoute(.managedTailcat)
+        XCTAssertNotNil(app.savedFallbackConnectionRoute)
+        let probe = try await app.hostProbeDescriptor(profileID: original.id)
+        XCTAssertTrue(probe.endpoints.isEmpty)
+        await XCTAssertThrowsErrorAsync(
+            try await LockScreenApprovalRouting.maintenanceClient(profileID: original.id, appStore: app)
+        ) { error in
+            guard case LockScreenApprovalRoutingError.sourceCredentialUnavailable = error else {
+                return XCTFail("升级后仍需保留新电脑的直连地址归属")
+            }
+        }
+    }
+
     // #1263：系统相机打开的配对链接没有指定要修复哪台电脑。名字和地址都不能替代安装身份。
     func testExternalTicketAddsDistinctInstallationAtSameNameAndAddress() async throws {
         let (store, app, keychain) = makeIdentityStores()

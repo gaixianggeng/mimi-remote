@@ -136,10 +136,13 @@ extension AppStore {
         let expected = Self.normalizedInstallationID(profile.installationID)
         var reserved = Set<String>()
         for other in connectionProfiles where other.id != profile.id {
-            guard !other.connectionRoute.usesTailcat,
-                  let installation = Self.normalizedInstallationID(other.installationID),
+            guard let installation = Self.normalizedInstallationID(other.installationID),
                   installation != expected else { continue }
             for endpoint in other.connectionCandidates {
+                // 托管升级保留原直连备选地址。只有签名用的回环占位地址不代表电脑。
+                if other.connectionRoute.usesTailcat && HostConnectionEndpointPolicy.isLoopbackEndpoint(endpoint) {
+                    continue
+                }
                 reserved.insert(Self.probeAddressKey(endpoint))
             }
         }
