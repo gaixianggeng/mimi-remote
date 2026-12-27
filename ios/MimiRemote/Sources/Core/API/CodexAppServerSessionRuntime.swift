@@ -221,7 +221,14 @@ actor CodexAppServerSessionRuntime {
     /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
     private(set) var configInvalidationSequence: UInt64 = 0
     private(set) var isRetired = false
-    var connection: CodexAppServerConnection?
+    // MainActor 在同步落库暂存页时也要识别已退役的连接，不能等待 actor 后再写旧页。
+    private nonisolated let receiptConnectionID = OSAllocatedUnfairLock(initialState: Optional<UUID>.none)
+    var connection: CodexAppServerConnection? {
+        didSet {
+            let current = isRetired ? nil : connection?.stateID
+            receiptConnectionID.withLock { $0 = current }
+        }
+    }
     let isAgyReader: Bool
     var agyReads = AgyReplayReads()
     var connectionAttempt: CodexAppServerConnectionAttempt?
@@ -508,6 +515,10 @@ actor CodexAppServerSessionRuntime {
         await probe.disconnect()
     }
 
+    nonisolated func isCurrentReceiptConnection(_ id: UUID) -> Bool {
+        receiptConnectionID.withLock { $0 == id }
+    }
+
     /// 候选主机只初始化共享 gateway，不 resume thread、不拉取任何业务数据。
     /// 提交后 SessionStore 会直接复用这条连接，避免 bootstrap 再次 initialize。
     /// `handshakeTimeout` 只约束这次握手；提交后的请求仍用 Runtime 的常规超时（#801）。
@@ -526,6 +537,7 @@ actor CodexAppServerSessionRuntime {
     func shutdownForHostSwitch() async {
         guard !isRetired else { return }
         isRetired = true
+        receiptConnectionID.withLock { $0 = nil }
         invalidateConfigSnapshot()
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
