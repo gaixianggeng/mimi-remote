@@ -75,11 +75,12 @@ struct LockScreenApprovalSettingsView: View {
             .settingsGroupRowStyle()
 
             if store.notificationsEnabled && !store.sourceWarnings.isEmpty {
+                let names = ConnectionProfileDisplayNames(appStore.connectionProfiles)
                 Section {
                     ForEach(appStore.connectionProfiles, id: \.id) { profile in
                         if let warning = store.sourceWarnings[profile.id] {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(profile.displayName)
+                                Text(names.standaloneName(for: profile.id) ?? profile.displayName)
                                     .font(themeStore.uiFont(.body))
                                 Text(L10n.text(warning))
                                     .font(themeStore.uiFont(.footnote))

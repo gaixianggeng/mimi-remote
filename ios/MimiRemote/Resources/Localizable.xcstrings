@@ -20902,6 +20902,23 @@
         }
       }
     },
+    "ui.host_switch_a11y_name_and_route": {
+      "comment": "Spoken name and saved route for two computers with the same display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@，%2$@"
+          }
+        }
+      }
+    },
     "ui.host_switch_a11y_pair": {
       "comment": "Joins the this-time and before VoiceOver segments in language-appropriate spacing.",
       "localizations": {
@@ -21034,6 +21051,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "切到 %@"
+          }
+        }
+      }
+    },
+    "ui.host_switch_effective_method": {
+      "comment": "Actual route used by a computer whose saved route is included in its display label.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "via %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "经%@"
           }
         }
       }

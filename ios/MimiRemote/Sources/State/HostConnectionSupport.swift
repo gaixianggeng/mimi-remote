@@ -472,7 +472,7 @@ extension AppStore {
             }) {
                 // 首次连接页只有遇到上次写入中断的同一台电脑才能复用。普通重复仍拒绝。
                 if case .recoverPending = selection, !needsCredentialRepair(for: saved.id) {
-                    throw ConnectionProfileError.duplicateInstallation(profileName: saved.displayName)
+                    throw ConnectionProfileError.duplicateInstallation(profileName: identityErrorName(for: saved))
                 }
                 target = .existingProfile(id: saved.id)
             } else {
@@ -484,6 +484,18 @@ extension AppStore {
         return (target, installationID)
     }
 
+    // 身份校验仍只比较安装 ID。报错时才按涉事档案解析用户现在看到的名称。
+    private func identityErrorName(for profile: ConnectionProfile) -> String {
+        ConnectionProfileDisplayNames(connectionProfiles).standaloneName(for: profile.id) ?? profile.displayName
+    }
+
+    func validateInstallationIdentity(actual: String?, for profile: ConnectionProfile) throws {
+        guard let expected = Self.normalizedInstallationID(profile.installationID) else { return }
+        guard Self.normalizedInstallationID(actual) == expected else {
+            throw ConnectionProfileError.installationIdentityMismatch(profileName: identityErrorName(for: profile))
+        }
+    }
+
     private func validateCandidateInstallationIdentity(
         _ installationID: String,
         target: PreparedConnectionProfileTarget
@@ -493,11 +505,7 @@ extension AppStore {
             guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
                 throw ConnectionProfileError.notFound
             }
-            try Self.validateInstallationIdentity(
-                actual: installationID,
-                expected: profile.installationID,
-                profileName: profile.displayName
-            )
+            try self.validateInstallationIdentity(actual: installationID, for: profile)
             try rejectDuplicateInstallation(
                 installationID,
                 excludingProfileID: profile.id
@@ -506,11 +514,7 @@ extension AppStore {
             try rejectDuplicateInstallation(installationID, excludingProfileID: id)
         case .currentOrNew:
             if let activeConnectionProfile {
-                try Self.validateInstallationIdentity(
-                    actual: installationID,
-                    expected: activeConnectionProfile.installationID,
-                    profileName: activeConnectionProfile.displayName
-                )
+                try self.validateInstallationIdentity(actual: installationID, for: activeConnectionProfile)
                 try rejectDuplicateInstallation(
                     installationID,
                     excludingProfileID: activeConnectionProfile.id
@@ -531,7 +535,7 @@ extension AppStore {
               }) else {
             return
         }
-        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
+        throw ConnectionProfileError.duplicateInstallation(profileName: identityErrorName(for: duplicate))
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
@@ -540,9 +544,7 @@ extension AppStore {
         guard let actualID = Self.normalizedInstallationID(version.installationID) else {
             throw ConnectionProfileError.installationIdentityRequired
         }
-        try Self.validateInstallationIdentity(
-            actual: actualID, expected: profile.installationID, profileName: profile.displayName
-        )
+        try self.validateInstallationIdentity(actual: actualID, for: profile)
         _ = refreshConnectionProfileHostMetadata(
             profileID: profile.id, expectedRevision: profile.revision, version: version
         )
@@ -1433,6 +1435,28 @@ struct HostSwitchPreviousHost: Equatable {
     let profileID: String
     let displayName: String
     let method: HostSwitchConnectionMethod
+
+    var qualifiedSpokenName: String?
+    var qualifiedMethodTitle: String?
+
+    var methodTitle: String { qualifiedMethodTitle ?? method.displayTitle }
+
+    var spokenName: String { qualifiedSpokenName ?? displayName }
+
+    func resolvingDisplayName(in names: ConnectionProfileDisplayNames) -> Self {
+        // 中转临时回退后，实际线路可能和另一台同名电脑的存档线路相同。
+        let spoken = names.spokenNameIfAmbiguous(for: profileID, alongside: method)
+        let title = spoken == nil ? names[profileID] : names.standaloneName(for: profileID)
+        guard let title else { return self }
+        let route = names.previousMethodTitle(for: profileID, name: title, method: method)
+        return Self(
+            profileID: profileID,
+            displayName: title,
+            method: method,
+            qualifiedSpokenName: spoken,
+            qualifiedMethodTitle: route == method.displayTitle ? nil : route
+        )
+    }
 }
 
 /// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
@@ -1453,9 +1477,9 @@ struct HostSwitchConnectionSummary: Equatable {
     var previousLine: String? {
         guard let previous else { return nil }
         if previousStillConnected {
-            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.method.displayTitle)
+            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.methodTitle)
         } else {
-            return L10n.format("ui.host_switch_before", previous.displayName, previous.method.displayTitle)
+            return L10n.format("ui.host_switch_before", previous.displayName, previous.methodTitle)
         }
     }
 
@@ -1479,9 +1503,9 @@ struct HostSwitchConnectionSummary: Equatable {
         guard let previous else { return thisTimeSpoken }
         let beforeSpoken: String
         if previousStillConnected {
-            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.displayName, previous.method.displayTitle)
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.spokenName, previous.methodTitle)
         } else {
-            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.displayName, previous.method.displayTitle)
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.spokenName, previous.methodTitle)
         }
         return L10n.format("ui.host_switch_a11y_pair", thisTimeSpoken, beforeSpoken)
     }
@@ -1492,7 +1516,37 @@ struct HostSwitchFailure: Equatable {
     let targetProfileID: String
     let targetName: String
     let summary: HostSwitchConnectionSummary
-    let guidance: String
+    private enum Guidance: Equatable {
+        case targetIdentityMismatch
+        case text(String)
+    }
+
+    private let detail: Guidance
+
+    var guidance: String {
+        switch detail {
+        case .targetIdentityMismatch:
+            return ConnectionProfileError.installationIdentityMismatch(profileName: targetName).localizedDescription
+        case .text(let message):
+            return message
+        }
+    }
+
+    /// 提示显示期间也可能改名。只更新当前可见名称，保留切换时记录的实际线路和连接状态。
+    func resolvingDisplayNames(in profiles: [ConnectionProfile]) -> Self {
+        let names = ConnectionProfileDisplayNames(profiles)
+        return Self(
+            targetProfileID: targetProfileID,
+            targetName: names.standaloneName(for: targetProfileID) ?? targetName,
+            summary: HostSwitchConnectionSummary(
+                thisTimeMethod: summary.thisTimeMethod,
+                thisTimeFailedToConnect: summary.thisTimeFailedToConnect,
+                previous: summary.previous?.resolvingDisplayName(in: names),
+                previousStillConnected: summary.previousStillConnected
+            ),
+            detail: detail
+        )
+    }
 
     var title: String {
         L10n.format("ui.host_switch_failed_title", targetName)
@@ -1514,17 +1568,23 @@ struct HostSwitchFailure: Equatable {
         hasActiveMimiEntitlement: Bool
     ) -> HostSwitchFailure {
         let isReachability = ConnectionFailureGuidance.isReachabilityFailure(error)
-        let guidance = isReachability
-            ? ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
+        let detail: Guidance
+        if let profileError = error as? ConnectionProfileError, case .installationIdentityMismatch = profileError {
+            // 身份不符指向本次目标。重复配对错误指向另一份档案，不能套用目标名称。
+            detail = .targetIdentityMismatch
+        } else if isReachability {
+            detail = .text(ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
                 for: targetRoute,
                 hasActiveMimiEntitlement: hasActiveMimiEntitlement
-            )
-            : ConnectionFailureGuidance.message(
+            ))
+        } else {
+            detail = .text(ConnectionFailureGuidance.message(
                 for: error,
                 route: targetRoute,
                 tailcatExperimentEnabled: targetRoute?.usesTailcat == true,
                 hasActiveMimiEntitlement: hasActiveMimiEntitlement
-            )
+            ))
+        }
         return HostSwitchFailure(
             targetProfileID: targetProfileID,
             targetName: targetName,
@@ -1534,7 +1594,7 @@ struct HostSwitchFailure: Equatable {
                 previous: previous,
                 previousStillConnected: previousStillConnected
             ),
-            guidance: guidance
+            detail: detail
         )
     }
 }
