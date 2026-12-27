@@ -205,7 +205,24 @@ struct FileQueuedTurnStore: QueuedTurnPersisting {
     }
 
     func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
-        let data = try QueuedTurnJSON.encode(snapshot, limit: maximumEncodedByteCount)
+        // Reject an impossible fit before allocating a second copy of the images.
+        // The encoded length below includes metadata and any required JSON escapes.
+        var remaining = maximumEncodedByteCount
+        for entries in snapshot.queuesBySessionID.values {
+            for entry in entries {
+                for case .image(let url, _) in entry.payload.input {
+                    let bytes = url.utf8.count
+                    guard bytes <= remaining else {
+                        throw QueuedTurnStoreError.storageTooLarge(maximumBytes: maximumEncodedByteCount)
+                    }
+                    remaining -= bytes
+                }
+            }
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let data = try encoder.encode(snapshot)
         guard data.count <= maximumEncodedByteCount else {
             throw QueuedTurnStoreError.storageTooLarge(maximumBytes: maximumEncodedByteCount)
         }
@@ -248,71 +265,5 @@ struct FileQueuedTurnStore: QueuedTurnPersisting {
             hash &*= 1_099_511_628_211
         }
         return String(hash, radix: 16)
-    }
-}
-
-// The persisted format stays v1 JSON. Encode all fields with Codable, leaving
-// short references only for large image URLs that cannot require JSON escapes.
-// No encoded images survive this save, and there is still one atomic write.
-private enum QueuedTurnJSON {
-    private static let minimumImageBytes = 256 * 1_024
-    private static let imageAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/:;,-._="
-    private static let imagePrefix = "__mimi_queue_image_"
-    private static let quotedPrefix = Data(("\"" + imagePrefix).utf8)
-
-    static func encode(_ snapshot: QueuedTurnProfileSnapshot, limit: Int) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        var reduced = snapshot
-        var images: [String: String] = [:]
-        var extraBytes = 0
-        for (session, entries) in snapshot.queuesBySessionID {
-            var queue = entries
-            let originalCount = images.count
-            for (index, entry) in entries.enumerated() {
-                for (position, input) in entry.payload.input.enumerated() {
-                    guard case .image(let url, let detail) = input else { continue }
-                    let size = url.utf8.count
-                    guard size >= minimumImageBytes, url.hasPrefix("data:image/") else { continue }
-                    guard size <= limit - extraBytes else {
-                        throw QueuedTurnStoreError.storageTooLarge(maximumBytes: limit)
-                    }
-                    // strspn stops at the first disallowed byte, including embedded NUL.
-                    // Quotes, backslashes, controls and non-ASCII use the regular encoder.
-                    guard url.withCString({ strspn($0, imageAlphabet) == size }) else { continue }
-                    let reference = imagePrefix + String(images.count)
-                    images[reference] = url
-                    extraBytes += size - reference.utf8.count
-                    queue[index].payload.input[position] = .image(url: reference, detail: detail)
-                }
-            }
-            if images.count != originalCount { reduced.queuesBySessionID[session] = queue }
-        }
-        let data = try encoder.encode(reduced)
-        guard data.count <= limit - extraBytes else {
-            throw QueuedTurnStoreError.storageTooLarge(maximumBytes: limit)
-        }
-        guard !images.isEmpty else { return data }
-
-        // Codable dictionaries have no fixed order. Expand only complete quoted
-        // references, exactly once each. A collision with any user field or a
-        // changed wire representation falls back to encoding the original value.
-        var output = Data(capacity: data.count + extraBytes)
-        var start = data.startIndex
-        while let match = data.range(of: quotedPrefix, in: start..<data.endIndex) {
-            guard let end = data[match.upperBound...].prefix(16).firstIndex(of: 0x22) else {
-                return try encoder.encode(snapshot)
-            }
-            let reference = String(decoding: data[(match.lowerBound + 1)..<end], as: UTF8.self)
-            guard let url = images.removeValue(forKey: reference) else { return try encoder.encode(snapshot) }
-            output.append(data[start...match.lowerBound])
-            if url.utf8.withContiguousStorageIfAvailable({ output.append($0) }) == nil {
-                output.append(Data(url.utf8))
-            }
-            start = end
-        }
-        output.append(data[start...])
-        guard images.isEmpty, output.count == data.count + extraBytes else { return try encoder.encode(snapshot) }
-        return output
     }
 }
