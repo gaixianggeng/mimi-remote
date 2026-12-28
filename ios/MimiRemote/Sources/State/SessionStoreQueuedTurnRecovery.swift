@@ -193,7 +193,30 @@ extension SessionStore {
         return true
     }
 
-    func reconcilePersistedQueuedTurns() async {
+    // 预览把运行态降为 idle。点读只能补上明确的活动回合，不能确认目录、写入能力或空闲。
+    private func bindQueuedPreviewTurn(
+        _ preview: AgentSession, detail: AgentSession, queue: [QueuedTurnEntry]
+    ) {
+        guard detail.id == preview.id, detail.projectID == preview.projectID,
+              SessionIndexStore.isSession(detail, inRuntime: preview.runtimeProvider ?? preview.source),
+              let workspace = workspacesByID[preview.projectID],
+              matchesSessionIndexDirectory(preview.dir, workspace.path),
+              matchesSessionIndexDirectory(detail.dir, workspace.path),
+              detail.cwdMissing != true, detail.isRunning,
+              let turnID = detail.activeTurnID, !turnID.isEmpty else { return }
+        var updated = queue
+        var changed = false
+        for index in updated.indices where updated[index].dispatchState == .waiting
+            && updated[index].waitsForAcceptedTurnStart != true && updated[index].expectedTurnID != turnID {
+            updated[index].expectedTurnID = turnID
+            changed = true
+        }
+        if changed {
+            mutateAndPersistQueuedTurns { setQueuedTurns(updated, sessionID: preview.id) }
+        }
+    }
+
+    func reconcilePersistedQueuedTurns(only sessionIDs: Set<SessionID>? = nil) async {
         guard !Task.isCancelled else { return }
         retryQueuedTurnRestoreIfNeeded()
         guard !queuedRunningTurnsBySessionID.isEmpty,
@@ -225,6 +248,33 @@ extension SessionStore {
         for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
             guard isCurrentRecovery() else { return }
             guard queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false else { continue }
+            if let sessionIDs {
+                // 预览确认只唤醒仍存在的行。前一项核对期间，用户可能已经移除后一项目录。
+                guard sessionIDs.contains(sessionID), let live = sessionsByID[sessionID],
+                      canUseQueuedSessionIndex(live) else { continue }
+            }
+            if sessionsByID[sessionID]?.cwdMissing != true {
+                queuedPreviewRecoveryIDs.remove(sessionID)
+            }
+            guard !invalidatedSessionPreviewIDs.contains(sessionID) else { continue }
+            if isCachedPreviewSession(sessionID) {
+                guard let preview = sessionsByID[sessionID], currentSessionMatchingPreview(preview) != nil,
+                      !deferredGlobalRevocations(for: hostScope).contains(sessionID),
+                      let queue = queuedRunningTurnsBySessionID[sessionID] else { continue }
+                let response = try? await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
+                guard isCurrentRecovery() else { return }
+                guard preview.sessionIndexPreviewOrigin == sessionIndexPreviewOrigin,
+                      currentSessionMatchingPreview(preview) != nil,
+                      !deferredGlobalRevocations(for: hostScope).contains(sessionID),
+                      queuedRunningTurnsBySessionID[sessionID] == queue else { continue }
+                if isCachedPreviewSession(sessionID) {
+                    if let response {
+                        bindQueuedPreviewTurn(preview, detail: response.session, queue: queue)
+                    }
+                    continue
+                }
+                // 点读期间已到达联机页，只使用当前索引。
+            }
             if sessionsByID[sessionID] == nil {
                 do {
                     let response = try await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
@@ -326,7 +376,11 @@ extension SessionStore {
             // The active turn may have changed during any of the history requests,
             // including the last one timing out. Bind only to the current session.
             guard let authoritativeSession = sessionsByID[sessionID],
-                  queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else {
+                  canUseQueuedSessionIndex(authoritativeSession) else {
+                if sessionIDs == nil { ensureQueuedSessionMonitoring(sessionID: sessionID) }
+                continue
+            }
+            guard queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else {
                 ensureQueuedSessionMonitoring(sessionID: sessionID)
                 continue
             }

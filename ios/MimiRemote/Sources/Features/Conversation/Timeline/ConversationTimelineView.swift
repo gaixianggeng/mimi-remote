@@ -831,6 +831,7 @@ struct ConversationTimelineView: View {
         guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
               !scrollController.isInteracting, scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
               let id = displayedSessionID, id == sessionStore.selectedSessionID,
+              !sessionStore.isCachedPreviewSession(id),
               let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
         let lease = sessionStore.currentSelectionLease()

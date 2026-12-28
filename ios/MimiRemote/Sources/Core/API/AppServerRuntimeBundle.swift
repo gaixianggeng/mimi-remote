@@ -352,10 +352,15 @@ final class AppServerRuntimeBundle {
         try runtime(for: routes.runtimeProvider(for: sessionID))
     }
 
+    /// 旧服务的通道 ID 不一定是运行时名称，识别方式和实际网关选择保持一致。
+    private static func matchesRuntime(_ runtime: String, channel: CodexAppServerChannelMetadata) -> Bool {
+        CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
+            CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime
+    }
+
     static func preferredAvailableRuntimeProvider(in config: CodexAppServerConfigResponse) -> String? {
         let codexChannel = config.channels.first {
-            CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+            matchesRuntime("codex", channel: $0)
         }
         if codexChannel?.gatewayAvailable == true
             || (config.channels.isEmpty && config.runtime.gatewayAvailable) {
@@ -485,16 +490,13 @@ final class AppServerRuntimeBundle {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(raw)
         if runtime == "codex" {
             let channel = config.channels.first {
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                    CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+                matchesRuntime("codex", channel: $0)
             }
             return channel?.gatewayAvailable
                 ?? (config.channels.isEmpty && config.runtime.gatewayAvailable)
         }
         return config.channels.contains { channel in
-            (CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime) &&
-                channel.gatewayAvailable
+            matchesRuntime(runtime, channel: channel) && channel.gatewayAvailable
         }
     }
 
@@ -597,7 +599,10 @@ final class AppServerRuntimeBundle {
         return Self.channelAvailable(runtimeProvider: "codex", in: config) ? "codex" : nil
     }
 
-    func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws {
+    /// 主机可用而 AGY 暂不可用时返回局部提示。只在另一条通道实际握手后才允许提交。
+    @discardableResult
+    func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws -> String? {
+        let deadline = handshakeTimeout.map { Date().addingTimeInterval($0) }
         let config = try await currentConfiguration()
         guard let preferred = Self.preferredAvailableRuntimeProvider(in: config) else {
             let diagnostics = Self.channelDiagnostics(in: config)
@@ -607,15 +612,59 @@ final class AppServerRuntimeBundle {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
         if preferred == Self.nativeRuntimeProvider {
-            guard harness != nil else {
+            guard let harness else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
             guard try Self.nativeHarnessIsConfigured(in: config) else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
-            return
+            // 旧配置可能省略 enabled。只有明确禁用 AGY 才可跳过备用通道的实际握手。
+            if config.channels.contains(where: { channel in
+                channel.enabled != false && !channel.gatewayAvailable && Self.matchesRuntime("agy", channel: channel)
+            }) {
+                let remaining = deadline?.timeIntervalSinceNow
+                if let remaining, remaining <= 0 { throw URLError(.timedOut) }
+                try await Self.checkNativeAvailability(harness, remaining: remaining)
+                try Task.checkCancellation()
+            }
+            return nil
         }
-        try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
+        do {
+            try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
+            return nil
+        } catch {
+            try Task.checkCancellation()
+            guard preferred == "agy", CodexAppServerConnectionError.isAgyAdapterFailure(error) else { throw error }
+            let remaining = deadline?.timeIntervalSinceNow
+            if let remaining, remaining <= 0 { throw URLError(.timedOut) }
+            if let alternate = appServerRuntimeOrder.first(where: { provider in
+                provider != preferred && config.channels.contains { channel in
+                    channel.enabled != false && channel.gatewayAvailable && Self.matchesRuntime(provider, channel: channel)
+                }
+            }) {
+                try await runtime(for: alternate).prepareForHostActivation(handshakeTimeout: remaining)
+            } else if let harness, try Self.nativeHarnessIsConfigured(in: config) {
+                try await Self.checkNativeAvailability(harness, remaining: remaining)
+            } else {
+                throw error
+            }
+            try Task.checkCancellation()
+            return UserFacingError(error).message
+        }
+    }
+
+    private static func checkNativeAvailability(_ harness: HarnessSessionClient, remaining: TimeInterval?) async throws {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await harness.channelAvailable() }
+            if let remaining {
+                group.addTask {
+                    try await Task.sleep(for: .seconds(remaining))
+                    throw URLError(.timedOut)
+                }
+            }
+            guard try await group.next() == true else { throw CodexAppServerSessionRuntimeError.gatewayUnavailable }
+        }
     }
 
     func shutdownForHostSwitch() async {

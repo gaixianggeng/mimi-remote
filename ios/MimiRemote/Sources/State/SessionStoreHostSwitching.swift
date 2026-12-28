@@ -165,7 +165,11 @@ extension SessionStore {
             stopNativeHarnessHostEvents()
             stopNativeHarnessDirectory()
             cancelMimiRelay()
+            if !appStore.isConfigured {
+                removeSessionIndexDiskCache(profileID: appStore.activeHostScope.profileID)
+            }
             if !appStore.isConfigured, let profileID = currentQueuedTurnProfileID {
+                removeSessionIndexDiskCache(profileID: profileID)
                 do {
                     try queuedTurnStore.remove(profileID: profileID)
                     queuedTurnStorageErrorMessage = nil
@@ -449,7 +453,7 @@ extension SessionStore {
         pushRegistrationStore?.resultCache.remove(profileID: profileID)
         // Profile 已删除后不再保留事务锁；token 同时失效，迟到请求不会重新写回已清理的偏好。
         discardSessionArchiveMutationState(profileID: profileID)
-        hostWarmSnapshotCache.remove(profileID: profileID)
+        removeSessionIndexDiskCache(profileID: profileID)
         conversationStore.remove(profileID: profileID)
         logStore.remove(profileID: profileID)
         contextStore.remove(profileID: profileID)
@@ -860,8 +864,14 @@ extension SessionStore {
         // 旧 WebSocket、runtime bundle、connectionGeneration 和当前会话数据都保持不变。
         let previousHostScope = appStore.activeHostScope
         let previousProfileID = previousHostScope.profileID
-        let previousWarmSnapshot = makeHostWarmSnapshot(profileID: previousProfileID)
+        let previousProfiles = appStore.connectionProfiles
+        let previousIndexGeneration = activeSessionIndexInvalidationGeneration
+        let previousIndexUnavailable = appStore.requiresRePairing || connectionTermination == .credentialsInvalid
+            || appStore.ephemeralLocalProfileID == previousProfileID
         let didChange = try await appStore.commitConnectionSettings(prepared, isStillCurrent: isStillCurrent)
+        // Keychain 写入期间，旧主机仍可能移除工作区或撤销单个会话。
+        // 列表要在提交后、断开旧连接前读取，并继续归到原来的档案。
+        let previousWarmSnapshot = makeHostWarmSnapshot(for: previousHostScope)
         if didChange {
             for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
                 markDispatchingQueuedTurnsNeedsConfirmation(
@@ -888,15 +898,43 @@ extension SessionStore {
             let activeProfileID = appStore.activeHostScope.profileID
             // activeHostState 已原子提交后再切换所有高频 Store namespace。
             // 延迟 delta/flush 自己捕获旧 ScopedSessionID，因此迟到结果不会写入新 Mac。
+            if previousProfileID != activeProfileID {
+                trimListContexts(keeping: Set(previousWarmSnapshot.sessions.map(\.id)))
+            }
             conversationStore.activate(profileID: activeProfileID)
             logStore.activate(profileID: activeProfileID)
             contextStore.activate(profileID: activeProfileID, installationID: appStore.activeHostScope.installationID)
             terminalStreamStore.removeAll(profileID: previousProfileID)
-            Task {
-                await hostWarmSnapshotCache.store(previousWarmSnapshot)
+            let activeHostScope = appStore.activeHostScope
+            let replacedInstallationForSameProfile = activeHostScope.profileID == previousHostScope.profileID
+                && activeHostScope.installationID != previousHostScope.installationID
+            // 等待新电脑写入 Keychain 时，旧电脑可能已经撤销了索引。提交成功会清除终态，
+            // 因此也要核对等待前的代次，避免把已清理的会话重新存为暖快照。
+            let mustDiscardPreviousIndex = previousIndexUnavailable
+                || previousIndexGeneration != activeSessionIndexInvalidationGeneration
+            if !replacedInstallationForSameProfile && !mustDiscardPreviousIndex {
+                flushPendingSessionIndexDiskCachePersist(for: previousHostScope)
+            }
+            // 暖快照已过滤尚未确认的预览。保留其他目录的联机会话、当前选择和翻页位置。
+            // 纯预览主机切回时仍走磁盘回放，以恢复只读标记和上次确认时间。
+            let onlyPreviews = !cachedPreviewSessionIDs.isEmpty && previousWarmSnapshot.sessions.isEmpty
+            if replacedInstallationForSameProfile || mustDiscardPreviousIndex || onlyPreviews {
+                hostWarmSnapshotCache.remove(profileID: previousProfileID)
+            } else {
+                Task {
+                    await hostWarmSnapshotCache.store(previousWarmSnapshot)
+                }
             }
             clearConnectionData()
-            let activeHostScope = appStore.activeHostScope
+            // 从 B 切到此前未绑定安装的 A 时，首次绑定 A 也会改变其安装身份。
+            let previousTargetInstallation = previousProfiles.first { $0.id == activeProfileID }.map {
+                $0.installationID ?? AppStore.unboundInstallationID(profileID: $0.id)
+            }
+            if replacedInstallationForSameProfile
+                || previousTargetInstallation.map({ $0 != activeHostScope.installationID }) == true {
+                removeSessionIndexDiskCache(profileID: activeProfileID)
+                forgetInitialSessionLibrary(profileID: activeProfileID)
+            }
             if activeHostScope.profileID != previousHostScope.profileID
                 || activeHostScope.installationID != previousHostScope.installationID {
                 // 提交到清空旧数据之间，旧主机的会话可能已被补进新档案的路由表；换档案时清掉，
@@ -906,6 +944,8 @@ extension SessionStore {
             if let warmSnapshot = hostWarmSnapshotCache.snapshot(for: appStore.activeHostScope.profileID) {
                 applyHostWarmSnapshot(warmSnapshot)
                 HostSwitchSignpost.event("warm_snapshot_visible")
+            } else {
+                hydrateSessionIndexFromDiskCacheIfNeeded()
             }
             reloadQueuedTurns()
         } else if appStore.activeHostScope != previousHostScope {
@@ -935,9 +975,13 @@ extension SessionStore {
         return didChange
     }
 
-    private func makeHostWarmSnapshot(profileID: String) -> HostWarmSnapshot {
-        var firstPageSessions = Array(sessions.prefix(Self.initialSessionPageLimit))
-        if let selectedSessionID,
+    private func makeHostWarmSnapshot(for host: HostScope) -> HostWarmSnapshot {
+        let excluded = cachedPreviewSessionIDs.union(deferredGlobalRevocations(for: host))
+        var firstPageSessions = excluded.isEmpty
+            ? Array(sessions.prefix(Self.initialSessionPageLimit))
+            : Array(sessions.lazy.filter { !excluded.contains($0.id) }.prefix(Self.initialSessionPageLimit))
+        let selection = selectedSessionID.flatMap { excluded.contains($0) ? nil : $0 }
+        if let selectedSessionID = selection,
            !firstPageSessions.contains(where: { $0.id == selectedSessionID }),
            let selectedSession = sessionsByID[selectedSessionID] {
             if firstPageSessions.count == Self.initialSessionPageLimit {
@@ -947,14 +991,34 @@ extension SessionStore {
         }
         let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        var offlineAliases = Set<SessionID>()
+        let globalOnly = firstPageSessions.compactMap { session -> SessionID? in
+            guard let workspace = workspacesByID[session.projectID] else {
+                return controlledGlobalSessionIDs.contains(session.id) ? session.id : nil
+            }
+            switch sessionIndexDirectoryEvidence(for: session, in: workspace, host: host) {
+            case .local:
+                return nil
+            case .directory:
+                if session.dir != workspace.path { offlineAliases.insert(session.id) }
+                return nil
+            case .warmAlias:
+                offlineAliases.insert(session.id)
+                return controlledGlobalSessionIDs.contains(session.id) ? session.id : nil
+            case .missing:
+                return session.id
+            }
+        }
         return HostWarmSnapshot(
-            profileID: profileID,
+            profileID: host.profileID,
             projects: Array(projects.prefix(50)),
             recentWorkspaces: Array(recentWorkspaces.prefix(50)),
             sidebarProjects: Array(sidebarProjects.prefix(50)),
             sessions: firstPageSessions,
+            globalOnlySessionIDs: Set(globalOnly),
+            offlineAliasSessionIDs: offlineAliases,
             selectedProjectID: selectedProjectID,
-            selectedSessionID: selectedSessionID,
+            selectedSessionID: selection,
             selectedProjectCursor: selectedProjectID.flatMap { sessionPageCursorByProjectID[$0] },
             selectedProjectHasMore: selectedProjectID.flatMap { sessionHasMoreByProjectID[$0] } ?? false,
             blockingTaskCount: blockingTaskCount,
@@ -978,7 +1042,15 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
-        sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
+        if !snapshot.globalOnlySessionIDs.isEmpty {
+            controlledGlobalSessionIDs = snapshot.globalOnlySessionIDs
+        }
+        let restored = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
+        // The outgoing list was cleared before applying this warm snapshot.
+        // Rebuild only missing summaries, preserving richer live context.
+        ingestSessionContexts(restored.filter { contextStore.context(for: $0.id) == nil })
+        sessions = restored
+        hydrateSessionIndexFromDiskCacheIfNeeded(warmSnapshot: snapshot)
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

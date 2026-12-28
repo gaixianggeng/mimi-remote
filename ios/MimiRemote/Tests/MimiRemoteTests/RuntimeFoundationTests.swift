@@ -5,7 +5,7 @@ import XCTest
 @MainActor
 final class RuntimeFoundationTests: XCTestCase {
     func testSessionNotificationRoutePreservesAllKnownRuntimesAndRejectsUnknown() throws {
-        for raw in ["codex", "Claude", "AGY", "antigravity", "DEEPSEEK", "claude-code"] {
+        for raw in ["codex", "Claude", "AGY", "antigravity", "DEEPSEEK", "claude-code", "Pi"] {
             let route = SessionNotificationRoute.current(
                 profileID: "host-1",
                 projectID: "proj-1",
@@ -46,6 +46,25 @@ final class RuntimeFoundationTests: XCTestCase {
             bundle.secondaryRuntimeEntries.map(\.provider),
             ["claude", "agy", "deepseek"]
         )
+    }
+
+    func testPiUsesOwnChannelAndRequiresExplicitUnrestrictedTextInput() throws {
+        let bundle = AppServerRuntimeBundle(endpoint: "http://127.0.0.1:8787", token: "test")
+        let pi = try bundle.runtime(for: "pi")
+        XCTAssertFalse(pi === bundle.codex)
+        XCTAssertEqual(WorkspaceSessionRuntimeChoice.confirmedAvailable(runtimeProviders: ["pi"], enabledRuntimes: [.pi]), [.pi])
+        XCTAssertEqual(SessionRuntimePresentation(runtimeProvider: "pi", source: "cli").kind, .pi)
+        XCTAssertFalse(RuntimeFeatureSupport.supportsAttachments(for: "pi"))
+        XCTAssertFalse(RuntimeFeatureSupport.supportsRuntimeSlashCommandCatalog(for: "pi"))
+        XCTAssertFalse(RuntimeFeatureSupport.supportsPlanning(for: "pi"))
+        XCTAssertEqual(RuntimeFeatureSupport.permissionModes(for: "pi"), [.fullAccess])
+        var options = CodexAppServerTurnOptions.default
+        options.runtimeProvider = "pi"
+        ComposerPermissionMode.readOnly.apply(to: &options)
+        XCTAssertNotNil(RuntimeFeatureSupport.fullAccessError(options.sanitizedForRuntimePolicy()))
+        ComposerPermissionMode.fullAccess.apply(to: &options)
+        XCTAssertNil(RuntimeFeatureSupport.fullAccessError(options.sanitizedForRuntimePolicy()))
+        XCTAssertEqual(options.sanitizedForRuntimePolicy().approvalPolicy, .never)
     }
 
     func testSlashCommandCatalogKeySeparatesRuntimeProviders() {

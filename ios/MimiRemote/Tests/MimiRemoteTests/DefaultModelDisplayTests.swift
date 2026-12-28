@@ -20,7 +20,8 @@ final class DefaultModelDisplayTests: XCTestCase {
             CodexAppServerModelOption(id: "gpt-custom", title: "Custom GPT", isDefault: true),
             CodexAppServerModelOption(id: "opus", title: "Claude Opus 9.2", runtimeProvider: "claude", isDefault: true),
             CodexAppServerModelOption(id: "gemini-4-carbon", title: "Gemini 4 Carbon", runtimeProvider: "agy", isDefault: true),
-            CodexAppServerModelOption(id: "deepseek-chat", title: "DeepSeek Chat", provider: "local", runtimeProvider: "deepseek", isDefault: true)
+            CodexAppServerModelOption(id: "deepseek-chat", title: "DeepSeek Chat", provider: "local", runtimeProvider: "deepseek", isDefault: true),
+            CodexAppServerModelOption(id: "pi-default", title: "Pi", runtimeProvider: "pi", isDefault: true)
         ]
         for runtime in DefaultModelRuntime.allCases {
             let selection = try XCTUnwrap(DefaultModelPreferences.resolvedSelection(

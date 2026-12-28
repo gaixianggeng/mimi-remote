@@ -54,6 +54,96 @@ final class SessionHistoryReadStateTests: XCTestCase {
         return try XCTUnwrap(states[sessionID])
     }
 
+    func testSceneCannotResurrectRemovedPreviewOrCompletePendingTurnOnFailedRestore() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: false, online: false)
+    }
+
+    func testSceneRestoresOnlyCurrentPreviewAfterAnotherOfflineLaunch() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: true, online: false)
+    }
+
+    func testSceneCanRestoreConfirmedSessionAfterPreviewWasRemoved() async throws {
+        try await checkPreviewSceneRestoration(keepIndex: false, online: true)
+    }
+
+    private func checkPreviewSceneRestoration(keepIndex: Bool, online: Bool) async throws {
+        let profile = "scene-preview"
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://example.invalid",
+            token: "fixture",
+            profileTarget: .newProfile(id: profile, displayName: "Demo"),
+            installationID: "fixture"
+        ))
+        let workspace = AgentWorkspace(id: projectID, name: "Scene", path: "/work/scene")
+        let recent = RecentWorkspaceStore(defaults: defaults)
+        recent.save([workspace], profileID: profile)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let disk = SessionIndexDiskCache(directoryURL: directory)
+        defer { disk.removeAll() }
+        let live = makeSession(
+            id: sessionID, projectID: projectID, title: "Live", status: "running",
+            source: "codex", runtimeProvider: "codex", activeTurnID: "pending", updatedAt: Date()
+        )
+        XCTAssertTrue(disk.save(profileID: profile, sessions: [live]))
+        var running = SessionHistoryReadState()
+        running.observedRunning = true
+        running.pendingTurnID = "pending"
+        readStateStore.save([sessionID: running], profileID: profile)
+        func launch() -> SessionStore {
+            let client = MockSessionStoreClient(
+                projects: [], sessions: [],
+                workspaceSessions: online ? [projectID: [live]] : [:],
+                workspaceSessionsError: online ? [:] : [projectID: URLError(.notConnectedToInternet)]
+            )
+            let store = SessionStore(
+                appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: recent, sessionHistoryReadStateStore: readStateStore,
+                clientFactory: { client }, webSocketFactory: { MockWebSocketClient() },
+                sessionIndexDiskCache: disk
+            )
+            store.reloadRecentWorkspaces()
+            return store
+        }
+
+        let first = launch()
+        let preview = try XCTUnwrap(first.sessionsByID[sessionID])
+        XCTAssertNotNil(preview.sessionIndexPreviewOrigin)
+        let snapshot = SessionRestoreSnapshot(profileID: profile, endpoint: appStore.endpoint, session: preview)
+        let saved = try JSONEncoder().encode(snapshot).base64EncodedString()
+        let route = WorkbenchRestorationRoute.session(id: sessionID, source: .sessions)
+        let decoded = try XCTUnwrap(route.restoreSnapshot(
+            from: saved, currentProfileID: profile, currentEndpoint: appStore.endpoint
+        ))
+        XCTAssertTrue(decoded.endpoint.isEmpty)
+        XCTAssertTrue(decoded.session.dir.isEmpty)
+        XCTAssertTrue(decoded.session.project.isEmpty)
+        XCTAssertTrue(decoded.session.title.isEmpty)
+        XCTAssertFalse(decoded.session.allowsDirectInput)
+        XCTAssertNil(decoded.session.sessionIndexPreviewOrigin)
+        XCTAssertNil(route.restoreSnapshot(
+            from: saved, currentProfileID: "another", currentEndpoint: appStore.endpoint
+        ))
+        if !keepIndex { disk.remove(profileID: profile) }
+        let next = launch()
+        defer { next.cancelPendingSessionIndexDiskCachePersist() }
+        XCTAssertEqual(next.isCachedPreviewSession(sessionID), keepIndex)
+        let restored = await next.resolveSessionForRestore(decoded)
+        if online {
+            XCTAssertEqual(restored?.title, live.title)
+            XCTAssertFalse(next.isCachedPreviewSession(sessionID))
+        } else if keepIndex {
+            XCTAssertNotEqual(preview.sessionIndexPreviewOrigin, restored?.sessionIndexPreviewOrigin)
+            XCTAssertEqual(restored?.sessionIndexPreviewOrigin, next.sessionIndexPreviewOrigin)
+            XCTAssertTrue(next.isCachedPreviewSession(sessionID))
+        } else {
+            XCTAssertNil(restored)
+            XCTAssertNil(next.sessionsByID[sessionID])
+        }
+        XCTAssertEqual(next.historyReadStateBySessionID[sessionID]?.observedRunning, true)
+        XCTAssertEqual(next.historyReadStateBySessionID[sessionID]?.pendingTurnID, "pending")
+        XCTAssertNil(next.historyReadStateBySessionID[sessionID]?.latestCompletion)
+    }
+
     func testBackdatedActivityAfterUpgradeKeepsReadAndLaterContinuationStillMarksUnread() throws {
         // 旧 bridge：桌面端续期把 mtime 改成 2000，列表首次见到时建立已读基线。
         let legacyStore = makeStore()
@@ -550,5 +640,143 @@ extension SessionHistoryReadStateTests {
         XCTAssertEqual(store.sessionsByID[id]?.desktopTurn, held ? .ended("three") : nil)
         XCTAssertEqual(store.historyReadStateBySessionID[id]?.latestCompletion?.turnID, "three")
         XCTAssertTrue(store.unreadHistorySessionIDs.contains(id))
+    }
+}
+
+// 从缓存切到实时行时，补页、推送先后到达都不能直接消掉较新回合的未读。
+extension CodexSessionStateTests {
+    func testQueuedFillReplayCannotOvertakeLivePreviewConfirmation() async throws {
+        try await checkQueuedReplay(newerTurn: false)
+    }
+
+    func testQueuedReplayNeedsConfirmationWhenNewerTurnOvertakesPage() async throws {
+        try await checkQueuedReplay(newerTurn: true)
+    }
+
+    func testQueuedReplayAfterScrollStillWaitsForConfirmationOfNewerTurn() async throws {
+        try await checkQueuedReplay(newerTurn: true, replayAfterScroll: true)
+    }
+
+    func testLatePageCanRecoverOnlyRecognizedSameConnectionRevisions() throws {
+        let connection = UUID()
+        let mark = try pageReceipt("mark", on: connection, observed: 2)
+        let newer = try pageReceipt("newer", on: connection, observed: 5)
+        let replay = try pageReceipt("previous", on: connection, unread: false, observed: 6)
+        var order = CodexReceiptOrder()
+        XCTAssertTrue(order.accept(mark, after: nil, from: .snapshot))
+        XCTAssertTrue(order.accept(newer, after: mark, from: .notification))
+
+        var foreign = order
+        let other = try pageReceipt("mark", on: UUID(), observed: 2)
+        XCTAssertFalse(foreign.accept(other, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertTrue(foreign.accept(replay, after: newer, from: .notification))
+        var unknown = order
+        let unseen = try pageReceipt("unseen", on: connection, observed: 2)
+        XCTAssertFalse(unknown.accept(unseen, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertTrue(unknown.accept(replay, after: newer, from: .notification))
+
+        XCTAssertFalse(order.accept(mark, after: newer, from: .snapshot, pageReplaced: ["previous"]))
+        XCTAssertEqual(order.newest, 5)
+        XCTAssertEqual(order.snapshotFloor, 0)
+        XCTAssertNil(order.pendingConfirmation)
+        XCTAssertFalse(order.accept(replay, after: newer, from: .notification))
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: replay) == true)
+        let confirmed = try pageReceipt("previous", on: connection, unread: false, observed: 7)
+        XCTAssertTrue(order.accept(confirmed, after: newer, from: .snapshot))
+        XCTAssertNil(order.pendingConfirmation)
+    }
+
+    func testLatePageCannotEvictRecentVersionsOrReplacePendingCheck() throws {
+        let connection = UUID()
+        var order = CodexReceiptOrder()
+        var current = try pageReceipt("0", on: connection, observed: 1)
+        XCTAssertTrue(order.accept(current, after: nil, from: .snapshot))
+        for index in 1...8 {
+            let next = try pageReceipt(String(index), on: connection, observed: UInt64(index + 1))
+            XCTAssertTrue(order.accept(next, after: current, from: .snapshot))
+            current = next
+        }
+        let pending = try pageReceipt("4", on: connection, unread: false, observed: 10)
+        XCTAssertFalse(order.accept(pending, after: current, from: .notification))
+        let late = try pageReceipt("7", on: connection, observed: 2)
+        XCTAssertFalse(order.accept(late, after: current, from: .snapshot, pageReplaced: ["earlier"]))
+        XCTAssertEqual(order.newest, 9)
+        XCTAssertEqual(order.snapshotFloor, 10)
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: pending) == true)
+        let oldest = try pageReceipt("0", on: connection, unread: false, observed: 11)
+        XCTAssertFalse(order.accept(oldest, after: current, from: .notification))
+        XCTAssertTrue(order.pendingConfirmation?.sameVersion(as: oldest) == true)
+    }
+}
+
+extension SessionHistoryReadStateTests {
+    func testReadStateStoreFollowsAnotherWriterRemovalAndReset() throws {
+        let other = SessionHistoryReadStateStore(defaults: defaults)
+        func read(_ profileID: String) -> [SessionID: SessionHistoryReadState] {
+            SessionHistoryReadStateStore(defaults: defaults).load(
+                profileID: profileID, legacyEndpoint: "", profiles: []
+            )
+        }
+        var first = SessionHistoryReadState()
+        first.observedRunning = true
+        var second = SessionHistoryReadState()
+        second.pendingTurnID = "other-turn"
+        readStateStore.save(["same": first], profileID: "first")
+        other.save(["same": second], profileID: "second")
+        first.pendingTurnID = "updated-turn"
+        readStateStore.save(["same": first], profileID: "first")
+        XCTAssertEqual(read("first")["same"], first)
+        XCTAssertEqual(read("second")["same"], second)
+        other.remove(profileID: "second")
+        readStateStore.save(["same": first], profileID: "first")
+        XCTAssertTrue(read("second").isEmpty)
+        defaults.removeObject(forKey: readStateStore.key)
+        readStateStore.save(["same": second], profileID: "second")
+        XCTAssertTrue(read("first").isEmpty)
+        XCTAssertEqual(read("second")["same"], second)
+    }
+
+    func testReadStateStorePreservesUnreadableBytesUntilRecovery() throws {
+        let damaged = Data(#"{"byProfileID":{"other":"#.utf8)
+        let key = readStateStore.key
+        var state = SessionHistoryReadState()
+        state.observedRunning = true
+        readStateStore.save(["row": state], profileID: "first")
+        defaults.set(damaged, forKey: key)
+        let result = readStateStore.load(profileID: "first", legacyEndpoint: "", profiles: [])
+        XCTAssertTrue(result.isEmpty)
+        readStateStore.save(["row": state], profileID: "first")
+        readStateStore.remove(profileID: "first")
+        XCTAssertEqual(defaults.data(forKey: key), damaged)
+        defaults.set("unexpected value", forKey: key)
+        readStateStore.save(["row": state], profileID: "first")
+        XCTAssertEqual(defaults.string(forKey: key), "unexpected value")
+        defaults.removeObject(forKey: key)
+        readStateStore.save(["row": state], profileID: "first")
+        XCTAssertEqual(
+            SessionHistoryReadStateStore(defaults: defaults).load(
+                profileID: "first", legacyEndpoint: "", profiles: []
+            )["row"], state
+        )
+    }
+
+    func testReadStateStoreKeepsUniqueLegacyMigrationAcrossRepeatedSaves() throws {
+        let endpoint = "https://offline.invalid"
+        let first = ConnectionProfile(id: "first", displayName: "A", endpoint: endpoint, lastSuccessfulAt: nil)
+        let second = ConnectionProfile(id: "second", displayName: "B", endpoint: endpoint, lastSuccessfulAt: nil)
+        var storage = SessionHistoryReadStateStore.Storage()
+        var state = SessionHistoryReadState()
+        state.pendingTurnID = "prior"
+        storage.byEndpoint[AgentAPIClient.normalizedEndpoint(endpoint)] = ["shared": state]
+        defaults.set(try JSONEncoder().encode(storage), forKey: readStateStore.key)
+        let ambiguous = readStateStore.load(profileID: first.id, legacyEndpoint: endpoint, profiles: [first, second])
+        XCTAssertTrue(ambiguous.isEmpty)
+        let migrated = readStateStore.load(profileID: first.id, legacyEndpoint: endpoint, profiles: [first])
+        XCTAssertEqual(migrated["shared"], state)
+        state.pendingTurnID = "next"
+        readStateStore.save(["shared": state], profileID: first.id)
+        readStateStore.remove(profileID: first.id)
+        let fresh = SessionHistoryReadStateStore(defaults: defaults)
+        XCTAssertTrue(fresh.load(profileID: second.id, legacyEndpoint: endpoint, profiles: [second]).isEmpty)
     }
 }

@@ -1,7 +1,87 @@
 import Foundation
 
-// 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
+/// 同一个远端请求的结果可以被多个页面共享，并延迟到横滑停稳后提交。
+/// 记录请求发出后的撤权，既不影响新查询，也不丢弃同一目录下无关的结果。
+@MainActor
+final class SessionListRead {
+    let key: WorkspaceSessionFirstPageKey
+    let lineage: UUID?
+    private(set) var workspaceIsValid = true
+    private var revokedIDs: Set<SessionID> = []
+
+    // 通知直读和远端搜索需要等响应的 cwd 才能确定工作树。普通分页不记录其它目录。
+    private(set) var invalidatedWorkspaces: Set<String>?
+    let originalWorkspaces: [AgentWorkspace]
+
+    init(
+        key: WorkspaceSessionFirstPageKey, lineage: UUID? = nil,
+        tracksReturnedWorkspace: Bool = false, originalWorkspaces: [AgentWorkspace] = []
+    ) {
+        self.key = key
+        self.originalWorkspaces = originalWorkspaces
+        self.lineage = lineage
+        invalidatedWorkspaces = tracksReturnedWorkspace ? [] : nil
+    }
+
+    var canShare: Bool { workspaceIsValid && revokedIDs.isEmpty }
+
+    func invalidate(workspaceID: String?, revoking ids: Set<SessionID>) {
+        if workspaceID == key.workspaceID { workspaceIsValid = false }
+        if let workspaceID { invalidatedWorkspaces?.insert(workspaceID) }
+        revokedIDs.formUnion(ids)
+    }
+
+    /// 首次 RPC 发出前可能还在排队或限流。只有无游标、无种子的首屏能重新确认旧 ID。
+    func startUnseededFirstPage() {
+        revokedIDs.removeAll()
+    }
+
+    func canSeed(_ id: SessionID) -> Bool {
+        workspaceIsValid && !revokedIDs.contains(id)
+    }
+
+    func accepts(_ page: SessionsPage) -> Bool {
+        guard workspaceIsValid else { return false }
+        return revokedIDs.isEmpty || !page.sessions.contains { revokedIDs.contains($0.id) }
+    }
+}
+
 extension SessionStore {
+    /// 全局发现可能在请求期间或横滑缓交期间遇到工作区撤销。只过滤过时行，
+    /// 不丢掉同页其它工作区，也不把本轮结果留作下次发现的授权依据。
+    func canApplyDiscoveredSession(_ item: AgentSession, from read: SessionListRead) -> Bool {
+        guard read.canSeed(item.id) else { return false }
+        guard let invalid = read.invalidatedWorkspaces, !invalid.isEmpty else { return true }
+        if invalid.contains(item.projectID) { return false }
+        // 忘记子工作树后，同一个路径在新目录表里可能只匹配根项目。
+        if let original = workspaceForPath(item.dir, in: read.originalWorkspaces),
+           invalid.contains(original.id) || invalid.contains(retainedWorkspaceID(for: original.id)) { return false }
+        if let current = sessionsByID[item.id], invalid.contains(current.projectID) { return false }
+        if let workspace = workspaceForPath(item.dir), invalid.contains(workspace.id) { return false }
+        return true
+    }
+}
+
+// 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
+struct SessionLibraryIndexRefreshJob {
+    let id: UUID
+    let hostScope: HostScope
+    let authoritative: Bool
+    let onlyRuntime: String?
+    let task: Task<Void, Never>
+}
+
+extension SessionStore {
+    static func isAgyListConnectionFailure(_ error: Error) -> Bool {
+        guard !isCancellationError(error) else { return false }
+        switch error as? CodexAppServerConnectionError {
+        case .timeout("initialize", _)?, .outcomeUnknown("initialize", _, _)?:
+            return true
+        default:
+            return CodexAppServerConnectionError.isAgyAdapterFailure(error)
+        }
+    }
+
     func refreshSessionListQuietlyIfStillSelected(projectID: String) async {
         guard selectedProjectID == projectID else {
             return
@@ -123,9 +203,10 @@ extension SessionStore {
                 setErrorMessage(nil)
             }
         } catch {
-            if let requestToken, !isCurrentSessionPageRequest(projectID: projectID, token: requestToken) {
-                return
-            }
+            guard appStore.connectionGeneration == generation,
+                  isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+                  let requestToken, isCurrentSessionPageRequest(projectID: projectID, token: requestToken)
+            else { return }
             if !isCancellationError(error) {
                 if Self.carStatusHostDidRespond(to: error) {
                     recordCarStatusHostObservation(at: sessionListNow())
@@ -162,12 +243,13 @@ extension SessionStore {
         consistency: SessionListConsistency = .fastIndexed,
         restartFromFirst: Bool = false,
         client: (any SessionStoreAPIClient)? = nil,
-        hostScope: HostScope? = nil
+        hostScope: HostScope? = nil,
+        onHandshakeFailure: () -> Void = {}
     ) async -> (
         workspace: AgentWorkspace,
         page: SessionsPage?,
         requestedCursor: String?,
-        requestLineage: UUID?
+        requestLineage: SessionListRead?
     ) {
         let hostRequestStartedAt = sessionListNow()
         do {
@@ -192,6 +274,10 @@ extension SessionStore {
                 } else {
                     resolvedClient = try clientFactory()
                 }
+                let scope = hostScope ?? appStore.activeHostScope
+                let lineage = currentSessionListRequestLineage(
+                    workspace: workspace, hostScope: scope, runtimeProvider: normalizedRuntime
+                )
                 let page = try await sessionListPageFillingPresentationWindow(
                     client: resolvedClient,
                     workspace: workspace,
@@ -200,13 +286,18 @@ extension SessionStore {
                     limit: Self.initialSessionPageLimit,
                     consistency: consistency,
                     source: .libraryIndex,
-                    expectedHostScope: hostScope ?? appStore.activeHostScope
+                    expectedHostScope: scope,
+                    isRequestCurrent: {
+                        self.isCurrentSessionListRequestLineage(
+                            lineage, workspace: workspace, hostScope: scope, runtimeProvider: normalizedRuntime
+                        )
+                    }
                 )
                 result = SessionListFirstPageResult(
                     page: page,
                     runtimeProvider: normalizedRuntime,
                     requestedCursor: nil,
-                    requestLineage: nil
+                    requestLineage: lineage
                 )
             }
             recordCarStatusHostObservation(at: sessionListNow())
@@ -219,6 +310,10 @@ extension SessionStore {
                     invalidateCarStatusHostObservation(ifNotNewerThan: hostRequestStartedAt)
                 }
             }
+            // 初始化失败影响整个通道。单个目录的拒绝、列表限流及取消都不能影响下一目录。
+            if Self.isAgyListConnectionFailure(error) {
+                onHandshakeFailure()
+            }
             // 某个最近工作区失效不能阻断整个会话库；该项目仍可在工作区页单独重试。
             return (workspace, nil, nil, nil)
         }
@@ -229,7 +324,7 @@ extension SessionStore {
             workspace: AgentWorkspace,
             page: SessionsPage?,
             requestedCursor: String?,
-            requestLineage: UUID?
+            requestLineage: SessionListRead?
         )],
         generation: Int,
         consistency: SessionListConsistency = .fastIndexed,
@@ -245,7 +340,8 @@ extension SessionStore {
                !isCurrentSessionListRequestLineage(
                    requestLineage,
                    workspace: result.workspace,
-                   runtimeProvider: normalizedRuntime
+                   runtimeProvider: normalizedRuntime,
+                   page: page
                ) {
                 continue
             }
@@ -274,7 +370,13 @@ extension SessionStore {
                 )
             } else {
                 // 新一轮权威刷新必须能修正旧权威数据；只有弱一致性页需要降级保护。
-                mergeSessionPage(pageSessions)
+                mergeSessionPage(
+                    pageSessions,
+                    completedScope: completedSessionIndexScope(
+                        for: result.workspace, runtimeProvider: normalizedRuntime, page: page,
+                        consistency: consistency, requestedCursor: result.requestedCursor
+                    )
+                )
             }
             if normalizedRuntime == "codex" {
                 updateWorkspaceSessionFirstPageState(
@@ -308,35 +410,96 @@ extension SessionStore {
         )
     }
 
+    func beginIndependentSessionListRequest(
+        for workspace: AgentWorkspace,
+        hostScope: HostScope,
+        runtimeProvider: String
+    ) -> SessionListRead {
+        let key = workspaceSessionFirstPageKey(
+            for: workspace, hostScope: hostScope, runtimeProvider: runtimeProvider
+        )
+        let read = SessionListRead(key: key)
+        pendingSessionListReads.add(read)
+        return read
+    }
+
+    /// 全局行可能挂在根目录，直到工作树页返回才能知道实际目录，不能用旧 projectID 推断归属。
+    func invalidateSessionListRequests(for workspaceID: String? = nil, revoking ids: Set<SessionID> = []) {
+        let host = appStore.activeHostScope
+        func matchesHost(_ key: SessionListFirstPageRequestKey) -> Bool {
+            key.profileID == host.profileID && key.connectionGeneration == Int(truncatingIfNeeded: host.generation)
+        }
+        for read in pendingSessionListReads.allObjects where read.key.hostScope == host {
+            read.invalidate(workspaceID: workspaceID, revoking: ids)
+        }
+        // 只淘汰命中撤权 ID 的整页。不能删行后继续使用旧页的游标。
+        sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { key, entry in
+            guard matchesHost(key) else { return true }
+            return key.workspaceID != workspaceID && !entry.page.sessions.contains { ids.contains($0.id) }
+        }
+        if !ids.isEmpty {
+            // 全局重新发现某个 ID 不等于目录已重新确认。保留同页其它行和续跑游标。
+            var retained = workspaceSessionFirstPageCompletionByKey
+            for (key, completion) in workspaceSessionFirstPageCompletionByKey
+            where key.hostScope == host && !ids.isDisjoint(with: completion.scannedSessionIDs) {
+                retained[key]?.scannedSessionIDs.removeAll(where: ids.contains)
+            }
+            if retained != workspaceSessionFirstPageCompletionByKey {
+                workspaceSessionFirstPageCompletionByKey = retained
+            }
+        }
+        guard let workspaceID else { return }
+        removeSearchResults(inWorkspace: workspaceID)
+        for (key, request) in sessionListFirstPageInFlightByKey
+        where matchesHost(key) && key.workspaceID == workspaceID {
+            request.traversalControl.stopAfterCurrentPage()
+        }
+        // 目录失效前扫过的行不能成为下一轮的首屏种子。保留用户已展开窗口的独立深页游标。
+        func keep(_ key: WorkspaceSessionFirstPageKey) -> Bool {
+            key.hostScope != host || key.workspaceID != workspaceID
+        }
+        sessionListRequestLineageByWorkspaceKey = sessionListRequestLineageByWorkspaceKey.filter { keep($0.key) }
+        let retained = workspaceSessionFirstPageCompletionByKey.filter { keep($0.key) }
+        if retained.count != workspaceSessionFirstPageCompletionByKey.count {
+            observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+                keep($0.key)
+            }
+            workspaceSessionFirstPageCompletionByKey = retained
+        }
+    }
+
     func currentSessionListRequestLineage(
         workspace: AgentWorkspace,
         hostScope: HostScope,
         runtimeProvider: String = "codex"
-    ) -> UUID {
+    ) -> SessionListRead {
         let key = workspaceSessionFirstPageKey(
             for: workspace,
             hostScope: hostScope,
             runtimeProvider: runtimeProvider
         )
+        let lineage = sessionListRequestLineageByWorkspaceKey[key] ?? UUID()
         if sessionListRequestLineageByWorkspaceKey[key] == nil {
-            sessionListRequestLineageByWorkspaceKey[key] = UUID()
+            sessionListRequestLineageByWorkspaceKey[key] = lineage
         }
-        return sessionListRequestLineageByWorkspaceKey[key]!
+        let read = SessionListRead(key: key, lineage: lineage)
+        pendingSessionListReads.add(read)
+        return read
     }
 
     func isCurrentSessionListRequestLineage(
-        _ lineage: UUID,
+        _ read: SessionListRead,
         workspace: AgentWorkspace,
         hostScope: HostScope? = nil,
-        runtimeProvider: String = "codex"
+        runtimeProvider: String = "codex",
+        page: SessionsPage? = nil
     ) -> Bool {
-        sessionListRequestLineageByWorkspaceKey[
-            workspaceSessionFirstPageKey(
-                for: workspace,
-                hostScope: hostScope,
-                runtimeProvider: runtimeProvider
-            )
-        ] == lineage
+        let key = workspaceSessionFirstPageKey(
+            for: workspace, hostScope: hostScope, runtimeProvider: runtimeProvider
+        )
+        guard read.key == key, read.workspaceIsValid, let lineage = read.lineage,
+              sessionListRequestLineageByWorkspaceKey[key] == lineage else { return false }
+        return page.map { read.accepts($0) } ?? true
     }
 
     /// 任何跨 await 的工作区列表结果在提交前都要重新确认身份。
@@ -617,7 +780,7 @@ extension SessionStore {
         preserveAllLoaded: Bool = false,
         restartsFromFirst: Bool = false,
         directoryPageAlreadyRecorded: Bool = false,
-        requestLineage: UUID? = nil
+        requestLineage: SessionListRead? = nil
     ) -> Bool {
         guard isCurrentWorkspaceIdentity(workspace) else { return false }
         // 新首屏开始后，旧后台快速页也不能复活已从目录移除的成员。
@@ -625,7 +788,8 @@ extension SessionStore {
            !isCurrentSessionListRequestLineage(
                requestLineage,
                workspace: workspace,
-               runtimeProvider: runtimeProvider
+               runtimeProvider: runtimeProvider,
+               page: page
            ) {
             return false
         }
@@ -661,6 +825,10 @@ extension SessionStore {
             page: page,
             limit: Self.initialSessionPageLimit
         )
+        let completedScope = completedSessionIndexScope(
+            for: workspace, runtimeProvider: runtimeProvider, page: page,
+            consistency: consistency, requestedCursor: requestedCursor
+        )
         if shouldProtectAuthoritativeWorkspaceSessionFirstPage(
             workspace: workspace,
             incomingConsistency: consistency,
@@ -683,10 +851,12 @@ extension SessionStore {
                     pageSessions,
                     projectID: workspace.id,
                     runtimeProvider: runtimeProvider,
-                    preserveAllLoaded: preserveAllLoaded
+                    preserveAllLoaded: preserveAllLoaded,
+                    preserveCachedPreviews: completedScope == nil
                 ),
                 projectID: workspace.id,
-                runtimeProvider: runtimeProvider
+                runtimeProvider: runtimeProvider,
+                liveIDs: Set(pageSessions.map(\.id))
             )
         }
         updateWorkspaceSessionFirstPageState(
@@ -778,9 +948,10 @@ extension SessionStore {
                   isRequestCurrent?() != false else {
                 throw CancellationError()
             }
+            guard requestLineage.workspaceIsValid else { throw CancellationError() }
             // 手动刷新可以绕过短缓存，但同一时刻仍必须等待已存在的共享请求。
             if let inFlight = sessionListFirstPageInFlightByKey[key] {
-                if !inFlight.traversalControl.shouldContinue
+                if !inFlight.requestLineage.canShare || !inFlight.traversalControl.shouldContinue
                     || (effectiveFillsPresentationWindow && !inFlight.fillsPresentationWindow) {
                     // 先排空已撤销或覆盖不足的请求，再启动新首屏，避免同一工作区并发触发 -32080。
                     _ = try? await inFlight.task.value
@@ -795,6 +966,7 @@ extension SessionStore {
                 )
                 inFlight.traversalControl.addConsumer(isRequestCurrent)
                 let page = try await inFlight.task.value
+                guard inFlight.requestLineage.accepts(page) else { throw CancellationError() }
                 SessionListDiagnostics.completed(
                     source: source,
                     consistency: consistency,
@@ -815,6 +987,16 @@ extension SessionStore {
                     && candidate.connectionGeneration == key.connectionGeneration
                     && candidate.workspaceID == key.workspaceID
                     && candidate.workspacePath == key.workspacePath
+            }
+
+            // 旧请求行数较少或不填窗，也占用同一个网关名额；撤权后等其结束再单独取页。
+            if let pending = sessionListFirstPageInFlightByKey.first(where: {
+                matchesCurrentWorkspace($0.key) && $0.key.runtimeProvider == key.runtimeProvider
+                    && !$0.value.requestLineage.canShare
+            }) {
+                _ = try? await pending.value.task.value
+                retireSessionListFirstPageInFlight(key: pending.key, id: pending.value.id)
+                continue
             }
 
             if consistency == .authoritative,
@@ -909,6 +1091,7 @@ extension SessionStore {
                 )
                 largerInFlight.traversalControl.addConsumer(isRequestCurrent)
                 let page = try await largerInFlight.task.value
+                guard largerInFlight.requestLineage.accepts(page) else { throw CancellationError() }
                 SessionListDiagnostics.completed(
                     source: source,
                     consistency: consistency,
@@ -998,20 +1181,16 @@ extension SessionStore {
         // 续跑只带上当前权威链真正扫描过的 ID，不能把旧缓存或已经“显示更多”的旧页
         // 冒充权威种子；从 sessionsByID 重建可吸收迟到的 sticky child ownership。
         let presentationSeedSessions = authoritativeProgress?.scannedSessionIDs.compactMap {
-            sessionsByID[$0]
+            requestLineage.canSeed($0) ? sessionsByID[$0] : nil
         } ?? []
         let requestID = UUID()
         if restartFromFirst {
             // 只有真正创建新的 nil 首屏任务时才换代；并发手动刷新若加入同一任务，
             // 会在上面的 exact in-flight 分支复用同一 lineage，不会让 owner 失效。
-            requestLineage = UUID()
-            sessionListRequestLineageByWorkspaceKey[
-                workspaceSessionFirstPageKey(
-                    for: workspace,
-                    hostScope: hostScope,
-                    runtimeProvider: runtimeProvider
-                )
-            ] = requestLineage
+            sessionListRequestLineageByWorkspaceKey[completionKey] = UUID()
+            requestLineage = currentSessionListRequestLineage(
+                workspace: workspace, hostScope: hostScope, runtimeProvider: runtimeProvider
+            )
         }
         let traversalControl = SessionListFirstPageTraversalControl(isRequestCurrent: isRequestCurrent)
         let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
@@ -1033,6 +1212,7 @@ extension SessionStore {
                     expectedHostScope: hostScope,
                     initialSessions: presentationSeedSessions,
                     fillsPresentationWindow: effectiveFillsPresentationWindow,
+                    firstPageRead: requestLineage,
                     isRequestCurrent: { traversalControl.shouldContinue }
                 )
             }
@@ -1061,10 +1241,12 @@ extension SessionStore {
             retireSessionListFirstPageInFlight(key: key, id: requestID)
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
                   !Task.isCancelled,
-                  traversalControl.shouldContinue else {
+                  traversalControl.shouldContinue,
+                  requestLineage.accepts(page),
+                  sessionListRequestLineageByWorkspaceKey[completionKey] == requestLineage.lineage else {
                 throw CancellationError()
             }
-            if key.cursor == nil,
+            if requestLineage.canShare, key.cursor == nil,
                consistency != .authoritative
                 || isWorkspaceSessionPresentationWindowComplete(
                     workspace: workspace,
@@ -1114,6 +1296,7 @@ extension SessionStore {
         initialSessions: [AgentSession] = [],
         excludingListableSessionIDs: Set<SessionID> = [],
         fillsPresentationWindow: Bool = true,
+        firstPageRead: SessionListRead? = nil,
         isRequestCurrent: (() -> Bool)? = nil
     ) async throws -> SessionsPage {
         let requestedAt = sessionListNow()
@@ -1176,6 +1359,12 @@ extension SessionStore {
                 await sessionListSleep(delay)
                 guard sessionListNow() > before else { throw CancellationError() }
                 continue
+            }
+            if pagesScanned == 0, initialCursor == nil, initialSessions.isEmpty, let firstPageRead {
+                guard isCurrentSessionListRequestLineage(
+                    firstPageRead, workspace: workspace, hostScope: expectedHostScope, runtimeProvider: runtimeProvider
+                ) else { throw CancellationError() }
+                firstPageRead.startUnseededFirstPage()
             }
             let remainingListable = max(1, targetCount - listableSessionIDs.count)
             let rawPageLimit = sessionPresentationFillRawPageLimit(

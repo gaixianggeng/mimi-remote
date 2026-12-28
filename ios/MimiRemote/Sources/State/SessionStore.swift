@@ -45,6 +45,7 @@ struct TurnCompletionReconciliationJob {
 /// Dictionary 导致每个 staged mutation 都触发整表 CoW。
 final class EventReducerSessionMutationBatch {
     var sessions: [AgentSession]
+    var confirmedPreviewIDs: Set<SessionID> = []
 
     init(sessions: [AgentSession]) {
         self.sessions = sessions
@@ -127,6 +128,9 @@ final class SessionStore: ObservableObject {
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
                 if let oldValue { clearResumingTurnWait(for: oldValue) }
+                if let oldValue, sessionsByID[oldValue]?.isUnavailableSessionPreview == true {
+                    sessions.removeAll { $0.id == oldValue }
+                }
                 invalidateNativePromptSuggestion()
             }
         }
@@ -304,6 +308,40 @@ final class SessionStore: ObservableObject {
     @Published var isConnectionWarmUpActive = false
     var liveConnectionWarmUpTokens: Set<Int> = []
     var nextConnectionWarmUpToken = 0
+    /// 磁盘缓存冷启动回放中的会话 ID 集合；联机列表返回后按工作区×运行时逐一清除。
+    @Published private(set) var cachedPreviewSessionIDs: Set<SessionID> = []
+    private(set) var cachedPreviewRevision: UInt64 = 0
+    /// 当前展示的本地磁盘会话索引快照捕获时间。
+    @Published private(set) var cachedSessionIndexCapturedAt: Date?
+    var cachedSessionIndexProfileID: String?
+    var sessionIndexPreviewOrigin = UUID()
+    var sessionIndexConfirmedAtByID: [SessionID: Date] = [:]
+    // 只记录本轮磁盘预览失效的 ID。离开详情后旧订阅仍会排空，不能靠当前可见行判断。
+    var invalidatedSessionPreviewIDs: Set<SessionID> = []
+    var previewRecoverySearchReads: [SessionID: SessionListRead] = [:]
+    var queuedPreviewRecoveryIDs: Set<SessionID> = []
+    // 仅供暖快照重用磁盘行已确认的目录别名，不能作为目录查询结果或新的路由授权。
+    var sessionIndexWarmAliases: [SessionID: (scope: WorkspaceDirectorySessionScopeKey, dir: String)] = [:]
+    var sessionIndexNextCursorByScope: [WorkspaceDirectorySessionScopeKey: String] = [:]
+    var hasObservedLiveSessionIndexForActiveScope = false
+    var activeSessionIndexInvalidationGeneration: UInt64 = 0
+    var sessionIndexDiskCachePersistTask: Task<Void, Never>?
+    var appStoreConnectionTerminationCancellable: AnyCancellable?
+
+    func setCachedPreviewSessionIDs(_ value: Set<SessionID>) {
+        guard cachedPreviewSessionIDs != value else {
+            return
+        }
+        cachedPreviewSessionIDs = value
+        cachedPreviewRevision &+= 1
+    }
+
+    func setCachedSessionIndexCapturedAt(_ value: Date?) {
+        guard cachedSessionIndexCapturedAt != value else {
+            return
+        }
+        cachedSessionIndexCapturedAt = value
+    }
 
     func setConnectionSwitchTargetProfileID(_ profileID: String?) {
         guard connectionSwitchTargetProfileID != profileID else {
@@ -363,6 +401,9 @@ final class SessionStore: ObservableObject {
     let queuedTurnStore: any QueuedTurnPersisting
     let terminalStreamStore = TerminalStreamStore()
     let hostWarmSnapshotCache = HostWarmSnapshotCache()
+    let sessionIndexDiskCache: SessionIndexDiskCache
+    let sessionIndexDiskCacheDebounceNanoseconds: UInt64
+    let sessionIndexDiskCacheSleep: (UInt64) async throws -> Void
     // 文件上传任务跨 ComposerView 重建持续存在，避免旋转、Split View 或切会话时丢失进度。
     let fileUploadStore: FileUploadStore
     // 草稿跟随 SessionStore 生命周期，避免窗口 resize 或详情页重建时随 ComposerView 的 @State 一起丢失。
@@ -562,6 +603,7 @@ final class SessionStore: ObservableObject {
     var sessionArchiveMutationToken: UInt64 = 0
     var sessionArchiveMutationsByKey: [ScopedSessionID: SessionArchiveMutation] = [:]
     var listProjectionBySessionID: [SessionID: SessionListProjection] = [:]
+    var piIndexObservedAtBySessionID: [SessionID: Date] = [:]
     var recentActivityProjectionBySessionID: [SessionID: SessionRecentActivityProjection] = [:]
     // 队列订阅不依赖当前页面；用户切到其他会话后，原 thread 仍能在完成时继续 FIFO 派发。
     var queuedSessionSockets: [SessionID: any SessionWebSocketClient] = [:]
@@ -639,6 +681,8 @@ final class SessionStore: ObservableObject {
     let workspaceRuntimePageRequests = WorkspaceRuntimePageRequests()
     var sessionListFirstPageCacheByKey: [SessionListFirstPageRequestKey: SessionListFirstPageCacheEntry] = [:]
     var sessionListRequestLineageByWorkspaceKey: [WorkspaceSessionFirstPageKey: UUID] = [:]
+    // 只弱持有在途和待提交的请求，不为历史会话长期保存撤销记录。
+    let pendingSessionListReads = NSHashTable<SessionListRead>(options: [.weakMemory, .objectPointerPersonality])
     @Published var workspaceSessionFirstPageCompletionByKey: [WorkspaceSessionFirstPageKey: WorkspaceSessionFirstPageCompletion] = [:]
     /// 仅观测：各工作区首屏 cursor 链最近一次已提交成功结果累计推进的远端页数；
     /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。
@@ -655,7 +699,16 @@ final class SessionStore: ObservableObject {
     @Published var settledInitialSessionLibraryProfileIDs: Set<String> = []
     var initialSessionLibraryGateTimeoutScheduledProfileIDs: Set<String> = []
     let initialSessionLibraryGateTimeout: TimeInterval = 3
-    var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob?
+    /// 后台全库索引刷新是否正在执行，供缓存预览状态条展示“正在同步”。
+    @Published private(set) var isRefreshingSessionLibraryIndex = false
+    var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob? {
+        didSet {
+            let isRefreshing = sessionLibraryIndexRefreshJob != nil
+            if isRefreshingSessionLibraryIndex != isRefreshing {
+                isRefreshingSessionLibraryIndex = isRefreshing
+            }
+        }
+    }
     /// 浏览工作区与已打开会话的项目不同；后台补齐只按当前 Host 的浏览来源排序。
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
     /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。
@@ -808,6 +861,11 @@ final class SessionStore: ObservableObject {
         sessionSearchDebounceNanoseconds: UInt64 = 300_000_000,
         sessionSearchSleep: @escaping (UInt64) async throws -> Void = { nanoseconds in
             try await Task.sleep(nanoseconds: nanoseconds)
+        },
+        sessionIndexDiskCache: SessionIndexDiskCache? = nil,
+        sessionIndexDiskCacheDebounceNanoseconds: UInt64 = 1_500_000_000,
+        sessionIndexDiskCacheSleep: @escaping (UInt64) async throws -> Void = { nanoseconds in
+            try await Task.sleep(nanoseconds: nanoseconds)
         }
     ) {
         self.appStore = appStore
@@ -897,6 +955,19 @@ final class SessionStore: ObservableObject {
         } else {
             self.queuedTurnStore = FileQueuedTurnStore()
         }
+        if let sessionIndexDiskCache {
+            self.sessionIndexDiskCache = sessionIndexDiskCache
+        } else if clientFactory != nil
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            self.sessionIndexDiskCache = SessionIndexDiskCache(
+                directoryURL: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("SessionStore.SessionIndexCache.\(UUID().uuidString)", isDirectory: true)
+            )
+        } else {
+            self.sessionIndexDiskCache = SessionIndexDiskCache()
+        }
+        self.sessionIndexDiskCacheDebounceNanoseconds = sessionIndexDiskCacheDebounceNanoseconds
+        self.sessionIndexDiskCacheSleep = sessionIndexDiskCacheSleep
         if let sessionReminderScheduler {
             self.sessionReminderScheduler = sessionReminderScheduler
         } else if clientFactory != nil {
@@ -969,7 +1040,12 @@ final class SessionStore: ObservableObject {
         reloadSessionControlStates()
         reloadSessionReminders()
         reloadQueuedTurns()
+        self.contextStore.retainsHistoryScope = { [weak self] key, includingTranscript in
+            self?.retainsHistoryScope(key, includingTranscript: includingTranscript) ?? true
+        }
         installSessionIndexObserver()
+        installSessionIndexCredentialInvalidationObserver()
+        hydrateSessionIndexFromDiskCacheIfNeeded()
         notificationNavigation.onNavigation = { [weak self] in
             // 通知可能在切机前就需要用原连接定位会话，点击时先让旧外链停止准备。
             guard let self, let generation = self.externalPairingPreparationGeneration,
@@ -991,6 +1067,8 @@ final class SessionStore: ObservableObject {
         webSocketReconnectTask?.cancel()
         sessionSearchTask?.cancel()
         sessionSearchLoadMoreTask?.cancel()
+        sessionIndexDiskCachePersistTask?.cancel()
+        appStoreConnectionTerminationCancellable?.cancel()
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }
         queuedSessionReconnectTasks.values.forEach { $0.cancel() }
         turnCompletionReconciliationJobsBySessionID.values.forEach { $0.task.cancel() }
@@ -1067,6 +1145,7 @@ final class SessionStore: ObservableObject {
 
             do {
                 let client = try self.clientFactory()
+                let read = self.beginWorkspaceTrackingRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: requestedCursor, limit: 50)
                 guard !Task.isCancelled,
                       self.sessionSearchGeneration == generation,
@@ -1076,7 +1155,7 @@ final class SessionStore: ObservableObject {
                 else {
                     return
                 }
-                self.applyRemoteSessionSearchPage(page, replacing: false, requestedCursor: requestedCursor)
+                self.applyRemoteSessionSearchPage(page, replacing: false, requestedCursor: requestedCursor, read: read)
             } catch {
                 // 翻页失败只结束本次 loading，保留既有结果和 cursor，用户可显式重试。
                 // 搜索增强不应改写全局连接、鉴权或错误状态。

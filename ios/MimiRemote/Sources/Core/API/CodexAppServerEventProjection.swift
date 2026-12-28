@@ -48,11 +48,14 @@ extension CodexAppServerSessionRuntime {
     }
 
     func emit(_ event: AgentEvent) {
+        let partial = event.partialSession
         let sessionID = sessionID(from: event)
         guard let sessionID else {
             return
         }
-        publishMemberActivity(event, sessionID: sessionID)
+        if partial == nil {
+            publishMemberActivity(event, sessionID: sessionID)
+        }
         if let mailboxes = eventMailboxesBySessionID[sessionID], !mailboxes.isEmpty {
             var hasDeferredStateReplay = false
             for (token, mailbox) in mailboxes {
@@ -69,7 +72,9 @@ extension CodexAppServerSessionRuntime {
             // 建议只给当前可见会话，不缓冲到下一次打开，也不影响会话列表。
             if case .promptSuggestion = event { return }
             // 没有页面订阅的会话：状态变化仍要让列表看到，缓冲区照旧保留，供随后打开详情时回放。
-            notifySessionIndex(for: event, sessionID: sessionID)
+            if partial?.eventContent != .rateLimit {
+                notifySessionIndex(for: event, sessionID: sessionID)
+            }
             var events = bufferedEventsBySessionID[sessionID] ?? []
             let generation = bufferedEventGenerationBySessionID[sessionID, default: 0]
             if let previous = events.last,
@@ -302,7 +307,7 @@ extension CodexAppServerSessionRuntime {
                 && !(updatedAt.map { $0 > (cached?.updatedAt ?? .distantPast) } ?? false)
             let effectiveStatus = keepsTerminal ? (cached?.status ?? status) : status
             let isRunningStatus = ["running", "waiting_for_approval", "waiting_for_input"].contains(effectiveStatus)
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = effectiveStatus
                 if !isRunningStatus {
                     // 线程已不在运行：缓存里的进行中 turn 一并清掉（Store 的事件归并对非运行状态同样清除）。
@@ -340,7 +345,7 @@ extension CodexAppServerSessionRuntime {
             guard let threadID = params["threadId"]?.stringValue else {
                 return
             }
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = "closed"
                 item.activeTurnID = nil
             }
@@ -364,7 +369,7 @@ extension CodexAppServerSessionRuntime {
                 ?? params["name"]?.stringValue
                 ?? ""
             let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .title) { item in
                 // 标题是远端 thread 元数据。直接更新 Session 投影后，详情标题、会话列表和
                 // 项目侧栏会共用同一份状态，不需要等待下一次 thread/read/list。
                 item.title = normalizedName.isEmpty
@@ -386,7 +391,7 @@ extension CodexAppServerSessionRuntime {
                   let turnID = params["turn"]?.objectValue?["id"]?.stringValue else {
                 return
             }
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = "running"
                 item.activeTurnID = turnID
             }
@@ -416,7 +421,7 @@ extension CodexAppServerSessionRuntime {
             }
             let turn = params["turn"]?.objectValue ?? params
             let completedAt = firstDate(in: turn, keys: ["completedAt", "completed_at", "updatedAt", "updated_at"]) ?? Date()
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.activeTurnID = nil
                 let lifecycle = historyTurnLifecycle(turn, isInProgress: false, completedAt: nil)
                 item.status = lifecycle == .failed ? SessionStatus.failed.rawValue : SessionStatus.completed.rawValue
@@ -471,7 +476,11 @@ extension CodexAppServerSessionRuntime {
         return config.projects
     }
 
-    func withUpdatedSession(_ sessionID: SessionID, update: (inout AgentSession) -> Void) -> AgentSession? {
+    func withUpdatedSession(
+        _ sessionID: SessionID,
+        emitting content: SessionEventContent,
+        update: (inout AgentSession) -> Void
+    ) -> AgentSession? {
         guard var context = contextsBySessionID[sessionID] else {
             return nil
         }
@@ -481,6 +490,7 @@ extension CodexAppServerSessionRuntime {
         context.activeTurnID = session.activeTurnID
         context.cwd = session.dir
         contextsBySessionID[sessionID] = context
+        session.eventContent = content
         emit(.session(session))
         return session
     }
@@ -491,14 +501,14 @@ extension CodexAppServerSessionRuntime {
 
     @discardableResult
     func applyThreadGoal(_ goal: ThreadGoal) -> AgentSession? {
-        withUpdatedSession(goal.threadID) { item in
+        withUpdatedSession(goal.threadID, emitting: .goal) { item in
             item.goal = goal
         }
     }
 
     @discardableResult
     func clearThreadGoalLocal(threadID: SessionID) -> AgentSession? {
-        withUpdatedSession(threadID) { item in
+        withUpdatedSession(threadID, emitting: .goal) { item in
             item.goal = nil
         }
     }
@@ -610,8 +620,10 @@ extension CodexAppServerSessionRuntime {
     }
 
     func performRateLimitRefreshIfAvailable() async -> RateLimitSummary? {
+        let method = "account/rateLimits/read"
         guard let config = try? await ensureConfig(),
-              config.policy.allowedMethods.contains("account/rateLimits/read")
+              config.policy.allowedMethods.contains(method),
+              runtimeSupportsMethod(method, in: config)
         else {
             return accountRateLimit
         }
@@ -690,9 +702,10 @@ extension CodexAppServerSessionRuntime {
     func applyAccountRateLimit(_ summary: RateLimitSummary) {
         accountRateLimit = summary
         for sessionID in Array(contextsBySessionID.keys) {
-            if let session = withUpdatedSession(sessionID, update: { item in
-                item.rateLimit = summary
-            }) {
+            // 额度是账号信息。点读的详情可以更新额度和回放缓冲，不能据此确认目录里的待同步行。
+            contextsBySessionID[sessionID]?.session.rateLimit = summary
+            if var session = contextsBySessionID[sessionID]?.session {
+                session.eventContent = .rateLimit
                 emit(.session(session))
             }
         }
@@ -839,6 +852,9 @@ extension CodexAppServerSessionRuntime {
                 ?? false,
             context: context
         )
+        if runtimeProvider == "pi" {
+            session.piModel = thread["piModel"].map { PiSessionModel($0) } ?? cached?.piModel
+        }
         if supportsSessionState, let connection {
             session.codexStateConnection = connection.stateID
             session.codexStateConnectionCreatedAt = connection.stateCreatedAt

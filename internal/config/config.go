@@ -89,6 +89,7 @@ type Config struct {
 	Codex         CodexConfig      `json:"codex"`
 	Claude        ClaudeConfig     `json:"claude"`
 	Agy           AgyConfig        `json:"agy"`
+	Pi            PiConfig         `json:"pi"`
 	DeepSeek      DeepSeekConfig   `json:"deepseek"`
 	Push          PushConfig       `json:"push"`
 	Tailcat       TailcatConfig    `json:"tailcat"`
@@ -166,6 +167,13 @@ type AgyConfig struct {
 	Args                  []string          `json:"args,omitempty"`
 	Env                   map[string]string `json:"env,omitempty"`
 	MaxConcurrentSessions int               `json:"max_concurrent_sessions"`
+}
+
+// Pi is opt-in. Pi itself owns the provider settings, credentials and sessions.
+type PiConfig struct {
+	Enabled    bool   `json:"enabled"`
+	AdapterBin string `json:"adapter_bin,omitempty"`
+	Bin        string `json:"bin,omitempty"`
 }
 
 // DeepSeekConfig 配置 DeepSeek Harness 服务接入。默认关闭。

@@ -12583,6 +12583,118 @@
         }
       }
     },
+    "ui.pi_create_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a new Pi session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Pi 会话"
+          }
+        }
+      }
+    },
+    "ui.pi_model_live": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last recorded model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话上次记录的模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未确认"
+          }
+        }
+      }
+    },
+    "ui.pi_model_managed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use /model in Pi on your computer to view or switch models."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑端 Pi 输入 /model 查看或切换模型。"
+          }
+        }
+      }
+    },
+    "ui.pi_requires_full_access": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi runs tools on your computer without a Mimi sandbox or approval prompts. If you trust this session, select Turbo in the permissions menu and send again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 直接在电脑上执行工具，Mimi 不提供沙盒或逐次审批。确认信任此会话后，请在权限菜单选择 Turbo，再重新发送。"
+          }
+        }
+      }
+    },
+    "ui.pi_text_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi currently supports text input only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 当前仅支持文本输入。"
+          }
+        }
+      }
+    },
     "ui.deepseek_requires_full_access": {
       "localizations": {
         "en": {
@@ -43956,6 +44068,60 @@
         }
       }
     },
+    "ui.session_cache_last_synced_at": {
+      "comment": "Subtle banner shown when displaying the cached session index after sync finished or timed out. %@ is a short formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Last synced %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 上次同步于 %@"
+          }
+        }
+      }
+    },
+    "ui.session_cache_showing": {
+      "comment": "Fallback subtle banner shown when displaying the cached session index without a formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存"
+          }
+        }
+      }
+    },
+    "ui.session_cache_syncing": {
+      "comment": "Subtle banner shown when displaying the cached session index while background sync is running.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 正在同步"
+          }
+        }
+      }
+    },
     "ui.session_completed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -57951,6 +58117,114 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区操作"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_adapter_start_failed": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The computer was reached, but its Antigravity adapter could not start. Check Antigravity on the computer and retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑已连接，但 Antigravity 适配器启动失败。请检查电脑上的 Antigravity 后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_limit": {
+      "comment": "The computer has no free Antigravity connection slots.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity has reached its connection limit. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 连接数已达上限，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_retry": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Antigravity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 Antigravity"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_failed": {
+      "comment": "Workspace failure while establishing the Antigravity connection.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to Antigravity. Check that it’s available on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时连不上 Antigravity，请检查它在电脑上是否可用。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_list_failed": {
+      "comment": "Workspace failure reading the latest Antigravity session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read the latest session list. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能读取最新会话列表，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_refresh_failed_title": {
+      "comment": "Title for a failed Antigravity list refresh, with or without saved rows.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t refresh Antigravity sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 会话未更新"
           }
         }
       }
