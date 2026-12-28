@@ -489,29 +489,69 @@ struct RouteStatusRow: View {
 /// 连接失败的归因提示：主文案说明应该排查手机网络、中转还是电脑端，
 /// 下面附一行轻量的三段链路检查状态（本机网络 → 中转服务 → 电脑端），不套娃卡片。
 struct ConnectionFailureDiagnosisView: View {
+    enum PresentationStyle {
+        case settingsRow
+        case centeredCompact
+    }
+
     @EnvironmentObject private var themeStore: ThemeStore
 
     let diagnosis: ConnectionFailureDiagnosis
     let tokens: ThemeTokens
+    var style: PresentationStyle = .settingsRow
+    var summaryAccessibilityIdentifier = "settings.connection.error"
+    var stepsAccessibilityIdentifier = "settings.connection.diagnosisSteps"
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(diagnosis.summary)
-                .foregroundStyle(tokens.warning)
-                .font(themeStore.uiFont(.footnote))
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("settings.connection.error")
+        switch style {
+        case .settingsRow:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(diagnosis.summary)
+                    .foregroundStyle(tokens.warning)
+                    .font(themeStore.uiFont(.footnote))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(summaryAccessibilityIdentifier)
 
-            if !diagnosis.steps.isEmpty {
-                ViewThatFits(in: .horizontal) {
-                    stepStrip(horizontal: true)
-                    stepStrip(horizontal: false)
+                if !diagnosis.steps.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        stepStrip(horizontal: true)
+                        stepStrip(horizontal: false)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(stepsAccessibilityIdentifier)
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("settings.connection.diagnosisSteps")
+            }
+            .settingsRow(.descriptive)
+        case .centeredCompact:
+            VStack(spacing: 12) {
+                Text(diagnosis.summary)
+                    .foregroundStyle(tokens.secondaryText)
+                    .font(themeStore.uiFont(.subheadline))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 420)
+                    .accessibilityIdentifier(summaryAccessibilityIdentifier)
+
+                if !diagnosis.steps.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        stepStrip(horizontal: true)
+                        stepStrip(horizontal: false)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(tokens.elevatedSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(tokens.border.opacity(0.65), lineWidth: 1)
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(stepsAccessibilityIdentifier)
+                }
             }
         }
-        .settingsRow(.descriptive)
     }
 
     @ViewBuilder

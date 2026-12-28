@@ -47,20 +47,6 @@ final class SessionListRead {
 }
 
 extension SessionStore {
-    /// 全局发现可能在请求期间或横滑缓交期间遇到工作区撤销。只过滤过时行，
-    /// 不丢掉同页其它工作区，也不把本轮结果留作下次发现的授权依据。
-    func canApplyDiscoveredSession(_ item: AgentSession, from read: SessionListRead) -> Bool {
-        guard read.canSeed(item.id) else { return false }
-        guard let invalid = read.invalidatedWorkspaces, !invalid.isEmpty else { return true }
-        if invalid.contains(item.projectID) { return false }
-        // 忘记子工作树后，同一个路径在新目录表里可能只匹配根项目。
-        if let original = workspaceForPath(item.dir, in: read.originalWorkspaces),
-           invalid.contains(original.id) || invalid.contains(retainedWorkspaceID(for: original.id)) { return false }
-        if let current = sessionsByID[item.id], invalid.contains(current.projectID) { return false }
-        if let workspace = workspaceForPath(item.dir), invalid.contains(workspace.id) { return false }
-        return true
-    }
-
     static func isAgyListConnectionFailure(_ error: Error) -> Bool {
         guard !isCancellationError(error) else { return false }
         switch error as? CodexAppServerConnectionError {
@@ -113,10 +99,14 @@ extension SessionStore {
     ) async {
         let generation = sessionListGeneration
         guard isCurrentSessionListRequest(generation) else { return }
+        // 同一首屏的轮询和手动恢复各自保留发起时的版本。晚到的成功或失败都不能处理新错误。
+        let foregroundErrorRevision = errorMessageRevision
         let canReportForeground: () -> Bool = {
             // 自动补刷可以更新列表，不能抹掉会话拒绝。凭据终止仍由失败处理优先判断。
             if !showLoading, self.isShowingSessionConnectionRejection { return false }
-            return foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
+            return (foregroundLease.map(self.isSelectionLeaseCurrent) ?? true)
+                && (self.errorMessage == nil
+                    || (clearErrorOnSuccess && self.errorMessageRevision == foregroundErrorRevision))
         }
         var projectID = projectID
         guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
@@ -250,7 +240,11 @@ extension SessionStore {
                     runtime: runtime,
                     consistency: consistency,
                     reportForeground: canReportForeground(),
-                    canApplyAfterAvailabilityCheck: { self.isCurrentSessionListRequest(generation) }
+                    canApplyAfterAvailabilityCheck: {
+                        self.isCurrentSessionListRequest(generation)
+                            && self.isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0)
+                            && self.selectedProjectID == projectID && canReportForeground()
+                    }
                 )
             }
         }
