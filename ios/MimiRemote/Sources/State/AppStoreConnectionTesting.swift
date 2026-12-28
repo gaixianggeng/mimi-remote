@@ -295,9 +295,7 @@ extension AppStore {
         guard matchesEndpoint, self.token == token else { throw CancellationError() }
         if let profile = activeConnectionProfile,
            isTailcatExperimentModeEnabled || !HostConnectionEndpointPolicy.isLoopbackEndpoint(endpoint) {
-            try Self.validateInstallationIdentity(
-                actual: version.installationID, expected: profile.installationID, profileName: profile.displayName
-            )
+            try validateInstallationIdentity(actual: version.installationID, for: profile)
         }
     }
 

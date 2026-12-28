@@ -783,6 +783,48 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertFalse(fixture.store.sessions.contains { $0.id == FakeHost.a.sessionID })
     }
 
+    func testSwitchPreservesSavedOrderAndRestoresOnlyTheChosenProfile() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "StableSavedOrder")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let ids = FakeHost.allCases.map(\.profileID)
+        let defaults = fixture.defaults
+        func reopen() -> AppStore {
+            AppStore(defaults: defaults, tokenStore: TokenStore(keychain: fixture.keychain), prefersLocalConnection: false)
+        }
+
+        // 依次选中中间、首个档案，重新启动必须按已选 ID 恢复，不能把数组末尾当作当前电脑。
+        for host in [FakeHost.b, .a] {
+            let changed = try await fixture.store.switchConnectionProfile(id: host.profileID)
+            XCTAssertTrue(changed)
+            XCTAssertEqual(app.connectionProfiles.map(\.id), ids)
+            XCTAssertEqual(AppStore.loadConnectionProfiles(from: defaults).map(\.id), ids)
+            XCTAssertEqual(defaults.data(forKey: "agentd.connectionProfiles.v1"),
+                           defaults.data(forKey: "agentd.connectionProfiles.v2"))
+            let reopened = reopen()
+            XCTAssertEqual(reopened.activeConnectionProfileID, host.profileID)
+            XCTAssertEqual(reopened.endpoint, host.endpoint)
+            XCTAssertTrue(reopened.isConfigured)
+        }
+
+        try await fixture.store.deleteConnectionProfile(id: FakeHost.b.profileID)
+        XCTAssertEqual(reopen().connectionProfiles.map(\.id), [FakeHost.a.profileID, FakeHost.c.profileID])
+        XCTAssertEqual(reopen().activeConnectionProfileID, FakeHost.a.profileID)
+
+        // 待修复或失效的当前档案都不能让其它电脑自动接管。
+        let pending = PendingHostCredential(FakeHost.a.profileID, in: defaults)
+        pending.begin()
+        let interrupted = reopen()
+        XCTAssertNil(interrupted.activeConnectionProfileID)
+        XCTAssertFalse(interrupted.isConfigured)
+        XCTAssertFalse(interrupted.needsStartupCredentialRecovery)
+        pending.finish()
+        defaults.set(FakeHost.b.profileID, forKey: "agentd.activeConnectionProfileID.v1")
+        let missing = reopen()
+        XCTAssertNil(missing.activeConnectionProfileID)
+        XCTAssertFalse(missing.isConfigured)
+    }
+
     func testCompletedSwitchPublishesOnlySingleSuccessNotice() async throws {
         let loopbackEndpoint = "http://127.0.0.1:8787"
         let fixture = try await makeHostSwitchFixture(testName: "SingleSuccessNotice", initialEndpoint: loopbackEndpoint)
@@ -886,6 +928,58 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         let previous = try XCTUnwrap(fixture.store.hostSwitchNotice?.previous)
         XCTAssertEqual(previous.profileID, FakeHost.a.profileID)
         XCTAssertEqual(previous.method, .local)
+    }
+
+    func testSameNameSwitchAndRenameUseRawProfilesAndLiveDisplayNames() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "SameNameSwitch")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let store = fixture.store
+        let first = FakeHost.a.profileID
+        let second = FakeHost.b.profileID
+        try app.renameConnectionProfile(id: first, displayName: "Studio")
+        try app.renameConnectionProfile(id: second, displayName: "Studio")
+
+        func toast() throws -> InAppToast {
+            try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+                in: store, showsHostSwitchNotice: true, inSettingsSheet: false
+            ))
+        }
+
+        _ = try await store.switchConnectionProfile(id: second) { _ in }
+        let numbered = L10n.format("ui.host_switch_completed", "Studio (2)")
+        XCTAssertEqual(try toast().title, numbered)
+        XCTAssertTrue(try toast().accessibilityAnnouncement.hasPrefix(numbered))
+        let current = try XCTUnwrap(app.connectionProfileSettingsModel.current)
+        XCTAssertEqual(current.displayName, "Studio (2)")
+        XCTAssertEqual(ConnectionProfileRenameRoute(profile: current.profile).initialDisplayName, "Studio")
+        let forget = ConnectionCredentialRemovalConfirmation.forgettingCurrent(
+            current.profile, displayName: current.displayName
+        )
+        XCTAssertEqual(forget.target, .current(profileID: second))
+        XCTAssertTrue(forget.message.contains("Studio (2)"))
+
+        _ = try await store.switchConnectionProfile(id: first) { _ in }
+        XCTAssertEqual(try toast().title, L10n.format("ui.host_switch_completed", "Studio"))
+        XCTAssertTrue(try toast().accessibilityAnnouncement.contains("Studio (2)"))
+        let saved = try XCTUnwrap(app.connectionProfileSettingsModel.others.first { $0.id == second })
+        let deletion = ConnectionCredentialRemovalConfirmation.deletingSavedProfile(
+            saved.profile, displayName: saved.displayName
+        )
+        XCTAssertEqual(deletion.target, .savedProfile(profileID: second))
+        XCTAssertTrue(deletion.title.contains("Studio (2)"))
+        XCTAssertTrue(deletion.message.contains("Studio (2)"))
+
+        _ = try await store.switchConnectionProfile(id: second) { _ in }
+        XCTAssertEqual(try toast().title, numbered)
+        let stored = AppStore.loadConnectionProfiles(from: fixture.defaults)
+        XCTAssertEqual(stored.map(\.displayName), ["Studio", "Studio", FakeHost.c.displayName])
+        try app.renameConnectionProfile(id: first, displayName: "Office")
+        XCTAssertEqual(app.connectionProfileSettingsModel.current?.displayName, "Studio")
+        XCTAssertNil(app.connectionProfileSettingsModel.current?.methodTitle)
+        XCTAssertEqual(try toast().title, L10n.format("ui.host_switch_completed", "Studio"))
+        XCTAssertFalse(try toast().accessibilityAnnouncement.contains("(2)"))
+        XCTAssertTrue(try toast().accessibilityAnnouncement.contains("Office"))
     }
 
     func testHostSwitchToastHasOneHostAcrossSettingsSheetDismissal() async throws {

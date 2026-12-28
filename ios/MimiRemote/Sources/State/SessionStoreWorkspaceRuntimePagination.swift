@@ -1081,6 +1081,7 @@ extension SessionStore {
         }
         let pending = deferredSessionLibraryCommits
         deferredSessionLibraryCommits.removeAll()
+        defer { codexSessionSync.deferredNotices.removeAll() }
         for commit in pending {
             switch commit {
             case let .selectedProjectPoll(workspace, result, scope, generation, token):
@@ -1264,34 +1265,13 @@ extension SessionStore {
                     incomingConsistency: .fastIndexed,
                     runtimeProvider: normalizedRuntime
                 )
-            let pageSessions = sessions(entry.page, in: entry.workspace)
-            let resolvedPageSessions: [AgentSession]
-            if protectAuthoritative {
-                resolvedPageSessions = pageSessions.map { incoming in
-                    guard let existingIndex = nextIndexByID[incoming.id],
-                          nextSessions.indices.contains(existingIndex) else {
-                        return incoming
-                    }
-                    return preservingScannedContent(nextSessions[existingIndex], refreshing: incoming)
-                }
-            } else {
-                resolvedPageSessions = pageSessions
-            }
-            let prepared = resolvedPageSessions.map(sessionPreparedForStorage)
             if settlement == .firstUsablePage {
                 acceptedFirstPageIDs.formUnion(pageIDs)
             }
-            if !prepared.isEmpty {
-                allPreparedSessions.append(contentsOf: prepared)
-                for session in prepared {
-                    if let existingIndex = nextIndexByID[session.id],
-                       nextSessions.indices.contains(existingIndex) {
-                        nextSessions[existingIndex] = session
-                    } else {
-                        nextIndexByID[session.id] = nextSessions.count
-                        nextSessions.append(session)
-                    }
-                }
+            for row in sessions(entry.page, in: entry.workspace) {
+                allPreparedSessions.append(mergeSessionIntoBatch(
+                    row, preservingScan: protectAuthoritative, sessions: &nextSessions, indexByID: &nextIndexByID
+                ))
             }
             acceptedEntries.append((entry, normalizedRuntime))
         }
@@ -1416,29 +1396,21 @@ extension SessionStore {
                 remoteSessionSearchSnippetByID.removeValue(forKey: sessionID)
             }
         }
+        var next = sessions
+        var indexByID = sessionIndexByID
         var lookup = DirectorySessionLookup()
         let preparedDiscovered = discovered.flatMap { page in
             page.sessions.map { row in
-                let latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
-                guard controlledGlobalSessionIDs.contains(latest.id),
-                      let workspace = lookup.workspace(for: latest, in: self) else {
-                    return sessionPreparedForStorage(latest)
+                var latest = sessionPreservingObservedCompletion(row, requestedAt: page.requestedAt)
+                if controlledGlobalSessionIDs.contains(latest.id),
+                   let workspace = lookup.workspace(for: latest, in: self) {
+                    latest = session(latest, in: workspace)
                 }
-                return sessionPreparedForStorage(session(latest, in: workspace))
+                return mergeSessionIntoBatch(latest, sessions: &next, indexByID: &indexByID)
             }
         }
         if !preparedDiscovered.isEmpty {
             ingestSessionContexts(preparedDiscovered)
-        }
-        var next = sessions
-        var indexByID = sessionIndexByID
-        for session in preparedDiscovered {
-            if let index = indexByID[session.id], next.indices.contains(index) {
-                next[index] = session
-            } else {
-                indexByID[session.id] = next.count
-                next.append(session)
-            }
         }
         if !revokedSessionIDs.isEmpty {
             next.removeAll { revokedSessionIDs.contains($0.id) }
@@ -1578,7 +1550,6 @@ extension SessionStore {
             throw error
         }
 
-        let prepared = sessions(page, in: workspace).map(sessionPreparedForStorage)
         if cursor == nil {
             sessionLibraryDirectoryResets[directoryKey]?.recordPagerFirstPage(page)
         }
@@ -1605,11 +1576,12 @@ extension SessionStore {
                 requestLineage: canonicalFirstPageResult.requestLineage
             )
         } else {
-            mergeSessionPage(prepared)
+            mergeSessionPage(sessions(page, in: workspace))
             clearWorkspaceUnavailable(workspace.id)
         }
 
-        let listable = prepared.filter { session in
+        // 沿用本页顺序，只返回实际落库的行，避免为返回值先消费一次暂存推送。
+        let listable = page.sessions.compactMap { sessionsByID[$0.id] }.filter { session in
             isListableSession(session)
                 && !excludingListableSessionIDs.contains(session.id)
                 && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == normalizedRuntime

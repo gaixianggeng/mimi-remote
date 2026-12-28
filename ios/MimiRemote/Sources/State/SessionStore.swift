@@ -118,9 +118,12 @@ final class SessionStore: ObservableObject {
     @Published var sessionWorkspaceIDs: Set<String>? = nil
     @Published var sessionRemindersByID: [SessionID: SessionReminder] = [:]
     @Published var selectedProjectID: String?
+    // 与回执的本机请求时间同一时钟。预留导航意图不会结束当前停留。
+    var sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
     @Published var selectedSessionID: String? {
         didSet {
             if selectedSessionID != oldValue {
+                sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
                 if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
                 if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
                 if let oldValue { clearResumingTurnWait(for: oldValue) }
@@ -691,6 +694,7 @@ final class SessionStore: ObservableObject {
     }
     var historyLoadJobTokenBySessionID: [SessionID: Int] = [:]
     var historyLoadedSignatureBySessionID: [SessionID: HistoryLoadSignature] = [:]
+    var historyReadEvidenceBySessionID: [SessionID: (latestTurn: HistoryTurnState?, replyID: MessageID?)] = [:]
     var historyLoadedQualityBySessionID: [SessionID: HistoryLoadQuality] = [:]
     var historyItemEnrichmentBySessionID: [SessionID: HistoryItemEnrichmentState] = [:]
     /// 运行中的 full 历史可能暂时携带大量过程输出。命中网关单包上限后先显示 summary，

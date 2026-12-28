@@ -1,5 +1,87 @@
 import Foundation
 
+/// 一次会话库遍历中，目录批次先清空，随后全局各页只追加。通知只跟随接收时
+/// 已经返回的那一行，不能给后来出现的同名行补回执，也不能改变页面成员或游标。
+@MainActor
+private final class PendingSessionLibraryPages {
+    private var directory: [SessionLibraryDirectoryBatchEntry] = []
+    private var global: [SessionsPage] = []
+    private typealias Notice = (page: Int, row: Int, value: CodexReadReceipt)
+    private var notices: [Notice] = []
+
+    func addDirectoryEntry(_ entry: SessionLibraryDirectoryBatchEntry) {
+        directory.append(entry)
+    }
+
+    func addGlobalPage(_ page: SessionsPage) {
+        global.append(page)
+    }
+
+    func collect(_ id: SessionID, _ value: CodexReadReceipt, in store: SessionStore) {
+        func row(in page: SessionsPage) -> Int? {
+            page.sessions.firstIndex {
+                $0.id == id && $0.codexStateConnection == value.connectionID && ($0.runtimeProvider ?? $0.source) == "codex"
+            }
+        }
+        for (index, entry) in directory.enumerated() where entry.runtimeProvider == "codex" {
+            guard let position = row(in: entry.page), store.isCurrentWorkspaceIdentity(entry.workspace) else { continue }
+            if let lineage = entry.requestLineage,
+               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace) { continue }
+            append((index, position, value))
+            return
+        }
+        for (index, page) in global.enumerated() {
+            guard let position = row(in: page) else { continue }
+            append((index, position, value))
+            return
+        }
+    }
+
+    private func append(_ notice: Notice) {
+        if notices.count >= CodexSessionSync.noticeLimit { notices.removeFirst() }
+        notices.append(notice)
+    }
+
+    private func attaching(_ group: [Notice], to page: SessionsPage) -> SessionsPage {
+        var rows = page.sessions
+        for notice in group {
+            rows[notice.row].codexPageNotices.append(notice.value)
+        }
+        return SessionsPage(
+            sessions: rows, requestedAt: page.requestedAt, nextCursor: page.nextCursor,
+            hasMore: page.hasMore, listMeta: page.listMeta,
+            rawSortEvidenceBySessionID: page.rawSortEvidenceBySessionID,
+            observedAdvancedPageCount: page.observedAdvancedPageCount
+        )
+    }
+
+    func takeDirectory() -> [SessionLibraryDirectoryBatchEntry] {
+        defer {
+            directory = []
+            notices = []
+        }
+        for (index, group) in Dictionary(grouping: notices, by: { $0.page }) {
+            let entry = directory[index]
+            directory[index] = SessionLibraryDirectoryBatchEntry(
+                workspace: entry.workspace, runtimeProvider: entry.runtimeProvider,
+                page: attaching(group, to: entry.page), requestedCursor: entry.requestedCursor,
+                requestLineage: entry.requestLineage
+            )
+        }
+        return directory
+    }
+
+    // 滚动期间，完整批次可能替换尚未提交的首轮。两次都从原始页生成，
+    // 不修改缓存。实际落库仍由 reconcileCodexState 核对连接、去重并按时间归并。
+    func globalSnapshot() -> [SessionsPage] {
+        var pages = global
+        for (index, group) in Dictionary(grouping: notices, by: { $0.page }) {
+            pages[index] = attaching(group, to: global[index])
+        }
+        return pages
+    }
+}
+
 /// Projects/Git 请求必须把主机身份和 client 一起冻结；endpoint 切换后不能重新从全局工厂取 client。
 struct ProjectsGitHostLease {
     let scope: HostScope
@@ -1176,6 +1258,7 @@ extension SessionStore {
             let task = Task { @MainActor [weak self] in
                 guard let self, !Task.isCancelled, self.appStore.connectionGeneration == generation else { return }
                 await self.performSessionLibraryIndexRefresh(
+                    jobID: jobID,
                     authoritative: authoritative,
                     hostScope: hostScope
                 )
@@ -1199,6 +1282,7 @@ extension SessionStore {
     }
 
     private func performSessionLibraryIndexRefresh(
+        jobID: UUID,
         authoritative: Bool,
         hostScope: HostScope
     ) async {
@@ -1226,6 +1310,18 @@ extension SessionStore {
 
         scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
         let primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == hostScope,
+              appStore.connectionGeneration == generation, sessionLibraryIndexRefreshJob?.id == jobID else { return }
+        // 复用补页监听，入口已限定当前连接；旧任务退出时只撤下自己的监听。
+        let pages = PendingSessionLibraryPages()
+        prepareCodexSyncScope()
+        codexSessionSync.collectingPages[jobID] = { [weak self, weak pages] id, value in
+            guard let self, !self.isAppInBackground, self.appStore.activeHostScope == hostScope,
+                  self.appStore.connectionGeneration == generation,
+                  let job = self.sessionLibraryIndexRefreshJob, job.id == jobID, !job.task.isCancelled else { return }
+            pages?.collect(id, value, in: self)
+        }
+        defer { codexSessionSync.collectingPages[jobID] = nil }
 
         // 所有工作区先确认目录归属，浏览来源优先；只移动原有补查，不重复请求。
         let priorityScope = sessionLibraryPriorityScope
@@ -1244,7 +1340,6 @@ extension SessionStore {
             ).contains(where: isListableSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
-        var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
@@ -1260,7 +1355,7 @@ extension SessionStore {
                 hostScope: hostScope,
                 generation: generation
             ) { entry in
-                collectedDirectoryEntries.append(entry)
+                pages.addDirectoryEntry(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
@@ -1275,14 +1370,13 @@ extension SessionStore {
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }
                 self.commitOrDeferSessionLibraryDirectoryBatch(
-                    collectedDirectoryEntries,
+                    pages.takeDirectory(),
                     hostScope: hostScope,
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: authoritative,
                     settlement: .firstUsablePage
                 )
-                collectedDirectoryEntries.removeAll(keepingCapacity: true)
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
@@ -1294,7 +1388,7 @@ extension SessionStore {
               appStore.connectionGeneration == generation, !Task.isCancelled else { return }
 
         commitOrDeferSessionLibraryDirectoryBatch(
-            collectedDirectoryEntries,
+            pages.takeDirectory(),
             hostScope: hostScope,
             generation: generation,
             consistency: consistency,
@@ -1320,7 +1414,6 @@ extension SessionStore {
             var completedRuntimes: Set<String> = []
             // 各渠道先取第一页再补后续页，避免 Claude 首屏排在 Codex 四页之后。
             // 只在首轮与遍历结束时发布，兼顾首屏速度和隐藏 Tab 的重算成本；请求仍串行。
-            var discoveredPages: [SessionsPage] = []
             var cursorsByRuntime: [String: String] = [:]
             var cursorRestartedRuntimes: Set<String> = []
             // 4 页上限按渠道计，cursor 失效从首页重走时重新计数，重走的遍历也能走完（#792）。
@@ -1369,7 +1462,7 @@ extension SessionStore {
                         let pageSessionIDs = Set(page.sessions.map(\.id))
                         discoveredSessionIDs.formUnion(pageSessionIDs)
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
-                        discoveredPages.append(SessionsPage(sessions: page.sessions, requestedAt: hostRequestStartedAt))
+                        pages.addGlobalPage(SessionsPage(sessions: page.sessions, requestedAt: hostRequestStartedAt))
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
                         observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(
                             listMeta: page.listMeta,
@@ -1427,7 +1520,7 @@ extension SessionStore {
                 if round == 0, !pendingRuntimes.isEmpty {
                     // 首屏仅增加已确认的结果。删除旧会话仍在各渠道完整遍历后统一结算。
                     commitOrDeferControlledGlobalSessions(
-                        discoveredPages,
+                        pages.globalSnapshot(),
                         ids: discoveredSessionIDs,
                         revokedSessionIDs: [],
                         settledControlledGlobalIDs: nil,
@@ -1468,7 +1561,7 @@ extension SessionStore {
                 settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
             }
             commitOrDeferControlledGlobalSessions(
-                discoveredPages,
+                pages.globalSnapshot(),
                 ids: discoveredSessionIDs,
                 revokedSessionIDs: revokedSessionIDs,
                 settledControlledGlobalIDs: settledIDs,

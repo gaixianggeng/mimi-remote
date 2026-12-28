@@ -541,6 +541,7 @@ private enum CodexAppServerRequestIDAllocator {
 
 actor CodexAppServerConnection {
     nonisolated let stateID = UUID()
+    nonisolated let stateCreatedAt = DispatchTime.now().uptimeNanoseconds
     private var htmlCatalog: CodexHTMLCatalog?
     private struct ChunkedTurnPage {
         let id: UUID
