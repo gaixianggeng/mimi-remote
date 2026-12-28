@@ -4196,7 +4196,9 @@ actor CodexAppServerSessionRuntime {
     func handle(_ notification: CodexAppServerNotification) {
         if notification.method == "_mimi/pi/modelChanged" {
             if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
-                _ = withUpdatedSession(id) { $0.piModel = PiSessionModel(notification.params?["piModel"]) }
+                _ = withUpdatedSession(id, emitting: .local) {
+                    $0.piModel = PiSessionModel(notification.params?["piModel"])
+                }
             }
             return
         }
