@@ -888,6 +888,9 @@ extension SessionStore {
             let activeProfileID = appStore.activeHostScope.profileID
             // activeHostState 已原子提交后再切换所有高频 Store namespace。
             // 延迟 delta/flush 自己捕获旧 ScopedSessionID，因此迟到结果不会写入新 Mac。
+            if previousProfileID != activeProfileID {
+                trimListContexts(keeping: Set(previousWarmSnapshot.sessions.map(\.id)))
+            }
             conversationStore.activate(profileID: activeProfileID)
             logStore.activate(profileID: activeProfileID)
             contextStore.activate(profileID: activeProfileID, installationID: appStore.activeHostScope.installationID)
@@ -978,7 +981,11 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
-        sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
+        let restored = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
+        // The outgoing list was cleared before applying this warm snapshot.
+        // Rebuild only missing summaries, preserving richer live context.
+        ingestSessionContexts(restored.filter { contextStore.context(for: $0.id) == nil })
+        sessions = restored
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore
