@@ -14,17 +14,99 @@ enum NetworkReachabilityStatus: Equatable, Sendable {
     case unsatisfied
 }
 
+/// 轻量网络路径指纹，用于识别 `status` 持续为 `.satisfied` 时的网卡、VPN 或网关切换。
+struct NetworkPathSignature: Equatable, Hashable, Sendable {
+    let status: NetworkReachabilityStatus
+    let usesWiFi: Bool
+    let usesCellular: Bool
+    let usesWired: Bool
+    let usesOther: Bool
+    let isExpensive: Bool
+    let isConstrained: Bool
+    let interfaceIdentifiers: [String]
+    let gatewayIdentifiers: [String]
+
+    init(
+        status: NetworkReachabilityStatus,
+        usesWiFi: Bool = false,
+        usesCellular: Bool = false,
+        usesWired: Bool = false,
+        usesOther: Bool = false,
+        isExpensive: Bool = false,
+        isConstrained: Bool = false,
+        interfaceIdentifiers: [String] = [],
+        gatewayIdentifiers: [String] = []
+    ) {
+        self.status = status
+        self.usesWiFi = usesWiFi
+        self.usesCellular = usesCellular
+        self.usesWired = usesWired
+        self.usesOther = usesOther
+        self.isExpensive = isExpensive
+        self.isConstrained = isConstrained
+        self.interfaceIdentifiers = Array(Set(interfaceIdentifiers)).sorted()
+        self.gatewayIdentifiers = Array(Set(gatewayIdentifiers)).sorted()
+    }
+
+    init(path: NWPath) {
+        let status: NetworkReachabilityStatus = path.status == .satisfied ? .satisfied : .unsatisfied
+        let interfaces = path.availableInterfaces
+            .filter { $0.type != .loopback }
+            .map { "\($0.name)#\($0.index)" }
+        let gateways = path.gateways.map { String(describing: $0) }
+        self.init(
+            status: status,
+            usesWiFi: path.usesInterfaceType(.wifi),
+            usesCellular: path.usesInterfaceType(.cellular),
+            usesWired: path.usesInterfaceType(.wiredEthernet),
+            usesOther: path.usesInterfaceType(.other),
+            isExpensive: path.isExpensive,
+            isConstrained: path.isConstrained,
+            interfaceIdentifiers: interfaces,
+            gatewayIdentifiers: gateways
+        )
+    }
+
+    /// 仅当出口网卡、VPN/隧道、资费属性、活动接口或本地网关发生变化时视为有效链路切换。
+    /// 单独的低数据模式（`isConstrained`）波动不会破坏现有 TCP/UDP 套接字。
+    func hasMeaningfulRouteChange(to other: NetworkPathSignature) -> Bool {
+        usesWiFi != other.usesWiFi
+            || usesCellular != other.usesCellular
+            || usesWired != other.usesWired
+            || usesOther != other.usesOther
+            || isExpensive != other.isExpensive
+            || interfaceIdentifiers != other.interfaceIdentifiers
+            || gatewayIdentifiers != other.gatewayIdentifiers
+    }
+}
+
 struct NetworkPathStatusUpdate: Equatable, Sendable {
     let sequence: UInt64
     let status: NetworkReachabilityStatus
+    let pathSignature: NetworkPathSignature?
+
+    init(
+        sequence: UInt64,
+        status: NetworkReachabilityStatus,
+        pathSignature: NetworkPathSignature? = nil
+    ) {
+        self.sequence = sequence
+        self.status = status
+        self.pathSignature = pathSignature
+    }
 }
 
 protocol NetworkPathStatusSource: AnyObject {
     var currentStatus: NetworkReachabilityStatus { get }
+    var currentPathSignature: NetworkPathSignature? { get }
     var onStatusChange: ((NetworkPathStatusUpdate) -> Void)? { get set }
 
     func start()
     func stop()
+}
+
+extension NetworkPathStatusSource {
+    var currentPathSignature: NetworkPathSignature? { nil }
 }
 
 /// 生产环境的 Network.framework 适配层。SessionStore 只依赖精简状态协议，测试可以注入确定性事件源。
@@ -33,6 +115,7 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
     let queue: DispatchQueue
     let lock = NSLock()
     var statusStorage: NetworkReachabilityStatus = .unknown
+    var pathSignatureStorage: NetworkPathSignature?
     var handlerStorage: ((NetworkPathStatusUpdate) -> Void)?
     var sequenceStorage: UInt64 = 0
     var started = false
@@ -44,6 +127,10 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
 
     var currentStatus: NetworkReachabilityStatus {
         lock.withLock { statusStorage }
+    }
+
+    var currentPathSignature: NetworkPathSignature? {
+        lock.withLock { pathSignatureStorage }
     }
 
     var onStatusChange: ((NetworkPathStatusUpdate) -> Void)? {
@@ -59,7 +146,8 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
         }
         guard shouldStart else { return }
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.publish(path.status == .satisfied ? .satisfied : .unsatisfied)
+            let signature = NetworkPathSignature(path: path)
+            self?.publish(signature.status, pathSignature: signature)
         }
         monitor.start(queue: queue)
     }
@@ -75,13 +163,21 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
         monitor.cancel()
     }
 
-    func publish(_ status: NetworkReachabilityStatus) {
+    func publish(_ status: NetworkReachabilityStatus, pathSignature: NetworkPathSignature? = nil) {
         let delivery = lock.withLock { () -> (((NetworkPathStatusUpdate) -> Void)?, NetworkPathStatusUpdate) in
             statusStorage = status
+            pathSignatureStorage = pathSignature
             // 序号必须在 NWPathMonitor 的串行回调里生成，不能等 MainActor Task 开始后再编号；
             // 否则快速断网再联网时，晚执行的旧 Task 仍可能拿到更大的序号并覆盖新状态。
             sequenceStorage &+= 1
-            return (handlerStorage, NetworkPathStatusUpdate(sequence: sequenceStorage, status: status))
+            return (
+                handlerStorage,
+                NetworkPathStatusUpdate(
+                    sequence: sequenceStorage,
+                    status: status,
+                    pathSignature: pathSignature
+                )
+            )
         }
         delivery.0?(delivery.1)
     }

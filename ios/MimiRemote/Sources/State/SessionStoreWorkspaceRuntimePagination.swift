@@ -38,6 +38,7 @@ final class SessionListFirstPageTraversalControl {
 final class WorkspaceRuntimePageRequests {
     struct Key: Hashable {
         let hostScope: HostScope
+        let generation: SessionListGeneration
         let workspacePath: String
         let runtimeProvider: String
     }
@@ -99,7 +100,7 @@ enum DeferredSessionLibraryCommit {
         workspace: AgentWorkspace,
         result: SessionListFirstPageResult,
         hostScope: HostScope,
-        generation: Int,
+        generation: SessionListGeneration,
         token: Int
     )
     case directoryBatch(
@@ -579,8 +580,10 @@ extension SessionStore {
     func availableSessionRuntimeProviders(
         client: any SessionStoreAPIClient
     ) async -> [String] {
+        let generation = sessionListGeneration
         var runtimes: [String] = []
         for runtime in RuntimeFeatureSupport.runtimeProviders {
+            guard isCurrentSessionListRequest(generation) else { return [] }
             if (try? await client.runtimeChannelAvailable(runtimeProvider: runtime)) == true {
                 runtimes.append(runtime)
             }
@@ -591,7 +594,10 @@ extension SessionStore {
     func primarySessionRuntimeProvider(
         client: any SessionStoreAPIClient
     ) async throws -> String {
-        guard let runtime = await availableSessionRuntimeProviders(client: client).first else {
+        let generation = sessionListGeneration
+        let runtime = await availableSessionRuntimeProviders(client: client).first
+        guard isCurrentSessionListRequest(generation) else { throw CancellationError() }
+        guard let runtime else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
         return runtime
@@ -1090,7 +1096,7 @@ extension SessionStore {
         for commit in pending {
             switch commit {
             case let .selectedProjectPoll(workspace, result, scope, generation, token):
-                guard appStore.activeHostScope == scope, appStore.connectionGeneration == generation,
+                guard appStore.activeHostScope == scope, sessionListGeneration == generation,
                       selectedProjectID == workspace.id,
                       isCurrentSessionPageRequest(projectID: workspace.id, token: token),
                       sessionListRecovery?.projectID != workspace.id else { continue }
@@ -1497,6 +1503,7 @@ extension SessionStore {
               let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
             throw CancellationError()
         }
+        let generation = sessionListGeneration
         let lease = try captureProjectsGitHostLease()
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let directoryKey = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
@@ -1564,11 +1571,12 @@ extension SessionStore {
                 page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(propagatedContext) {
                     let requestKey = WorkspaceRuntimePageRequests.Key(
                         hostScope: lease.scope,
+                        generation: generation,
                         workspacePath: standardizedSessionListPath(workspace.path),
                         runtimeProvider: normalizedRuntime
                     )
                     return try await workspaceRuntimePageRequests.run(key: requestKey, while: {
-                        guard self.isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope),
+                        guard self.isCurrentSessionListRequest(generation), self.isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope),
                               isRequestCurrent?() != false else { return false }
                         guard let queuedFirstPage else { return continuationRead?.workspaceIsValid == true }
                         return self.isCurrentSessionListRequestLineage(
@@ -1594,7 +1602,7 @@ extension SessionStore {
             }
             try requireCurrentProjectsGitHost(lease)
             // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
-            guard isRequestCurrent?() != false, continuationRead?.accepts(page) != false,
+            guard isCurrentSessionListRequest(generation), isRequestCurrent?() != false, continuationRead?.accepts(page) != false,
                   cursor == nil || sessionLibraryDirectoryResets[directoryKey]?.id == resetID,
                   isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
                 throw CancellationError()
@@ -1612,6 +1620,10 @@ extension SessionStore {
             }
             standaloneAttemptOutcome = "ok"
         } catch {
+            guard isCurrentSessionListRequest(generation), isRequestCurrent?() != false else {
+                standaloneAttemptOutcome = "cancelled"
+                throw CancellationError()
+            }
             standaloneAttemptOutcome = isCancellationError(error)
                 ? "cancelled"
                 : (sessionListPolicyFailure(from: error) != nil ? "rate_limited" : "err")

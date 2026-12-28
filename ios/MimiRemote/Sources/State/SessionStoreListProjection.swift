@@ -15,7 +15,7 @@ extension SessionStore {
         }
         await loadHistoryIfNeeded(for: session)
         guard isSelectionLeaseCurrent(selectionLease) else { return }
-        if isConnectingForCodexTakeover(session) { return }
+        if isConnectingForCodexTakeover(session) || hasRejectedSessionConnection(sessionID: session.id) { return }
         if session.cwdMissing == true {
             disconnectWebSocket()
             return

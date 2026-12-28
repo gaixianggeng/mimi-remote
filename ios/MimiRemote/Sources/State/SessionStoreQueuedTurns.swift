@@ -351,6 +351,9 @@ extension SessionStore {
             queuedRunningTurnsBySessionID[location.sessionID] = queue
         }
         if didPersist {
+            if location.index == 0 {
+                resumeRejectedSessionConnection(sessionID: location.sessionID)
+            }
             ensureQueuedSessionMonitoring(sessionID: location.sessionID)
             dispatchNextQueuedRunningTurnIfIdle(sessionID: location.sessionID)
         }
@@ -473,6 +476,7 @@ extension SessionStore {
            !applyQueueHistoryEvidence(sessionID: sessionID, deliveredIDs: []) { return }
         guard let session = sessionsByID[sessionID],
               canUseQueuedSessionIndex(session),
+              !hasRejectedSessionConnection(sessionID: sessionID),
               !queuedTurnAwaitingStartSessionIDs.contains(sessionID),
               queuedServerSubmissionAwaitingOutcomeBySessionID[sessionID] == nil,
               let queue = queuedRunningTurnsBySessionID[sessionID],
@@ -673,6 +677,8 @@ extension SessionStore {
               appStore.isConfigured,
               !isAppInBackground,
               !isNetworkUnavailable,
+              appStore.allowsAutomaticSessionTraffic,
+              !hasRejectedSessionConnection(sessionID: sessionID),
               let session = sessionsByID[sessionID],
               canUseQueuedSessionIndex(session)
         else {
@@ -704,7 +710,8 @@ extension SessionStore {
         let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
         socket.onStatus = { [weak self] status in
             Task { @MainActor in
-                guard self?.isCurrentQueuedSessionSocket(sessionID: sessionID, generation: generation) == true else {
+                guard self?.appStore.activeHostScope == eventLease.hostScope,
+                      self?.isCurrentQueuedSessionSocket(sessionID: sessionID, generation: generation) == true else {
                     return
                 }
                 switch status {
@@ -923,6 +930,7 @@ extension SessionStore {
         retireQueuedSessionSocket(sessionID: sessionID, generation: generation)
         let delay = webSocketReconnectDelayNanoseconds(attempt)
         let reconnectSleep = webSocketReconnectSleep
+        let hostScope = appStore.activeHostScope
         // 用户在看别的页面；中间重试不弹提示，只在停止重连时说明一次。
         queuedSessionReconnectTasks[sessionID] = Task { @MainActor [weak self] in
             do {
@@ -932,6 +940,8 @@ extension SessionStore {
             }
             guard !Task.isCancelled, let self else { return }
             self.queuedSessionReconnectTasks.removeValue(forKey: sessionID)
+            guard self.appStore.activeHostScope == hostScope else { return }
+            // 验证未通过时仅退役定时器。队列和已接受的回合由验明后的统一恢复接续。
             self.ensureQueuedSessionMonitoring(sessionID: sessionID)
         }
     }
@@ -950,15 +960,36 @@ extension SessionStore {
             rawMessage: L10n.format("ui.failed_to_connect_to_queue_to_be_sent", detail)
         ).message
         if requiresConfirmation {
-            _ = mutateAndPersistQueuedTurns {
-                guard var queue = queuedRunningTurnsBySessionID[sessionID],
-                      queue.first?.dispatchState == .waiting else { return }
-                queue[0].dispatchState = .needsConfirmation
-                queue[0].lastError = message
-                queuedRunningTurnsBySessionID[sessionID] = queue
-            }
+            stopAutomaticSessionConnection(sessionID: sessionID, message: message)
         }
         setStatusMessage(message)
+    }
+
+    func hasRejectedSessionConnection(sessionID: SessionID) -> Bool {
+        rejectedSessionConnectionLeases.contains(HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID))
+    }
+
+    var isShowingSessionConnectionRejection: Bool {
+        guard let selectedSessionID else { return false }
+        return (errorPresentation?.category == .policyRejected && hasRejectedSessionConnection(sessionID: selectedSessionID))
+            || (errorMessageOrigin == .writerConflict && hasActiveWriterConflict(sessionID: selectedSessionID))
+    }
+
+    func resumeRejectedSessionConnection(sessionID: SessionID) {
+        rejectedSessionConnectionLeases.remove(HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID))
+    }
+
+    /// 单独记录连接拒绝。发送结果不明也会进入待确认，但仍需正常订阅以核对迟到的收据。
+    func stopAutomaticSessionConnection(sessionID: SessionID, message: String) {
+        rejectedSessionConnectionLeases.insert(HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID))
+        guard queuedRunningTurnsBySessionID[sessionID]?.first?.dispatchState == .waiting else { return }
+        _ = mutateAndPersistQueuedTurns {
+            guard var queue = queuedRunningTurnsBySessionID[sessionID],
+                  queue.first?.dispatchState == .waiting else { return }
+            queue[0].dispatchState = .needsConfirmation
+            queue[0].lastError = message
+            queuedRunningTurnsBySessionID[sessionID] = queue
+        }
     }
 
     private func retireQueuedSessionSocket(sessionID: SessionID, generation: Int) {

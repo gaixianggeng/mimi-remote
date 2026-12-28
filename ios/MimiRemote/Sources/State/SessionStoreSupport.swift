@@ -137,6 +137,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
 
 struct SessionListFirstPageResult {
     var isStale = false
+    var isFromCache = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
@@ -220,6 +221,23 @@ struct SessionListFirstPageInFlight {
 struct SessionListFirstPageCacheEntry {
     let page: SessionsPage
     let loadedAt: Date
+}
+
+/// 退后台会丢弃 Runtime，即使恢复后仍是同一个地址和凭据，旧请求也不能跨代复用。
+struct SessionListGeneration: Hashable {
+    let route: Int
+    let credentials: UInt64
+    let foreground: UInt64
+}
+
+// 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
+struct SessionLibraryIndexRefreshJob {
+    let id: UUID
+    let hostScope: HostScope
+    let routeGeneration: Int
+    let authoritative: Bool
+    let onlyRuntime: String?
+    let task: Task<Void, Never>
 }
 
 struct HistoryFirstPageInFlight {

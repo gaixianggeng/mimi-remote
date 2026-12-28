@@ -551,6 +551,128 @@ actor InitialLibrarySleepGate {
 
 @MainActor
 extension ConversationDataFlowTests {
+    private func makeAutomaticListApp() -> AppStore {
+        let app = makeIsolatedAppStore()
+        app.token = UUID().uuidString
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint("http://127.0.0.1:49255")
+        app.rememberVerifiedTailcatRoute()
+        app.connectionStatus = .connected("test")
+        return app
+    }
+
+    func testAutomaticPollingWaitsForTailcatIdentityAndStillCalibratesTimeout() async throws {
+        enum Situation: CaseIterable { case rebuilt, rejected, rejectedDuringList, timeout, ready }
+        for situation in Situation.allCases {
+            let app = makeAutomaticListApp()
+            let project = makeProject(id: "poll")
+            let client = MockSessionStoreClient(projects: [project], sessions: [])
+            let rejection = AgentAPIError.server(status: 426, message: "upgrade")
+            switch situation {
+            case .rebuilt:
+                let endpoint = app.tailcatExperimentEndpoint
+                app.setTailcatExperimentEndpoint(nil)
+                app.setTailcatExperimentEndpoint(endpoint)
+            case .rejected:
+                _ = app.finishConnectionPreflight(with: rejection, usesTailcatExperiment: true)
+            case .rejectedDuringList:
+                client.workspacePageHandler = { _, _ in
+                    await MainActor.run {
+                        _ = app.finishConnectionPreflight(with: rejection, usesTailcatExperiment: true)
+                    }
+                    return SessionsPage(sessions: [])
+                }
+            case .timeout:
+                app.connectionStatus = .failed("timeout")
+                app.lastError = "timeout"
+            case .ready:
+                break
+            }
+
+            var ticks = 0
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+                sessionListSleep: { _ in
+                    ticks += 1
+                    if ticks > 1 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            )
+            _ = store.ensureWorkspace(for: project)
+            store.selectedProjectID = project.id
+            let poll = Task { await store.pollSelectedProjectSessionsWhileVisible() }
+            await poll.value
+            let allowsGlobal = situation == .ready || situation == .timeout
+            XCTAssertEqual(!client.requestedWorkspaceIDs.isEmpty, allowsGlobal || situation == .rejectedDuringList)
+            XCTAssertEqual(!client.requestedControlledGlobalRuntimes.isEmpty, allowsGlobal)
+            if allowsGlobal {
+                XCTAssertTrue(app.connectionStatus.isConnected)
+                XCTAssertNil(app.lastError)
+            } else if situation == .rebuilt {
+                // 自动轮询不能抢在验明之前读业务。显式下拉刷新仍使用自己的请求策略。
+                try await store.refreshWorkspaceSessions(projectID: project.id, runtimeProvider: "codex")
+                XCTAssertEqual(client.requestedWorkspaceIDs, [project.id])
+            } else {
+                guard case .failed = app.connectionStatus else { return XCTFail("拒绝不能被列表校正") }
+            }
+        }
+    }
+
+    func testListRetryCannotCrossTunnelOrRejectionAndDoesNotResetBudget() async throws {
+        enum Situation: CaseIterable { case rebuilt, rejected, newRefresh }
+        for situation in Situation.allCases {
+            let app = makeAutomaticListApp()
+            let project = makeProject(id: "retry")
+            let client = MockSessionStoreClient(projects: [project], sessions: [])
+            client.workspacePageHandler = { _, _ in
+                if client.requestedWorkspaceIDs.count == 1 { throw sessionListPolicyError(retryAfterMs: 15_000) }
+                return SessionsPage(sessions: [])
+            }
+            defer { client.workspacePageHandler = nil }
+            let gate = PreparedConnectionGate()
+            var sleeps: [UInt64] = []
+            var now = Date(timeIntervalSince1970: 100)
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+                sessionListNow: { now }, sessionListSleep: { delay in
+                    sleeps.append(delay)
+                    if sleeps.count == 1 { await gate.wait() }
+                    else { now = now.addingTimeInterval(Double(delay) / 1_000_000_000) }
+                }
+            )
+            let workspace = store.ensureWorkspace(for: project)
+            store.selectedProjectID = workspace.id
+            await store.refreshSelectedProjectSessions(showLoading: true)
+            let old = try XCTUnwrap(store.sessionListRecovery)
+            await gate.waitUntilStarted()
+            if situation == .rejected {
+                _ = app.finishConnectionPreflight(
+                    with: ConnectionProfileError.installationIdentityMismatch(profileName: "test"),
+                    usesTailcatExperiment: true
+                )
+            } else {
+                let endpoint = app.tailcatExperimentEndpoint
+                app.setTailcatExperimentEndpoint(nil)
+                app.setTailcatExperimentEndpoint(endpoint)
+                app.rememberVerifiedTailcatRoute()
+            }
+            now = now.addingTimeInterval(5)
+            XCTAssertEqual(store.sessionListCooldownDelayNanoseconds(for: workspace), 10_000_000_000)
+            if situation == .newRefresh {
+                await store.refreshSelectedProjectSessions(showLoading: false)
+                XCTAssertTrue(old.task.isCancelled)
+                XCTAssertEqual(sleeps, [15_000_000_000, 10_000_000_000])
+            } else {
+                now = now.addingTimeInterval(10)
+            }
+            await gate.release()
+            await old.task.value
+            XCTAssertEqual(client.requestedWorkspaceIDs.count, situation == .newRefresh ? 2 : 1)
+            XCTAssertNil(store.sessionListRecovery)
+        }
+    }
+
     func testFirstLoadRetriesTheDiscoveredRuntimeWithoutForegroundPreparation() async throws {
         let project = makeProject(id: "discovered-runtime")
         let client = MockSessionStoreClient(

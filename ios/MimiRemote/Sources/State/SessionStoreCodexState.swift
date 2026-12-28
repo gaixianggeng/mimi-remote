@@ -310,7 +310,7 @@ extension SessionStore {
         let waitsForReplacement = deferredSessionLibraryCommits.contains { commit in
             switch commit {
             case let .selectedProjectPoll(_, result, scope, gen, _):
-                return scope == host && gen == generation && replacesRevision(result.page)
+                return scope == host && gen == sessionListGeneration && replacesRevision(result.page)
             case let .directoryBatch(entries, scope, gen, _, _, _):
                 return scope == host && gen == generation && entries.contains { replacesRevision($0.page) }
             case let .controlledGlobal(pages, _, _, _, scope, gen, _):

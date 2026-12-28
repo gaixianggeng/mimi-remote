@@ -5,6 +5,16 @@ extension CodexAppServerSessionRuntime {
         guard !isRetired, !Task.isCancelled else { throw CancellationError() }
     }
 
+    func hasVerifiedLiveConnection(freshWindow: TimeInterval = 5, pingTimeout: TimeInterval = 3) async -> Bool {
+        guard !isRetired, let connection else { return false }
+        return await connection.isRecentlyActiveOrAlive(freshWindow: freshWindow, pingTimeout: pingTimeout)
+    }
+
+    func probeLiveConnectionIfReady(timeout: TimeInterval = 3) async {
+        guard !isRetired, let connection, await connection.isReadyForRequests() else { return }
+        _ = await connection.checkLiveness(timeout: timeout)
+    }
+
     func fetchConfigSnapshot() async throws -> CodexAppServerConfigResponse {
         try checkConnectionLifetime()
         let snapshot = try await configProvider()

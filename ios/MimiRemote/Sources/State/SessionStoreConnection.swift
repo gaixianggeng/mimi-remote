@@ -9,7 +9,8 @@ extension SessionStore {
         allowNonRunning: Bool = false
     ) {
         // 自动重连不得绕开用户对中断会话的选择。历史仍可通过只读接口查看。
-        guard !awaitingDesktopRecovery(session.id) else { return }
+        guard !awaitingDesktopRecovery(session.id),
+              !isReconnectAttempt || !hasRejectedSessionConnection(sessionID: session.id) else { return }
         // 本地草稿尚无远端 thread id，任何 history/resume/WebSocket 请求都会把 local: id
         // 误送给 app-server。首条消息创建真实 thread 后再按正常路径连接。
         guard !session.isLocalDraft else {
@@ -61,6 +62,7 @@ extension SessionStore {
 
         let hostScope = appStore.activeHostScope
         let eventLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
+        rejectedSessionConnectionLeases.remove(eventLease)
         webSocketConnectionGeneration += 1
         let connectionGeneration = webSocketConnectionGeneration
         let socket: any SessionWebSocketClient = prepared ?? sessionWebSocketFactory?(session) ?? webSocketFactory()
@@ -508,10 +510,14 @@ extension SessionStore {
                         presentation: UserFacingError(category: .described, message: message)
                     )
                 } else if activeWriterConflict {
+                    if queuedRunningTurnsBySessionID[sessionID]?.isEmpty == false {
+                        stopAutomaticSessionConnection(sessionID: sessionID, message: L10n.text("ui.codex_active_writer_conflict"))
+                    }
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
                     reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
+                    stopAutomaticSessionConnection(sessionID: sessionID, message: L10n.text("ui.error_connection_policy_rejected"))
                     setErrorMessage(
                         L10n.format("ui.the_connection_was_rejected_by_server_policy_and", message),
                         presentation: UserFacingError(
@@ -814,9 +820,15 @@ extension SessionStore {
         setErrorMessage(L10n.format("ui.websocket_disconnected_and_reconnecting_automatically_value", reason))
         setStatusMessage(L10n.format("ui.websocket_value_th_reconnection", attempt), presentation: .silent)
         let reconnectSleep = webSocketReconnectSleep
+        let hostScope = appStore.activeHostScope
 
         // 重连任务只服务当前选中的会话；切项目/停止/返回列表都会取消它。
         webSocketReconnectTask = Task { [weak self] in
+            defer {
+                if self?.webSocketReconnectGeneration == reconnectGeneration {
+                    self?.webSocketReconnectTask = nil
+                }
+            }
             if delay > 0 {
                 do {
                     try await reconnectSleep(delay)
@@ -828,10 +840,8 @@ extension SessionStore {
                 return
             }
 
-            await MainActor.run { [weak self] in
-                guard self?.webSocketReconnectGeneration == reconnectGeneration else { return }
-                self?.webSocketReconnectTask = nil
-            }
+            guard self?.appStore.activeHostScope == hostScope else { return }
+            // 查询能力或快照时也保留任务引用，退后台与断网仍能接管尚未恢复的订阅。
             await self?.runScheduledWebSocketReconnect(
                 sessionID: sessionID,
                 attempt: attempt,
@@ -856,44 +866,34 @@ extension SessionStore {
         attempt: Int,
         reconnectGeneration: UInt64
     ) async {
-        guard connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isNetworkUnavailable,
-              !Task.isCancelled,
-              webSocketReconnectGeneration == reconnectGeneration,
-              selectedSessionID == sessionID,
-              webSocketReconnectAttemptBySessionID[sessionID] == attempt,
-              let latestSession = sessionsByID[sessionID] else {
-            return
+        let scope = ConnectionProbeScope(appStore)
+        func canContinue() -> Bool {
+            guard !Task.isCancelled, !isAppInBackground, !isNetworkUnavailable,
+                  connectionTermination == nil, !appStore.requiresRePairing,
+                  webSocketReconnectGeneration == reconnectGeneration,
+                  webSocketReconnectAttemptBySessionID[sessionID] == attempt,
+                  selectedSessionID == sessionID, sessionsByID[sessionID] != nil,
+                  !hasRejectedSessionConnection(sessionID: sessionID),
+                  scope.host == appStore.activeHostScope else { return false }
+            // 旧 socket 退役会独立排重连。验证期间先保留包括 idle 在内的订阅意图，
+            // 交给验明线路后的 resumeNetworkTraffic 取走，不能用另一条线路的凭据或回包。
+            guard appStore.allowsAutomaticSessionTraffic else {
+                if connectedSessionID == nil {
+                    networkSuspendedSessionID = sessionID
+                    setWebSocketStatus(.disconnected)
+                }
+                return false
+            }
+            return scope.canVerify(appStore)
         }
-        guard selectedSessionID == sessionID else {
-            return
-        }
+        guard canContinue() else { return }
         await refreshHostCapabilitiesIfApplicable()
-        guard connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isNetworkUnavailable,
-              !Task.isCancelled,
-              webSocketReconnectGeneration == reconnectGeneration,
-              selectedSessionID == sessionID,
-              webSocketReconnectAttemptBySessionID[sessionID] == attempt,
-              let currentSessionAfterCapabilities = sessionsByID[sessionID] else {
-            return
-        }
+        guard canContinue(), let currentSession = sessionsByID[sessionID] else { return }
         let refreshedSession = await refreshSessionSnapshotBeforeReconnect(
             sessionID: sessionID,
             reconnectGeneration: reconnectGeneration
-        ) ?? currentSessionAfterCapabilities
-        guard connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isNetworkUnavailable,
-              !Task.isCancelled,
-              webSocketReconnectGeneration == reconnectGeneration,
-              selectedSessionID == sessionID,
-              webSocketReconnectAttemptBySessionID[sessionID] == attempt,
-              sessionsByID[sessionID] != nil else {
-            return
-        }
+        ) ?? currentSession
+        guard canContinue() else { return }
         // 快照可能在上游刚恢复时把运行中的 turn 误读成 idle；不能据此一次性放弃重连。
         // 连接会在发送前由 gateway 按当前状态重新建立写入路径。
         connectWebSocket(refreshedSession, isReconnectAttempt: true, allowNonRunning: true)
@@ -903,11 +903,13 @@ extension SessionStore {
         sessionID: SessionID,
         reconnectGeneration: UInt64
     ) async -> AgentSession? {
-        guard !Task.isCancelled,
-              webSocketReconnectGeneration == reconnectGeneration,
-              let current = sessionsByID[sessionID] else {
-            return nil
+        let scope = ConnectionProbeScope(appStore)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !isAppInBackground && !isNetworkUnavailable
+                && webSocketReconnectGeneration == reconnectGeneration && selectedSessionID == sessionID
+                && scope.canVerify(appStore) && appStore.allowsAutomaticSessionTraffic
         }
+        guard isCurrent(), let current = sessionsByID[sessionID] else { return nil }
         do {
             let client = try clientFactory()
             try await authorizeClaudeSessionBeforeReconnect(
@@ -915,15 +917,12 @@ extension SessionStore {
                 client: client,
                 reconnectGeneration: reconnectGeneration
             )
+            guard isCurrent() else { return nil }
             // 以 preflight 开始时刻判断短缓存，不能等 thread/read 返回后再算；弱网下 read
             // 自身可能跨过 4 秒 TTL，导致明明刚加载成功的首屏仍被重复下载。
             let hadRecentAppliedFullAtPreflightStart = hasRecentFullHistoryFirstPage(sessionID: sessionID)
             let response = try await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
-            guard !Task.isCancelled,
-                  webSocketReconnectGeneration == reconnectGeneration,
-                  selectedSessionID == sessionID else {
-                return nil
-            }
+            guard isCurrent() else { return nil }
             let refreshed = self.session(response.session, in: workspaceForSession(current))
             upsert(refreshed)
             if let recentOutput = response.recentOutput, !recentOutput.isEmpty {
@@ -931,10 +930,7 @@ extension SessionStore {
                 logStore.append(recentOutput, sessionID: sessionID, seq: response.lastSeq)
             }
             // 重连前先刷新一次消息页，用 cursor/id/revision 合并可能错过的结构化消息。
-            guard !Task.isCancelled,
-                  webSocketReconnectGeneration == reconnectGeneration else {
-                return nil
-            }
+            guard isCurrent() else { return nil }
             // 首屏刚完成后，底层事件订阅若短暂结束，会在约 1 秒内进入 reconnect。
             // thread/read 更新 metadata signature 后普通 loadHistory 会绕过短缓存，造成同一
             // 10-turn 大页立刻再传一次。缓存窗内依赖 replay/resume；真正较长断线仍补拉历史。
@@ -946,11 +942,7 @@ extension SessionStore {
             }
             return refreshed
         } catch {
-            guard !Task.isCancelled,
-                  webSocketReconnectGeneration == reconnectGeneration,
-                  selectedSessionID == sessionID else {
-                return nil
-            }
+            guard isCurrent() else { return nil }
             if terminateConnectionIfCredentialsInvalid(error) {
                 return nil
             }
@@ -975,9 +967,14 @@ extension SessionStore {
             for: workspace, hostScope: appStore.activeHostScope, runtimeProvider: "claude"
         )
         defer { pendingSessionListReads.remove(read) }
+        let scope = ConnectionProbeScope(appStore)
         var cursor: String?
         var visitedCursors = Set<String>()
         while true {
+            guard !Task.isCancelled, !isAppInBackground, !isNetworkUnavailable,
+                  scope.canVerify(appStore), appStore.allowsAutomaticSessionTraffic else {
+                throw CancellationError()
+            }
             let page = try await client.sessionsPage(
                 workspace: workspace,
                 runtimeProvider: "claude",
@@ -2951,6 +2948,7 @@ extension SessionStore {
         composerDeliverySelectionCache.clear()
         stopAllQueuedSessionMonitoring()
         cancelAllTurnCompletionReconciliations()
+        rejectedSessionConnectionLeases.removeAll()
         cancelAllMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
         queuedRunningTurnsBySessionID.removeAll()

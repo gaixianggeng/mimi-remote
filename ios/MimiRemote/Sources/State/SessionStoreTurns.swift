@@ -1646,6 +1646,7 @@ extension SessionStore {
         flushPendingSessionIndexDiskCachePersist()
         clearAllA2UIArtifacts()
         isAppInBackground = true
+        sessionListForegroundGeneration &+= 1
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
