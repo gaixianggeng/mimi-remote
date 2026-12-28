@@ -347,18 +347,20 @@ struct CompactComposerToolbarShell: View {
     let stacksPermission: Bool
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             if stacksPermission {
                 permissionControl
             }
             HStack(spacing: 0) {
                 leadingControls
-                Spacer(minLength: 6)
                 if !stacksPermission {
+                    // 圆钮的可见边缘缩进 4pt，两个胶囊之间直接留 8pt。
                     permissionControl
+                        .padding(.leading, 8)
                         .layoutPriority(1)
                 }
-                submitControl.padding(.leading, 4)
+                Spacer(minLength: 4)
+                submitControl
             }
         }
         .frame(maxWidth: .infinity)
@@ -396,8 +398,7 @@ enum PhoneComposerPresentation {
     static let keyboardBottomPadding: CGFloat = 6
     static let minimumBottomScreenMargin: CGFloat = 38
     static let safeAreaThreshold: CGFloat = 64
-    /// 单行输入态下，左侧独立圆形「+」按钮与右侧输入胶囊之间的间距，与列表底栏三段间距对齐。
-    static let standaloneAddButtonSpacing: CGFloat = CompactBottomDockMetrics.interItemSpacing
+    static let expandedTextInset: CGFloat = 12
 
     static var verticalInset: CGFloat {
         (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
@@ -407,8 +408,8 @@ enum PhoneComposerPresentation {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
     }
 
-    static func standaloneAddButtonLeadingOffset(collapsedHeight: CGFloat) -> CGFloat {
-        collapsedHeight + standaloneAddButtonSpacing
+    static func standaloneButtonInset(collapsedHeight: CGFloat) -> CGFloat {
+        collapsedHeight + CompactBottomDockMetrics.interItemSpacing
     }
 
     /// 会话详情输入栏承接长正文阅读并频繁衔接键盘，与会话列表的悬浮底栏解耦：
@@ -534,12 +535,15 @@ extension ComposerView {
         )
     }
 
-    var phoneTrailingActionControl: some View {
+    func phoneTrailingActionControl(standalone: Bool) -> some View {
         let action = phoneTrailingAction
         return ZStack {
             switch action {
             case .voice:
-                microphoneControlBox()
+                microphoneControlBox(standalone: standalone)
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            case .stop where standalone:
+                stopCurrentReplyButton(diameter: collapsedPhoneCardHeight)
                     .transition(.scale(scale: 0.85).combined(with: .opacity))
             case .send, .stop:
                 submitControlBox()
@@ -561,11 +565,11 @@ extension ComposerView {
             cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
         )
-        let cardLeadingOffset = singleLine
-            ? PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: collapsedPhoneCardHeight)
+        let buttonInset = singleLine
+            ? PhoneComposerPresentation.standaloneButtonInset(collapsedHeight: collapsedPhoneCardHeight)
             : 0
 
-        let card = VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
+        let card = VStack(alignment: .leading, spacing: 4) {
             if !singleLine {
                 // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
                 composerStatusHeaderBox()
@@ -579,9 +583,6 @@ extension ComposerView {
                         narrowPermissionControlBox(iconOnly: true)
                             .layoutPriority(1)
                     }
-                    phoneTrailingActionBox()
-                        .frame(height: singleLinePhoneEditorHeight)
-                        .transition(.opacity)
                 } else {
                     // 将次要入口放到编辑行，模型和权限共用下排的横向空间。
                     phoneEditorAccessoriesBox()
@@ -589,19 +590,24 @@ extension ComposerView {
                 }
             }
             if !singleLine {
-                expandedPhoneToolbar
+                expandedPhoneToolbarBox()
                     .transition(.opacity)
             }
         }
         .padding(.leading, singleLine ? 14 : 4)
-        .padding(.trailing, singleLine ? 6 : 4)
+        .padding(.trailing, singleLine ? (showsCollapsedPermissionWarning ? 6 : 14) : 4)
         .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : 4)
         .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
 
         return ZStack(alignment: .bottomLeading) {
             card
-                .padding(.leading, cardLeadingOffset)
+                .padding(.horizontal, buttonInset)
+                .overlay(alignment: .trailing) {
+                    if singleLine {
+                        phoneTrailingActionBox(standalone: true)
+                    }
+                }
             // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
             // 单行态独立悬浮在输入胶囊左侧，展开态收进底排工具栏左端，保持编辑器与底栏完整宽度。
             addContentControlBox(standalone: singleLine)
@@ -1190,7 +1196,7 @@ extension ComposerView {
     func sendButton(showLabels: Bool) -> some View {
         Group {
             if primaryComposerAction == .stopCurrentReply {
-                stopCurrentReplyButton
+                stopCurrentReplyButton()
                     .transition(.scale(scale: 0.88).combined(with: .opacity))
             } else {
                 submitDraftButton(showLabels: showLabels)
@@ -1261,7 +1267,7 @@ extension ComposerView {
         .accessibilityIdentifier("composer.send")
     }
 
-    var stopCurrentReplyButton: some View {
+    func stopCurrentReplyButton(diameter: CGFloat = 36) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         return Button {
@@ -1270,13 +1276,12 @@ extension ComposerView {
             ZStack {
                 Circle()
                     .fill(tokens.primaryText)
-                    .frame(width: 36, height: 36)
+                    .frame(width: diameter, height: diameter)
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(tokens.inputBackground)
                     .frame(width: 11, height: 11)
             }
-            // 视觉尺寸与 Mac Codex 接近，同时保留 Apple 平台要求的 44pt 触控区域。
-            .frame(width: 44, height: 44)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))

@@ -908,6 +908,20 @@ private struct ComposerModelEntryTriggerRegistration: ViewModifier {
 }
 #endif
 
+/// 模型文字在 3× 屏幕上可能占用非整数点宽度。给候选标题向上取整，
+/// 避免 ViewThatFits 在嵌套布局时因不足一个像素的差异连续退到图标。
+private struct ModelTitleLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let size = label.sizeThatFits(.unspecified)
+        return CGSize(width: ceil(size.width), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+    }
+}
+
 /// 普通会话和发到电脑共用。只收缩可见文字，按钮上的读屏值和模型矩阵始终保留完整设置。
 struct ComposerModelCapsule: View {
     @EnvironmentObject private var themeStore: ThemeStore
@@ -965,15 +979,16 @@ struct ComposerModelCapsule: View {
     }
 
     private func modelName(_ name: String, strength: String?) -> some View {
-        HStack(spacing: 4) {
-            Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
-            if let strength {
-                Text(strength)
-                    .font(themeStore.uiFont(size: labelSize))
-                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+        ModelTitleLayout {
+            HStack(spacing: 4) {
+                Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
+                if let strength {
+                    Text(strength)
+                        .font(themeStore.uiFont(size: labelSize))
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+                }
             }
+            .lineLimit(1)
         }
-        .lineLimit(1)
-        .fixedSize()
     }
 }

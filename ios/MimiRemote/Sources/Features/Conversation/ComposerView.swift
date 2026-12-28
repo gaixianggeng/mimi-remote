@@ -1177,7 +1177,7 @@ struct ComposerView: View {
             voiceReviewNotice
         }
         // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
-        .padding(.horizontal, singleLine ? 2 : 10)
+        .padding(.horizontal, singleLine ? 2 : PhoneComposerPresentation.expandedTextInset)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
@@ -1252,9 +1252,10 @@ struct ComposerView: View {
         // 只约束显示高度，继续按原上限测量正文。键盘收起时不需要再等一次输入事件。
         let editorHeight = singleLine ? singleLinePhoneEditorHeight
             : min(composerTextHeight, max(composerMinHeight, padEditorLimit ?? .infinity))
-        let topInset = singleLine
-            ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
-            : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
+        // 多行时仍用第一行的高度，避免文本随编辑器增高而下移。
+        let firstLineHeight = usesIntegratedPhoneComposer ? singleLinePhoneEditorHeight : ConversationMetrics.hitTarget
+        let topInset = usesNarrowComposerLayout && !usesIntegratedPhoneComposer
+            ? 8 : max(0, (firstLineHeight - composerUIFont.lineHeight) / 2)
         return ZStack(alignment: .topLeading) {
             ComposerTextView(
                 text: composerDraftBinding,
@@ -1552,7 +1553,7 @@ struct ComposerView: View {
         return values.joined(separator: " · ")
     }
 
-    var voiceMicControl: some View {
+    func voiceMicControl(standaloneDiameter: CGFloat? = nil) -> some View {
         VoiceMicButton(
             isPreparing: voiceInput.isPreparing || (isVoicePressActive && !voiceInput.isRecording),
             isRecording: voiceInput.isRecording,
@@ -1561,7 +1562,8 @@ struct ComposerView: View {
             onTap: {
                 toggleVoiceInput()
             },
-            usesPhoneStyle: usesIntegratedPhoneComposer
+            usesPhoneStyle: usesIntegratedPhoneComposer,
+            standaloneDiameter: standaloneDiameter
         )
         .layoutPriority(0)
         .accessibilityIdentifier("composer.voice")

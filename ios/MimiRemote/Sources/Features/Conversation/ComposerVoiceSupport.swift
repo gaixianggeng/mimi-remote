@@ -229,6 +229,7 @@ struct VoiceMicButton: View {
     let usesRealtimeTranscription: Bool
     let onTap: () -> Void
     var usesPhoneStyle = false
+    var standaloneDiameter: CGFloat?
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -238,6 +239,10 @@ struct VoiceMicButton: View {
             isTranscribing: isTranscribing
         )
 
+        let standalone = standaloneDiameter != nil
+        let primary = usesPhoneStyle && !standalone
+        let restingColor = standalone ? tokens.conversationPrimaryText : tokens.primaryText
+        let size = standaloneDiameter ?? 36
         Button(action: onTap) {
             Group {
                 if state.showsProgress {
@@ -250,16 +255,16 @@ struct VoiceMicButton: View {
                     )
                 }
             }
-            // 与工具栏其它图标同一尺寸与字重（#835 规则 3.6）。
-            .font(themeStore.uiFont(size: 17, weight: .medium))
-            // 手机上的语音/发送共用主操作位置，宽屏的独立语音按钮保持次级。
-            .foregroundStyle(usesPhoneStyle ? tokens.primaryActionForeground : (state.isActive ? tokens.accentText : tokens.primaryText))
-            .tint(usesPhoneStyle ? tokens.primaryActionForeground : tokens.accent)
-            .frame(width: 36, height: 36)
+            .font(themeStore.uiFont(size: standalone ? 19 : 17, weight: .medium))
+            .foregroundStyle(primary ? tokens.primaryActionForeground : (state.isActive ? tokens.accentText : restingColor))
+            .tint(primary ? tokens.primaryActionForeground : tokens.accent)
+            .frame(width: size, height: size)
             .background {
-                Circle().fill(usesPhoneStyle ? tokens.primaryAction : tokens.composerInactiveActionSurface)
+                if !standalone {
+                    Circle().fill(primary ? tokens.primaryAction : tokens.composerInactiveActionSurface)
+                }
             }
-            .frame(width: 44, height: 44)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
             .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
