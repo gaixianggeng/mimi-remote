@@ -56,7 +56,7 @@ struct HistoryItemEnrichmentState {
 extension SessionStore {
     func ingestMemberHistory(_ context: SessionContextSnapshot?, sessionID: SessionID, earlier: Bool) {
         let page = contextStore.prepareHistory(context, parent: sessionID, earlier: earlier)
-        ingestHistoryContext(page, fallbackSessionID: sessionID)
+        if let page { contextStore.upsertHistoryPage(page, sessionID: sessionID) }
         if !earlier, let page {
             if let session = sessionsByID[sessionID],
                page.subagents.contains(where: { $0.parentThreadID == sessionID }) {

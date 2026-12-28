@@ -1232,3 +1232,260 @@ extension ConversationDataFlowTests {
         XCTAssertNil(contexts.context(for: "later-0"))
     }
 }
+
+extension ConversationDataFlowTests {
+    private func checkBoundAfterOpeningPages(idle: Bool, member: Bool) throws {
+        let store = makeBatchContextStore()
+        let limit = ConversationStore.retainedSessionLimit
+        let when = Date(timeIntervalSince1970: 3)
+        var ids: [String] = []
+        for batch in 0..<4 {
+            let rows = (0..<limit).map { index in
+                let id = "row-\(batch)-\(index)"
+                return historyRow(id, context: .init(
+                    sessionID: id, threadID: id, isSubagent: false,
+                    status: .init(type: "notLoaded"), updatedAt: when
+                ))
+            }
+            store.replaceSessionsIfChanged(with: rows, projectID: "sample")
+            for row in rows {
+                let id = row.id
+                ids.append(id)
+                var worker = SessionContextSubagent(id: "worker-\(id)", parentThreadID: id, status: "completed")
+                worker.isHistory = true
+                let page = SessionContextSnapshot(
+                    sessionID: id, threadID: id, status: idle ? .init(type: "idle") : nil,
+                    subagents: member ? [worker] : [], updatedAt: when
+                )
+                store.ingestMemberHistory(page, sessionID: id, earlier: false)
+                store.conversationStore.appendSystem("sample", sessionID: id, createdAt: when)
+            }
+        }
+        store.replaceSessionsIfChanged(with: [], projectID: "sample")
+        let kept = ids.filter { store.contextStore.context(for: $0) != nil }
+        let workers = ids.filter { store.contextStore.context(for: $0)?.subagents.isEmpty == false }
+        XCTAssertLessThanOrEqual(kept.count, 2 * limit)
+        XCTAssertEqual(workers.count, member ? limit : 0)
+        if idle {
+            XCTAssertEqual(store.contextStore.context(for: try XCTUnwrap(ids.last))?.status?.type, "idle")
+        }
+    }
+
+    func testHistoryLoadDoesNotPinEveryFormerListSummary() throws {
+        for member in [false, true] { try checkBoundAfterOpeningPages(idle: true, member: member) }
+    }
+
+    func testHistoryWithoutStatusKeepsListWindowBounded() throws {
+        for member in [false, true] { try checkBoundAfterOpeningPages(idle: false, member: member) }
+    }
+
+    private func checkLatestMemberStatus(afterRetiring: Bool) {
+        for source in ["root", "codex_root"] {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            func ingest(_ turn: Int, _ status: String, live: Bool = false) {
+                var row = SessionContextSubagent(id: "member", parentThreadID: "root", status: status)
+                if !live {
+                    row.isHistory = true
+                    row.historyPosition = .init(page: 0, turn: turn, offset: 0)
+                }
+                let page = SessionContextSnapshot(sessionID: source, threadID: "root", subagents: [row])
+                if live {
+                    contexts.upsert(page, fallbackSessionID: nil)
+                } else {
+                    store.ingestMemberHistory(page, sessionID: source, earlier: false)
+                }
+            }
+            ingest(7, "running", live: afterRetiring)
+            if afterRetiring { contexts.clearLiveApprovals(parent: source) }
+            ingest(1, "completed")
+            for id in ["root", "codex_root"] {
+                let member = contexts.context(for: id)?.subagents.first
+                XCTAssertEqual(member?.status, "completed", "\(source) -> \(id)")
+                XCTAssertEqual(member?.isHistory, true)
+            }
+        }
+    }
+
+    func testRestartedFirstPageUpdatesPreviousMemberAliasPosition() {
+        checkLatestMemberStatus(afterRetiring: false)
+    }
+
+    func testRetiredConnectionHistoryAlsoSettlesThePreviousMemberAlias() {
+        checkLatestMemberStatus(afterRetiring: true)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testExplicitCodexParentKeepsItsListedChildWhenBareIDBelongsElsewhere() throws {
+        for provider in ["claude", "codex"] {
+            try checkChildArrivalOrders(otherProvider: provider)
+        }
+    }
+
+    private func checkChildArrivalOrders(otherProvider: String) throws {
+        enum Update { case bare, qualified, child }
+        let orders: [[Update]] = [
+            [.bare, .qualified, .child], [.bare, .child, .qualified],
+            [.qualified, .bare, .child], [.qualified, .child, .bare],
+            [.child, .bare, .qualified], [.child, .qualified, .bare]
+        ]
+        for order in orders {
+            let store = makeBatchContextStore()
+            let contexts = store.contextStore
+            let member = SessionContextSubagent(
+                id: "child", parentThreadID: "parent", nickname: "Worker", status: "running"
+            )
+            let child = AgentSession(
+                id: "child", projectID: "sample", project: "Sample", dir: "/sample", title: "Child",
+                status: "running", source: "codex", resumeID: nil, createdAt: Date(timeIntervalSince1970: 3),
+                updatedAt: nil, parentThreadID: "parent", context: SessionContextSnapshot(subagents: [member])
+            )
+            for step in order {
+                switch step {
+                case .bare:
+                    contexts.upsert(.init(
+                        sessionID: "parent", threadID: "independent", environment: .init(runtimeProvider: otherProvider)
+                    ), fallbackSessionID: nil)
+                case .qualified:
+                    contexts.upsert(.init(
+                        sessionID: "codex_parent", threadID: "parent", environment: .init(runtimeProvider: "codex")
+                    ), fallbackSessionID: nil)
+                case .child:
+                    contexts.upsertSessions([child])
+                }
+            }
+            for _ in 0..<2 {
+                let direct = try XCTUnwrap(contexts.context(for: "codex_parent"))
+                XCTAssertEqual(direct.threadID, "parent")
+                XCTAssertEqual(direct.subagents.map(\.id), ["child"], "\(order) / \(otherProvider)")
+                XCTAssertEqual(contexts.memberNames(parent: "codex_parent")["child"], "Worker")
+                let other = try XCTUnwrap(contexts.context(for: "parent"))
+                XCTAssertEqual(other.threadID, "independent")
+                XCTAssertTrue(other.subagents.isEmpty)
+                XCTAssertTrue(contexts.memberNames(parent: "parent").isEmpty)
+                contexts.upsertSessions([child])
+            }
+            contexts.setSubagentPendingApproval(
+                parentSessionID: "parent", childSessionID: "child",
+                approval: .init(id: "review", title: "Review", kind: "command", count: nil)
+            )
+            XCTAssertTrue(try XCTUnwrap(contexts.context(for: "parent")).subagents.isEmpty)
+            let pending = contexts.context(for: "codex_parent")?.subagents.first?.pendingApproval
+            XCTAssertEqual(pending?.id, "review")
+            XCTAssertEqual(pending?.owningSessionID, "child")
+            contexts.setSubagentPendingApproval(
+                parentSessionID: "parent", childSessionID: "child", approval: nil, resolvedApprovalID: "review"
+            )
+            XCTAssertNil(contexts.context(for: "codex_parent")?.subagents.first?.pendingApproval)
+            XCTAssertTrue(try XCTUnwrap(contexts.context(for: "parent")).subagents.isEmpty)
+        }
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testSelectedMemberKeepsTurnOrderWhenTranscriptLeavesMemory() {
+        for (evict, retire) in [(false, false), (true, false), (true, true)] {
+            let store = makeBatchContextStore()
+            store.selectedSessionID = "root"
+            store.ingestMemberHistory(nil, sessionID: "root", earlier: false)
+            let when = Date(timeIntervalSince1970: 3)
+            store.conversationStore.appendSystem("sample", sessionID: "root", createdAt: when)
+            func apply(_ turn: String, _ status: String, _ sequence: EventSequence) {
+                let row = SessionContextSubagent(id: "child", parentThreadID: "root", status: status)
+                var page = SessionContextSnapshot(sessionID: "root", threadID: "root", subagents: [row])
+                page.progressChanges = [.init(turnID: turn, members: [row], sequence: sequence)]
+                store.contextStore.upsert(page, fallbackSessionID: nil)
+            }
+            apply("newer", "running", 20)
+            if evict {
+                for i in 0..<ConversationStore.retainedSessionLimit {
+                    store.conversationStore.appendSystem("sample", sessionID: "unrelated-\(i)", createdAt: when)
+                }
+            }
+            if retire {
+                let key = ScopedSessionID(profileID: store.appStore.activeHostScope.profileID, sessionID: "root")
+                XCTAssertNil(store.contextStore.turnProgress.slot(for: key, turn: "newer"))
+                store.contextStore.resetMemberHistory(parent: "root", retiringConnection: true)
+                apply("replacement", "running", 1)
+                XCTAssertEqual(store.contextStore.turnProgress.layout(for: key).latestLiveTurn, "replacement")
+                continue
+            }
+            apply("earlier", "completed", 10)
+            for key in ["root", "codex_root"] {
+                let row = store.contextStore.context(for: key)?.subagents.first
+                XCTAssertEqual(row?.status, "running", "evicted=\(evict) key=\(key)")
+            }
+            apply("newer", "completed", 21)
+            XCTAssertEqual(store.contextStore.context(for: "root")?.subagents.first?.status, "completed")
+        }
+    }
+
+    func testCompletedTasksFromReadDoNotPinColdSummariesOrEraseIncrementalTasks() throws {
+        let store = makeBatchContextStore()
+        let limit = ConversationStore.retainedSessionLimit
+        let contexts = store.contextStore
+        let when = Date(timeIntervalSince1970: 3)
+        var ids: [String] = []
+        for batch in 0..<4 {
+            let rows = (0..<limit).map { historyRow("summary-\(batch)-\($0)") }
+            store.replaceSessionsIfChanged(with: rows, projectID: "sample")
+            for row in rows {
+                let id = row.id
+                ids.append(id)
+                let task = SessionContextTask(
+                    id: "task-\(id)", kind: "command", title: "Sample", status: ids.count == 3 ? "running" : "completed"
+                )
+                let page = SessionContextSnapshot(
+                    sessionID: id, threadID: id, status: .init(type: "idle"),
+                    environment: .init(runtimeProvider: "codex"), tasks: [task],
+                    sources: [.init(id: "thread_source", kind: "session", label: "codex", subtitle: nil)]
+                )
+                if ids.count == 1 || ids.count == 2 {
+                    let external = SessionContextTask(id: "separate", kind: "command", title: "Earlier", status: "completed")
+                    if ids.count == 1 { contexts.upsert(.init(sessionID: id, tasks: [external]), fallbackSessionID: nil) }
+                    store.ingestMemberHistory(page, sessionID: id, earlier: false)
+                    if ids.count == 2 { contexts.upsert(.init(sessionID: id, tasks: [external]), fallbackSessionID: nil) }
+                } else {
+                    store.ingestMemberHistory(page, sessionID: id, earlier: false)
+                }
+                store.conversationStore.appendSystem("sample", sessionID: id, createdAt: when)
+            }
+        }
+        store.replaceSessionsIfChanged(with: [], projectID: "sample")
+        let kept = ids.filter { contexts.context(for: $0) != nil }
+        XCTAssertLessThanOrEqual(kept.count, 2 * limit + 3)
+        for id in ids.prefix(2) {
+            XCTAssertTrue(try XCTUnwrap(contexts.context(for: id)).tasks.contains { $0.id == "separate" })
+        }
+        XCTAssertEqual(contexts.context(for: ids[2])?.tasks.first?.status, "running")
+        XCTAssertEqual(contexts.context(for: try XCTUnwrap(ids.last))?.tasks.first?.status, "completed")
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testDirectHistoryEvictionKeepsSelectionAndRestoresCompletedTasks() throws {
+        let store = makeBatchContextStore()
+        let limit = ConversationStore.retainedSessionLimit
+        let when = Date(timeIntervalSince1970: 3)
+        let ids = (0..<(limit * 4)).map { "direct-\($0)" }
+        store.selectedSessionID = ids[0]
+        func visit(_ id: String) {
+            let page = SessionContextSnapshot(
+                sessionID: id, threadID: id, status: .init(type: "idle"),
+                environment: .init(runtimeProvider: "codex"),
+                tasks: [.init(id: "task-\(id)", kind: "command", title: "Sample", status: "completed")]
+            )
+            store.ingestMemberHistory(page, sessionID: id, earlier: false)
+            store.conversationStore.appendSystem("sample", sessionID: id, createdAt: when)
+        }
+        ids.forEach { visit($0) }
+        let contexts = store.contextStore
+        XCTAssertNotNil(contexts.context(for: ids[0]))
+        XCTAssertNil(contexts.context(for: ids[1]))
+        XCTAssertEqual(ids.filter { contexts.context(for: $0) != nil }.count, limit + 1)
+        visit(ids[1])
+        XCTAssertEqual(try XCTUnwrap(contexts.context(for: ids[1])).tasks.first?.id, "task-\(ids[1])")
+        XCTAssertEqual(ids.filter { contexts.context(for: $0) != nil }.count, limit + 1)
+    }
+}

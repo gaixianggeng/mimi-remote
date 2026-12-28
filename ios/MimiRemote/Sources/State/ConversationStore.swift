@@ -1376,7 +1376,7 @@ final class ConversationStore: ObservableObject {
         nextMessagesBySessionID[scopedSessionID] = list
         for evictedSessionID in evictedSessionIDs {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
-            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
+            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages, eviction: true)
         }
 
         if messagesChanged {
@@ -1433,7 +1433,7 @@ final class ConversationStore: ObservableObject {
         nextMessagesBySessionID[scopedSessionID] = list
         for evictedSessionID in evictedSessionIDs {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
-            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
+            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages, eviction: true)
         }
         timelineSourceTracker.record(changeReasons, for: scopedSessionID, extendsStreamingTail: extendsStreamingTail)
         messagesByScopedSessionID = nextMessagesBySessionID
@@ -1506,8 +1506,10 @@ final class ConversationStore: ObservableObject {
         return evicted
     }
 
-    private func clearConversationSessionState(scopedSessionID: ScopedSessionID, messages: [ConversationMessage]) {
-        turnProgress?.remove(scope: scopedSessionID)
+    private func clearConversationSessionState(
+        scopedSessionID: ScopedSessionID, messages: [ConversationMessage], eviction: Bool = false
+    ) {
+        turnProgress?.remove(scope: scopedSessionID, evictingTranscript: eviction)
         loadedHistorySessionIDs.remove(scopedSessionID)
         lastSeenSeqBySessionID.removeValue(forKey: scopedSessionID)
         messageIndexByStableIDBySessionID.removeValue(forKey: scopedSessionID)

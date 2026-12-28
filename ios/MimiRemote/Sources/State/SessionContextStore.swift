@@ -9,9 +9,14 @@ final class SessionContextStore: ObservableObject {
     private enum Publication { case immediate, batching, notified }
     private var publication = Publication.immediate
 
-    // Only list projections can be rebuilt by revisiting a page. Keep the last
-    // transcript-sized window after those rows leave the canonical collection.
-    private var listOrder: [String: [SessionID: UInt64]] = [:]
+    // A list or history page can be fetched again. An independent event
+    // that adds metadata invalidates that provenance in setContext.
+    private struct SummaryPosition {
+        let rank: UInt64
+        let listed: Bool
+        let fromHistory: Bool
+    }
+    private var listOrder: [String: [SessionID: SummaryPosition]] = [:]
     private var nextListOrder: UInt64 = 0
 
     let turnProgress = TurnProgressStore()
@@ -83,6 +88,15 @@ final class SessionContextStore: ObservableObject {
     }
 
     init() {
+        turnProgress.liveMembersToRetain = { [weak self] key in
+            guard let self, let rows = self.contextsBySessionID[key]?.subagents, !rows.isEmpty else { return [] }
+            let protected = self.retainsHistoryScope?(key, false) == true
+            return Set(rows.compactMap { row in
+                guard !row.isHistory, !row.harnessMember,
+                      protected || !Self.removableOnEviction(row) else { return nil }
+                return row.id
+            })
+        }
         turnProgress.didRemoveScope = { [weak self] key in
             guard let self else { return }
             if self.harnessLedgers.removeValue(forKey: key) != nil, key.profileID == self.activeProfileID {
@@ -121,7 +135,25 @@ final class SessionContextStore: ObservableObject {
                 self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
                 self.turnProgress.directory(for: key).update(context.subagents)
             }
-            if self.contextsBySessionID[key] != context { self.setContext(context, for: key) }
+            // A direct history read may never have passed through a list,
+            // so waiting for the next list trim could retain it indefinitely.
+            if hadPage, let stamp = self.listOrder[key.profileID]?[key.sessionID], !stamp.listed,
+               Self.isListSummary(context, history: stamp.fromHistory),
+               self.retainsHistoryScope?(key, false) != true,
+               !self.hasDependentChild(key) {
+                self.providers[key] = nil
+                self.setContext(nil, for: key)
+            } else if self.contextsBySessionID[key] != context {
+                self.setContext(context, for: key)
+            }
+        }
+    }
+
+    private func hasDependentChild(_ key: ScopedSessionID) -> Bool {
+        let alias = Self.alternateKey(for: key).sessionID
+        return contextsBySessionID.contains { candidate, context in
+            candidate.profileID == key.profileID &&
+                (context.parentThreadID == key.sessionID || context.parentThreadID == alias)
         }
     }
 
@@ -217,18 +249,40 @@ final class SessionContextStore: ObservableObject {
         for session in sessions {
             let key = scopedSessionID(for: session.id)
             let hadContext = contextsBySessionID[key] != nil
+            let history = listOrder[activeProfileID]?[session.id]?.fromHistory == true
             let listed = Self.listSnapshot(session, localLabel: localLabel)
             upsert(listed, fallbackSessionID: session.id)
             // A placeholder resume ID or a partial list row cannot rebuild a
             // distinct thread, runtime or metadata learned from another input.
             if Self.requiresLiveState(session) || listed.sessionID != session.id
-                || (hadContext && !Self.sameListFields(contextsBySessionID[key], listed)) {
+                || (hadContext && !history && !Self.sameListFields(contextsBySessionID[key], listed)) {
                 listOrder[activeProfileID]?[session.id] = nil
                 continue
             }
-            nextListOrder &+= 1
-            listOrder[activeProfileID, default: [:]][session.id] = nextListOrder
+            rememberSummary(key, listed: true, history: history)
         }
+    }
+
+    private func rememberSummary(_ key: ScopedSessionID, listed: Bool, history: Bool) {
+        nextListOrder &+= 1
+        listOrder[key.profileID, default: [:]][key.sessionID] = SummaryPosition(
+            rank: nextListOrder, listed: listed, fromHistory: history
+        )
+    }
+
+    // A thread/read normally replaces notLoaded with idle and fills in
+    // environment, sources and recent tasks. These are reconstructible if
+    // the previous metadata came entirely from list/read, never an overlay.
+    func upsertHistoryPage(_ page: SessionContextSnapshot, sessionID: SessionID) {
+        let key = scopedSessionID(for: sessionID)
+        let previous = listOrder[key.profileID]?[sessionID]
+        let canRestore = contextsBySessionID[key] == nil || previous != nil
+        upsert(page, fallbackSessionID: sessionID)
+        guard canRestore, page.sessionID == nil || page.sessionID == sessionID,
+              let context = contextsBySessionID[key],
+              context.threadID == nil || context.threadID == sessionID
+                  || sessionID == "codex_" + (context.threadID ?? "") else { return }
+        rememberSummary(key, listed: previous?.listed ?? false, history: true)
     }
 
     func trimListSummaries(keeping current: Set<SessionID>, isProtected: (SessionID) -> Bool) {
@@ -252,12 +306,13 @@ final class SessionContextStore: ObservableObject {
         let reusable = outside.filter { id, _ in
             guard !parents.contains(id), !isProtected(id) else { return false }
             let key = scopedSessionID(for: id)
-            guard let context = contextsBySessionID[key], Self.isListSummary(context) else { return false }
+            guard let context = contextsBySessionID[key], let position = order[id],
+                  Self.isListSummary(context, history: position.fromHistory) else { return false }
             return historyOrdinals[key] == nil && harnessLedgers[key] == nil && harnessDirectory[key] == nil
                 && memberIndices[key] == nil && !turnProgress.hasState(for: key)
         }
         guard reusable.count > limit else { return }
-        let expired = reusable.sorted { $0.value > $1.value }.dropFirst(limit)
+        let expired = reusable.sorted { $0.value.rank > $1.value.rank }.dropFirst(limit)
         notifyContextChange()
         for (id, _) in expired {
             let key = scopedSessionID(for: id)
@@ -272,14 +327,27 @@ final class SessionContextStore: ObservableObject {
             || session.pendingUserInput != nil || session.isLocalDraft || session.writerHeldElsewhere == true
     }
 
-    private static func isListSummary(_ context: SessionContextSnapshot) -> Bool {
-        guard let status = context.status, status.activeFlags.isEmpty,
+    private static func isFinishedHistoryTask(_ item: SessionContextTask) -> Bool {
+        switch item.kind {
+        case "command", "file_change", "mcp_tool": break
+        default: return false
+        }
+        switch item.status {
+        case "completed", "failed", "interrupted", "cancelled", "canceled": return true
+        default: return false
+        }
+    }
+
+    private static func isListSummary(_ context: SessionContextSnapshot, history: Bool) -> Bool {
+        guard context.status?.activeFlags.isEmpty != false,
               context.parentThreadID == nil, context.isSubagent != true, context.subagents.isEmpty,
-              context.tasks.isEmpty, context.goal == nil, context.harnessTeam == nil,
+              context.tasks.isEmpty || (history && context.tasks.allSatisfy { isFinishedHistoryTask($0) }),
+              context.goal == nil, context.harnessTeam == nil,
               context.harnessFacts.isEmpty, context.progressChanges.isEmpty, context.tokenUsage == nil,
               !context.refreshHarnessDirectory else { return false }
-        switch status.type {
+        switch context.status?.type {
         case "notLoaded", "idle", "history", "closed", "completed": break
+        case nil where history: break
         default: return false
         }
         // These are the source IDs emitted by thread/list and the local fallback.
@@ -295,22 +363,39 @@ final class SessionContextStore: ObservableObject {
     // Correct both directions of the compatible spelling when the real
     // runtime or thread becomes known. Local tasks and direct members survive.
     private func checkProjectedMembers(for key: ScopedSessionID, incoming: SessionContextSnapshot) {
-        guard !memberOrigins.isEmpty else { return }
+        guard memberIndices[key] != nil || !memberOrigins.isEmpty else { return }
         let other = Self.alternateKey(for: key)
-        guard memberOrigins[key]?.source == other || memberOrigins[other]?.source == key else { return }
         let parent = key.sessionID.hasPrefix("codex_") ? other.sessionID : key.sessionID
         let provider = incoming.harnessFacts.isEmpty ? incoming.environment?.runtimeProvider : "deepseek"
         guard !Self.acceptsCodexParent(parent, provider: provider, thread: incoming.threadID) else { return }
-        removeProjectedMembers(at: key, from: other, resetThread: true)
-        removeProjectedMembers(at: other, from: key, resetThread: false)
+        removeProjectedMembers(at: key, from: other, parent: parent, incompatible: true)
+        removeProjectedMembers(at: other, from: key, parent: parent, incompatible: false)
     }
 
-    private func removeProjectedMembers(at key: ScopedSessionID, from source: ScopedSessionID, resetThread: Bool) {
-        guard let origin = memberOrigins[key], origin.source == source,
-              var prior = contextsBySessionID[key] else { return }
-        memberOrigins[key] = nil
-        prior.subagents.removeAll { origin.copies.contains($0.id) }
-        if resetThread { prior.threadID = nil }
+    private func removeProjectedMembers(
+        at key: ScopedSessionID, from source: ScopedSessionID, parent: SessionID, incompatible: Bool
+    ) {
+        guard var prior = contextsBySessionID[key], !prior.subagents.isEmpty else { return }
+        let origin = memberOrigins[key]
+        let copies = origin?.source == source ? origin?.copies ?? [] : []
+        guard !copies.isEmpty || (incompatible && Self.acceptsCodexParent(
+            parent, provider: providers[key], thread: prior.threadID
+        )) else { return }
+        if !copies.isEmpty { memberOrigins[key] = nil }
+        // A listed child is independent evidence for the provider thread.
+        // Keep it on the compatible spelling even if it first arrived as
+        // a copy. Do not move unrelated rows from the newly identified ID.
+        let count = prior.subagents.count
+        prior.subagents.removeAll { row in
+            let child = ScopedSessionID(profileID: key.profileID, sessionID: row.id)
+            if row.parentThreadID == parent, providers[child] == "codex",
+               contextsBySessionID[child]?.parentThreadID == parent {
+                return incompatible
+            }
+            return copies.contains(row.id)
+        }
+        guard prior.subagents.count != count else { return }
+        if incompatible { prior.threadID = nil }
         memberIndices[key] = prior.subagents.isEmpty ? nil : Dictionary(
             uniqueKeysWithValues: prior.subagents.enumerated().map { ($1.id, $0) }
         )
@@ -646,9 +731,14 @@ final class SessionContextStore: ObservableObject {
               childSessionID == childSessionID.trimmingCharacters(in: .whitespacesAndNewlines),
               parentSessionID == parentSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
         else { return }
+        let child = scopedSessionID(for: childSessionID)
+        let knownChild = contextsBySessionID[child]?.parentThreadID == parentSessionID
+        guard let destination = memberParent(
+            parentSessionID, provider: knownChild ? providers[child] : nil
+        ) else { return }
         let attributed = approval?.attributed(
             owningSessionID: childSessionID,
-            parentSessionID: parentSessionID,
+            parentSessionID: destination.sessionID,
             nickname: nickname,
             role: role
         )
@@ -663,18 +753,37 @@ final class SessionContextStore: ObservableObject {
             resolvedApprovalID: resolvedApprovalID
         )
         let update = SessionContextSnapshot(
-            sessionID: parentSessionID,
-            threadID: parentSessionID,
+            sessionID: destination.sessionID,
+            threadID: contextsBySessionID[destination]?.threadID ?? parentSessionID,
             subagents: [relation],
             updatedAt: Date()
         )
-        upsert(update, fallbackSessionID: parentSessionID)
+        upsert(update, fallbackSessionID: destination.sessionID)
     }
 
     private static func acceptsCodexParent(_ parent: String, provider: String?, thread: String?) -> Bool {
         if let provider, !provider.isEmpty, provider != "codex" { return false }
         guard let thread, !thread.isEmpty else { return true }
         return thread == parent || thread == "codex_" + parent
+    }
+
+    // A child's parentThreadID is a provider thread, not necessarily
+    // the session ID that owns that thread on this host. Prefer an explicit
+    // Codex owner over an unclaimed bare spelling. Never route a confirmed
+    // Codex relation to an incompatible bare ID.
+    private func memberParent(_ parent: SessionID, provider: String?) -> ScopedSessionID? {
+        let bare = scopedSessionID(for: parent)
+        guard provider == "codex", !parent.hasPrefix("codex_") else { return bare }
+        let alias = Self.alternateKey(for: bare)
+        let acceptsBare = Self.acceptsCodexParent(
+            parent, provider: providers[bare], thread: contextsBySessionID[bare]?.threadID
+        )
+        let thread = contextsBySessionID[alias]?.threadID
+        if !acceptsBare {
+            return Self.acceptsCodexParent(parent, provider: providers[alias], thread: thread) ? alias : nil
+        }
+        if providers[bare] == nil, providers[alias] == "codex", thread == parent { return alias }
+        return bare
     }
 
     // Apply only the delta to existing directories. A reclaimed copy needs
@@ -712,6 +821,8 @@ final class SessionContextStore: ObservableObject {
             let source = merged.sessionID.flatMap { candidates.contains($0) ? scopedSessionID(for: $0) : nil }
             if source != nil, candidates.count == 2,
                !Self.acceptsCodexParent(parent, provider: provider, thread: merged.threadID) { continue }
+            guard let owner = source ?? memberParent(parent, provider: provider) else { continue }
+            if candidates.count == 2, owner.sessionID == candidates.last { candidates.reverse() }
             for candidate in candidates where candidate != merged.sessionID {
                 let key = scopedSessionID(for: candidate)
                 let empty = contextsBySessionID[key]?.subagents.isEmpty != false
@@ -719,9 +830,7 @@ final class SessionContextStore: ObservableObject {
                 if candidates.count == 2, !Self.acceptsCodexParent(
                     parent, provider: providers[key], thread: contextsBySessionID[key]?.threadID
                 ) { continue }
-                // A child reports a direct relation to its named parent. Only
-                // the other spelling of that parent receives a projection.
-                let owner = source ?? scopedSessionID(for: parent)
+                // Only the other spelling of the verified parent receives a copy.
                 let projection: MemberOrigin?
                 var rows = updates
                 if candidates.count == 2, owner != key {
@@ -750,7 +859,7 @@ final class SessionContextStore: ObservableObject {
                     subagents: rows, updatedAt: merged.updatedAt
                 )
                 let next = mergeContext(update, key: key, projection: projection)
-                if candidate == parent {
+                if key == owner {
                     let childRows = updates.filter { $0.id == merged.sessionID && parent == merged.parentThreadID }
                     turnProgress.receive([], for: key, interactions: childRows) { id in
                         guard let index = self.memberIndices[key]?[id] else { return nil }
@@ -806,9 +915,22 @@ final class SessionContextStore: ObservableObject {
         turnProgress.resetHistory(
             for: key, retiringConnection: retiringConnection, restoresChecklist: providers[key] == "claude" || providers[key] == "agy"
         )
+        resetMemberPositions(in: key, retiringConnection: retiringConnection, copies: nil)
+        let alias = Self.alternateKey(for: key)
+        if let origin = memberOrigins[alias], origin.source == key {
+            // A new first page starts a new position space on both spellings.
+            // Locally owned siblings and independent histories are untouched.
+            resetMemberPositions(in: alias, retiringConnection: retiringConnection, copies: origin.copies)
+        }
+    }
+
+    private func resetMemberPositions(
+        in key: ScopedSessionID, retiringConnection: Bool, copies: Set<SessionID>?
+    ) {
         guard var context = contextsBySessionID[key] else { return }
         var changed = false
         for index in context.subagents.indices {
+            if let copies, !copies.contains(context.subagents[index].id) { continue }
             if context.subagents[index].historyPosition != nil {
                 context.subagents[index].historyPosition = nil
                 changed = true

@@ -505,6 +505,7 @@ final class TurnProgressStore {
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
     @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
 
+    @ObservationIgnored var liveMembersToRetain: ((ScopedSessionID) -> Set<SessionID>)?
     @ObservationIgnored var didRemoveScope: ((ScopedSessionID) -> Void)?
 
     private struct Owner {
@@ -559,11 +560,19 @@ final class TurnProgressStore {
         directories.removeValue(forKey: scope)?.update([])
     }
 
-    func remove(scope: ScopedSessionID) {
+    func remove(scope: ScopedSessionID, evictingTranscript: Bool = false) {
+        // Cards belong to the evicted transcript. In-flight members can still
+        // be visible, so keep their event ordering until the connection resets.
+        let retained = evictingTranscript && owners[scope] != nil ? liveMembersToRetain?(scope) : nil
+        if let retained, !retained.isEmpty, let current = owners[scope] {
+            let live = current.filter { retained.contains($0.key) && !$0.value.history }
+            owners[scope] = live.isEmpty ? nil : live
+        } else {
+            owners[scope] = nil
+        }
         removeDirectory(for: scope)
-        latestSequence[scope] = nil
+        if owners[scope] == nil { latestSequence[scope] = nil }
         slots[scope] = nil
-        owners[scope] = nil
         if layouts[scope] != nil { layouts[scope] = nil }
         didRemoveScope?(scope)
     }
@@ -581,6 +590,7 @@ final class TurnProgressStore {
     func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool, restoresChecklist: Bool = false) {
         if retiringConnection {
             owners[scope] = nil
+            if slots[scope] == nil { latestSequence[scope] = nil }
             if layouts[scope]?.latestLiveTurn != nil { layouts[scope]?.latestLiveTurn = nil }
             for slot in slots[scope]?.values ?? [:].values { slot.retireConnection(restoresChecklist: restoresChecklist) }
         } else if var known = owners[scope] {
