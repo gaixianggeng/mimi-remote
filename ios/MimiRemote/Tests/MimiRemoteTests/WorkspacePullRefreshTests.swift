@@ -1388,16 +1388,26 @@ extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
             file: StaticString = #filePath, line: UInt = #line,
             _ condition: () -> Bool
         ) async throws {
+            let start = ContinuousClock.now
             var stableSince: ContinuousClock.Instant?
+            var reflowUntil: ContinuousClock.Instant?
             try await waitForRefreshUI(context(), file: file, line: line) {
-                if window.frame != bounds { window.frame = bounds }
-                if host.view.frame != bounds { host.view.frame = bounds }
+                let reflow = reflowUntil.map { ContinuousClock.now < $0 } ?? false
+                let frame = reflow ? bounds.insetBy(dx: 8, dy: 0) : bounds
+                if window.frame != frame { window.frame = frame }
+                if host.view.frame != frame { host.view.frame = frame }
                 window.setNeedsLayout()
                 window.layoutIfNeeded()
                 host.view.setNeedsLayout()
                 host.view.layoutIfNeeded()
+                guard !reflow else { return false }
                 guard condition() else {
                     stableSince = nil
+                    // 未连接辅助功能客户端时，回到缓存页的内层滚动视图可能已经显示行，
+                    // 却没有发布对应节点。仅让宿主重排一次，恢复原尺寸后再按原条件检查。
+                    if reflowUntil == nil, ContinuousClock.now - start >= .milliseconds(500) {
+                        reflowUntil = ContinuousClock.now.advanced(by: .milliseconds(150))
+                    }
                     return false
                 }
                 let now = ContinuousClock.now
