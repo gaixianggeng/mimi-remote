@@ -926,6 +926,7 @@ private struct ModelTitleLayout: Layout {
 struct ComposerModelCapsule: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = ConversationMetrics.metadataSize
 
     let title: String
@@ -978,17 +979,22 @@ struct ComposerModelCapsule: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder
     private func modelName(_ name: String, strength: String?) -> some View {
-        ModelTitleLayout {
-            HStack(spacing: 4) {
-                Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
-                if let strength {
-                    Text(strength)
-                        .font(themeStore.uiFont(size: labelSize))
-                        .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
-                }
+        let label = HStack(spacing: 4) {
+            Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
+            if let strength {
+                Text(strength)
+                    .font(themeStore.uiFont(size: labelSize))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
             }
-            .lineLimit(1)
+        }
+        .lineLimit(1)
+        // 2× 屏保留半点宽度，避免把紧邻标题的加速图标推移一个像素。
+        if displayScale > 2 {
+            ModelTitleLayout { label }
+        } else {
+            label.fixedSize()
         }
     }
 }
