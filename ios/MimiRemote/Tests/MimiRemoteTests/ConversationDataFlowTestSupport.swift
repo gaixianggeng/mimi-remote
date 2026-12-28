@@ -653,8 +653,14 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     var requestedGitPushes: [RequestedGitPush] = []
     var requestedGitPullRequests: [RequestedGitPullRequest] = []
     var requestedGitPullRequestStatusPaths: [String] = []
-    var requestedSessionIDs: [String] = []
-    var requestedSessionAfterSeqs: [EventSequence?] = []
+    // 线路恢复时多个运行中会话可能同时点读。用同一把锁记录一整次请求，供断言读取快照。
+    private var sessionReadRequests: [(id: String, afterSeq: EventSequence?)] = []
+    var requestedSessionIDs: [String] {
+        requestLogLock.withLock { sessionReadRequests.map(\.id) }
+    }
+    var requestedSessionAfterSeqs: [EventSequence?] {
+        requestLogLock.withLock { sessionReadRequests.map(\.afterSeq) }
+    }
     var requestedSessionArchives: [RequestedSessionArchive] {
         requestLogLock.withLock { requestedSessionArchivesStorage }
     }
@@ -1295,8 +1301,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
-        requestedSessionIDs.append(id)
-        requestedSessionAfterSeqs.append(afterSeq)
+        requestLogLock.withLock {
+            sessionReadRequests.append((id, afterSeq))
+        }
         if let sessionHandler {
             return try await sessionHandler(id, afterSeq)
         }
