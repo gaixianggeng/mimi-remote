@@ -81,9 +81,19 @@ enum AgentEvent {
     case unknown(String)
 }
 
+/// 局部事件带着完整上下文以兼容订阅者，但只有线程快照能确认磁盘预览。
+enum SessionEventContent: Hashable, Sendable {
+    case snapshot
+    case title
+    case goal
+    case rateLimit
+    /// 本地推断或独立交互只适用于已经联机的行。
+    case local
+}
+
 extension AgentEvent {
-    var rateLimitOnlySession: AgentSession? {
-        guard case let .session(row) = self, row.isRateLimitUpdateOnly else { return nil }
+    var partialSession: AgentSession? {
+        guard case let .session(row) = self, row.eventContent != .snapshot else { return nil }
         return row
     }
 

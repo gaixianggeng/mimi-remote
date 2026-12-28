@@ -1197,14 +1197,14 @@ actor CodexAppServerSessionRuntime {
 
     func stopSession(id: SessionID) async throws {
         guard let activeTurnID = contextsBySessionID[id]?.activeTurnID else {
-            _ = withUpdatedSession(id) { item in
+            _ = withUpdatedSession(id, emitting: .local) { item in
                 item.status = "closed"
             }
             return
         }
         let spec = CodexAppServerRequestBuilder(allowlistedProjects: try await projects()).turnInterrupt(threadID: id, turnID: activeTurnID)
         _ = try await sendTurnInterruptAwaitingTurnStart(spec, sessionID: id, turnID: activeTurnID)
-        _ = withUpdatedSession(id) { item in
+        _ = withUpdatedSession(id, emitting: .snapshot) { item in
             item.status = "closed"
             item.activeTurnID = nil
         }
@@ -1274,7 +1274,7 @@ actor CodexAppServerSessionRuntime {
             if let failure = CodexAppServerThreadTakeoverResult.failure(from: error),
                failure.reason == "holder_busy" || failure.reason == "holder_state_unknown" {
                 // 拒绝结果也是权威持有态；只改 Store 会被额度重放中的旧 idle 覆盖。
-                _ = withUpdatedSession(sessionID) { session in
+                _ = withUpdatedSession(sessionID, emitting: .local) { session in
                     let owner = session.claudeOwner ?? context.session.claudeOwner
                     session.canAcceptDirectInput = false
                     session.claudeOwner = ClaudeSessionOwner(
@@ -1288,7 +1288,7 @@ actor CodexAppServerSessionRuntime {
         }
         let takeover = CodexAppServerThreadTakeoverResult(result: result)
         // 已在线的页面可能跳过重连，切走的页面也不会立即 resume；先同步缓存及事件。
-        _ = withUpdatedSession(sessionID) { session in
+        _ = withUpdatedSession(sessionID, emitting: .local) { session in
             session.canAcceptDirectInput = takeover.canAcceptDirectInput ?? true
             session.claudeOwner = nil
         }
@@ -1398,7 +1398,7 @@ actor CodexAppServerSessionRuntime {
         }
         let turnID = object["turn"]?.objectValue?["id"]?.stringValue
         if reviewThreadID == threadID {
-            _ = withUpdatedSession(threadID) { session in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { session in
                 session.status = "running"
                 session.activeTurnID = turnID
             }
@@ -2905,7 +2905,7 @@ actor CodexAppServerSessionRuntime {
                     continue
                 }
                 if let activeTurnID = Self.activeTurnIDFromConflict(error) {
-                    let session = withUpdatedSession(sessionID) { item in
+                    let session = withUpdatedSession(sessionID, emitting: .snapshot) { item in
                         item.status = "running"
                         item.activeTurnID = activeTurnID
                     } ?? context.session
@@ -2961,7 +2961,7 @@ actor CodexAppServerSessionRuntime {
         let terminalFromResponse = responseTurnIsTerminal(responseTurn)
         if terminalFromNotification || terminalFromResponse {
             if currentActiveTurnID == nil || currentActiveTurnID == turnID {
-                _ = withUpdatedSession(sessionID) { item in
+                _ = withUpdatedSession(sessionID, emitting: .local) { item in
                     item.activeTurnID = nil
                 }
             }
@@ -2987,7 +2987,7 @@ actor CodexAppServerSessionRuntime {
             }
             return .terminal(turnID: turnID)
         }
-        _ = withUpdatedSession(sessionID) { item in
+        _ = withUpdatedSession(sessionID, emitting: .snapshot) { item in
             item.status = "running"
             item.activeTurnID = turnID
         }

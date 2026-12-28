@@ -30,6 +30,40 @@ extension SessionStore {
         }
     }
 
+    /// 后台列表、实时订阅和缓冲回放共享同一条规则。不能从快照的字段是否变化推断来源，
+    /// 例如真实的 idle 通知可能与上一次点读完全相同。
+    func eventForSessionProjection(_ event: AgentEvent, sessionID: SessionID) -> AgentEvent? {
+        guard var update = event.partialSession else { return event }
+        guard update.id == sessionID, let current = sessionsByID[sessionID],
+              !invalidatedSessionPreviewIDs.contains(sessionID), !current.isUnavailableSessionPreview,
+              SessionIndexStore.isSession(current, inRuntime: update.runtimeProvider ?? update.source)
+        else { return nil }
+        if update.eventContent == .rateLimit {
+            updateSession(sessionID) { $0.rateLimit = update.rateLimit }
+            return nil
+        }
+        if isCachedPreviewSession(sessionID) {
+            guard update.eventContent != .local, update.projectID == current.projectID,
+                  matchesSessionIndexDirectory(current.dir, update.dir) else { return nil }
+        }
+        switch update.eventContent {
+        case .title:
+            updateSession(sessionID) { $0.title = update.title }
+        case .goal:
+            if let goal = update.goal {
+                applyThreadGoal(goal, fallbackSessionID: sessionID)
+            } else {
+                clearThreadGoal(sessionID: sessionID)
+            }
+        case .local:
+            update.eventContent = .snapshot
+            return .session(update)
+        case .snapshot, .rateLimit:
+            break
+        }
+        return nil
+    }
+
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
     /// 当前有前台连接的会话由事件链路负责，这里不重复写。
     func applyLiveSessionIndexUpdate(_ incoming: AgentSession) {
@@ -40,6 +74,8 @@ extension SessionStore {
             guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
                   SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
         }
+        if incoming.eventContent != .snapshot,
+           eventForSessionProjection(.session(incoming), sessionID: incoming.id) == nil { return }
         let previousSession = existing
         let wasRunning = existing.isRunning
         let wasPreview = isCachedPreviewSession(incoming.id)

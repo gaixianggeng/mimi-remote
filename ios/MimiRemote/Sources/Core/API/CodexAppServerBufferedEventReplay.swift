@@ -367,7 +367,7 @@ extension CodexAppServerSessionRuntime {
               context.activeTurnID != turnID || context.session.status != "running" else {
             return
         }
-        _ = withUpdatedSession(threadID) { item in
+        _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
             // 真正错过 turn/started 的 live 通知仍可补齐发送层所需的 activeTurnID。
             item.status = "running"
             item.activeTurnID = turnID

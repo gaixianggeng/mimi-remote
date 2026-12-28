@@ -1063,14 +1063,7 @@ extension SessionStore {
             observeNativePromptSuggestion(event, lease: lease)
             return
         }
-        if let update = event.rateLimitOnlySession {
-            // 额度来自账号，实时投递或打开详情后的缓冲回放都不能改变线程状态、目录归属或队列。
-            guard update.id == lease.sessionID, let current = sessionsByID[update.id],
-                  SessionIndexStore.isSession(current, inRuntime: update.runtimeProvider ?? update.source)
-            else { return }
-            updateSession(update.id) { $0.rateLimit = update.rateLimit }
-            return
-        }
+        guard let event = eventForSessionProjection(event, sessionID: lease.sessionID) else { return }
         let sessionID = lease.sessionID
         let replayAckSocket = replayBoundarySocket(for: event, fallbackSessionID: sessionID)
         defer {

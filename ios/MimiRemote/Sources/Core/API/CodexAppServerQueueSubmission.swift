@@ -45,7 +45,7 @@ extension CodexAppServerSessionRuntime {
             return try await submitTurnOutcome(sessionID: sessionID, payload: payload, clientMessageID: clientMessageID)
         } catch {
             if case .rejected = CodexAppServerSessionWebSocketClient.turnSendOutcome(for: error) {
-                _ = withUpdatedSession(sessionID) { item in
+                _ = withUpdatedSession(sessionID, emitting: .local) { item in
                     guard item.activeTurnID == nil else { return }
                     item.status = restingStatus
                 }
