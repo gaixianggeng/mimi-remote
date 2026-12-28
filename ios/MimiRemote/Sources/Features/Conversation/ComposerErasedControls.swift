@@ -109,6 +109,11 @@ extension ComposerView {
     }
 
     @inline(never)
+    func expandedPhoneToolbarBox() -> AnyView {
+        AnyView(expandedPhoneToolbar)
+    }
+
+    @inline(never)
     func phoneEditorAccessoriesBox() -> AnyView {
         AnyView(
             HStack(spacing: 0) {
@@ -137,8 +142,8 @@ extension ComposerView {
     }
 
     @inline(never)
-    func phoneTrailingActionBox() -> AnyView {
-        AnyView(phoneTrailingActionControl)
+    func phoneTrailingActionBox(standalone: Bool = false) -> AnyView {
+        AnyView(phoneTrailingActionControl(standalone: standalone))
     }
 
     @inline(never)
@@ -166,8 +171,13 @@ extension ComposerView {
     }
 
     @inline(never)
-    func microphoneControlBox() -> AnyView {
-        AnyView(voiceMicControl)
+    func microphoneControlBox(standalone: Bool = false) -> AnyView {
+        guard standalone else { return AnyView(voiceMicControl()) }
+        let tokens = themeStore.tokens(for: colorScheme)
+        return AnyView(
+            voiceMicControl(standaloneDiameter: collapsedPhoneCardHeight)
+                .modifier(composerCardSurfaceModifier(shape: Circle(), tokens: tokens))
+        )
     }
 
     @inline(never)

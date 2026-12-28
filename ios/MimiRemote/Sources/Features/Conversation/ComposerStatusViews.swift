@@ -1633,7 +1633,8 @@ extension ComposerView {
                     }
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, usesIntegratedPhoneComposer ? PhoneComposerPresentation.expandedTextInset : 10)
+            .padding(.top, usesIntegratedPhoneComposer && primaryComposerAction == .stopCurrentReply ? 8 : 0)
             .font(.footnote.weight(.semibold))
         }
         let sessionID = sessionStore.selectedSessionID

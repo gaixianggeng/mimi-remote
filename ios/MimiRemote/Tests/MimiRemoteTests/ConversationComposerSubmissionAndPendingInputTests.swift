@@ -241,7 +241,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 48)
         XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 48)
         XCTAssertEqual(
-            PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48),
+            PhoneComposerPresentation.standaloneButtonInset(collapsedHeight: 48),
             48 + CompactBottomDockMetrics.interItemSpacing
         )
         XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
@@ -442,7 +442,7 @@ extension ConversationDataFlowTests {
         // 单行输入态下「+」作为独立 48pt 圆形按钮悬浮在输入胶囊左侧，输入框左沿为独立圆钮 + 间距 + 胶囊左内距让位。
         XCTAssertGreaterThan(
             inputFrameInWindow.minX,
-            8 + PhoneComposerPresentation.standaloneAddButtonLeadingOffset(collapsedHeight: 48) + 8
+            8 + PhoneComposerPresentation.standaloneButtonInset(collapsedHeight: 48) + 8
         )
 
         // 把列表略微向上滚一点，让正文滑入输入栏与底部安全区后方，验证底部安全区采用轻透衰减而不是纯色遮挡。
