@@ -328,6 +328,15 @@ final class WideWorkspaceSessionPages {
         )
     }
 
+    func retry(
+        _ runtime: WorkspaceSessionRuntimeChoice,
+        for key: WorkspaceMergedPresentationKey,
+        in store: SessionStore
+    ) async {
+        guard let project = project(for: key, in: store) else { return }
+        _ = await coordinator.retryUnavailable(runtime: runtime, project: project, key: key, sessionStore: store)
+    }
+
     func loadMore(_ key: WorkspaceMergedPresentationKey, in store: SessionStore) async {
         guard let project = project(for: key, in: store) else { return }
         guard directoryResetsByKey[key] == selectionID(for: key, in: store)?.directoryResets else {
@@ -343,7 +352,10 @@ final class WideWorkspaceSessionPages {
         coordinator.directoryPageStatus(for: key)
     }
 
-    func failure(for key: WorkspaceMergedPresentationKey, in store: SessionStore) -> String? {
+    func failure(
+        for key: WorkspaceMergedPresentationKey, in store: SessionStore, excludingAgy: Bool = false
+    ) -> String? {
+        if excludingAgy { return coordinator.otherRuntimeFailure(for: key) }
         if case let .failed(message) = coordinator.loadState(for: key) { return message }
         let projection = coordinator.projection(for: key, sessionStore: store)
         if projection.completeness == .allUnavailable {

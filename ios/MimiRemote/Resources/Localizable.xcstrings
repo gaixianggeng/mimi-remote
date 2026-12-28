@@ -58067,6 +58067,114 @@
         }
       }
     },
+    "ui.workspace_agy_adapter_start_failed": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The computer was reached, but its Antigravity adapter could not start. Check Antigravity on the computer and retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑已连接，但 Antigravity 适配器启动失败。请检查电脑上的 Antigravity 后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_limit": {
+      "comment": "The computer has no free Antigravity connection slots.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity has reached its connection limit. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 连接数已达上限，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_retry": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Antigravity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 Antigravity"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_failed": {
+      "comment": "Workspace failure while establishing the Antigravity connection.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to Antigravity. Check that it’s available on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时连不上 Antigravity，请检查它在电脑上是否可用。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_list_failed": {
+      "comment": "Workspace failure reading the latest Antigravity session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read the latest session list. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能读取最新会话列表，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_refresh_failed_title": {
+      "comment": "Title for a failed Antigravity list refresh, with or without saved rows.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t refresh Antigravity sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 会话未更新"
+          }
+        }
+      }
+    },
     "ui.workspace_album_21": {
       "comment": "Built-in Classic Albums workspace icon.",
       "extractionState": "manual",

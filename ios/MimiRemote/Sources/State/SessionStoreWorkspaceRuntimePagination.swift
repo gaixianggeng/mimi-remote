@@ -121,6 +121,7 @@ enum DeferredSessionLibraryCommit {
 }
 
 struct DirectoryScopedLibraryRefreshOutcome {
+    var failedHandshakeRuntimes: Set<String> = []
     var fetchedSessionIDs: Set<SessionID> = []
     /// 只有真正取得目录响应才计数；原生 deepseek 协调器不计入。
     var succeededRequestCount = 0
@@ -938,6 +939,7 @@ extension SessionStore {
         client: any SessionStoreAPIClient,
         hostScope: HostScope,
         generation: Int,
+        skippingRuntimes: Set<String> = [],
         collectPage: (SessionLibraryDirectoryBatchEntry) -> Void
     ) async -> DirectoryScopedLibraryRefreshOutcome {
         @MainActor func isCurrent() -> Bool {
@@ -948,7 +950,7 @@ extension SessionStore {
         let runtimes = RuntimeFeatureSupport.runtimeProviders
         let orderedRuntimes = runtimes.filter { $0 == preferredRuntimeProvider }
             + runtimes.filter { $0 != preferredRuntimeProvider }
-        for runtimeProvider in orderedRuntimes {
+        for runtimeProvider in orderedRuntimes where !skippingRuntimes.contains(runtimeProvider) {
             guard isCurrent() else { return outcome }
             if runtimeProvider != "codex",
                (try? await client.runtimeChannelAvailable(runtimeProvider: runtimeProvider)) != true { continue }
@@ -984,7 +986,8 @@ extension SessionStore {
                 consistency: consistency,
                 restartFromFirst: restartFromFirst,
                 client: client,
-                hostScope: hostScope
+                hostScope: hostScope,
+                onHandshakeFailure: { outcome.failedHandshakeRuntimes.insert(runtimeProvider) }
             )
             guard isCurrent() else { return outcome }
             guard let page = result.page else { continue }

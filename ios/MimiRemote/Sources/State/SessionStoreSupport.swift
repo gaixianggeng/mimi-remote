@@ -222,13 +222,6 @@ struct SessionListFirstPageCacheEntry {
     let loadedAt: Date
 }
 
-struct SessionLibraryIndexRefreshJob {
-    let id: UUID
-    let hostScope: HostScope
-    let authoritative: Bool
-    let task: Task<Void, Never>
-}
-
 struct HistoryFirstPageInFlight {
     let token: Int
     let task: Task<HistoryMessagesPage, Error>
@@ -338,6 +331,8 @@ struct HistoryLoadJob {
     var requiresForegroundReporting: Bool
     var foregroundSuccessStatusMessage: String?
     var foregroundSelectionLease: SessionSelectionLease?
+    // 静默回退也要保留原始读取者，不能借用后续加入请求的页面身份。
+    var agyHistoryOwner: AgyHistoryReadOwner?
     /// 在途期间发生过连接级 A2UI 失效时置位：保留传输重试完成机会，但不写回已加载签名，
     /// 避免旧连接断线前已返回的响应阻止后续重连补拉。
     var invalidatedA2UIReuse: Bool = false

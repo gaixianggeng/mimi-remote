@@ -228,6 +228,7 @@ extension SessionStore {
     }
 
     private func runHistoryItemEnrichment(sessionID: SessionID, token: UUID) async {
+        let owner = AgyHistoryReadOwner(self, session: sessionsByID[sessionID])
         let client: SessionStoreAPIClient
         do {
             client = try clientFactory()
@@ -256,10 +257,16 @@ extension SessionStore {
                     token: token
                 )
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      isCurrentHistoryItemEnrichment(sessionID: sessionID, token: token) else { return }
+                let rejected = owner?.handleRefusal(error, in: self) == true
                 await handleHistoryItemFailure(
                     work: work, error: error, sessionID: sessionID, token: token
                 )
+                if rejected {
+                    finishHistoryItemEnrichment(sessionID: sessionID, token: token, failed: true)
+                    return
+                }
             }
         }
     }

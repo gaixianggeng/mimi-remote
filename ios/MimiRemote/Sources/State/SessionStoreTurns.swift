@@ -1660,7 +1660,7 @@ extension SessionStore {
         cancelAllTurnCompletionReconciliations()
         clearResumingTurnWait()
         pauseMissingAssistantReplyBackfills()
-        stopAllExternalLiveSync()
+        suspendExternalLiveSync()
         clearAllA2UIArtifacts()
         isAppInBackground = true
         retireRuntimeCapabilityRefreshForBackground()

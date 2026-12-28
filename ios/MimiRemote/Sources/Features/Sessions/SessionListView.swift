@@ -293,6 +293,9 @@ struct SessionListView: View {
         let lifecycleInput = projection.lifecycleInput
         let directoryKey = wideDirectoryKey
         let runtimeCheck = sessionStore.isNetworkUnavailable ? nil : wideWorkspaceScope
+        let agyNotice = wideContext?.agyListNotice(
+            store: sessionStore, pages: workspacePages, directory: directoryKey
+        )
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
         let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
@@ -357,14 +360,29 @@ struct SessionListView: View {
                         }
                     } else {
                         List {
+                            if let agyNotice, let wideContext {
+                                WideAgyListNoticeRow(
+                                    notice: agyNotice,
+                                    context: wideContext,
+                                    pages: workspacePages,
+                                    directory: directoryKey,
+                                    hasContent: !visibleSessions.isEmpty
+                                )
+                                .listRowInsets(.init(top: 6, leading: 20, bottom: 6, trailing: 20))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                            }
                             sessionListItems(
                                 presentationState: presentationState,
                                 projection: projection,
                                 tokens: tokens,
-                                isEmbeddedCompactScroll: false
+                                isEmbeddedCompactScroll: false,
+                                showsEmptyState: agyNotice == nil
                             )
                             if let directoryKey, !presentationState.showsCenteredLoading {
-                                WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
+                                WideWorkspacePageFooter(
+                                    pages: workspacePages, key: directoryKey, hasAgyNotice: agyNotice != nil
+                                )
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                             }
@@ -479,7 +497,7 @@ struct SessionListView: View {
         }
         // 挂在 safeAreaInset 之后：居中范围包含顶部搜索框，与工作区页（含胶囊行）同一块区域。
         .overlay {
-            sessionListCenteredLoading(state: presentationState)
+            if agyNotice == nil { sessionListCenteredLoading(state: presentationState) }
         }
         .toolbar {
             if !hidesNavigationBar {
@@ -1203,7 +1221,8 @@ struct SessionListView: View {
         presentationState: SessionListPresentationState,
         projection: SessionListProjectionSnapshot,
         tokens: ThemeTokens,
-        isEmbeddedCompactScroll: Bool
+        isEmbeddedCompactScroll: Bool,
+        showsEmptyState: Bool = true
     ) -> some View {
         if hasActiveFilters {
             let chip = activeFilterChip(tokens: tokens)
@@ -1269,7 +1288,7 @@ struct SessionListView: View {
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
-        } else if !presentationState.showsCenteredLoading {
+        } else if showsEmptyState, !presentationState.showsCenteredLoading {
             let unavailable = sessionListUnavailableContent(state: presentationState, tokens: tokens)
                 .frame(maxWidth: .infinity)
             if isEmbeddedCompactScroll {

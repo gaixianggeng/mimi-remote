@@ -111,7 +111,7 @@ struct CodexAppServerSessionContext {
 
 struct CodexAppServerPreparedConnection {
     let connection: CodexAppServerConnection
-    let notifications: AsyncStream<CodexAppServerNotification>
+    let notifications: AsyncStream<CodexAppServerNotificationDelivery>
     let serverRequests: AsyncStream<CodexAppServerServerRequest>
 }
 
@@ -120,6 +120,8 @@ struct CodexAppServerConnectionAttempt {
     let connection: CodexAppServerConnection
     let task: Task<CodexAppServerPreparedConnection, Error>
     var waiterIDs: Set<UUID>
+    var readWaiters: Set<UUID> = []
+    var replayingBacklog = false
 }
 
 struct CodexAppServerResolvedServerRequests {
@@ -241,6 +243,8 @@ actor CodexAppServerSessionRuntime {
             receiptConnectionID.withLock { $0 = current }
         }
     }
+    let isAgyReader: Bool
+    var agyReads = AgyReplayReads()
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
     var notificationPumpTask: Task<Void, Never>?
@@ -402,6 +406,7 @@ actor CodexAppServerSessionRuntime {
         deprecationDiagnosticSink: @escaping (CodexAppServerDeprecationDiagnostic) -> Void = {
             CodexAppServerProtocolDiagnostics.recordDeprecation($0)
         },
+        isAgyReader: Bool = false,
         initialConfig: CodexAppServerConfigResponse? = nil,
         configProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
         threadRuntimeOwnerLookup: (@Sendable (SessionID) -> String?)? = nil,
@@ -420,6 +425,7 @@ actor CodexAppServerSessionRuntime {
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds
         self.turnStartedSignalTimeoutNanoseconds = turnStartedSignalTimeoutNanoseconds
         self.gatewayDefaults = gatewayDefaults
+        self.isAgyReader = isAgyReader && Self.normalizedRuntimeProvider(runtimeProvider) == "agy"
         self.deprecationDiagnosticSink = deprecationDiagnosticSink
         self.config = initialConfig
         self.configProvider = configProvider ?? {
@@ -432,6 +438,8 @@ actor CodexAppServerSessionRuntime {
     deinit {
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         connectionAttempt?.task.cancel()
+        agyReads.idleRelease?.cancel()
+        if let reader = agyReads.reader { Task { await reader.shutdownForHostSwitch() } }
         notificationPumpTask?.cancel()
         serverRequestPumpTask?.cancel()
         rateLimitRefreshTask?.cancel()
@@ -549,6 +557,7 @@ actor CodexAppServerSessionRuntime {
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
         await cancelConnectionAttempt()
+        await closeAgyReader()
         rateLimitRefreshTask?.cancel()
         rateLimitRefreshTask = nil
         accountTokenUsageRefreshTask?.cancel()
@@ -774,10 +783,14 @@ actor CodexAppServerSessionRuntime {
         if runtimeProvider == "agy",
            case .samePageRetry = disposition,
            let retryToken = page.nextCursor, !retryToken.isEmpty,
-           let searchConnection, connection === searchConnection {
+           let searchConnection, currentReadConnection(searchConnection) {
             try Task.checkCancellation()
             do {
                 // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
+                // 首次搜索返回后已交还读连接。同页重试也要持有它，避免慢响应被空闲计时器中断。
+                var borrowedReader = false
+                if agyReads.connection === searchConnection { agyReads.begin(borrowed: &borrowedReader) }
+                defer { if borrowedReader { finishAgyRead() } }
                 let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
                     runtime: runtimeProvider,
                     mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
@@ -3316,6 +3329,10 @@ actor CodexAppServerSessionRuntime {
                 throw error
             }
         }
+        if runtimeProvider == "agy" {
+            try checkConnectionLifetime()
+            guard self.connection === connection else { throw CancellationError() }
+        }
         if let thread = threadObject(from: result),
            let session = try? agentSession(
             from: thread,
@@ -3640,10 +3657,11 @@ actor CodexAppServerSessionRuntime {
     enum GatewayConnectionPurpose {
         case resident
         case probe
+        case agyRead
 
         var sessionNameSuffix: String {
             switch self {
-            case .resident:
+            case .resident, .agyRead:
                 return ""
             case .probe:
                 return "-probe"
@@ -3674,6 +3692,12 @@ actor CodexAppServerSessionRuntime {
         components.path = "/api/app-server/ws"
         var queryItems = [URLQueryItem(name: "thread_id", value: sessionID)]
         let runtime = normalizedRuntimeProvider(runtimeProvider)
+        if purpose == .agyRead && runtime == "agy" {
+            // 旧版网关在 session 缺失时会回退到 thread_id。匿名读连接不能带任一标识。
+            components.queryItems = [URLQueryItem(name: "runtime", value: runtime)]
+            guard let url = components.url else { throw AgentAPIError.invalidEndpoint }
+            return url
+        }
         if runtime != "codex" {
             queryItems.append(URLQueryItem(name: "runtime", value: runtime))
         }
@@ -3687,7 +3711,7 @@ actor CodexAppServerSessionRuntime {
         }
         // Go 写 WebSocket 成功不等于 App 已经投影完该帧。由客户端带回最后
         // 处理完成的 turn 边界，bridge 才能从真正安全的 cursor 继续回放。
-        if runtime == "claude" || runtime == "pi", let gatewaySession, let lastSeen = gatewayLastSeenSequence(
+        if Self.supportsGatewayReplayCursor(runtime), let gatewaySession, let lastSeen = gatewayLastSeenSequence(
             endpoint: validatedEndpoint,
             gatewaySession: gatewaySession,
             runtimeProvider: runtime,
@@ -3841,7 +3865,9 @@ actor CodexAppServerSessionRuntime {
         // 每次真正发出前交出所用连接；绑定连接的请求（全局列表 cursor，#792）在这里拒绝换连接重放。
         beforeSend: (CodexAppServerConnection) throws -> Void = { _ in }
     ) async throws -> CodexAppServerJSONValue? {
-        let firstConnection = try await ensureConnection()
+        var borrowedReader = false
+        defer { if borrowedReader { finishAgyRead() } }
+        let firstConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
         try beforeSend(firstConnection)
         do {
             if request.method == "thread/list" {
@@ -3858,7 +3884,13 @@ actor CodexAppServerSessionRuntime {
             if let threadID = Self.unauthorizedThreadID(in: request, error: error),
                await reauthorizeThread(threadID, on: firstConnection) {
                 // 授权在翻列表所用的当前连接上生效，重试也走当前连接；仍失败按常规错误处理（#718）。
-                let current = try await ensureConnection()
+                let current: CodexAppServerConnection
+                if runtimeProvider == "agy" {
+                    guard currentReadConnection(firstConnection) else { throw error }
+                    current = firstConnection
+                } else {
+                    current = try await ensureConnection()
+                }
                 try beforeSend(current)
                 do {
                     let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
@@ -3875,7 +3907,7 @@ actor CodexAppServerSessionRuntime {
                 }
             }
             if await recoverConnectionAfterStaleInitialization(firstConnection, error: error) {
-                let secondConnection = try await ensureConnection()
+                let secondConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
                 try beforeSend(secondConnection)
                 do {
                     let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
@@ -4200,7 +4232,7 @@ actor CodexAppServerSessionRuntime {
             return
         }
         if notification.method == "_mimi/claudeReplayCursor/reset",
-           runtimeProvider == "claude" || runtimeProvider == "pi",
+           Self.supportsGatewayReplayCursor(runtimeProvider),
            let rawSequence = notification.params?.objectValue?["sequence"]?.intValue,
            rawSequence >= 0 {
             replayCursorEpoch &+= 1
@@ -4358,7 +4390,7 @@ actor CodexAppServerSessionRuntime {
     /// 由 MainActor 在 Conversation/Session 投影全部落地后调用。单调提交避免并行订阅
     /// 的迟到完成事件把 cursor 倒退；scope 隔离不同 Mac、安装会话与 runtime。
     func acknowledgeAppliedReplayBoundary(_ sequence: UInt64, epoch: UInt64?) {
-        guard runtimeProvider == "claude" || runtimeProvider == "pi",
+        guard !isRetired, Self.supportsGatewayReplayCursor(runtimeProvider),
               epoch == replayCursorEpoch else {
             return
         }

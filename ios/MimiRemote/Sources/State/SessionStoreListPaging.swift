@@ -1,7 +1,25 @@
 import Foundation
 
 // 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
+struct SessionLibraryIndexRefreshJob {
+    let id: UUID
+    let hostScope: HostScope
+    let authoritative: Bool
+    let onlyRuntime: String?
+    let task: Task<Void, Never>
+}
+
 extension SessionStore {
+    static func isAgyListConnectionFailure(_ error: Error) -> Bool {
+        guard !isCancellationError(error) else { return false }
+        switch error as? CodexAppServerConnectionError {
+        case .timeout("initialize", _)?, .outcomeUnknown("initialize", _, _)?:
+            return true
+        default:
+            return CodexAppServerConnectionError.isAgyAdapterFailure(error)
+        }
+    }
+
     func refreshSessionListQuietlyIfStillSelected(projectID: String) async {
         guard selectedProjectID == projectID else {
             return
@@ -162,7 +180,8 @@ extension SessionStore {
         consistency: SessionListConsistency = .fastIndexed,
         restartFromFirst: Bool = false,
         client: (any SessionStoreAPIClient)? = nil,
-        hostScope: HostScope? = nil
+        hostScope: HostScope? = nil,
+        onHandshakeFailure: () -> Void = {}
     ) async -> (
         workspace: AgentWorkspace,
         page: SessionsPage?,
@@ -218,6 +237,10 @@ extension SessionStore {
                 } else {
                     invalidateCarStatusHostObservation(ifNotNewerThan: hostRequestStartedAt)
                 }
+            }
+            // 初始化失败影响整个通道。单个目录的拒绝、列表限流及取消都不能影响下一目录。
+            if Self.isAgyListConnectionFailure(error) {
+                onHandshakeFailure()
             }
             // 某个最近工作区失效不能阻断整个会话库；该项目仍可在工作区页单独重试。
             return (workspace, nil, nil, nil)

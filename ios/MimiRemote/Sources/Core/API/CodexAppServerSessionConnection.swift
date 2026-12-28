@@ -21,14 +21,18 @@ extension CodexAppServerSessionRuntime {
     }
 
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
-    func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
+    func ensureConnection(
+        handshakeTimeout: TimeInterval? = nil,
+        redirectAgyReads: Bool = false
+    ) async throws -> CodexAppServerConnection {
+        try checkConnectionLifetime()
         if let connection {
             let ready = await connection.isReadyForRequests()
             let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
             if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
-        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
 
         if let beforeConnectCapabilitySync {
             await beforeConnectCapabilitySync()
@@ -39,7 +43,7 @@ extension CodexAppServerSessionRuntime {
                 if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
                 await retireConnection(connection)
             }
-            if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+            if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
         }
 
         let config = try await connectionConfig()
@@ -50,16 +54,23 @@ extension CodexAppServerSessionRuntime {
             if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
-        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
         guard runtimeGatewayAvailable(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
 
-        let gatewayURL = try gatewayURL(from: config)
+        let gatewayURL = try gatewayURL(from: config, purpose: isAgyReader ? .agyRead : .resident)
+        let attemptID = UUID()
+        let watchReplay = runtimeProvider == "agy" && !isAgyReader
         let next = CodexAppServerConnection(transport: transportFactory(), requestTimeout: requestTimeout)
         let allowsA2UI = allowsA2UIArtifact
         let task = Task { [weak self, next, gatewayURL, token, allowsA2UI] in
-            let notifications = await next.notifications()
+            if watchReplay {
+                await next.watchHandshakeReplay { [weak self] in
+                    Task { await self?.redirectWaitingAgyReads(attemptID: attemptID) }
+                }
+            }
+            let notifications = await next.notificationDeliveries(orderAgySnapshots: watchReplay)
             let serverRequests = await next.serverRequests()
             await next.setA2UIEventHandler { [weak self, weak next] event in
                 Task { await self?.forwardA2UIEvent(event, from: next) }
@@ -77,22 +88,26 @@ extension CodexAppServerSessionRuntime {
             )
         }
         let attempt = CodexAppServerConnectionAttempt(
-            id: UUID(),
+            id: attemptID,
             connection: next,
             task: task,
             waiterIDs: []
         )
         connectionAttempt = attempt
-        return try await awaitConnectionAttempt(attempt)
+        return try await awaitConnectionAttempt(attempt, read: redirectAgyReads)
     }
 
     func awaitConnectionAttempt(
-        _ snapshot: CodexAppServerConnectionAttempt
+        _ snapshot: CodexAppServerConnectionAttempt, read: Bool
     ) async throws -> CodexAppServerConnection {
         let waiterID = UUID()
         guard var current = connectionAttempt, current.id == snapshot.id else {
             if let connection, await connection.isReadyForRequests() { return connection }
             throw CancellationError()
+        }
+        if read {
+            if current.replayingBacklog { throw AgyReplayBacklog() }
+            current.readWaiters.insert(waiterID)
         }
         current.waiterIDs.insert(waiterID)
         connectionAttempt = current
@@ -168,6 +183,7 @@ extension CodexAppServerSessionRuntime {
     func releaseConnectionAttemptWaiter(attemptID: UUID, waiterID: UUID) async {
         guard var attempt = connectionAttempt, attempt.id == attemptID else { return }
         attempt.waiterIDs.remove(waiterID)
+        attempt.readWaiters.remove(waiterID)
         guard attempt.waiterIDs.isEmpty else {
             connectionAttempt = attempt
             return
@@ -209,8 +225,14 @@ extension CodexAppServerSessionRuntime {
         pendingA2UICapabilityRecycle = false
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
-            for await notification in notifications {
-                await self?.handle(notification, from: installedConnection)
+            for await delivery in notifications {
+                switch delivery {
+                case .notification(let notification):
+                    await self?.handle(notification, from: installedConnection)
+                case .orderedResponse(let id, let pageID):
+                    if let pageID { await self?.recordAgyHistoryBoundary(pageID, from: installedConnection) }
+                    await installedConnection.releaseOrderedResponse(id)
+                }
             }
             guard !Task.isCancelled else { return }
             await self?.handleNotificationStreamEnded(for: installedConnection)
@@ -221,13 +243,13 @@ extension CodexAppServerSessionRuntime {
     }
 
     func handle(_ request: CodexAppServerServerRequest, from source: CodexAppServerConnection) {
-        guard connection === source else { return }
+        guard !isAgyReader, connection === source else { return }
         handle(request)
     }
 
     func handle(_ notification: CodexAppServerNotification, from source: CodexAppServerConnection) {
         // Old pumps may still deliver queued resolutions or ownership after a reconnect.
-        guard connection === source else { return }
+        guard !isAgyReader, connection === source else { return }
         handle(notification)
         if pendingA2UICapabilityRecycle,
            notification.method == "turn/completed" || notification.method == "thread/closed",
@@ -333,7 +355,11 @@ extension CodexAppServerSessionRuntime {
                 threadReauthorizationTasks.removeValue(forKey: key)
             }
         }
-        let task = Task { await self.listUntilThreadAuthorized(threadID, cwd: scopedCWD) }
+        let task = Task {
+            await AgyReplayReads.$reauthorizing.withValue(runtimeProvider == "agy" ? connection : nil) {
+                await self.listUntilThreadAuthorized(threadID, cwd: scopedCWD)
+            }
+        }
         threadReauthorizationTasks[key] = task
         let seen = await task.value
         if threadReauthorizationTasks[key] == task {
@@ -443,7 +469,7 @@ extension CodexAppServerSessionRuntime {
         cursor: String?
     ) async throws -> CodexAppServerJSONValue? {
         let issuer = cursor.flatMap { globalListCursorIssuers[$0] }
-        if let issuer, issuer.connection.map({ $0 !== connection }) ?? true {
+        if let issuer, issuer.connection.map({ !currentReadConnection($0) }) ?? true {
             throw ControlledGlobalListCursorExpiredError()
         }
         var servingConnection: CodexAppServerConnection?
@@ -489,6 +515,12 @@ extension CodexAppServerSessionRuntime {
     /// 冷启动读历史即可拿回。以前只在回合结束时提交，长回合进行中每次重开都会把整轮重放
     /// 一遍，其中已答复的补充信息请求会再弹出一次。流式增量不算，否则冷启动只能收到一条
     /// 消息的后半段。
+    // 三个常驻 bridge 共享回放协议。Agy 只在回合结束或会话关闭后确认，
+    // 中间的 item/completed 尚不能保证由原生历史完整恢复。
+    static func supportsGatewayReplayCursor(_ runtime: String) -> Bool {
+        runtime == "claude" || runtime == "agy" || runtime == "pi"
+    }
+
     func isReplayBoundaryNotification(_ notification: CodexAppServerNotification) -> Bool {
         switch notification.method {
         case "turn/completed", "thread/closed":
