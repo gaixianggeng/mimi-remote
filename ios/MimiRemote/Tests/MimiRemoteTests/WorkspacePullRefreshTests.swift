@@ -1356,6 +1356,8 @@ extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
         let theme = ThemeStore(defaults: defaults)
         let filter = AgyListFilter()
         let host = UIHostingController(rootView: AgyFilterWorkspace(filter: filter, projectID: project.id)
+            // 这些断言读取 SwiftUI 行标识，不能依赖模拟器是否已有辅助功能客户端连接。
+            .environment(\.accessibilityEnabled, true)
             .environmentObject(app)
             .environmentObject(store)
             .environmentObject(theme)
