@@ -2161,8 +2161,53 @@ extension SessionIndexDiskCacheTests {
         await runtime.shutdownForHostSwitch()
     }
 
+    func testSubscribedPreviewAcceptsRootProjectInMatchingChildDirectory() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "child-preview")
+        let root = makeProject(id: "root")
+        let ws = AgentWorkspace(
+            id: "child", name: "Nested", path: root.path + "/nested",
+            rootProjectID: root.id, rootProjectName: root.name, rootProjectPath: root.path, lastOpenedAt: Date()
+        )
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([ws], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let id = "nested-session"
+        XCTAssertTrue(disk.save(profileID: profileID, records: [
+            makeCachedRecord(id: id, projectID: ws.id, recencyAt: Date())
+        ], capturedAt: Date()))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.selectedSessionID = id
+        store.connectedSessionID = id
+        let lease = HostSessionLease(hostScope: app.activeHostScope, sessionID: id)
+        let row = AgentSession(
+            id: id, projectID: root.id, project: root.name, dir: ws.path, title: "Nested session",
+            status: "history", source: "codex", runtimeProvider: "codex", resumeID: id,
+            createdAt: nil, updatedAt: Date()
+        )
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        await store.applyRuntimeEvent(.session(row), lease: lease, sendsNotification: false)
+        XCTAssertFalse(store.isCachedPreviewSession(id))
+        let confirmed = try XCTUnwrap(store.sessionsByID[id])
+        XCTAssertEqual(confirmed.projectID, ws.id)
+        XCTAssertEqual(confirmed.dir, ws.path)
+        XCTAssertEqual(confirmed.title, "Nested session")
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
+    func testSubscribedIdleFromAnotherDirectoryCannotWakePreviewQueue() async throws {
+        try await checkPreviewQueueMetadata(.subscribed, .foreignIdle)
+    }
+
+    func testSubscribedRowFromAnotherDirectoryCannotWakePreviewQueue() async throws {
+        try await checkPreviewQueueMetadata(.subscribed, .foreignRow)
+    }
+
     private enum MetadataDelivery { case background, buffered, subscribed }
-    private enum PreviewMetadata { case quota, goalLookup, goalUpdate, title }
+    private enum PreviewMetadata { case quota, goalLookup, goalUpdate, title, foreignIdle, foreignRow }
 
     private func checkPreviewQueueMetadata(
         _ delivery: MetadataDelivery, _ metadata: PreviewMetadata = .quota
@@ -2219,7 +2264,11 @@ extension SessionIndexDiskCacheTests {
         let recovery = Task { @MainActor in await store.reconcilePersistedQueuedTurns() }
         try await initializeFakeTransport(transport)
         let read = try await waitForFakeAppServerRequest(transport, method: "thread/read")
-        let thread = appServerThreadJSON(id: id, cwd: project.path, source: "appServer", updatedAt: 1_780_490_700)
+        let foreignPath = makeProject(id: "another-root").path
+        let thread = appServerThreadJSON(
+            id: id, cwd: metadata == .foreignIdle ? foreignPath : project.path,
+            source: "appServer", updatedAt: 1_780_490_700
+        )
         transportResponse(transport, id: read.id, result: #"{"thread":\#(thread)}"#)
         let quota = try await waitForFakeAppServerRequest(transport, method: "account/rateLimits/read")
         await recovery.value
@@ -2242,8 +2291,12 @@ extension SessionIndexDiskCacheTests {
         let summary = await refresh?.value
         XCTAssertEqual(summary?.primaryUsedPercent, 42)
         switch metadata {
-        case .quota:
+        case .quota, .foreignRow:
             break
+        case .foreignIdle:
+            await bundle.codex.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+                "threadId": .string(id), "status": .object(["type": .string("idle")])
+            ])))
         case .goalLookup:
             let lookup = Task { try await bundle.codex.threadGoal(threadID: id) }
             let request = try await waitForFakeAppServerRequest(transport, method: "thread/goal/get")
@@ -2269,7 +2322,21 @@ extension SessionIndexDiskCacheTests {
         }
         if delivery == .buffered { subscription = try await subscribe() }
         if let subscription {
-            let opening = subscription.takeOpeningEvents()
+            var opening = subscription.takeOpeningEvents()
+            if metadata == .foreignIdle {
+                XCTAssertTrue(opening.contains { event in
+                    guard case let .session(row) = event else { return false }
+                    return row.id == id && row.dir == foreignPath && row.eventContent == .snapshot
+                })
+            } else if metadata == .foreignRow {
+                let row = try JSONDecoder().decode(DataFlowSessionRow.self, from: JSONSerialization.data(
+                    withJSONObject: ["id": id, "project_id": workspace.id, "project_path": foreignPath]
+                ))
+                opening.append(.sessionRow(row, AgentEventMetadata(
+                    seq: 1, sessionID: id, turnID: nil, itemID: nil, messageID: nil,
+                    clientMessageID: nil, revision: nil, createdAt: nil
+                )))
+            }
             XCTAssertTrue(opening.contains { event in
                 guard case let .session(row) = event else { return false }
                 return row.id == id && row.rateLimit?.primaryUsedPercent == 42
@@ -2285,7 +2352,12 @@ extension SessionIndexDiskCacheTests {
             } else if metadata == .goalUpdate {
                 XCTAssertEqual(store.sessionsByID[id]?.goal?.objective, "Fixture goal")
             }
-            XCTAssertTrue(store.isCachedPreviewSession(id), "局部更新不能确认目录中的待同步行")
+            if metadata == .foreignRow || metadata == .foreignIdle {
+                XCTAssertNil(store.queuedSessionSockets[id])
+                let after = await appServerRequests(transport)
+                XCTAssertFalse(after.contains { $0.method == "thread/resume" || $0.method == "turn/start" })
+            }
+            XCTAssertTrue(store.isCachedPreviewSession(id), "局部事件或异目录通知不能确认待同步行")
             XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
             return
         }

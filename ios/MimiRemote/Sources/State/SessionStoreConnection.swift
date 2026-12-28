@@ -1380,8 +1380,7 @@ extension SessionStore {
             // 没有共享回执连接，当前订阅返回的真实行同样可以确认预览。普通本地 upsert 仍不确认。
             if isCachedPreviewSession(session.id) {
                 guard let preview = sessionsByID[session.id],
-                      SessionIndexStore.isSession(session, inRuntime: preview.runtimeProvider ?? preview.source)
-                else { continue }
+                      canConfirmSessionPreview(session, replacing: preview) else { continue }
                 if let connection = session.codexStateConnection {
                     guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { continue }
                 }

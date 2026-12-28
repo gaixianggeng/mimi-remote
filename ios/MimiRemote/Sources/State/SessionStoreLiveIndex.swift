@@ -30,10 +30,37 @@ extension SessionStore {
         }
     }
 
+    /// 点读可能在新目录找到同一 ID。必须先核对原始归属，再按当前工作区投影。
+    func canConfirmSessionPreview(_ incoming: AgentSession, replacing existing: AgentSession) -> Bool {
+        guard incoming.id == existing.id,
+              !existing.isUnavailableSessionPreview, !invalidatedSessionPreviewIDs.contains(existing.id),
+              connectionTermination == nil, !appStore.requiresRePairing,
+              !unavailableWorkspaceIDs.contains(existing.projectID),
+              SessionIndexStore.isSession(incoming, inRuntime: existing.runtimeProvider ?? existing.source),
+              let workspace = workspacesByID[existing.projectID],
+              incoming.projectID == workspace.id || incoming.projectID == workspace.rootProjectID
+        else { return false }
+        return matchesSessionIndexDirectory(existing.dir, workspace.path)
+            && matchesSessionIndexDirectory(incoming.dir, workspace.path)
+    }
+
     /// 后台列表、实时订阅和缓冲回放共享同一条规则。不能从快照的字段是否变化推断来源，
     /// 例如真实的 idle 通知可能与上一次点读完全相同。
     func eventForSessionProjection(_ event: AgentEvent, sessionID: SessionID) -> AgentEvent? {
-        guard var update = event.partialSession else { return event }
+        guard var update = event.partialSession else {
+            let incoming: AgentSession
+            switch event {
+            case .session(let session) where isCachedPreviewSession(session.id):
+                incoming = session
+            case .sessionRow(let row, _) where isCachedPreviewSession(row.id):
+                incoming = AgentSession(row: row)
+            default:
+                return event
+            }
+            guard let existing = sessionsByID[incoming.id],
+                  canConfirmSessionPreview(incoming, replacing: existing) else { return nil }
+            return event
+        }
         guard update.id == sessionID, let current = sessionsByID[sessionID],
               !invalidatedSessionPreviewIDs.contains(sessionID), !current.isUnavailableSessionPreview,
               SessionIndexStore.isSession(current, inRuntime: update.runtimeProvider ?? update.source)
@@ -81,15 +108,7 @@ extension SessionStore {
         let wasPreview = isCachedPreviewSession(incoming.id)
         if wasPreview {
             // 状态推送不负责重建目录归属。失效、迁移或同 ID 的异目录预览要等真实页面重新确认。
-            guard !existing.isUnavailableSessionPreview,
-                  connectionTermination == nil, !appStore.requiresRePairing,
-                  !unavailableWorkspaceIDs.contains(existing.projectID),
-                  existing.projectID == incoming.projectID,
-                  SessionIndexStore.isSession(incoming, inRuntime: existing.runtimeProvider ?? existing.source),
-                  let workspace = workspacesByID[existing.projectID],
-                  matchesSessionIndexDirectory(existing.dir, workspace.path),
-                  matchesSessionIndexDirectory(incoming.dir, workspace.path)
-            else { return }
+            guard canConfirmSessionPreview(incoming, replacing: existing) else { return }
         }
         // 普通状态推送只能刷新已有的同目录确认。目录撤权或清除后需要新的联机行。
         if wasPreview || (sessionIndexConfirmedAtByID[existing.id] != nil
