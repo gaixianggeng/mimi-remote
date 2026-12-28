@@ -403,10 +403,18 @@ extension ConversationDataFlowTests {
                 XCTAssertFalse(submission.prepareHarnessComposerModelForSubmit())
                 let sent = await store.payloadResolvingRequiredModel(.init(prompt: "first", options: submission))
                 XCTAssertEqual(sent.options.runtimeProvider, provider)
-                XCTAssertEqual(sent.options.model, expected.model)
-                XCTAssertEqual(sent.options.modelProvider, expected.provider)
-                XCTAssertEqual(sent.options.reasoningEffort, expected == current ? .high : .medium)
-                XCTAssertNil(sent.options.pendingModelOptionID)
+                if runtime == .pi {
+                    // Pi 终端决定当前模型，首轮消息不能用本地目录或固定偏好覆盖它。
+                    XCTAssertNil(sent.options.model)
+                    XCTAssertNil(sent.options.modelProvider)
+                    XCTAssertNil(sent.options.reasoningEffort)
+                    XCTAssertNil(sent.options.serviceTier)
+                } else {
+                    XCTAssertEqual(sent.options.model, expected.model)
+                    XCTAssertEqual(sent.options.modelProvider, expected.provider)
+                    XCTAssertEqual(sent.options.reasoningEffort, expected == current ? .high : .medium)
+                    XCTAssertNil(sent.options.pendingModelOptionID)
+                }
                 XCTAssertNil(RuntimeFeatureSupport.submissionError(for: sent))
                 XCTAssertEqual(DefaultModelDisplay.resolvedDefaultOption(for: runtime, allOptions: catalog), current)
                 store.clearConnectionData()
