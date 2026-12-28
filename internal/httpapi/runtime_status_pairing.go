@@ -204,6 +204,8 @@ func (r *Router) pairingAssistantEnabled(id string) bool {
 		return r.cfg.Claude.Enabled
 	case "agy":
 		return r.cfg.Agy.Enabled
+	case appServerRuntimePiID:
+		return r.cfg.Pi.Enabled
 	case "deepseek":
 		return r.cfg.DeepSeek.Enabled
 	}
@@ -229,6 +231,9 @@ func (r *Router) refreshPairingAssistants(ctx context.Context, mode pairingProbe
 		{"agy", pairingRefreshTimeout, r.pairingAgyStatus},
 		{"deepseek", 4 * time.Second, func(ctx context.Context, mode pairingProbeMode, _ *runtimeAccountStatus) bool {
 			return r.pairingDeepSeek(ctx, mode)
+		}},
+		{appServerRuntimePiID, 4 * time.Second, func(ctx context.Context, _ pairingProbeMode, _ *runtimeAccountStatus) bool {
+			return r.probePiRuntime(ctx).State == runtimeStateAvailable
 		}},
 	}
 	results := make(chan runtimeAccountStatus, len(probes))

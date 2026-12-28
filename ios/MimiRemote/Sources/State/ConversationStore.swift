@@ -252,8 +252,8 @@ final class ConversationStore: ObservableObject {
         touchConversationSession(scopedSessionID)
     }
 
-    /// 本地空草稿被放弃时立即释放消息与索引，避免失败过的首发内容留在不可见缓存中。
-    func reset(sessionID: String) {
+    /// 切换 Pi 历史分支时只清理旧分支的投影，本地未确认的输入仍需保留。
+    func reset(sessionID: String, keepingPendingInput: Bool = false) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         let messages = messagesByScopedSessionID[scopedSessionID] ?? []
         clearConversationSessionState(scopedSessionID: scopedSessionID, messages: messages)
@@ -263,6 +263,14 @@ final class ConversationStore: ObservableObject {
         var next = messagesByScopedSessionID
         next.removeValue(forKey: scopedSessionID)
         messagesByScopedSessionID = next
+        if keepingPendingInput {
+            let pending = messages.filter {
+                $0.role == .user && [.local, .sending, .uncertain, .failed].contains($0.sendStatus)
+            }
+            if !pending.isEmpty {
+                setMessages(pending, sessionID: sessionID, changeReasons: .historyReplacement)
+            }
+        }
     }
 
     func setHistory(
@@ -651,6 +659,7 @@ final class ConversationStore: ObservableObject {
         messageUUIDsBySession[scope, default: [:]][stableID] = uuid
         applyAssistantDelta(
             text: delta.text,
+            utf8End: delta.utf8End,
             stableID: stableID,
             uuid: uuid,
             clientMessageID: metadata.clientMessageID,
@@ -665,6 +674,7 @@ final class ConversationStore: ObservableObject {
 
     private func applyAssistantDelta(
         text: String,
+        utf8End: Int?,
         stableID: MessageID,
         uuid: UUID,
         clientMessageID: ClientMessageID?,
@@ -682,6 +692,16 @@ final class ConversationStore: ObservableObject {
         }
 
         let index = messageIndex(stableID: stableID, sessionID: sessionID) ?? messageIndex(uuid: uuid, sessionID: sessionID)
+        var text = text
+        if let utf8End {
+            // 重连时快照可能已包含本段的开头；未刷新的增量也占据相同的位置。
+            let visible = index.flatMap { messagesByScopedSessionID[scopedSessionID]?[$0].contentByteCount } ?? 0
+            let covered = visible + (pendingAssistantDeltasBySessionID[scopedSessionID]?.text.utf8.count ?? 0)
+            guard utf8End > covered else { return }
+            if utf8End - covered < text.utf8.count {
+                text = String(decoding: text.utf8.suffix(utf8End - covered), as: UTF8.self)
+            }
+        }
         guard index != nil else {
             appendAssistantMessage(
                 text: text,

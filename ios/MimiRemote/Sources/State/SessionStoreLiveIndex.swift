@@ -22,12 +22,33 @@ extension SessionStore {
         appStore.codexReceiptObserver = { [weak self] id, receipt in
             self?.acceptReceipt(receipt, for: id, source: .notification)
         }
+        appStore.piBranchObserver = { [weak self] id in
+            self?.piBranchChanged(sessionID: id)
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
         appStore.a2uiArtifactObserver = { [weak self] event in
             self?.applyA2UIArtifactEvent(event)
         }
+    }
+
+    /// 终端首条消息还没有对应的列表行。只补查询已打开目录的 Pi 首屏，保留其他页和正在浏览的会话。
+    func refreshDiscoveredPiSessions(cwd: String, workspaceID: String, host: HostScope) async {
+        guard appStore.activeHostScope == host, WorkspaceMergedSessionRefreshScope.canLoadPages(in: self),
+              let workspace = recentWorkspaces.first(where: { standardizedSessionListPath($0.path) == cwd }),
+              workspaceID == "all" || workspaceID == workspace.id else { return }
+        let generation = appStore.connectionGeneration
+        let result = await sessionLibraryPage(workspace: workspace, runtimeProvider: "pi", hostScope: host)
+        guard let page = result.page, !Task.isCancelled, !isAppInBackground else { return }
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi", page: page,
+            requestedCursor: result.requestedCursor, requestLineage: result.requestLineage
+        )
+        commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: host, generation: generation, consistency: .fastIndexed,
+            restartsFromFirst: false, settlement: nil
+        )
     }
 
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
@@ -45,12 +66,17 @@ extension SessionStore {
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
+        if RuntimeFeatureSupport.isPi(incoming.runtimeProvider ?? incoming.source),
+           RuntimeFeatureSupport.isPi(existing.runtimeProvider ?? existing.source) {
+            piIndexObservedAtBySessionID[incoming.id] = sessionListNow()
+        }
         updateSession(incoming.id) { item in
             let previous = item
             item.status = incoming.status
             item.activeTurnID = incoming.activeTurnID
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
             item.claudeOwner = incoming.claudeOwner
+            item.piModel = incoming.piModel
             if let writerHeldElsewhere = incoming.writerHeldElsewhere {
                 item.writerHeldElsewhere = writerHeldElsewhere
             }
@@ -80,6 +106,7 @@ extension SessionStore {
             item.pendingUserInput = waitsForInput ? (incoming.pendingUserInput ?? item.pendingUserInput) : nil
             if let updatedAt = incoming.updatedAt, updatedAt > (item.updatedAt ?? .distantPast) {
                 item.updatedAt = updatedAt
+                item.advancePiListActivity()
             }
             clearedApproval = previous.pendingApproval != nil && item.pendingApproval == nil
             clearedUserInput = previous.pendingUserInput != nil && item.pendingUserInput == nil
@@ -166,6 +193,19 @@ extension AppStore {
             }
         }
         Task { await runtime.setReceiptObserver(receive) }
+        if let pi = try? bundle.runtime(for: "pi") {
+            Task {
+                await pi.setPiHistoryObserver { [weak self, weak bundle] change in
+                    Task { @MainActor in
+                        guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                        switch change {
+                        case .list(let cwd): self.piThreadListChanges.send(cwd)
+                        case .branch(let id): self.piBranchObserver?(id)
+                        }
+                    }
+                }
+            }
+        }
         bundle.setSessionIndexObserver { [weak self, weak bundle] session in
             Task { @MainActor in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }

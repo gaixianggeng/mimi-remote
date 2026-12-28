@@ -12583,6 +12583,118 @@
         }
       }
     },
+    "ui.pi_create_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a new Pi session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Pi 会话"
+          }
+        }
+      }
+    },
+    "ui.pi_model_live": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last recorded model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话上次记录的模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未确认"
+          }
+        }
+      }
+    },
+    "ui.pi_model_managed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use /model in Pi on your computer to view or switch models."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑端 Pi 输入 /model 查看或切换模型。"
+          }
+        }
+      }
+    },
+    "ui.pi_requires_full_access": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi runs tools on your computer without a Mimi sandbox or approval prompts. If you trust this session, select Turbo in the permissions menu and send again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 直接在电脑上执行工具，Mimi 不提供沙盒或逐次审批。确认信任此会话后，请在权限菜单选择 Turbo，再重新发送。"
+          }
+        }
+      }
+    },
+    "ui.pi_text_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi currently supports text input only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 当前仅支持文本输入。"
+          }
+        }
+      }
+    },
     "ui.deepseek_requires_full_access": {
       "localizations": {
         "en": {

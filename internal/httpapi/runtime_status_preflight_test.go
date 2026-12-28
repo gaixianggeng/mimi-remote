@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,6 +118,7 @@ func TestPreflightLocalCacheEndpoint(t *testing.T) {
 	cache.snapshot.Runtimes = []runtimeAccountStatus{
 		{ID: "codex", State: runtimeStateAvailable, AuthMode: "api_key", Reason: setup.PreflightCodexAPIKeyUnverified},
 		{ID: "agy", State: runtimeStateAvailable, AuthMode: "api_key", Reason: setup.PreflightCodexAPIKeyUnverified},
+		{ID: "pi", Enabled: false, State: runtimeStateConnected},
 	}
 	cache.mu.Unlock()
 	if got := read().Accounts; !reflect.DeepEqual(got, map[string]string{"codex": setup.PreflightCodexAPIKeyUnverified}) {
@@ -137,6 +139,85 @@ func TestPreflightLocalCacheEndpoint(t *testing.T) {
 	if generation != 0 || probes.Load() != 0 {
 		t.Fatalf("reading preflight initiated a refresh: generation=%d probes=%d", generation, probes.Load())
 	}
+}
+
+func TestPreflightPiOnlyPairing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Pi requires Unix sockets")
+	}
+	isolatePairingAssistantEnv(t)
+	root := t.TempDir()
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "PATH"} {
+		t.Setenv(key, root)
+	}
+	adapter := filepath.Join(root, "mimi-pi-adapter")
+	for name, script := range map[string]string{
+		adapter:                          `test "$1" = --pi && test "$3" = --check && echo ready`,
+		filepath.Join(root, "tailscale"): "exit 1",
+	} {
+		if err := os.WriteFile(name, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	httpServer := httptest.NewUnstartedServer(nil)
+	document := map[string]any{
+		"listen": httpServer.Listener.Addr().String(), "auth": map[string]string{"token": testToken},
+		"network":    map[string]bool{"allow_lan": true, "allow_tailscale": false},
+		"scan_roots": []string{root}, "browse_roots": []string{root},
+		"codex": map[string]any{"enabled": false, "bin": filepath.Join(root, "missing-codex")},
+		"pi":    map[string]any{"enabled": true, "adapter_bin": adapter, "bin": adapter},
+	}
+	server := newFileBackedPairingServer(t, document, nil)
+	httpServer.Config.Handler = server.handler
+	httpServer.Start()
+	defer httpServer.Close()
+	r := server.router
+	platform := runtime.GOOS
+	if platform == "darwin" {
+		platform = "macos"
+	}
+	contract := loadOnboarding(t)
+	check := func(stage string, wantReady bool) {
+		t.Helper()
+		report := setup.RunPreflight(t.Context(), setup.PreflightOptions{Stage: stage, ConfigPath: r.configPath, Version: r.version}, nil)
+		raw, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := contract.report(contractJSON[wireObject](t, raw), wireObject{"platform": platform}); err != nil {
+			t.Fatalf("%s contract: %v", stage, err)
+		}
+		for _, row := range report.Checks {
+			if row.ID != "assistant_any" {
+				continue
+			}
+			if row.PiReady != wantReady || (row.State == "ok") != wantReady || row.Blocking != (stage == "pair" && !wantReady) {
+				t.Fatalf("%s: assistant readiness should be %v, got %+v", stage, wantReady, row)
+			}
+		}
+	}
+	check("pair", false) // Passive preflight must not execute a cold adapter.
+	r.runtimeStatus.Refresh(t.Context())
+	check("pair", true)
+	check("setup", false)
+	original, err := os.ReadFile(r.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document["pi"] = map[string]bool{"enabled": false}
+	disabled, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configtest.WritePrivateFile(t, r.configPath, disabled)
+	check("pair", false) // An earlier generation still reports a healthy Pi.
+	configtest.WritePrivateFile(t, r.configPath, original)
+	check("pair", true)
+	if err := os.Remove(adapter); err != nil {
+		t.Fatal(err)
+	}
+	r.runtimeStatus.Refresh(t.Context())
+	check("pair", false)
 }
 
 func TestPreflightLocalEndpointReportsAppliedGeneration(t *testing.T) {

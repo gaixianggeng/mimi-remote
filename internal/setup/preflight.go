@@ -190,6 +190,13 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 		}
 	}
 	complete("service_daemon", serviceCode, codexPreflightNoHint)
+	// Only the running daemon can confirm Pi in its own environment. As with
+	// other members, publish a positive aggregate once, before slower probes.
+	if pair && p.Platform != "windows" && host.Ready && !r.ConfigRestartRequired &&
+		cfg.Pi.Enabled && host.Assistants["pi"] && host.Accounts["pi"] == "connected" {
+		r.Checks[indices["assistant_any"]].PiReady = true
+		complete("assistant_any", "", codexPreflightNoHint)
+	}
 	for _, row := range r.Checks {
 		if row.Group == "permission" {
 			code := "permission_unobserved"

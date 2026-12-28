@@ -102,6 +102,7 @@ struct WorkspaceRootView: View {
     @State var catalogLoadState: WorkspaceCatalogLoadState = .idle
     @State var tabReenterCoordinator = WorkspaceTabReenterCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
+    @State private var piListRefreshTask: Task<Void, Never>?
     @State private var manualCatalogRefreshInvocationID: UUID?
     @State private var runtimeSessionPagesByKey: [WorkspaceSessionPresentationKey: WorkspaceRuntimeSessionPageState] = [:]
     @State private var sessionLoadStates: [WorkspaceSessionPresentationKey: WorkspaceSessionLoadState] = [:]
@@ -379,6 +380,7 @@ struct WorkspaceRootView: View {
             fetchTargets.prefetch = nil
             sessionRefreshOwner.deactivate()
             mergedCoordinator.cancelActiveRefresh()
+            piListRefreshTask?.cancel()
             cancelManualCatalogRefresh()
         }
         .onChange(of: appStore.connectionProfiles) { _, _ in
@@ -450,6 +452,30 @@ struct WorkspaceRootView: View {
         )
 
         return page
+            .onReceive(appStore.piThreadListChanges) { cwd in
+                guard let project = gatedSelectedProject,
+                      sessionStore.standardizedSessionListPath(project.path) == cwd,
+                      enabledWorkspaceRuntimes.contains(.pi),
+                      browseScope.isAll || selectedSingleRuntime == .pi else { return }
+                let host = appStore.activeHostScope
+                piListRefreshTask?.cancel()
+                piListRefreshTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, appStore.activeHostScope == host,
+                          WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore),
+                          fetchTargets.selected == project.id, !isCompactAllOverlayVisible,
+                          enabledWorkspaceRuntimes.contains(.pi) else { return }
+                    if browseScope.isAll {
+                        await mergedCoordinator.refreshRuntime(
+                            .pi, project: project, key: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+                        )
+                    } else if selectedSingleRuntime == .pi {
+                        await refreshWorkspaceSessions(
+                            project: project, presentationKey: workspaceSessionPresentationKey(for: project), restartFromFirst: true
+                        )
+                    }
+                }
+            }
             .onChange(of: mergedRefreshScope.key) { previousKey, _ in
                 if let previousKey {
                     mergedCoordinator.cancelActiveRefresh(for: previousKey)
