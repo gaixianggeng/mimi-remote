@@ -858,6 +858,68 @@ final class SessionConnectionRecoveryUXTests: XCTestCase {
         }
     }
 
+    func testBackgroundedManualPreflightDoesNotBlockRecoveryAfterReturning() async throws {
+        let suite = "SessionRecovery.Background.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let gate = AsyncStepGate()
+        defer { Task { await gate.release() } }
+        var probes = 0
+        let app = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, routeProbe: { _, _, _ in
+                probes += 1
+                if probes == 1 { await gate.wait() }
+                else if probes == 2 { throw URLError(.timedOut) }
+            }
+        )
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://recovery.invalid", token: UUID().uuidString, installationID: "recovery"
+        ))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+        store.loadedWorkspaceCatalogScope = app.activeHostScope
+        let coordinator = SessionConnectionAutoRecovery(backoffDelays: [.seconds(5)], sleep: { _ in })
+        func reconcile(active: Bool) {
+            let input = SessionConnectionAutoRecoveryInput.make(
+                isSceneActive: active, appStore: app, sessionStore: store, tailcatController: nil
+            )
+            coordinator.reconcile(input: input, currentInput: { input }) {
+                await SessionConnectionAutoRecovery.performUnifiedRecovery(
+                    mode: .automatic, automaticCoordinator: coordinator,
+                    appStore: app, sessionStore: store, tailcatController: nil
+                )
+            }
+        }
+        app.connectionStatus = .failed("timeout")
+        let old = Task { await coordinator.performManualRetry(appStore: app, sessionStore: store, tailcatController: nil) }
+        await waitUntilCondition { probes == 1 }
+        XCTAssertEqual(probes, 1)
+        reconcile(active: false)
+        XCTAssertTrue(coordinator.isManualRetryInFlight, "短暂失焦不应中止手动恢复")
+        let other = store.beginConnectionWarmUp()
+        store.suspendForBackground()
+        app.suspendCredentialsForBackground()
+        reconcile(active: false)
+        XCTAssertTrue(store.isEstablishingConnection, "不能释放其他调用持有的预热")
+        store.endConnectionWarmUp(other)
+        try await app.restoreCredentialsForForeground()
+        await store.resumeFromForeground(resumesRemoteWork: false)
+        _ = await app.preflightConnection(force: true)
+        XCTAssertEqual(probes, 2)
+        coordinator.resetEpisode()
+        reconcile(active: true)
+        await waitUntilCondition { coordinator.lastAutoRecoverySuccessRevision == 1 }
+        XCTAssertEqual(probes, 3, "旧请求未返回时，新一轮超时后必须能独立恢复")
+        await gate.release()
+        let stale = await old.value
+        XCTAssertFalse(stale)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+    }
+
     func testForegroundAutoRecoveryCancelsOnBackgroundHostSwitchOfflineConnectedAndManualRetry() async throws {
         let sleepGate = CancellableSleepGate()
         let coordinator = SessionConnectionAutoRecovery(

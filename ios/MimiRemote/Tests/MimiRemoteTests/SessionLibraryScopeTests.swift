@@ -3,7 +3,7 @@ import SwiftUI
 @testable import MimiRemote
 
 @MainActor
-final class SessionLibraryScopeTests: XCTestCase {
+final class SessionLibraryScopeTests: XCTestCase, HostedAccessibilityQuerying {
     func testOpenedLibraryProjectionAcrossManyDirectories() {
         let projects = (0..<12).map { makeProject(id: "scope-\($0)") }
         let workspaces = projects.map { AgentWorkspace(project: $0) }
@@ -510,6 +510,100 @@ final class SessionLibraryScopeTests: XCTestCase {
         let key = try XCTUnwrap(context.directoryKey(hostScope: store.appStore.activeHostScope))
         let pages = WideWorkspaceSessionPages()
         return (project, first, older, client, store, key, pages)
+    }
+
+    func testWideWorkspaceHostRetryReplacesDirectoryFailureWithoutHidingLoadMore() async throws {
+        let app = makeIsolatedAppStore()
+        let profileID = UUID().uuidString
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://wide-retry.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: profileID, displayName: "Wide"),
+            installationID: "wide-retry"
+        ))
+        let project = makeProject(id: "wide-retry")
+        let row = session("wide-row", project: project, dir: project.path)
+        let client = MockSessionStoreClient(projects: [project], sessions: [])
+        // 一路首屏成功，自动补页中断后仍有游标。另一路目录超时，保留独立重载入口。
+        client.workspacePageHandler = { [weak client] _, runtime in
+            guard runtime == "codex" else { throw URLError(.timedOut) }
+            if client?.requestedWorkspaceCursors.contains("older") == true { throw CancellationError() }
+            return SessionsPage(sessions: [row], nextCursor: "older", hasMore: true)
+        }
+        let suite = "WideListRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.sidebarProjects = [project]
+        store.availableRuntimeProviders = ["codex", "claude"]
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+        let context = makeWideContext(project: project)
+        let root = NavigationStack {
+            SessionListView(prefersTableDensity: true, wideContext: context)
+        }
+        .defaultAppStorage(defaults)
+        .environmentObject(app)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(store.workspaceAppearanceStore)
+        .environment(\.accessibilityEnabled, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root)
+        window.frame = CGRect(x: 0, y: 0, width: 1024, height: 900)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func visibleCells(in view: UIView) -> [UICollectionViewCell] {
+            guard !view.isHidden, view.alpha > 0.01 else { return [] }
+            if let collection = view as? UICollectionView {
+                return collection.visibleCells.filter { !$0.isHidden && $0.alpha > 0.01 }
+            }
+            return view.subviews.flatMap { visibleCells(in: $0) }
+        }
+        func check(hostRetry: Bool, line: UInt = #line) async {
+            var observed = ""
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                window.layoutIfNeeded()
+                let cells = visibleCells(in: host.view)
+                func shows(_ id: String) -> Bool {
+                    cells.contains { self.findAccessibilityElement(identifier: id, in: $0) != nil }
+                }
+                let reload = cells.contains { cell in
+                    self.findAccessibilityElement(in: cell) {
+                        $0.accessibilityLabel == L10n.text("ui.reload") && $0.accessibilityTraits.contains(.button)
+                    } != nil
+                }
+                let retry = shows("sessions.banner.retry")
+                let more = shows("workspace.sessions.loadMore")
+                let visible = shows("sessions.row.\(row.id)")
+                observed = "row=\(visible) retry=\(retry) reload=\(reload) more=\(more)"
+                if visible && more && retry == hostRetry && reload != hostRetry { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            } while ContinuousClock.now < deadline
+            XCTFail(observed, line: line)
+        }
+
+        await check(hostRetry: false)
+        XCTAssertTrue(client.requestedWorkspaceRuntimes.contains("claude"))
+        XCTAssertTrue(client.requestedWorkspaceCursors.contains("older"))
+        app.connectionStatus = .failed(URLError(.timedOut).localizedDescription)
+        await check(hostRetry: true)
+        app.connectionStatus = .connected("LAN")
+        await check(hostRetry: false)
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        await check(hostRetry: true)
     }
 
     func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {

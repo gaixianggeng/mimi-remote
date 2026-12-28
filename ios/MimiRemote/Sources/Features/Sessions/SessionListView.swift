@@ -306,6 +306,7 @@ struct SessionListView: View {
         let lifecycleInput = projection.lifecycleInput
         let directoryKey = wideDirectoryKey
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
+        let showsReconnectBanner = shouldShowReconnectBanner(presentationState: presentationState)
         let showsSessionChrome = presentationState != .noHostConfigured
         let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
             && !usesCompactNavigation && wideContext != nil && !dynamicTypeSize.isAccessibilitySize
@@ -355,6 +356,7 @@ struct SessionListView: View {
                             LazyVStack(alignment: .leading, spacing: 0) {
                                 sessionListItems(
                                     presentationState: presentationState,
+                                    showsReconnectBanner: showsReconnectBanner,
                                     projection: projection,
                                     tokens: tokens,
                                     isEmbeddedCompactScroll: true
@@ -371,6 +373,7 @@ struct SessionListView: View {
                         List {
                             sessionListItems(
                                 presentationState: presentationState,
+                                showsReconnectBanner: showsReconnectBanner,
                                 projection: projection,
                                 tokens: tokens,
                                 isEmbeddedCompactScroll: false
@@ -379,7 +382,11 @@ struct SessionListView: View {
                                 hasMore: workspacePages.status(for: directoryKey).hasMore,
                                 hasFailure: workspacePages.failure(for: directoryKey, in: sessionStore) != nil
                             ) {
-                                WideWorkspacePageFooter(pages: workspacePages, key: directoryKey)
+                                WideWorkspacePageFooter(
+                                    pages: workspacePages, key: directoryKey,
+                                    showsFailure: !showsReconnectBanner && !sessionStore.isEstablishingConnection
+                                        && appStore.connectionStatus != .testing
+                                )
                                     .listRowBackground(Color.clear)
                                     .listRowSeparator(.hidden)
                             }
@@ -1212,11 +1219,12 @@ struct SessionListView: View {
     @ViewBuilder
     private func sessionListItems(
         presentationState: SessionListPresentationState,
+        showsReconnectBanner: Bool,
         projection: SessionListProjectionSnapshot,
         tokens: ThemeTokens,
         isEmbeddedCompactScroll: Bool
     ) -> some View {
-        if shouldShowReconnectBanner(presentationState: presentationState) {
+        if showsReconnectBanner {
             let banner = SessionListReconnectBannerContainer(
                 presentationState: presentationState,
                 tokens: tokens,

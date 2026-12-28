@@ -501,6 +501,8 @@ struct WideWorkspacePageFooter: View {
     @EnvironmentObject private var sessionStore: SessionStore
     let pages: WideWorkspaceSessionPages
     let key: WorkspaceMergedPresentationKey
+    // 主机重试与目录重载互斥。分页状态和其它通道的游标仍独立显示。
+    let showsFailure: Bool
 
     var body: some View {
         let status = pages.status(for: key)
@@ -509,7 +511,7 @@ struct WideWorkspacePageFooter: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("workspace.sessions.loading")
         } else {
-            if let message = pages.failure(for: key, in: sessionStore) {
+            if showsFailure, let message = pages.failure(for: key, in: sessionStore) {
                 VStack(spacing: 8) {
                     Text(message)
                         .font(.footnote)

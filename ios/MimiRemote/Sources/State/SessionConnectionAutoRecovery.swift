@@ -228,7 +228,10 @@ final class SessionConnectionAutoRecovery: ObservableObject {
     private var episodeHostScope: HostScope?
     private var scheduleGeneration: UInt64 = 0
     private var scheduledTask: Task<Void, Never>?
-    private var manualRetryTask: (scope: ConnectionProbeScope, changeGeneration: Int, task: Task<Bool, Never>)?
+    private var manualRetryTask: (
+        scope: ConnectionProbeScope, changeGeneration: Int, task: Task<Bool, Never>,
+        releaseWarmUp: (@MainActor () -> Void)?
+    )?
 
     var isScheduled: Bool {
         scheduledTask != nil
@@ -271,8 +274,11 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         if let episodeHostScope, episodeHostScope != input.hostScope {
             resetEpisode()
         }
-        if let manualRetryTask, manualRetryTask.scope.host != input.hostScope || input.isConnectionChangeInProgress {
+        if let manualRetryTask, manualRetryTask.scope.host != input.hostScope || input.isConnectionChangeInProgress
+            || input.isAppInBackground || input.isCredentialMemorySuspended {
             manualRetryTask.task.cancel()
+            // 旧传输可能不响应取消。仅归还本次预热，不阻塞下一轮前台恢复。
+            manualRetryTask.releaseWarmUp?()
             self.manualRetryTask = nil
             isManualRetryInFlight = false
         }
@@ -427,6 +433,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 return await existing.task.value
             }
             existing.task.cancel()
+            existing.releaseWarmUp?()
             manualRetryTask = nil
         }
 
@@ -449,10 +456,13 @@ final class SessionConnectionAutoRecovery: ObservableObject {
                 sessionStore: sessionStore,
                 tailcatController: tailcatController,
                 request: canRecheck ? RecoveryRequest(sessionStore) : request,
+                onManualWarmUp: { [weak self] token in
+                    self?.manualRetryTask?.releaseWarmUp = { sessionStore.endConnectionWarmUp(token) }
+                },
                 refreshActiveWorkspace: refreshActiveWorkspace
             )
         }
-        manualRetryTask = (scope: scope, changeGeneration: changeGeneration, task: task)
+        manualRetryTask = (scope: scope, changeGeneration: changeGeneration, task: task, releaseWarmUp: nil)
         let result = await task.value
         if manualRetryTask?.task == task {
             manualRetryTask = nil
@@ -469,6 +479,7 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         sessionStore: SessionStore,
         tailcatController: TailcatExperimentController?,
         request: RecoveryRequest? = nil,
+        onManualWarmUp: @MainActor (Int) -> Void = { _ in },
         refreshActiveWorkspace: (@MainActor () async -> Void)? = nil
     ) async -> Bool {
         guard !Task.isCancelled,
@@ -524,6 +535,9 @@ final class SessionConnectionAutoRecovery: ObservableObject {
         let warmUpToken = mode == .manual
             ? sessionStore.beginConnectionWarmUp()
             : SessionStore.invalidConnectionWarmUpToken
+        if warmUpToken != SessionStore.invalidConnectionWarmUpToken {
+            onManualWarmUp(warmUpToken)
+        }
         defer {
             if warmUpToken != SessionStore.invalidConnectionWarmUpToken {
                 sessionStore.endConnectionWarmUp(warmUpToken)
