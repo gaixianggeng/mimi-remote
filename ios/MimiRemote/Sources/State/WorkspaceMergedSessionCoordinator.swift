@@ -519,11 +519,22 @@ final class WorkspaceMergedSessionCoordinator {
         sessionStore: SessionStore
     ) async -> Bool {
         let recovered = await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider)
-        guard recovered, var slot = slots[key] else {
-            return recovered
+        if recovered {
+            await refreshRuntime(runtime, project: project, key: key, sessionStore: sessionStore)
         }
+        return recovered
+    }
+
+    func refreshRuntime(
+        _ runtime: WorkspaceSessionRuntimeChoice,
+        project: AgentProject,
+        key: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore
+    ) async {
+        guard !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
+              key.enabledRuntimes.contains(runtime), var slot = slots[key] else { return }
         pruneStaleEnabledRuntimeSlots(keeping: key)
-        // 仅将该恢复的运行时重新置为待加载并拉取首屏，不打断已加载的其他运行时。
+        // 保留其他助手的分页位置，只重新请求发生变化的助手的首屏。
         slot.finishInvocation()
         slot.engine.resetStreamToIdle(runtime)
         let invocationID = UUID()
@@ -539,12 +550,9 @@ final class WorkspaceMergedSessionCoordinator {
             restartFromFirst: false
         )
 
-        guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
-            return true
-        }
+        guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else { return }
         finalSlot.finishInvocation()
         storeSlot(finalSlot, for: key)
-        return true
     }
 
     /// 切页时撤销上一选中工作区的在途合并刷新提交权，确保迟到响应不会回写并闪现；

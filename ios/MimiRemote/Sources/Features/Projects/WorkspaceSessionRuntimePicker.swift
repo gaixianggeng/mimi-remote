@@ -6,6 +6,7 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
     case claude
     case agy
     case deepseek
+    case pi
 
     static let preferenceKey = "workspace.preferredRuntime"
     static let enabledRuntimesPreferenceKey = "workspace.enabledRuntimes"
@@ -93,6 +94,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return "Antigravity"
         case .deepseek:
             return "DeepSeek"
+        case .pi:
+            return "Pi"
         }
     }
 
@@ -106,6 +109,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return L10n.text("ui.create_a_new_antigravity_session")
         case .deepseek:
             return "Create a new DeepSeek Harness session"
+        case .pi:
+            return L10n.text("ui.pi_create_session")
         }
     }
 
@@ -119,6 +124,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return .antigravity
         case .deepseek:
             return .deepSeek
+        case .pi:
+            return .pi
         }
     }
 
@@ -128,6 +135,7 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         case .claude: "sparkles"
         case .agy: "wand.and.stars"
         case .deepseek: "terminal.fill"
+        case .pi: "terminal"
         }
     }
 
@@ -143,6 +151,8 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             return L10n.text("ui.runtime_subtitle_antigravity")
         case .deepseek:
             return "DeepSeek Harness"
+        case .pi:
+            return "Pi Coding Agent"
         }
     }
 

@@ -376,6 +376,7 @@ struct HistoryMessagesPage: Equatable {
     let context: SessionContextSnapshot?
     let snapshotSeq: EventSequence?
     var replayBoundary: HistoryReplayBoundary? = nil
+    var piBranchID: String?
     let loadMode: LoadMode
     let notice: String?
     let authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>]
@@ -822,6 +823,8 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
+    // 随排队消息保留点击发送时看到的分支，不能用派发时 thread/resume 的最新分支替代。
+    var piBranchID: String?
     var serviceTier: String?
     var reasoningEffort: CodexAppServerReasoningEffort?
     var reasoningSummary: CodexAppServerReasoningSummary?
@@ -855,6 +858,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         case runtimeProvider = "runtime_provider"
         case model
         case modelProvider = "model_provider"
+        case piBranchID = "pi_branch_id"
         case serviceTier = "service_tier"
         case reasoningEffort = "reasoning_effort"
         case reasoningSummary = "reasoning_summary"
@@ -950,6 +954,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
             collaborationMode: try container.decodeIfPresent(CollaborationMode.self, forKey: .collaborationMode) ?? .default,
             modelSelectionPolicy: try container.decodeIfPresent(ModelSelectionPolicy.self, forKey: .modelSelectionPolicy) ?? .catalogOnly
         )
+        piBranchID = try container.decodeIfPresent(String.self, forKey: .piBranchID)
     }
 
     static let `default` = CodexAppServerTurnOptions(
@@ -1025,6 +1030,12 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
 
     func sanitizedForRuntimePolicy() -> CodexAppServerTurnOptions {
         var sanitized = self
+        if RuntimeFeatureSupport.isPi(runtimeProvider) {
+            sanitized.model = nil
+            sanitized.modelProvider = nil
+            sanitized.reasoningEffort = nil
+            sanitized.serviceTier = nil
+        }
         if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) {
             // 完全访问不代表 Harness 免审批；它仍通过 server request 向用户请求确认。
             sanitized.approvalPolicy = .onRequest
@@ -1118,6 +1129,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
             && RuntimeFeatureSupport.supportsPreserveThreadPermissions(for: runtimeProvider)
         let profileID = preservesPermissions ? nil : permissionProfileID.flatMap(nonEmptyString)
         return [
+            "piBranchId": RuntimeFeatureSupport.isPi(runtimeProvider) ? .string(piBranchID ?? "root") : nil,
             "model": model.flatMap(nonEmptyString).map { .string($0) },
             "serviceTier": serviceTier.flatMap(nonEmptyString).map { .string($0) },
             "effort": reasoningEffort.map { .string($0.rawValue) },

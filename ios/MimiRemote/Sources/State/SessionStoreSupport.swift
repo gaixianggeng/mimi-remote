@@ -1942,14 +1942,13 @@ extension SessionStore {
     }
 
     func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        guard let existing = sessionsByID[incoming.id],
-              let existingRecency = existing.recencyAt,
-              existingRecency > (incoming.recencyAt ?? .distantPast) else {
-            return incoming
-        }
         var result = incoming
         // 最近用户活动在单次 App 生命周期内只前进不后退，避免服务端秒级时间或设备时钟差造成回跳。
-        result.recencyAt = existingRecency
+        if let existingRecency = sessionsByID[incoming.id]?.recencyAt,
+           existingRecency > (incoming.recencyAt ?? .distantPast) {
+            result.recencyAt = existingRecency
+        }
+        result.advancePiListActivity()
         return result
     }
 

@@ -24,6 +24,7 @@ const (
 	appServerRuntimeCodexID  = "codex"
 	appServerRuntimeClaudeID = "claude"
 	appServerRuntimeAgyID    = "agy"
+	appServerRuntimePiID     = "pi"
 )
 
 // appServerRuntimeSpec 描述一条 runtime 的能力边界。
@@ -52,6 +53,23 @@ type appServerRuntimeSpec struct {
 
 // appServerRuntimeSpecs 按规范化 ID 登记所有可用 runtime。
 var appServerRuntimeSpecs = map[string]appServerRuntimeSpec{
+	appServerRuntimePiID: {
+		ID: appServerRuntimePiID,
+		Methods: map[string]struct{}{
+			"initialize": {}, "initialized": {}, "model/list": {},
+			"thread/list": {}, "thread/start": {},
+			"thread/resume": {}, "thread/read": {}, "thread/turns/list": {}, "thread/items/list": {},
+			"turn/start": {}, "turn/steer": {}, "turn/interrupt": {},
+		},
+		ServerRequestMethods: map[string]struct{}{},
+		Capabilities:         appServerChannelCapability{Streaming: true, History: true, GlobalListPageDispositionV1: true},
+		Policy: appServerChannelPolicy{
+			ApprovalPolicies: []string{"never"},
+			SandboxModes:     []string{"danger-full-access"},
+			CWDScope:         "agentd_allowlist",
+		},
+		Experimental: true, UsesAdapterSandbox: true, ThreadListSearch: true,
+	},
 	appServerRuntimeCodexID: {
 		ID:      appServerRuntimeCodexID,
 		Aliases: []string{"openai", "codex_app_server", "codex-app-server"},

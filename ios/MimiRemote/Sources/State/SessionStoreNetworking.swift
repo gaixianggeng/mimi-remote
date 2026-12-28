@@ -654,7 +654,7 @@ final class TerminalStreamStore {
             switch event {
             case .assistantDelta(let delta, let metadata):
                 return .assistantDelta(
-                    AgentDelta(text: text, role: delta.role, kind: delta.kind),
+                    AgentDelta(text: text, role: delta.role, kind: delta.kind, utf8End: delta.utf8End),
                     metadata
                 )
             case .logDelta(let delta, let metadata):
@@ -726,8 +726,7 @@ final class TerminalStreamStore {
         switch (event, next) {
         case let (.assistantDelta(previousDelta, previousMetadata), .assistantDelta(nextDelta, nextMetadata)):
             return sameItem(previousMetadata, nextMetadata)
-                && previousDelta.role == nextDelta.role
-                && previousDelta.kind == nextDelta.kind
+                && previousDelta.canAppend(nextDelta)
         case let (.logDelta(previousDelta, previousMetadata), .logDelta(nextDelta, nextMetadata)):
             return sameItem(previousMetadata, nextMetadata)
                 && previousDelta.stream == nextDelta.stream
