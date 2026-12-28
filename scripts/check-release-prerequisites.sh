@@ -94,8 +94,8 @@ verify_tap_deploy_key() {
   local ssh_command
   local status=0
 
-  key_file="$(mktemp -t mimi-remote-tap-key)"
-  tap_dir="$(mktemp -d -t mimi-remote-tap-check)"
+  key_file="$(mktemp "${TMPDIR:-/tmp}/mimi-remote-tap-key.XXXXXX")"
+  tap_dir="$(mktemp -d "${TMPDIR:-/tmp}/mimi-remote-tap-check.XXXXXX")"
   # OpenSSH 私钥必须以换行结束；GitHub Secret 展开后不能假设仍保留文件尾换行。
   printf '%s\n' "$TAP_DEPLOY_KEY" > "$key_file"
   chmod 600 "$key_file"

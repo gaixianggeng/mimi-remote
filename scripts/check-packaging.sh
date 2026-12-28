@@ -204,30 +204,23 @@ grep -Fq 'MACOS_SIGN_P12' .goreleaser.yml \
 grep -Fq 'MACOS_NOTARY_KEY' .goreleaser.yml \
   || fail "GoReleaser 没有接入 Apple notarization。"
 
-for workflow_file in .github/workflows/go-ci.yml .github/workflows/release.yml; do
-  grep -Fq 'version: "v2.15.3"' "$workflow_file" \
-    || fail "$workflow_file 的 GoReleaser 版本未固定为 v2.15.3。"
-done
+grep -Fq 'version: "v2.15.3"' .github/workflows/go-ci.yml \
+  || fail "Go CI 的 GoReleaser 版本未固定为 v2.15.3。"
 grep -Fq 'GORELEASER_VERSION="2.15.3"' scripts/verify-release.sh \
   || fail "本地发布脚本的 GoReleaser 版本未固定为 v2.15.3。"
-grep -Fq 'bash ./scripts/check-release-prerequisites.sh' .github/workflows/release.yml \
+grep -Fq 'bash .studio/scripts/check-release-prerequisites.sh' .github/workflows/release.yml \
   || fail "Release workflow 没有调用公开发布前置门禁。"
-grep -Fq 'bash ./scripts/check-macos-release-signing.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有在发布前校验 macOS 签名凭据。"
-grep -Fq 'MIMI_REQUIRE_MACOS_SIGNATURE: "1"' .github/workflows/release.yml \
-  || fail "Release workflow 没有对已发布 Darwin 归档执行签名门禁。"
-grep -Fq 'runs-on: macos-26' .github/workflows/release.yml \
-  || fail "Release workflow 没有使用支持当前 Mac deployment target 的 macos-26 runner。"
-rust_target_setup_count="$(
-  grep -Fc 'rustup target add aarch64-apple-darwin x86_64-apple-darwin' \
-    .github/workflows/release.yml
-)"
-[[ "$rust_target_setup_count" == "2" ]] \
-  || fail "Release workflow 的 verify/release job 必须安装 universal macOS Rust targets。"
-grep -Fq 'scripts/build-macos-installer.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有构建 Mac DMG。"
-grep -Fq 'scripts/check-macos-installer.sh --require-notarization' .github/workflows/release.yml \
-  || fail "Release workflow 没有校验 Developer ID 与 notarization。"
+if grep -Eq 'runs-on:.*(macos|self-hosted)|secrets.MACOS_(SIGN|NOTARY)' .github/workflows/release.yml; then
+  fail "Release 不应在 GitHub 请求 Mac 或读取 Apple 签名凭据。"
+fi
+for field in 'v2.15.3-goreleaser_Darwin_arm64' 'aarch64-apple-darwin' 'x86_64-apple-darwin' \
+  'MIMI_MACOS_SNAPSHOT_MODE="dmg"' './scripts/check-macos-release-signing.sh' \
+  './scripts/build-macos-installer.sh' './scripts/check-macos-installer.sh", "--require-notarization' \
+  'MIMI_MACOS_SIGNING="required"' 'MIMI_REQUIRE_MACOS_SIGNATURE="1"' \
+  './scripts/check-release-artifacts.sh' './scripts/package-skill.sh'; do
+  grep -Fq "$field" scripts/check-release-studio-build.py || fail "Studio 发布缺少检查 $field。"
+done
+python3 -I -B scripts/test-release-studio.py
 grep -Fq -- '--development-signing' scripts/build-macos-installer.sh \
   || fail "Mac 安装包构建没有提供同团队签名的本地初始化验收模式。"
 grep -Fq -- '--require-team-signing' scripts/check-macos-installer.sh \
@@ -329,10 +322,8 @@ grep -Fq 'plistlib.loads' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有使用 plist 解析器校验布尔 true entitlements。"
 grep -Fq 'xcrun vtool -arch' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有逐架构检查 macOS 构建元数据。"
-grep -Fq 'gh release upload "$RELEASE_TAG"' .github/workflows/release.yml \
-  || fail "Release workflow 没有上传 Mac DMG 到 GitHub Release。"
-grep -Fq 'scripts/package-skill.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有构建 Codex Skill 发布包。"
+grep -Fq 'check-release-studio.py promote' .github/workflows/release.yml \
+  || fail "Release workflow 没有复核草稿并发布。"
 grep -Fq 'dist-skill/install-mimi-remote.zip' .github/workflows/release.yml \
   || fail "Release workflow 没有上传 Codex Skill 发布包。"
 grep -Fq 'runs-on: windows-latest' .github/workflows/release.yml \
