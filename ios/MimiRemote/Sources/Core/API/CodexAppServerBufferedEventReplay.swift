@@ -273,12 +273,17 @@ enum CodexAppServerBufferedEventReplay {
                 return nil
             }
             return ReplayBoundary(sequence: sequence, metadata: metadata)
-        }.max { $0.sequence < $1.sequence }
+        }.max { lhs, rhs in
+            // 重置后的低序号属于新一轮回放，不能让之前缓存的高序号盖住它。
+            let left = lhs.metadata.replayCursorEpoch ?? 0
+            let right = rhs.metadata.replayCursorEpoch ?? 0
+            return left == right ? lhs.sequence < rhs.sequence : left < right
+        }
     }
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session, .unknown, .promptSuggestion:
+        case .session, .unknown, .promptSuggestion, .piBranchChanged:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -379,7 +384,7 @@ extension AgentEvent {
     func withReplayBoundarySequence(_ sequence: UInt64?, epoch: UInt64?) -> AgentEvent {
         guard let sequence else { return self }
         switch self {
-        case .session, .promptSuggestion, .unknown:
+        case .session, .promptSuggestion, .piBranchChanged, .unknown:
             return self
         case .sessionRow(let row, let metadata):
             return .sessionRow(row, metadata.withReplayBoundarySequence(sequence, epoch: epoch))

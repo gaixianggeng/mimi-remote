@@ -547,8 +547,12 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         let project = AgentProject(id: "ws-reconcile", name: "demo", path: "/Users/dev/demo")
         let codexSession = makeSession(id: "x1", runtimeProvider: "codex", updatedAtMs: 1_700_000_010_000)
         let claudeSession = makeSession(id: "c1", runtimeProvider: "claude", updatedAtMs: 1_700_000_009_000)
+        var piSessions: [AgentSession] = []
         let client = MergedCoordinatorTestClient(projects: [project]) { runtime, _ in
             switch runtime {
+            case "pi":
+                return .success(SessionsPage(sessions: piSessions, nextCursor: nil, hasMore: false,
+                                             rawSortEvidenceBySessionID: ["p1": .epochMs(1_700_000_012_000)]))
             case "codex":
                 return .success(SessionsPage(
                     sessions: [codexSession],
@@ -575,14 +579,14 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
             clientFactory: { client }
         )
         store.projects = [project]
-        store.availableRuntimeProviders = ["codex"]
+        store.availableRuntimeProviders = ["codex", "pi"]
 
         let coordinator = WorkspaceMergedSessionCoordinator()
         let key = WorkspaceMergedPresentationKey(
             hostScope: appStore.activeHostScope,
             workspaceID: project.id,
             workspacePath: project.path,
-            enabledRuntimes: [.codex, .claude]
+            enabledRuntimes: [.codex, .claude, .pi]
         )
 
         await coordinator.refresh(project: project, key: key, sessionStore: store)
@@ -590,7 +594,7 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertEqual(client.callCount(for: "claude"), 0)
 
         // Probe finishes and adds Claude: reconcile must revive Claude without wiping or refetching Codex.
-        store.availableRuntimeProviders = ["codex", "claude"]
+        store.availableRuntimeProviders = ["codex", "claude", "pi"]
         await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
 
         XCTAssertEqual(client.callCount(for: "codex"), 1)
@@ -599,6 +603,13 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertEqual(projection.visibleSessions.map(\.id), ["x1", "c1"])
         XCTAssertEqual(projection.completeness, .completeExhausted)
         XCTAssertEqual(coordinator.loadState(for: key), .loaded)
+
+        // The first Pi listing was empty. A terminal prompt invalidates only Pi's exhausted page.
+        piSessions = [makeSession(id: "p1", runtimeProvider: "pi", updatedAtMs: 1_700_000_012_000)]
+        await coordinator.refreshRuntime(.pi, project: project, key: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["p1", "x1", "c1"])
+        XCTAssertEqual(client.callCount(for: "codex"), 1)
+        XCTAssertEqual(client.callCount(for: "claude"), 1)
     }
 
     @MainActor

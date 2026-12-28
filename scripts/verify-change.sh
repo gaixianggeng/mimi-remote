@@ -238,6 +238,7 @@ direct_macos=false
 direct_windows=false
 direct_claude_sdk=false
 direct_agy_acp=false
+direct_pi=false
 has_control=false
 has_contract=false
 has_harness_native_contract=false
@@ -347,6 +348,7 @@ for path in "${changed_paths[@]:-}"; do
   path_is_macos=false
   path_is_claude_sdk=false
   path_is_agy_acp=false
+  path_is_pi=false
   path_is_windows=false
   case "$path" in
     contracts/host-cli/*)
@@ -400,6 +402,10 @@ for path in "${changed_paths[@]:-}"; do
     if is_agy_acp_source_path "$path"; then
       path_is_agy_acp=true
       direct_agy_acp=true
+    fi
+    if [[ "$path" == bridges/pi/* || "$path" == bridges/appserver-kit/* ]]; then
+      path_is_pi=true
+      direct_pi=true
     fi
   fi
   if is_control_path "$path"; then
@@ -537,6 +543,7 @@ for path in "${changed_paths[@]:-}"; do
      [[ "$path_is_macos" == false ]] && \
      [[ "$path_is_claude_sdk" == false ]] && \
      [[ "$path_is_agy_acp" == false ]] && \
+     [[ "$path_is_pi" == false ]] && \
      [[ "$path_is_windows" == false ]]; then
     unknown_paths+=("$path")
   fi
@@ -770,6 +777,10 @@ if [[ "$direct_agy_acp" == true ]]; then
     agy_command+=" --adapter-only"
   fi
   add_check "Antigravity ACP 适配器：锁定依赖、类型检查与测试" "$agy_command" "agy-acp"
+fi
+
+if [[ "$direct_pi" == true ]]; then
+  add_check "Pi 适配器与终端扩展：类型检查、构建与双向接续测试" "cd bridges/pi && bun install --frozen-lockfile --omit optional && bun run typecheck && bun run build && bun test" "pi"
 fi
 
 if [[ "$direct_windows" == true ]]; then

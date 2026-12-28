@@ -74,7 +74,7 @@ extension SessionStore {
                     return
                 }
                 switch status {
-                case .failed, .disconnected, .terminated:
+                case .failed, .agyAdapterFailed, .disconnected, .terminated:
                     self?.pendingCodexTakeover = nil
                     await self?.flushRuntimeEvents(lease: eventLease)
                     // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
@@ -388,7 +388,7 @@ extension SessionStore {
         }
         let shouldReconnect: Bool
         switch webSocketStatus {
-        case .failed, .disconnected:
+        case .failed, .agyAdapterFailed, .disconnected:
             shouldReconnect = true
         case .connecting, .connected, .terminated:
             shouldReconnect = false
@@ -440,7 +440,8 @@ extension SessionStore {
             if sessionsByID[sessionID]?.isHeldOnComputer == true {
                 reconcileExternalLiveSyncForSelectedSession()
             } else {
-                stopExternalLiveSync(sessionID: sessionID)
+                // 同一会话重连不代表已读到电脑端最后一条记录，保留 AGY 终态对账和重试间隔。
+                stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: appStore.activeHostScope)
             }
             setWebSocketStatus(.connected)
             if selectedSessionID == sessionID {
@@ -451,7 +452,8 @@ extension SessionStore {
             // 失败值，设备页不再把过程当结论。
             appStore.markLiveConnectionEstablished()
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
-        case .failed(let message):
+        case .failed, .agyAdapterFailed:
+            guard let message = status.failureMessage else { return }
             if isNetworkUnavailable {
                 AppDiagnostics.record(
                     stage: .connection,
@@ -476,6 +478,7 @@ extension SessionStore {
             }
             // 电脑持有 writer 时改走原会话队列，同参数重连只会重复失败。
             let canReconnect = shouldAutoReconnectWebSocket(sessionID: sessionID)
+                && !status.requiresAgyRetry
                 && !policyRejected
                 && !activeWriterConflict
             if connectedSessionID == sessionID {
@@ -495,8 +498,16 @@ extension SessionStore {
             if canReconnect {
                 scheduleWebSocketReconnect(sessionID: sessionID, reason: message)
             } else {
-                setWebSocketStatus(.failed(message))
-                if activeWriterConflict {
+                setWebSocketStatus(status)
+                if status.requiresAgyRetry {
+                    // 主机可以访问。保留当前会话的人工重试，撤销同一会话之前的断线退避。
+                    cancelWebSocketReconnect(resetAttempts: false)
+                    webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
+                    setErrorMessage(
+                        message, sessionID: sessionID,
+                        presentation: UserFacingError(category: .described, message: message)
+                    )
+                } else if activeWriterConflict {
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"), origin: .writerConflict)
                     reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
@@ -1059,6 +1070,10 @@ extension SessionStore {
         isCurrentTransport: @MainActor () -> Bool = { true }
     ) async {
         guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
+        if case .piBranchChanged(let id) = event {
+            if id == lease.sessionID { piBranchChanged(sessionID: id) }
+            return
+        }
         if case .promptSuggestion = event {
             observeNativePromptSuggestion(event, lease: lease)
             return
@@ -1600,7 +1615,7 @@ extension SessionStore {
 
     func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session:
+        case .session, .piBranchChanged:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -1770,7 +1785,7 @@ extension SessionStore {
                 turnOutputTokensBySessionID[sessionID] = next
             }
         case .permissionProfileUpdated, .collaborationModeUpdated,
-             .goalUpdated, .goalCleared, .promptSuggestion, .unknown:
+             .goalUpdated, .goalCleared, .promptSuggestion, .piBranchChanged, .unknown:
             return
         }
     }
@@ -2588,6 +2603,8 @@ extension SessionStore {
         if terminateConnectionIfCredentialsInvalid(error) {
             return
         }
+        // 网关已明确指向 AGY 适配器，目录和其余助手仍可用。
+        if CodexAppServerConnectionError.isAgyAdapterFailure(error) { return }
         if let policyFailure = sessionListPolicyFailure(from: error) {
             // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(
@@ -3074,8 +3091,7 @@ extension SessionStore {
         historySavingsNoticesBySessionID = [:]
         loadingEarlierHistorySessionIDs = []
         lastSeenEventSeqBySessionID = [:]
-        listProjectionBySessionID = [:]
-        recentActivityProjectionBySessionID = [:]
+        resetSessionListProjections()
         pendingApprovalDecisionIDsBySessionID = [:]
         pendingSubagentDecisions = [:]
         pendingUserInputResponseIDsBySessionID = [:]
@@ -3176,9 +3192,7 @@ extension SessionStore {
     }
 
     func ingestSessionContexts(_ items: [AgentSession]) {
-        for session in items {
-            contextStore.upsert(from: session)
-        }
+        contextStore.upsertSessions(items)
     }
 
     func ingestHistoryContext(_ context: SessionContextSnapshot?, fallbackSessionID: SessionID) {
@@ -3531,7 +3545,7 @@ extension SessionStore {
             // 长任务运行中，thread/list 偶尔会返回滞后的 idle/notLoaded 快照。
             // 当前 iPad 仍有活动实时连接时，以本地运行态为准，避免下一次发送误走历史 resume。
             return true
-        case .disconnected, .failed, .terminated:
+        case .disconnected, .failed, .agyAdapterFailed, .terminated:
             return false
         }
     }
@@ -3550,7 +3564,7 @@ extension SessionStore {
         switch webSocketStatus {
         case .connecting, .connected:
             return true
-        case .disconnected, .failed, .terminated:
+        case .disconnected, .failed, .agyAdapterFailed, .terminated:
             return false
         }
     }

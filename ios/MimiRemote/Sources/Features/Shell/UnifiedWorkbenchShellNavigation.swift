@@ -1336,7 +1336,7 @@ extension UnifiedWorkbenchShell {
             return statusTitle
         case .connecting:
             return "\(statusTitle) · \(L10n.text("ui.live_status_reconnecting"))"
-        case .disconnected, .failed:
+        case .disconnected, .failed, .agyAdapterFailed:
             return "\(statusTitle) · \(L10n.text("ui.live_status_disconnected"))"
         case .terminated(let reason):
             return "\(statusTitle) · \(reason.title)"

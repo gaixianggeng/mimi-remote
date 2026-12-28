@@ -27,13 +27,13 @@ extension ComposerView {
             presented.alert(
                 L10n.text("ui.sending_failed"),
                 isPresented: Binding(
-                    get: { deepSeekPermissionAlertLease.map(sessionStore.isSelectionLeaseCurrent) == true },
-                    set: { if !$0 { deepSeekPermissionAlertLease = nil } }
+                    get: { permissionAlert.map { sessionStore.isSelectionLeaseCurrent($0.lease) } == true },
+                    set: { if !$0 { permissionAlert = nil } }
                 )
             ) {
                 Button(L10n.text("ui.got_it"), role: .cancel) {}
             } message: {
-                Text(L10n.text("ui.deepseek_requires_full_access"))
+                Text(permissionAlert?.message ?? "")
             }
         )
     }

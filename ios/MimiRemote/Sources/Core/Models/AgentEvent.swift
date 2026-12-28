@@ -65,6 +65,7 @@ enum AgentEvent {
     case goalUpdated(ThreadGoal, AgentEventMetadata)
     case goalCleared(AgentEventMetadata)
     case promptSuggestion(AgentPromptSuggestion, AgentEventMetadata)
+    case piBranchChanged(SessionID)
     case turnStarted(AgentEventMetadata)
     case assistantDelta(AgentDelta, AgentEventMetadata)
     case messageCompleted(AgentMessage, AgentEventMetadata)
@@ -113,12 +114,11 @@ extension AgentEvent {
         switch (self, next) {
         case let (.assistantDelta(previousDelta, previousMetadata), .assistantDelta(nextDelta, nextMetadata))
             where Self.sameItem(previousMetadata, nextMetadata)
-                && previousDelta.role == nextDelta.role
-                && previousDelta.kind == nextDelta.kind:
+                && previousDelta.canAppend(nextDelta):
             var text = previousDelta.text
             text.append(contentsOf: nextDelta.text)
             return .assistantDelta(
-                AgentDelta(text: text, role: nextDelta.role, kind: nextDelta.kind),
+                AgentDelta(text: text, role: nextDelta.role, kind: nextDelta.kind, utf8End: nextDelta.utf8End),
                 nextMetadata
             )
         case let (.logDelta(previousDelta, previousMetadata), .logDelta(nextDelta, nextMetadata))
@@ -710,7 +710,10 @@ struct CodexAppServerEventProjector {
                 return nil
             }
             return .assistantDelta(
-                AgentDelta(text: text, role: .assistant, kind: agentMessageKind(from: params, metadata: metadata)),
+                AgentDelta(
+                    text: text, role: .assistant, kind: agentMessageKind(from: params, metadata: metadata),
+                    utf8End: runtimeProvider == "pi" ? params["utf8End"]?.intValue : nil
+                ),
                 metadata
             )
         case "turn/plan/updated":

@@ -275,9 +275,23 @@ extension SessionStore {
         page.sessions.map { session(sessionPreservingObservedCompletion($0, requestedAt: page.requestedAt), in: workspace) }
     }
 
+    func resetSessionListProjections() {
+        listProjectionBySessionID = [:]
+        recentActivityProjectionBySessionID = [:]
+        piIndexObservedAtBySessionID = [:]
+    }
+
     // AGY 可能在结束前取到 running，等其它目录读完或滚动停下才提交。
     // 只忽略跨过这次结束且无更新证据的旧行，后续请求仍能发现同秒启动的新任务。
     func sessionPreservingObservedCompletion(_ incoming: AgentSession, requestedAt: Date?) -> AgentSession {
+        // 目录批次可能等横滑结束才提交。只保护跨过实时推送的旧行，不比较两台设备的时钟。
+        // 后发的目录请求仍可校准状态，包括 Pi 切换到时间更早的分支。
+        if let requestedAt, let observedAt = piIndexObservedAtBySessionID[incoming.id],
+           requestedAt < observedAt, RuntimeFeatureSupport.isPi(incoming.runtimeProvider ?? incoming.source),
+           let current = sessionsByID[incoming.id], RuntimeFeatureSupport.isPi(current.runtimeProvider ?? current.source),
+           (incoming.updatedAt ?? .distantPast) <= (current.updatedAt ?? .distantPast) {
+            return current
+        }
         // 即使没有回执，也能用取页时间识别晚于同连接运行探测才提交的旧占用结论。
         if incoming.writerHeldElsewhere == false, let connection = incoming.codexStateConnection,
            let requestedAt, let current = sessionsByID[incoming.id], current.codexStateConnection == connection,
@@ -354,6 +368,7 @@ extension SessionStore {
             item.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && sessionsByID[item.id]?.hasInferredNotificationDirectory == true
         )
+        projected.piModel = item.piModel
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions
@@ -476,15 +491,14 @@ extension SessionStore {
     }
 
     func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        guard !cachedPreviewSessionIDs.contains(incoming.id),
-              let existing = sessionsByID[incoming.id],
-              let existingRecency = existing.recencyAt,
-              existingRecency > (incoming.recencyAt ?? .distantPast) else {
-            return incoming
-        }
         var result = incoming
-        // 最近用户活动在单次 App 生命周期内只前进不后退，避免服务端秒级时间或设备时钟差造成回跳。
-        result.recencyAt = existingRecency
+        // 预览中的旧时间不能覆盖真实记录。终端活动应按 Pi 实际更新时间推进。
+        if !cachedPreviewSessionIDs.contains(incoming.id),
+           let existingRecency = sessionsByID[incoming.id]?.recencyAt,
+           existingRecency > (incoming.recencyAt ?? .distantPast) {
+            result.recencyAt = existingRecency
+        }
+        result.advancePiListActivity()
         return result
     }
 
@@ -1030,9 +1044,39 @@ extension SessionStore {
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
     }
 
+    func trimListContexts(keeping current: Set<SessionID>) {
+        // Build a lookup only when enough rows actually left the loaded list.
+        lazy var searchIDs = Set(remoteSessionSearchResults.map(\.id))
+        contextStore.trimListSummaries(keeping: current) { id in
+            searchIDs.contains(id) || retainsContextOutsideList(id)
+        }
+    }
+
+    func retainsHistoryScope(_ key: ScopedSessionID, includingTranscript: Bool) -> Bool {
+        guard key.profileID == appStore.activeHostScope.profileID else { return false }
+        let id = key.sessionID
+        // The evicted transcript is still in the published dictionary during the callback.
+        if let session = sessionsByID[id], SessionContextStore.requiresLiveState(session) { return true }
+        return retainsContextOutsideList(id, includingTranscript: includingTranscript)
+            || remoteSessionSearchResults.contains { $0.id == id }
+    }
+
+    private func retainsContextOutsideList(_ id: SessionID, includingTranscript: Bool = true) -> Bool {
+        if id == selectedSessionID || id == connectedSessionID || id == relatedSessionSocketID
+            || pinnedSessionIDs.contains(id) || id == selectedCarStatusSession?.sessionID { return true }
+        if queuedRunningTurnsBySessionID[id] != nil || pendingPermissionTurnBoundariesBySessionID[id] != nil
+            || queuedSessionSockets[id] != nil || pendingGuidanceBySessionID[id] != nil
+            || pendingApprovalDecisionIDsBySessionID[id] != nil || pendingUserInputRequestsBySessionID[id] != nil
+            || pendingUserInputResponseIDsBySessionID[id] != nil { return true }
+        return missingRunningSessionStateByID[id] != nil || missingRunningSessionReconciliationTasksByID[id] != nil
+            || (includingTranscript && (conversationStore.hasLoadedHistory(sessionID: id)
+                || !conversationStore.messages(for: id).isEmpty))
+    }
+
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
         pruneCachedPreviewSessionIDs(validSessionIDs: validSessionIDs)
         codexSessionSync.prune(validSessionIDs)
+        trimListContexts(keeping: validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity
         // 继续留在字典里没有业务价值，长时间浏览大量历史时还会慢慢堆内存。
         historyPreviousCursorBySessionID = historyPreviousCursorBySessionID.filter { validSessionIDs.contains($0.key) }
@@ -1074,6 +1118,7 @@ extension SessionStore {
             historySavingsNoticesBySessionID = historySavingsNoticesBySessionID.filter { validSessionIDs.contains($0.key) }
         }
         listProjectionBySessionID = listProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
+        piIndexObservedAtBySessionID = piIndexObservedAtBySessionID.filter { validSessionIDs.contains($0.key) }
         recentActivityProjectionBySessionID = recentActivityProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
         initialHistoryLoadingSessionIDs.formIntersection(validSessionIDs)
         missingRunningSessionStateByID = missingRunningSessionStateByID.filter { sessionID, _ in
