@@ -2082,3 +2082,243 @@ private struct ReadOnlySubagentTabBarHost: View {
         }
     }
 }
+
+// 预览点开与联机页提交同处主线程，按两者可能交错的顺序检查实际切页条件。
+extension SessionIndexDiskCacheTests {
+    private func previewNavigationFixture() -> (SessionStore, AgentSession) {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        let workspace = AgentWorkspace(project: makeProject(id: "navigation"))
+        store.recentWorkspaces = [workspace]
+        var row = makeSession(
+            id: "cached", projectID: workspace.id, title: "Preview", status: "idle",
+            source: "codex", runtimeProvider: "codex"
+        )
+        row.sessionIndexPreviewOrigin = store.sessionIndexPreviewOrigin
+        row.canAcceptDirectInput = false
+        store.setCachedPreviewSessionIDs([row.id])
+        store.sessions = [row]
+        return (store, row)
+    }
+
+    func testRemovedPreviewCannotLeaveBlankDetailOrReplaceExistingSelection() async throws {
+        for compact in [true, false] {
+            for source in [WorkbenchRootPage.sessions, .workspaces] {
+                let (store, row) = previewNavigationFixture()
+                let previous = makeSession(
+                    id: "previous", projectID: row.projectID, title: "Previous", status: "idle", source: "codex"
+                )
+                if !compact {
+                    store.sessions.append(previous)
+                    _ = store.commitSelection(projectID: row.projectID, sessionID: previous.id, reason: .userOpen)
+                }
+                let root: WorkbenchRestorationRoute = source == .sessions ? .sessions : .workspaces
+                let original = WorkbenchNavigationState(
+                    route: compact ? root : .session(id: previous.id, source: source)
+                )
+                let lease = store.currentSelectionLease()
+                var proposed = original
+                let effect = proposed.reduce(
+                    .open(.session(row.id), source: source), usesCompactNavigation: compact,
+                    selectedSessionID: lease.sessionID, usesPhoneIntegratedBottomChrome: compact
+                )
+                XCTAssertFalse(proposed.canPresentSessionDetail(selectedSessionID: lease.sessionID))
+                let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+                    effect: effect, preferred: compact ? row : nil, navigation: original, store: store
+                ))
+                store.sessions.removeAll { $0.id == row.id }
+                var displayed = original
+                await attempt.perform(in: store, navigation: original) { displayed = proposed }
+                XCTAssertEqual(displayed, original)
+                XCTAssertEqual(store.currentSelectionLease(), lease)
+                XCTAssertNil(store.sessionsByID[row.id])
+            }
+        }
+    }
+
+    func testDelayedPreviewRespectsNewNavigationNotificationSelectionAndHost() async throws {
+        let (store, row) = previewNavigationFixture()
+        let original = WorkbenchNavigationState(route: .sessions)
+        func capture() throws -> WorkbenchSessionOpen {
+            try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: row, navigation: original, store: store
+            ))
+        }
+        let first = try capture()
+        store.notificationNavigation.userNavigated()
+        await first.perform(in: store, navigation: original) { XCTFail("再次点击后旧任务不能切页") }
+        let second = try capture()
+        let intent = store.notificationNavigation.accept()
+        await second.perform(in: store, navigation: original) { XCTFail("不能覆盖后到的通知") }
+        XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+        let third = try capture()
+        _ = store.commitSelection(projectID: row.projectID, sessionID: "other", reason: .notification)
+        await third.perform(in: store, navigation: original) { XCTFail("不能覆盖已经提交的选择") }
+        XCTAssertEqual(store.selectedSessionID, "other")
+        let fourth = try capture()
+        await fourth.perform(in: store, navigation: .init(route: .workspaces)) { XCTFail("不能替换新路由") }
+        let fifth = try capture()
+        let host = store.appStore.activeHostScope
+        try await store.appStore.clearPairing()
+        XCTAssertNotEqual(store.appStore.activeHostScope, host)
+        await fifth.perform(in: store, navigation: original) { XCTFail("不能把旧点击带到新连接") }
+        XCTAssertEqual(store.selectedSessionID, "other")
+    }
+
+    func testLiveReplacementStillOpensFromCachedRowAndSidebar() async throws {
+        for byID in [true, false] {
+            let (store, row) = previewNavigationFixture()
+            let original = WorkbenchNavigationState(route: .workspaces)
+            let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: byID ? nil : row, navigation: original, store: store
+            ))
+            var live = row
+            live.sessionIndexPreviewOrigin = nil
+            live.title = "Live"
+            store.setCachedPreviewSessionIDs([])
+            store.sessions = [live]
+            var presented = false
+            await attempt.perform(in: store, navigation: original) { presented = true }
+            XCTAssertTrue(presented)
+            XCTAssertEqual(store.selectedSessionID, live.id)
+            XCTAssertEqual(store.sessionsByID[live.id]?.title, live.title)
+        }
+    }
+
+    func testPreviewTapReservesSelectionBeforeColdCatalogMayChooseDefaultWorkspace() async throws {
+        let (store, row) = previewNavigationFixture()
+        let startup = store.currentSelectionLease()
+        let original = WorkbenchNavigationState(route: .sessions)
+        let event = WorkbenchNavigationEvent.open(.session(row.id), source: .sessions)
+        var proposed = original
+        let effect = proposed.reduce(event, usesCompactNavigation: true, selectedSessionID: nil)
+        let commit = WorkbenchNavigationCommit(state: proposed, effect: effect)
+        WorkbenchNavigationLease.observe(event, origin: .user, from: original, commit: commit, store: store)
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: effect, preferred: row, navigation: original, store: store
+        ))
+        if store.isSelectionLeaseCurrent(startup) { store.setSelectedProjectID("other") }
+        var displayed = false
+        await attempt.perform(in: store, navigation: original) { displayed = true }
+        XCTAssertTrue(displayed)
+        XCTAssertEqual(store.selectedSessionID, row.id)
+        XCTAssertEqual(store.selectedProjectID, row.projectID)
+    }
+
+    func testTappingSelectedSidebarSessionAgainCancelsOlderPreviewButUnchangedPathDoesNot() async throws {
+        let (store, preview) = previewNavigationFixture()
+        let live = makeSession(
+            id: "selected", projectID: preview.projectID, title: "Selected", status: "idle", source: "codex"
+        )
+        store.sessions.append(live)
+        _ = store.commitSelection(projectID: live.projectID, sessionID: live.id, reason: .userOpen)
+        let current = WorkbenchNavigationState(route: .session(id: live.id, source: .workspaces))
+        func open(_ id: SessionID) -> WorkbenchNavigationCommit {
+            var next = current
+            let event = WorkbenchNavigationEvent.open(.session(id), source: .workspaces)
+            let effect = next.reduce(event, usesCompactNavigation: false, selectedSessionID: live.id)
+            let commit = WorkbenchNavigationCommit(state: next, effect: effect)
+            WorkbenchNavigationLease.observe(event, origin: .user, from: current, commit: commit, store: store)
+            return commit
+        }
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: open(preview.id).effect, preferred: nil, navigation: current, store: store
+        ))
+        let again = open(live.id)
+        XCTAssertEqual(again.state, current)
+        XCTAssertNil(again.effect)
+        await attempt.perform(in: store, navigation: current) { XCTFail("后点当前行应撤销旧点击") }
+        XCTAssertEqual(store.selectedSessionID, live.id)
+        let lease = WorkbenchNavigationLease(store)
+        WorkbenchNavigationLease.observe(
+            .compactTabChanged(.workspaces), origin: .user, from: current, commit: again, store: store
+        )
+        XCTAssertTrue(lease.isCurrent(in: store))
+    }
+
+    func testVanishedPreviewAfterCompactPopStillFinishesReturningToList() async throws {
+        let (store, row) = previewNavigationFixture()
+        _ = store.commitSelection(projectID: row.projectID, sessionID: "prior", reason: .userOpen)
+        let saved = WorkbenchRestorationRoute.session(id: "prior", source: .workspaces)
+        var popped = WorkbenchNavigationState(route: saved)
+        let event = WorkbenchNavigationEvent.compactPathChanged(tab: .workspaces, path: [])
+        let back = popped.reduce(event, usesCompactNavigation: true, selectedSessionID: "prior")
+        XCTAssertEqual(back, .returnToSessionList)
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession(row.id), preferred: row, navigation: popped, store: store
+        ))
+        XCTAssertNil(attempt.unfinishedReturn(from: .workspaces))
+        XCTAssertNil(attempt.unfinishedReturn(from: .session(id: "other", source: .workspaces)))
+        store.sessions = []
+        var persisted = saved
+        await attempt.perform(in: store, navigation: popped, missing: {
+            let completion = attempt.unfinishedReturn(from: persisted)
+            XCTAssertEqual(completion?.effect, .returnToSessionList)
+            if let completion {
+                persisted = completion.state.route
+                store.returnToSessionList()
+            }
+        }) {
+            XCTFail("失效会话不能呈现")
+        }
+        XCTAssertEqual(persisted, .workspaces)
+        XCTAssertNil(store.selectedSessionID)
+    }
+
+    func testNewPreviewWinsOverEarlierLiveTapAndPendingCompactReturn() async throws {
+        let (store, preview) = previewNavigationFixture()
+        let live = makeSession(
+            id: "live", projectID: preview.projectID, title: "Online", status: "idle", source: "codex"
+        )
+        store.sessions.append(live)
+        let original = WorkbenchNavigationState(route: .sessions)
+        store.notificationNavigation.observe(.compactPathChanged(tab: .sessions, path: []), origin: .user)
+        let back = WorkbenchNavigationLease(store)
+        func tap(_ row: AgentSession) throws -> WorkbenchSessionOpen {
+            store.notificationNavigation.observe(.open(.session(row.id), source: .sessions), origin: .user)
+            return try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: row, navigation: original, store: store
+            ))
+        }
+        let first = try tap(live)
+        let last = try tap(preview)
+        XCTAssertFalse(back.isCurrent(in: store))
+        await first.perform(in: store, navigation: original) { XCTFail("不能展示已被后一次点击替代的详情") }
+        XCTAssertNil(store.selectedSessionID)
+        var opened = false
+        await last.perform(in: store, navigation: original) { opened = true }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(store.selectedSessionID, preview.id)
+        XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+    }
+
+    func testMissingSidebarIDCannotOpenDetailAndLatePendingClearAllowsNextTap() async throws {
+        let (store, preview) = previewNavigationFixture()
+        var original = WorkbenchNavigationState(route: .workspaces)
+        _ = original.reduce(
+            .open(.session("prior"), source: .workspaces), usesCompactNavigation: true, selectedSessionID: nil
+        )
+        let missing = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession("missing"), preferred: nil, navigation: original, store: store
+        ))
+        var returned = false
+        await missing.perform(in: store, navigation: original, missing: { returned = true }) {
+            XCTFail("快捷键目标已移除")
+        }
+        XCTAssertTrue(returned)
+        let next = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession(preview.id), preferred: preview, navigation: original, store: store
+        ))
+        var finished = original
+        let prior = SessionSelectionCommit(sequence: 1, projectID: preview.projectID, sessionID: "prior", reason: .userOpen)
+        _ = finished.reduce(.selectionCommitted(prior), usesCompactNavigation: true, selectedSessionID: "prior")
+        XCTAssertNotEqual(finished, original)
+        var opened = false
+        await next.perform(in: store, navigation: finished) { opened = true }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(store.selectedSessionID, preview.id)
+    }
+}

@@ -102,6 +102,7 @@ struct WorkspaceRootView: View {
     @State var catalogLoadState: WorkspaceCatalogLoadState = .idle
     @State var tabReenterCoordinator = WorkspaceTabReenterCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
+    @State private var piListRefreshTask: Task<Void, Never>?
     @State private var manualCatalogRefreshInvocationID: UUID?
     @State private var runtimeSessionPagesByKey: [WorkspaceSessionPresentationKey: WorkspaceRuntimeSessionPageState] = [:]
     @State private var sessionLoadStates: [WorkspaceSessionPresentationKey: WorkspaceSessionLoadState] = [:]
@@ -379,6 +380,7 @@ struct WorkspaceRootView: View {
             fetchTargets.prefetch = nil
             sessionRefreshOwner.deactivate()
             mergedCoordinator.cancelActiveRefresh()
+            piListRefreshTask?.cancel()
             cancelManualCatalogRefresh()
         }
         .onChange(of: appStore.connectionProfiles) { _, _ in
@@ -450,22 +452,57 @@ struct WorkspaceRootView: View {
         )
 
         return page
+            .onReceive(appStore.piThreadListChanges) { cwd in
+                guard let project = gatedSelectedProject,
+                      sessionStore.standardizedSessionListPath(project.path) == cwd,
+                      enabledWorkspaceRuntimes.contains(.pi),
+                      browseScope.isAll || selectedSingleRuntime == .pi else { return }
+                let host = appStore.activeHostScope
+                piListRefreshTask?.cancel()
+                piListRefreshTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled, appStore.activeHostScope == host,
+                          WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore),
+                          fetchTargets.selected == project.id, !isCompactAllOverlayVisible,
+                          enabledWorkspaceRuntimes.contains(.pi) else { return }
+                    if browseScope.isAll {
+                        await mergedCoordinator.refreshRuntime(
+                            .pi, project: project, key: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+                        )
+                    } else if selectedSingleRuntime == .pi {
+                        await refreshWorkspaceSessions(
+                            project: project, presentationKey: workspaceSessionPresentationKey(for: project), restartFromFirst: true
+                        )
+                    }
+                }
+            }
             .onChange(of: mergedRefreshScope.key) { previousKey, _ in
                 if let previousKey {
+                    piListRefreshTask?.cancel()
                     mergedCoordinator.cancelActiveRefresh(for: previousKey)
                 }
             }
             .task(id: sessionRefreshScope) {
                 guard !sessionRefreshScope.hasNoConfiguredHost,
-                      sessionRefreshScope.needsInitialLoad,
                       let presentationKey = sessionRefreshScope.presentationKey,
                       let project = sessionStore.sidebarProjects.first(where: {
                           $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
                       })
                 else { return }
+                // 已有首屏时，回到曾失败的 AGY 筛选时，如果连接已恢复，就补读该目录。
+                // 混合页可能还没提交，因此以连接诊断为准。不要把失败态放进任务标识，避免循环重试。
+                if !sessionRefreshScope.needsInitialLoad {
+                    guard presentationKey.runtimeProvider == "agy",
+                          case .failed = sessionLoadStates[presentationKey],
+                          appStore.currentAgyListError == nil
+                    else { return }
+                }
                 let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: interaction.isUserPaging)
                 dragSignpostTracker.consumePendingTap(ifMatching: project.id)
-                await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
+                await refreshWorkspaceSessions(
+                    project: project, presentationKey: presentationKey,
+                    restartFromFirst: !sessionRefreshScope.needsInitialLoad, reason: reason
+                )
             }
             .task(id: mergedRefreshScope) {
                 guard !mergedRefreshScope.hasNoConfiguredHost,
@@ -979,6 +1016,9 @@ struct WorkspaceRootView: View {
             cause: .scopeChange
         )
         let cancelledSet = Set(cancelledKeys)
+        for key in cancelledKeys where sessionLoadStates[key]?.isLoading == true {
+            sessionLoadStates[key] = fallbackSessionLoadState(for: key)
+        }
         sessionLoadInvocationTokens.remove {
             cancelledSet.contains($0) || $0.workspaceID == cancelledWorkspaceID
         }
@@ -1209,6 +1249,13 @@ struct WorkspaceRootView: View {
         )
     }
 
+    private func canCommitWorkspaceSessions(for key: WorkspaceSessionPresentationKey) -> Bool {
+        !Task.isCancelled && sessionRefreshOwner.isActive
+            && !appStore.hasNoConfiguredHost && !appStore.isCredentialMemorySuspended
+            && appStore.activeHostScope == key.hostScope
+            && sessionStore.sidebarProjects.contains { $0.id == key.workspaceID && $0.path == key.workspacePath }
+    }
+
     private func loadMoreWorkspaceSessions(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey
@@ -1225,6 +1272,14 @@ struct WorkspaceRootView: View {
             targetVisibleLimit: targetVisibleLimit,
             remoteHasMore: pageState.hasMore
         ) {
+            // 重新加载会替换整个首屏。旧游标请求不得覆盖新首屏或把刚消失的错误横幅写回来。
+            guard !sessionLoadState(for: presentationKey).isLoading,
+                  canCommitWorkspaceSessions(for: presentationKey) else { return }
+            let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
+            let isCurrent = {
+                sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey)
+                    && canCommitWorkspaceSessions(for: presentationKey)
+            }
             do {
                 let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
                     workspaceID: project.id, runtime: presentationKey.runtimeProvider,
@@ -1236,15 +1291,19 @@ struct WorkspaceRootView: View {
                         runtimeProvider: presentationKey.runtimeProvider,
                         cursor: pageState.nextCursor,
                         limit: SessionStore.expandedSessionPageLimit,
-                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id)),
+                        isRequestCurrent: presentationKey.runtimeProvider == "agy" ? isCurrent : nil
                     )
                 }
+                guard isCurrent() else { return }
                 pageState.append(page)
                 runtimeSessionPagesByKey[presentationKey] = pageState
                 sessionLoadStates[presentationKey] = .loaded
             } catch {
-                guard !isCancellationError(error) else { return }
-                sessionLoadStates[presentationKey] = .failed(UserFacingError(error).message)
+                guard isCurrent(), case .failed(let message) = workspaceSessionLoadFailureDisposition(
+                    error, runtimeProvider: presentationKey.runtimeProvider
+                ) else { return }
+                recordSessionLoadFailure(error, message: message, project: project, key: presentationKey)
             }
         }
 
@@ -1406,6 +1465,10 @@ struct WorkspaceRootView: View {
         defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         // 每个 Runtime 独立占有提交 token；切换筛选不会让旧请求覆盖当前 Runtime 的缓存。
         let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
+        let isCurrent = {
+            sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey)
+                && canCommitWorkspaceSessions(for: presentationKey)
+        }
         let canonicalSessionIDsBeforeLoad = Set<SessionID>(
             sessionStore.directoryScopedSessions(
                 workspaceID: project.id,
@@ -1417,25 +1480,28 @@ struct WorkspaceRootView: View {
             workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, isRetry: false
         )
         do {
+            // 仅在通道配置曾不可用时重读配置。单助手握手失败直接重试该助手，保留其余连接。
+            if restartFromFirst, presentationKey.runtimeProvider == "agy",
+               sessionStore.runtimeChannelDiagnosticsByProvider["agy"] != nil
+                || sessionStore.confirmedUnavailableRuntimeProviders.contains("agy") {
+                _ = await sessionStore.retryRuntimeAvailability("agy")
+                guard isCurrent() else { throw CancellationError() }
+            }
             let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(rpcContext) {
                 try await sessionStore.workspaceRuntimeSessionsPage(
                     projectID: project.id,
                     runtimeProvider: presentationKey.runtimeProvider,
                     cursor: nil,
                     limit: SessionStore.initialSessionPageLimit,
-                    restartFromFirst: restartFromFirst
+                    restartFromFirst: restartFromFirst,
+                    isRequestCurrent: presentationKey.runtimeProvider == "agy" ? isCurrent : nil
                 )
             }
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
                 logicalOutcome = .superseded
                 return
             }
-            guard !Task.isCancelled,
-                  appStore.activeHostScope == presentationKey.hostScope,
-                  sessionStore.sidebarProjects.contains(where: {
-                      $0.id == project.id && $0.path == presentationKey.workspacePath
-                  })
-            else {
+            guard canCommitWorkspaceSessions(for: presentationKey) else {
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
                 logicalOutcome = .cancelled
                 return
@@ -1443,9 +1509,15 @@ struct WorkspaceRootView: View {
             var nextState = WorkspaceRuntimeSessionPageState()
             nextState.replace(
                 with: page,
-                canonicalSessionIDsBeforeLoad: canonicalSessionIDsBeforeLoad
+                canonicalSessionIDsBeforeLoad: canonicalSessionIDsBeforeLoad,
+                retainingCachedPreviewIDs: sessionStore.cachedPreviewSessionIDs
             )
             runtimeSessionPagesByKey[presentationKey] = nextState
+            if presentationKey.runtimeProvider == "agy" {
+                mergedCoordinator.applyRecoveredAgyPage(
+                    page, for: presentationKey, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+                )
+            }
             workspaceSessionVisibleLimitByKey[presentationKey] = SessionStore.initialSessionPageLimit
             sessionLoadStates[presentationKey] = .loaded
             logicalOutcome = .ok
@@ -1454,15 +1526,35 @@ struct WorkspaceRootView: View {
                 logicalOutcome = .superseded
                 return
             }
-            switch workspaceSessionLoadFailureDisposition(error) {
+            guard canCommitWorkspaceSessions(for: presentationKey) else {
+                sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
+                return
+            }
+            switch workspaceSessionLoadFailureDisposition(error, runtimeProvider: presentationKey.runtimeProvider) {
             case .cancelled:
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
                 logicalOutcome = .cancelled
             case .failed(let message):
-                sessionLoadStates[presentationKey] = .failed(message)
+                recordSessionLoadFailure(error, message: message, project: project, key: presentationKey)
                 logicalOutcome = .failed
             }
         }
+    }
+
+    private func recordSessionLoadFailure(
+        _ error: Error,
+        message: String,
+        project: AgentProject,
+        key: WorkspaceSessionPresentationKey
+    ) {
+        sessionLoadStates[key] = .failed(message)
+        // 只有 AGY 握手、适配器等连接故障应影响同目录下另一种筛选。
+        // 单次翻页失败、取消和别的助手的错误留在当前页。
+        guard key.runtimeProvider == "agy", SessionStore.isAgyListConnectionFailure(error) else { return }
+        mergedCoordinator.applyAgyListFailure(
+            message, for: key, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+        )
     }
 
     private func startManualCatalogRefresh(hostScope: HostScope) {
@@ -1499,7 +1591,12 @@ struct WorkspaceRootView: View {
     }
 
     private func sessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
-        sessionLoadStates[key] ?? fallbackSessionLoadState(for: key)
+        let state = sessionLoadStates[key] ?? fallbackSessionLoadState(for: key)
+        if key.runtimeProvider == "agy", !state.isLoading, key.hostScope == appStore.activeHostScope,
+           let message = appStore.currentAgyListError {
+            return .failed(message)
+        }
+        return state
     }
 
     private func fallbackSessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {

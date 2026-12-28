@@ -233,6 +233,22 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ClaudeTakeoverTests \
   -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \
   -only-testing:MimiRemoteTests/ClaudeReplayCursorTests \
+  -only-testing:MimiRemoteTests/AgyReplayRecoveryTests \
+  -only-testing:MimiRemoteTests/AgyReplayReadConnectionTests \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testVerifiedHostActivationCanUseNativeAssistantWhenAgyIsFull \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationRequiresWorkingAlternativeAfterAgyFailure \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationInitializesAvailableClaudeAfterAgyFailure \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testHostActivationUsesProviderWhenLegacyClaudeChannelHasOpaqueID \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testAgyOnlyHostCannotClaimAReadyAlternative \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testManualTestPreservesVerifiedHostAndKeepsAgyGatewayDiagnostic \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testSpeedTestUsesActiveDNSAndRetainsTheVerifiedHostWhenAgyIsFull \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testRetryReadsFreshAgyConfigOnCommittedWarmConnection \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testOfflineAgyAndUnavailableNativeDoNotActivateEmptyHost \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testOfflineAgyWithoutLegacyEnabledFlagRequiresWorkingNative \
+  -only-testing:MimiRemoteTests/ConnectionProfileRouteTests/testExplicitlyDisabledAgyDoesNotRequireNativeFallbackProbe \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testAgyWorkspaceFailureWithAndWithoutSavedRows \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyHandshakeFailureIsSharedOnlyWithinOneLibraryTraversal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgyScopedRetrySkipsUnrelatedWorkspaceAndGlobalChannels \
   -only-testing:MimiRemoteTests/CodexHistoryStreamingTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCodexAppServerFakeSmokeCoversThreadTurnAndApproval \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCLIUnmaterializedThreadHasEmptyFirstHistoryPage \
@@ -397,6 +413,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testArchiveOldTokenCannotClearNewPendingAndPendingArchiveBlocksPin \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testArchivedSessionMustUnarchiveRemotelyBeforePinning \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testMarkHistorySessionUnreadKeepsCompletionObservationPersisted \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testWorkspaceRuntimeSettingsTitlesCoverAllChoices \
+  -only-testing:MimiRemoteTests/WorkspaceStripPresentationTests/testWidePadSidebarSwitchesDirectoryScopeWithoutChangingRuntimePreferences \
   -only-testing:MimiRemoteTests/WorkspacePullRefreshTests \
   -only-testing:MimiRemoteTests/WorkspaceMergedSessionEngineTests \
   -only-testing:MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests \
@@ -438,8 +456,10 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/PairingErrorMapperTests \
   -only-testing:MimiRemoteTests/HostInstallationSetupTests \
   -only-testing:MimiRemoteTests/HostSwitchSlowHandshakeTests \
+  -only-testing:MimiRemoteTests/SessionIndexDiskCacheTests \
   -only-testing:MimiRemoteTests/TailcatExperimentRoutingTests \
   -only-testing:MimiRemoteTests/TailcatLocalEndpointProbeTests \
+  -only-testing:MimiRemoteTests/TransportStabilityRecoveryTests \
   -only-testing:MimiRemoteTests/DoctorDiagnosticsTests \
   -only-testing:MimiRemoteTests/ProtocolContractTests \
   -only-testing:MimiRemoteTests/ManagedNodeOwnershipTests \

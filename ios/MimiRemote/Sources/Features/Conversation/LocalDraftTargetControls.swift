@@ -50,6 +50,7 @@ enum LocalDraftRuntimeAvailability {
         case .claude: "Claude Code"
         case .agy: "Antigravity"
         case .deepseek: "DeepSeek"
+        case .pi: "Pi"
         }
     }
 

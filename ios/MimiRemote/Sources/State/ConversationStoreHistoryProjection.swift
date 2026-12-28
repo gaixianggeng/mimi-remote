@@ -112,7 +112,7 @@ extension ConversationStore {
         let sendStatus = item.sendStatus ?? .confirmed
         let id: UUID
         if let stableID,
-           let reusedID = messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] {
+           let reusedID = cachedMessageUUID(stableID: stableID, sessionID: sessionID) {
             id = reusedID
         } else if stableID == nil,
                   let reused = popUnstableHistoryMessage(

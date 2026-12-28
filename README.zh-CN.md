@@ -57,6 +57,7 @@ Agent、项目文件和会话记录全部留在你自己的电脑上。Mimi Remo
 | **Codex** | 主运行时：会话、实时进度、子 Agent、审批、任务控制、改动审阅与 Worktree/Git 工具。 | 安装并登录 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)（Mac 上也可用 ChatGPT 桌面版）。 |
 | **Claude Code**（实验） | 会话、本轮任务清单、前后台子 Agent 与审批；不支持目标、归档和 fork。 | 安装并登录 [Claude Code](https://code.claude.com/docs/en/quickstart)。Mimi Remote Mac 与 Windows 安装包已内置 Claude 适配器（Mac 检测到已登录后自动开启，其他宿主手动开启）；Linux 和 Homebrew 宿主需单独安装旧 bridge（[Skill 步骤](packaging/skill/install-mimi-remote/SKILL.md)）。 |
 | **Antigravity**（实验） | 新建会话、实时计划、子 Agent / swarm 进度与审批。 | 登录 Antigravity CLI（`agy`）。Linux 用户需[安装可选适配器并启用通道](bridges/agy-acp/README.md#linux)。 |
+| **Pi Coding Agent**（实验） | 手机与电脑终端双向续聊、实时回复和中断。仅文本，发送需 Turbo。 | macOS / Linux 用户需[单独安装适配器与 Pi 扩展](bridges/pi/README.md)，默认关闭。 |
 | **DeepSeek Harness** | 文本会话、本轮清单、团队任务与按授权只读查看成员活动；不支持附件、Skills、目标和归档。 | 在宿主上运行 Harness，再从 Mimi Remote Mac 连接；执行权限由 Harness 自己管理。 |
 
 在支持附件的对话里，可通过「文件」添加 UTF-8 文本（包括无扩展名文件）、PDF、DOCX、XLSX、PPTX、ODT、ODS、ODP、ZIP 和常见图片。单个文件上限为 20 MiB。原件缓存在配对的电脑上，助手收到最多 128 KiB 的文字预览或缩略图。PDF 最多附 4 张页面图，动图只取首帧，ZIP 只提供文件名和大小。新格式需要同时更新移动端和电脑端。

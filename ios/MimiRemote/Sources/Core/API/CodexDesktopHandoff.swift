@@ -278,7 +278,7 @@ extension CodexAppServerSessionRuntime {
         }
         switch turn["status"]?.stringValue {
         case "inProgress":
-            _ = withUpdatedSession(id) { $0.status = "running"; $0.activeTurnID = turnID }
+            _ = withUpdatedSession(id, emitting: .snapshot) { $0.status = "running"; $0.activeTurnID = turnID }
             return .started(turnID)
         case "completed": return .finished
         default: return .unknown

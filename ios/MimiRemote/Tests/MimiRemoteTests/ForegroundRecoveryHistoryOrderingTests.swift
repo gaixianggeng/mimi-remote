@@ -478,6 +478,29 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeResume)
     }
 
+    func testOfflineDuringReconnectBackoffRetainsIdleSubscription() async throws {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue, runtimeProvider: "codex")
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(fixture.session)
+        let previousCount = fixture.socket.connectedSessionIDs.count
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        store.applyWebSocketStatus(.disconnected, sessionID: fixture.session.id)
+        XCTAssertNotNil(store.webSocketReconnectTask)
+        XCTAssertNil(store.connectedSessionID)
+
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        XCTAssertNil(store.webSocketReconnectTask)
+        XCTAssertEqual(store.networkSuspendedSessionID, fixture.session.id)
+        store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+        let recovery = try XCTUnwrap(store.networkRecoveryTask)
+        await recovery.value
+        XCTAssertNil(store.networkSuspendedSessionID)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, previousCount + 1)
+    }
+
     func testNetworkRecoveryTakesOverInFlightForegroundReconnect() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let store = fixture.store

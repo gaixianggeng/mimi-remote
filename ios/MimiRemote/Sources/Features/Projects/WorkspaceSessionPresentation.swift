@@ -137,13 +137,15 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
 
     mutating func replace(
         with page: SessionsPage,
-        canonicalSessionIDsBeforeLoad: Set<SessionID>
+        canonicalSessionIDsBeforeLoad: Set<SessionID>,
+        retainingCachedPreviewIDs: Set<SessionID> = []
     ) {
         sessions = Self.mergedSessions([], page.sessions)
         nextCursor = page.nextCursor
         hasMore = page.hasMore
         hasLoadedFirstPage = true
-        canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad
+        // 未被联机页确认的预览仍由 Store 持有，续页超时也要保留。
+        canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad.subtracting(retainingCachedPreviewIDs)
         observedNextPageIndex = Self.advancedPageDelta(for: page)
     }
 

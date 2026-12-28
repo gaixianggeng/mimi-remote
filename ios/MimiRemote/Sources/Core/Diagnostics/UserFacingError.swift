@@ -472,6 +472,12 @@ extension UserFacingError {
         let code = data?["code"]?.stringValue?.lowercased()
         let bridgeStatus = data?["bridgeStatus"]?.stringValue?.lowercased()
         let loweredMessage = appServerError.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if code == "agy_adapter_start_failed", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_adapter_start_failed")
+        }
+        if code == "agy_adapter_limit_exceeded", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_limit")
+        }
         if code == "agy_authentication_required" || bridgeStatus == "agy_signed_out" {
             return L10n.text("ui.runtime_diagnostic_agy_signed_out_message")
         }
@@ -490,6 +496,9 @@ extension UserFacingError {
         }
         if loweredMessage.contains("authentication required") {
             return L10n.text("ui.error_runtime_authentication_required")
+        }
+        if code == "agy_adapter_unavailable", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_failed")
         }
         return nil
     }

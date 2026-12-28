@@ -305,6 +305,10 @@ struct SessionListView: View {
         let visibleSessions = projection.visibleSessions
         let lifecycleInput = projection.lifecycleInput
         let directoryKey = wideDirectoryKey
+        let runtimeCheck = sessionStore.isNetworkUnavailable ? nil : wideWorkspaceScope
+        let agyNotice = wideContext?.agyListNotice(
+            store: sessionStore, pages: workspacePages, directory: directoryKey
+        )
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsReconnectBanner = shouldShowReconnectBanner(presentationState: presentationState)
         let showsSessionChrome = presentationState != .noHostConfigured
@@ -371,19 +375,32 @@ struct SessionListView: View {
                         }
                     } else {
                         List {
+                            if let agyNotice, let wideContext {
+                                WideAgyListNoticeRow(
+                                    notice: agyNotice,
+                                    context: wideContext,
+                                    pages: workspacePages,
+                                    directory: directoryKey,
+                                    hasContent: !visibleSessions.isEmpty
+                                )
+                                .listRowInsets(.init(top: 6, leading: 20, bottom: 6, trailing: 20))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                            }
                             sessionListItems(
                                 presentationState: presentationState,
                                 showsReconnectBanner: showsReconnectBanner,
                                 projection: projection,
                                 tokens: tokens,
-                                isEmbeddedCompactScroll: false
+                                isEmbeddedCompactScroll: false,
+                                showsEmptyState: agyNotice == nil
                             )
                             if let directoryKey, presentationState.showsWideWorkspacePageFooter(
                                 hasMore: workspacePages.status(for: directoryKey).hasMore,
                                 hasFailure: workspacePages.failure(for: directoryKey, in: sessionStore) != nil
                             ) {
                                 WideWorkspacePageFooter(
-                                    pages: workspacePages, key: directoryKey,
+                                    pages: workspacePages, key: directoryKey, hasAgyNotice: agyNotice != nil,
                                     showsFailure: !showsReconnectBanner && !sessionStore.isEstablishingConnection
                                         && appStore.connectionStatus != .testing
                                 )
@@ -512,7 +529,7 @@ struct SessionListView: View {
         }
         // 挂在 safeAreaInset 之后：居中范围包含顶部搜索框，与工作区页（含胶囊行）同一块区域。
         .overlay {
-            sessionListCenteredLoading(state: presentationState)
+            if agyNotice == nil { sessionListCenteredLoading(state: presentationState) }
         }
         .toolbar {
             if !hidesNavigationBar {
@@ -548,12 +565,27 @@ struct SessionListView: View {
         .onChange(of: directoryKey) { previousKey, _ in
             workspacePages.deactivate(previousKey)
         }
+        .task(id: runtimeCheck) {
+            // 搜索会暂停目录分页，但重连时仍要确认可用助手，才能恢复用户选中的筛选。
+            guard let host = runtimeCheck?.hostScope else { return }
+            await sessionStore.refreshWorkspaceRuntimeAvailability(expectedHostScope: host, now: sessionStore.sessionListNow())
+        }
         .task(id: workspacePages.selectionID(for: directoryKey, in: sessionStore)) {
             await workspacePages.select(directoryKey, in: sessionStore)
         }
         .task(id: directoryKey.map { _ in sessionStore.availableRuntimeProviders }) {
             if let directoryKey {
                 await workspacePages.reconcile(directoryKey, in: sessionStore)
+            }
+        }
+        .onReceive(appStore.piThreadListChanges) { cwd in
+            guard nativeDirectoryVisibility.isVisible, !isRenderCovered, !appStore.hasNoConfiguredHost,
+                  effectiveRuntimeFilter.isAll || effectiveRuntimeFilter == .single(.pi),
+                  wideContext?.directoryRuntimes?.contains(.pi) != false else { return }
+            let workspaceID = effectiveSelectedWorkspaceID
+            let host = appStore.activeHostScope
+            Task {
+                await sessionStore.refreshDiscoveredPiSessions(cwd: cwd, workspaceID: workspaceID, host: host)
             }
         }
         .task(id: SessionListRefreshTaskID(hostScope: appStore.activeHostScope, hasNoConfiguredHost: appStore.hasNoConfiguredHost)) {
@@ -915,14 +947,18 @@ struct SessionListView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private var wideDirectoryKey: WorkspaceMergedPresentationKey? {
+    private var wideWorkspaceScope: WideWorkspaceScope? {
         guard let wideContext, !wideContext.isAllWorkspaces, !appStore.hasNoConfiguredHost,
-              !sessionStore.isSessionSearchActive,
               WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore) else { return nil }
 #if DEBUG
         guard !sessionStore.isDebugWorkbenchUISeedActive else { return nil }
 #endif
-        return wideContext.directoryKey(hostScope: appStore.activeHostScope)
+        return WideWorkspaceScope(hostScope: appStore.activeHostScope, workspaceID: wideContext.selectedWorkspaceID)
+    }
+
+    private var wideDirectoryKey: WorkspaceMergedPresentationKey? {
+        guard !sessionStore.isSessionSearchActive, let scope = wideWorkspaceScope else { return nil }
+        return wideContext?.directoryKey(hostScope: scope.hostScope)
     }
 
     func selectWorkspaceFilter(_ id: String) {
@@ -1222,7 +1258,8 @@ struct SessionListView: View {
         showsReconnectBanner: Bool,
         projection: SessionListProjectionSnapshot,
         tokens: ThemeTokens,
-        isEmbeddedCompactScroll: Bool
+        isEmbeddedCompactScroll: Bool,
+        showsEmptyState: Bool = true
     ) -> some View {
         if showsReconnectBanner {
             let banner = SessionListReconnectBannerContainer(
@@ -1261,6 +1298,13 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
+            if !sessionStore.cachedPreviewSessionIDs.isEmpty,
+               projection.visibleSessions.contains(where: { sessionStore.isCachedPreviewSession($0.id) }) {
+                SessionIndexCacheStatusBannerRow(
+                    tokens: tokens,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
             let familyPartition = projection.familyPartition
             let hasAttention = !familyPartition.attention.isEmpty
             let hasActive = !familyPartition.active.isEmpty
@@ -1308,7 +1352,7 @@ struct SessionListView: View {
                     isEmbeddedCompactScroll: isEmbeddedCompactScroll
                 )
             }
-        } else if !presentationState.showsCenteredLoading {
+        } else if showsEmptyState, !presentationState.showsCenteredLoading {
             let unavailable = sessionListUnavailableContent(state: presentationState, tokens: tokens)
                 .frame(maxWidth: .infinity)
             if isEmbeddedCompactScroll {
@@ -1455,6 +1499,7 @@ struct SessionListView: View {
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
+                    isCachedPreview: actionState.isCachedPreview,
                     isSelected: isSelected,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
@@ -1480,7 +1525,7 @@ struct SessionListView: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(
                 SessionIndexRow.accessibilityValue(
-                    status: session.displayStatus(foregroundActivity: foregroundActivity),
+                    status: actionState.displayStatus(foregroundActivity: foregroundActivity),
                     sessionStatus: session.status,
                     isUnread: isUnread,
                     showsNeutralHistoryStatus: false,
@@ -1780,6 +1825,11 @@ struct SessionListView: View {
 private struct SessionListRefreshTaskID: Equatable {
     let hostScope: HostScope
     let hasNoConfiguredHost: Bool
+}
+
+private struct WideWorkspaceScope: Equatable {
+    let hostScope: HostScope
+    let workspaceID: String
 }
 
 enum SessionListTopChromeLayout {

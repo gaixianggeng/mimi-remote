@@ -340,123 +340,6 @@ extension SessionStore {
         }
     }
 
-    func payloadResolvingRequiredModel(
-        _ payload: CodexAppServerTurnPayload,
-        submissionContext: TurnSubmissionContext? = nil
-    ) async -> CodexAppServerTurnPayload {
-        var resolved = payload
-        let session = submissionContext.map(\.session) ?? selectedSession
-        let lockedRuntimeProvider = runtimeProviderForTurn(session: session)
-        if let lockedRuntimeProvider {
-            let requestedRuntimeProvider = Self.normalizedRuntimeProvider(resolved.options.runtimeProvider)
-            if requestedRuntimeProvider != lockedRuntimeProvider {
-                // 已有会话的 thread 授权只属于创建它的 runtime。历史 Codex/Claude 会话里如果残留了
-                // 另一条渠道的模型选择，必须清掉并回到当前会话 runtime 的默认模型，避免 resume 到错误 gateway。
-                resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
-                resolved.options.model = nil
-                resolved.options.modelProvider = nil
-                resolved.options.pendingModelOptionID = nil
-            } else if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
-            }
-        }
-        if RuntimeFeatureSupport.inheritsHarnessModel(resolved.options, for: session) {
-            resolved.options = resolved.options.sanitizedForRuntimePolicy()
-            return resolved
-        }
-        if resolved.options.modelSelectionPolicy == .allowUnlisted,
-           let model = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !model.isEmpty {
-            // 开发者模式明确允许未列入 model/list 的自定义模型；普通模式才执行目录校验和回落。
-            resolved.options = resolved.options.sanitizedForRuntimePolicy()
-            return resolved
-        }
-        let isLocalDraft = session?.isLocalDraft == true
-        // 草稿的 nil 是 Codex 的兼容写法；部分目录不能把它隐式改成其他 Runtime。
-        // 草稿仍允许用户显式选择 Runtime，没有会话的新入口保留原有默认项推断。
-        let targetRuntimeProvider = lockedRuntimeProvider
-            ?? Self.explicitRuntimeProvider(resolved.options.runtimeProvider)
-            ?? (isLocalDraft ? "codex" : nil)
-        if appServerModelOptions.isEmpty || targetRuntimeProvider != nil {
-            await prepareTurnModelOptions(
-                runtimeProvider: targetRuntimeProvider ?? "codex",
-                hostScope: submissionContext?.hostScope ?? appStore.activeHostScope
-            )
-        }
-        DefaultModelPreferences.resolvePendingModelPin(in: &resolved.options, allOptions: appServerModelOptions)
-        let unavailableHarnessPin = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
-            && resolved.options.pendingModelOptionID != nil
-        resolved.options.pendingModelOptionID = nil
-        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
-            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
-        let candidateOptions: [CodexAppServerModelOption]
-        if let targetRuntimeProvider {
-            candidateOptions = DefaultModelPreferences.options(for: targetRuntimeProvider, allOptions: appServerModelOptions)
-        } else {
-            // 没有关联会话且未指定助手的入口，沿用聚合目录给出的默认助手。
-            let visible = appServerModelOptions.filter { !$0.hidden }
-            candidateOptions = visible.isEmpty ? CodexAppServerModelOption.builtInFallback : visible
-        }
-        if candidateOptions.isEmpty || unavailableHarnessPin {
-            // 无目录或固定供应商失效时交给提交校验，不能转到其他助手或同名路由。
-            resolved.options.model = nil
-            resolved.options.modelProvider = requestedHarnessProvider
-            resolved.options.reasoningEffort = nil
-            resolved.options = resolved.options.sanitizedForRuntimePolicy()
-            return resolved
-        }
-
-        if let requestedModel = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !requestedModel.isEmpty,
-           let matched = candidateOptions.first(where: {
-               $0.model.caseInsensitiveCompare(requestedModel) == .orderedSame
-                   && (!RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
-                       || resolved.options.modelProvider == nil
-                       || $0.provider == resolved.options.modelProvider)
-           }) {
-            // 目录命中后使用服务端返回的 canonical id/provider，避免旧草稿或跨渠道残留
-            // 把不可识别 UUID/alias 直接送进 turn/start。
-            resolved.options.model = matched.model
-            resolved.options.modelProvider = matched.provider
-            validateReasoningEffort(&resolved.options, model: matched)
-            resolved.options = resolved.options.sanitizedForRuntimePolicy()
-            return resolved
-        }
-
-        guard requestedHarnessProvider == nil,
-              let selected = CodexAppServerModelOption.catalogDefault(in: candidateOptions) else {
-            // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
-            if requestedHarnessProvider != nil { resolved.options.model = nil }
-            resolved.options = resolved.options.sanitizedForRuntimePolicy()
-            return resolved
-        }
-
-        // app-server 的 turn/start 目前要求顶层 model 必填；模型来源必须优先使用
-        // model/list 的账号默认值，只有列表不可用时才使用内置兜底，避免 iPad 硬编码旧模型踩 rollout。
-        if resolved.options.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-            resolved.options.runtimeProvider = Self.payloadRuntimeProvider(Self.normalizedRuntimeProvider(selected.runtimeProvider))
-        }
-        resolved.options.model = selected.model
-        resolved.options.modelProvider = selected.provider
-        validateReasoningEffort(&resolved.options, model: selected)
-        resolved.options = resolved.options.sanitizedForRuntimePolicy()
-        return resolved
-    }
-
-    private func validateReasoningEffort(
-        _ options: inout CodexAppServerTurnOptions,
-        model: CodexAppServerModelOption
-    ) {
-        // 只在最终型号不支持当前档位时回落，保留合法的高级选择。
-        if let effort = options.reasoningEffort, ModelReasoningGridCatalog.supports(effort, option: model) { return }
-        let runtime = Self.normalizedRuntimeProvider(model.runtimeProvider ?? options.runtimeProvider)
-        if runtime == "codex", options.reasoningEffort == nil { return }
-        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: runtime, options: [model])
-        options.reasoningEffort = ModelReasoningGridCatalog.preferredDefaultEffort(
-            runtimeProvider: runtime, option: model, layout: layout
-        )
-    }
-
     func updateSelectedThreadPermissionsForNextTurn(_ options: CodexAppServerTurnOptions) {
         guard let session = selectedSession,
               !session.isLocalDraft,
@@ -564,6 +447,7 @@ extension SessionStore {
             guard !Task.isCancelled, isCurrentContext() else { return }
             earlierHistoryFailures.remove(sessionID)
             ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
+            reconcilePendingPermissionTurnBoundaries(sessionID: session.id, historyMessages: page.messages)
             conversationStore.setHistory(
                 page.messages,
                 sessionID: session.id,
@@ -806,7 +690,7 @@ extension SessionStore {
 
     /// 通知目标不在本地索引时的有界刷新：先解析工作区（未知时只补一次项目元数据），
     /// 登记 runtime 路由后 thread/read 直读；直读失败再退回首屏列表（最多两趟）。
-    /// 每次 await 之后都复核 Profile；连接代次的自动推进不视为取代。
+    /// 选路不会取代导航意图，但旧连接的响应不能提交到新主机。
     func refreshSessionForNotification(
         _ route: SessionNotificationRoute
     ) async throws -> NotificationSessionRefreshResult {
@@ -820,6 +704,7 @@ extension SessionStore {
             guard route.profileID == appStore.notificationRoutingProfileID else {
                 return .profileSwitched
             }
+            guard hostScope == appStore.activeHostScope else { return .missing }
             setProjectsIfChanged(fetchedProjects)
             reloadRecentWorkspaces()
             workspace = ensureWorkspaceForKnownProjectID(route.projectID)
@@ -829,13 +714,8 @@ extension SessionStore {
         // 未知时保持已记住的路由，不能把 Claude 会话改写成 Codex。
         client.rememberRuntimeRoute(route.runtimeProvider, forSessionID: route.sessionID)
 
-        switch try await readNotificationSession(route, workspace: workspace, client: client) {
-        case .found(let session):
-            return .found(session)
-        case .profileSwitched:
-            return .profileSwitched
-        case .missing:
-            break
+        if let result = try await readNotificationSession(route, workspace: workspace, client: client) {
+            return result
         }
 
         guard let workspace else {
@@ -863,7 +743,7 @@ extension SessionStore {
     ) async -> Bool {
         if case .userOpen = reason { notificationNavigation.userNavigated() }
         let previousSession = selectedSession
-        let session = sessionForExplicitSelection(candidate)
+        guard let session = sessionForExplicitSelection(candidate) else { return false }
         let isNotificationOpen = reason == .notification
         let wasNoOpSelection = !isNotificationOpen && isNoOpHistorySelection(session)
         let projectID = session.isLocalDraft && session.projectID == Self.unassignedDraftProjectID
@@ -1112,7 +992,7 @@ extension SessionStore {
             return false
         }
         if let session = targetSession,
-           isProtocolReadOnlySession(session) {
+           isReadOnlyForSubmission(session) {
             threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
             return false
         }
@@ -1132,23 +1012,16 @@ extension SessionStore {
             return false
         }
 
-        let selectedSessionHasQueuedTurns = targetSession.map {
-            queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionHasPendingPermissionBoundary = targetSession.map {
-            pendingPermissionTurnBoundariesBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionAwaitsAcceptedTurnStart = targetSession.map {
-            queuedTurnAwaitingStartSessionIDs.contains($0.id)
-        } ?? false
+        // An idle action may supply a pre-resolved payload, but must still respect the queue.
+        let delivery = targetSession?.isRunning == true ? runningDelivery : .queued
+        guard prepareQueuedSubmission(
+            for: targetSession, delivery: delivery, permissionSelection: permissionSelection
+        ) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued
-                && (selectedSessionHasQueuedTurns
-                    || selectedSessionHasPendingPermissionBoundary
-                    || selectedSessionAwaitsAcceptedTurnStart)) {
+           session.isRunning || hasQueuedTurnBarrier(session.id) {
             // 排队目标必须把“设置目标 + 启动 turn”作为同一个本地队列项保存；
             // 若在这里提前写远端目标，App 被挂起时会留下“目标已改、任务没发”的半完成状态。
-            if runningDelivery == .queued {
+            if delivery == .queued {
                 let sent = await sendTurn(
                     payload,
                     runningDelivery: .queued,
@@ -1247,7 +1120,7 @@ extension SessionStore {
             correlation: diagnosticCorrelation
         )
         if let session = targetSession,
-           isProtocolReadOnlySession(session) {
+           isReadOnlyForSubmission(session) {
             setErrorMessage(L10n.text("ui.read_only"))
             return false
         }
@@ -1285,36 +1158,33 @@ extension SessionStore {
             )
         }
 
-        let payload = runningDelivery == .queued
+        let payload = runningDelivery == .queued || RuntimeFeatureSupport.isPi(targetSession?.runtimeProvider)
             ? await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
             : payload
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         guard !isAwaitingSessionCreation(targetSession) else { return false }
+        if let targetSession, isReadOnlyForSubmission(targetSession) {
+            setErrorMessage(L10n.text("ui.read_only"))
+            return false
+        }
         if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
             setErrorMessage(error)
             return false
         }
         let prompt = payload.previewText
 
-        let selectedSessionHasQueuedTurns = targetSession.map {
-            queuedRunningTurnsBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionHasPendingPermissionBoundary = targetSession.map {
-            pendingPermissionTurnBoundariesBySessionID[$0.id]?.isEmpty == false
-        } ?? false
-        let selectedSessionAwaitsAcceptedTurnStart = targetSession.map {
-            queuedTurnAwaitingStartSessionIDs.contains($0.id)
-        } ?? false
+        // An idle action may supply a pre-resolved payload, but must still respect the queue.
+        let delivery = targetSession?.isRunning == true ? runningDelivery : .queued
+        guard prepareQueuedSubmission(
+            for: targetSession, delivery: delivery, permissionSelection: permissionSelection
+        ) else { return false }
         if let session = targetSession,
-           session.isRunning || (runningDelivery == .queued
-                && (selectedSessionHasQueuedTurns
-                    || selectedSessionHasPendingPermissionBoundary
-                    || selectedSessionAwaitsAcceptedTurnStart)) {
+           session.isRunning || hasQueuedTurnBarrier(session.id) {
             guard canControlSession(session) else {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
             }
-            if runningDelivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
+            if delivery == .queued || !supportsTurnSteer(runtimeProvider: session.runtimeProvider) {
                 if let retryClientMessageID,
                    queuedTurns(sessionID: session.id).contains(where: { $0.clientMessageID == retryClientMessageID }) {
                     return false
@@ -1433,8 +1303,7 @@ extension SessionStore {
             resume: resume,
             clientMessageID: clientMessageID,
             permissionSelection: permissionSelection,
-            submissionContext: submissionContext,
-            ifCurrent: submissionContext.selectionLease
+            submissionContext: submissionContext
         )
     }
 
@@ -1525,10 +1394,8 @@ extension SessionStore {
             return await retryLegacyUserMessage(message.id, sessionID: session.id, payload: payload, context: context)
         }
 
-        if session.isRunning
-            || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
-            || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
-            || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
+        guard prepareQueuedSubmission(for: session, delivery: .queued) else { return false }
+        if session.isRunning || hasQueuedTurnBarrier(session.id) {
             guard canControlSession(session) else {
                 setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_c95578ac"))
                 return false
@@ -1553,10 +1420,7 @@ extension SessionStore {
                         requiresNewTurn: true
                     )
                     : nil)
-            if session.activeTurnID != nil
-                || queuedRunningTurnsBySessionID[session.id]?.isEmpty == false
-                || pendingPermissionTurnBoundariesBySessionID[session.id]?.isEmpty == false
-                || queuedTurnAwaitingStartSessionIDs.contains(session.id) {
+            if session.activeTurnID != nil || hasQueuedTurnBarrier(session.id) {
                 let queueCount = queuedRunningTurnsBySessionID[session.id]?.count ?? 0
                 guard queueCount < Self.queuedTurnLimitPerSession else {
                     setErrorMessage(L10n.format("ui.each_session_retains_a_maximum_of_value_messages", Self.queuedTurnLimitPerSession))
@@ -1704,7 +1568,8 @@ extension SessionStore {
             projectID: session.projectID,
             payload: payload,
             resume: session,
-            clientMessageID: clientMessageID
+            clientMessageID: clientMessageID,
+            submissionContext: context
         )
         guard !didSend else {
             return true
@@ -1777,9 +1642,11 @@ extension SessionStore {
         cancelAllTurnCompletionReconciliations()
         clearResumingTurnWait()
         pauseMissingAssistantReplyBackfills()
-        stopAllExternalLiveSync()
+        suspendExternalLiveSync()
+        flushPendingSessionIndexDiskCachePersist()
         clearAllA2UIArtifacts()
         isAppInBackground = true
+        sessionListForegroundGeneration &+= 1
         retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil

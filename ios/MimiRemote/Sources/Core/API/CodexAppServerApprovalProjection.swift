@@ -236,7 +236,7 @@ extension CodexAppServerSessionRuntime {
         switch event {
         case .approvalRequest(let request, let metadata):
             guard let sessionID = metadata.sessionID else { return nil }
-            return withUpdatedSession(sessionID) { session in
+            return withUpdatedSession(sessionID, emitting: preservingStatus ? .local : .snapshot) { session in
                 if !preservingStatus { session.status = SessionStatus.waitingForApproval.rawValue }
                 session.activeTurnID = metadata.turnID ?? session.activeTurnID
                 let parentID = session.parentThreadID
@@ -254,7 +254,7 @@ extension CodexAppServerSessionRuntime {
             }
         case .userInputRequest(let request, let metadata):
             guard let sessionID = metadata.sessionID else { return nil }
-            return withUpdatedSession(sessionID) { session in
+            return withUpdatedSession(sessionID, emitting: preservingStatus ? .local : .snapshot) { session in
                 if !preservingStatus { session.status = SessionStatus.waitingForInput.rawValue }
                 session.activeTurnID = metadata.turnID ?? session.activeTurnID
                 session.pendingUserInput = request
@@ -499,7 +499,7 @@ extension CodexAppServerSessionRuntime {
             || (isTerminal && currentID != nil && context?.activeTurnID == nil)
         guard !isTerminal || shouldPreserveStatus else { return false }
         let parentID = context?.session.parentThreadID
-        let updated = withUpdatedSession(sessionID) { session in
+        let updated = withUpdatedSession(sessionID, emitting: shouldPreserveStatus ? .local : .snapshot) { session in
             session.pendingApproval = nil
             if !shouldPreserveStatus {
                 session.status = session.pendingUserInput == nil
@@ -568,7 +568,7 @@ extension CodexAppServerSessionRuntime {
         let shouldPreserveStatus = preservingStatus
             || (isTerminal && currentID != nil && context?.activeTurnID == nil)
         guard !isTerminal || shouldPreserveStatus else { return false }
-        let updated = withUpdatedSession(sessionID) { session in
+        let updated = withUpdatedSession(sessionID, emitting: shouldPreserveStatus ? .local : .snapshot) { session in
             session.pendingUserInput = nil
             if !shouldPreserveStatus {
                 session.status = session.pendingApproval == nil

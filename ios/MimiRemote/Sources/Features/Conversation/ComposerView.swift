@@ -66,7 +66,7 @@ struct ComposerView: View {
     @State var isGoalStatusExpanded = false
     @State var isClaudeTakeoverConfirmationPresented = false
     @State var attachmentErrorMessage: String?
-    @State var deepSeekPermissionAlertLease: SessionSelectionLease?
+    @State var permissionAlert: (lease: SessionSelectionLease, message: String)?
     @State var isVoicePressActive = false
     @State var isVoiceTranscribing = false
     @State var voiceTranscriptionTask: Task<Void, Never>?
@@ -556,14 +556,14 @@ struct ComposerView: View {
     @discardableResult
     func submitDraft() -> Bool {
         let runtimeProvider = selectedSessionRuntimeProviderForModelMenu ?? composerState.turnOptions.runtimeProvider
-        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
+        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) || RuntimeFeatureSupport.isPi(runtimeProvider),
            activeComposerDraftScope == currentComposerDraftScope,
            canSubmitDraft {
             // Match the store's runtime lock and normalization before taking the draft.
             var options = preparedTurnOptionsForSubmit()
             options.runtimeProvider = runtimeProvider
-            if RuntimeFeatureSupport.requiresDeepSeekFullAccess(options.sanitizedForRuntimePolicy()) {
-                deepSeekPermissionAlertLease = sessionStore.currentSelectionLease()
+            if let error = RuntimeFeatureSupport.fullAccessError(options.sanitizedForRuntimePolicy()) {
+                permissionAlert = (sessionStore.currentSelectionLease(), error)
                 return false
             }
         }
@@ -611,6 +611,9 @@ struct ComposerView: View {
             )
             guard submissionContext.hostScope == sessionStore.appStore.activeHostScope else { return }
             if !accepted {
+                // Pi 已创建真实线程时，原气泡保留重试身份。恢复成新草稿会绕过防重。
+                if RuntimeFeatureSupport.isPi(runtimeProvider),
+                   isOptimisticSessionHandoff(from: submittedDraftScope, to: currentComposerDraftScope) { return }
                 restoreSubmittedDraft(submitted, originalScope: submittedDraftScope)
             } else {
                 restoreTransientSelectionsAfterSubmit(selectionCheckpoint)
