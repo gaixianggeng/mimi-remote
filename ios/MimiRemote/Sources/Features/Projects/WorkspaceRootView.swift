@@ -1509,7 +1509,8 @@ struct WorkspaceRootView: View {
             var nextState = WorkspaceRuntimeSessionPageState()
             nextState.replace(
                 with: page,
-                canonicalSessionIDsBeforeLoad: canonicalSessionIDsBeforeLoad
+                canonicalSessionIDsBeforeLoad: canonicalSessionIDsBeforeLoad,
+                retainingCachedPreviewIDs: sessionStore.cachedPreviewSessionIDs
             )
             runtimeSessionPagesByKey[presentationKey] = nextState
             if presentationKey.runtimeProvider == "agy" {

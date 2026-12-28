@@ -18,6 +18,7 @@ enum CodexReceiptSource {
 struct CodexReceiptOrder {
     private(set) var newest: UInt64 = 0
     private(set) var snapshotFloor: UInt64 = 0
+    private static let revisionLimit = 8
     private var replaced: [String] = []
     private var retiredConnection: UUID?
     var pendingConfirmation: CodexReadReceipt?
@@ -39,14 +40,28 @@ struct CodexReceiptOrder {
     static func remember(_ revision: String, in history: inout [String]) {
         history.removeAll { $0 == revision }
         history.append(revision)
-        if history.count > 8 { history.removeFirst() }
+        if history.count > revisionLimit { history.removeFirst() }
     }
 
     mutating func accept(
         _ value: CodexReadReceipt, after prior: CodexReadReceipt?, from source: CodexReceiptSource,
         pageReplaced: [String] = []
     ) -> Bool {
-        guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else { return false }
+        guard value.observed >= newest, source == .edit || value.observed >= snapshotFloor else {
+            // 停滚前，实时行可能已经用过这一页的末条回执，并收到了更新的通知。
+            // 旧页只补回同连接的早期版本，不改变水位、覆盖当前值或挤掉更新的记录。
+            // 这样无论重播在停滚前还是之后到达，都要重新查证。
+            if source == .snapshot, let prior, prior.connectionID == value.connectionID,
+               prior.revision == value.revision || replaced.contains(value.revision) {
+                for revision in pageReplaced.reversed() {
+                    guard replaced.count < Self.revisionLimit else { break }
+                    if revision != prior.revision, !replaced.contains(revision) {
+                        replaced.insert(revision, at: 0)
+                    }
+                }
+            }
+            return false
+        }
         if let prior, prior.connectionID == value.connectionID {
             if source == .notification, prior.revision == value.revision || replaced.contains(value.revision) {
                 // 回声仍会挡住更旧的列表页，不影响在途的编辑确认和 35 秒常规补查。
@@ -64,7 +79,7 @@ struct CodexReceiptOrder {
                 Self.remember(prior.revision, in: &replaced)
             }
         }
-        // 只有本页快照真正被采纳，才登记同连接先前页的版本。重播需要复核，不能直接撤销未读。
+        // 采纳本页快照时才批量登记同连接先前页的版本。重播需要复核，不能直接撤销未读。
         for revision in pageReplaced where revision != value.revision {
             Self.remember(revision, in: &replaced)
         }
@@ -78,7 +93,7 @@ struct CodexSessionSync {
     var scope: HostScope?
     var receiptOrder: [SessionID: CodexReceiptOrder] = [:]
     static let noticeLimit = 64
-    var deferredNotices: [(id: SessionID, value: CodexReadReceipt)] = []
+    var deferredNotices: [(id: SessionID, value: CodexReadReceipt, waitsForReplacement: Bool)] = []
     var collectingPages: [UUID: @MainActor (SessionID, CodexReadReceipt) -> Void] = [:]
     var lastBatch: Date = .distantPast
     var pendingEdits: Set<SessionID> = []
@@ -208,6 +223,8 @@ extension SessionStore {
         }
         codexSessionSync.deferredNotices.removeAll { notice in
             guard notice.id == id, notice.value.connectionID == connection else { return false }
+            // 实时行可能先于停滚提交，只有带回替换记录的那页能接收这条疑似重播。
+            guard !notice.waitsForReplacement || pageReplaced.contains(notice.value.revision) else { return false }
             notices.append(notice.value)
             return true
         }
@@ -273,29 +290,40 @@ extension SessionStore {
     }
 
     // 仅接受当前连接已返回但尚未入库的行；撤销补页或丢弃滚动队列时一并丢弃。
-    private func deferReceiptForQueuedPage(_ value: CodexReadReceipt, id: SessionID) {
-        guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(value.connectionID) == true else { return }
-        for collect in codexSessionSync.collectingPages.values { collect(id, value) }
-        guard !deferredSessionLibraryCommits.isEmpty else { return }
+    @discardableResult
+    private func deferReceiptForQueuedPage(_ value: CodexReadReceipt, id: SessionID, hasLiveRow: Bool = false) -> Bool {
+        guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(value.connectionID) == true else { return false }
+        if !hasLiveRow {
+            for collect in codexSessionSync.collectingPages.values { collect(id, value) }
+        }
+        guard !deferredSessionLibraryCommits.isEmpty else { return false }
         let host = appStore.activeHostScope
         let generation = appStore.connectionGeneration
-        func containsRow(_ page: SessionsPage) -> Bool {
-            page.sessions.contains { $0.id == id && $0.codexStateConnection == value.connectionID }
+        var hasQueuedRow = false
+        func replacesRevision(_ page: SessionsPage) -> Bool {
+            for row in page.sessions where row.id == id && row.codexStateConnection == value.connectionID {
+                hasQueuedRow = true
+                if row.codexPageReplacedRevisions.contains(value.revision) { return true }
+            }
+            return false
         }
-        guard deferredSessionLibraryCommits.contains(where: { commit in
+        let waitsForReplacement = deferredSessionLibraryCommits.contains { commit in
             switch commit {
             case let .selectedProjectPoll(_, result, scope, gen, _):
-                return scope == host && gen == generation && containsRow(result.page)
+                return scope == host && gen == generation && replacesRevision(result.page)
             case let .directoryBatch(entries, scope, gen, _, _, _):
-                return scope == host && gen == generation && entries.contains { containsRow($0.page) }
-            case let .controlledGlobal(pages, _, _, _, scope, gen):
-                return scope == host && gen == generation && pages.contains { containsRow($0) }
+                return scope == host && gen == generation && entries.contains { replacesRevision($0.page) }
+            case let .controlledGlobal(pages, _, _, _, scope, gen, _):
+                return scope == host && gen == generation && pages.contains { replacesRevision($0) }
             }
-        }) else { return }
+        }
+        // 正常的新推送仍实时更新。只有排队中的同连接补页已替换过该版本时才等待。
+        guard hasQueuedRow, !hasLiveRow || waitsForReplacement else { return false }
         if codexSessionSync.deferredNotices.count >= CodexSessionSync.noticeLimit {
             codexSessionSync.deferredNotices.removeFirst()
         }
-        codexSessionSync.deferredNotices.append((id, value))
+        codexSessionSync.deferredNotices.append((id, value, waitsForReplacement))
+        return true
     }
 
     func acceptReceipt(_ value: CodexReadReceipt, for id: SessionID, source: CodexReceiptSource = .snapshot) {
@@ -313,6 +341,8 @@ extension SessionStore {
                 if source == .notification { deferReceiptForQueuedPage(value, id: id) }
                 continue
             }
+            if source == .notification, !deferredSessionLibraryCommits.isEmpty,
+               deferReceiptForQueuedPage(value, id: id, hasLiveRow: true) { continue }
             let old = next[index].codexReceipt
             next[index].codexReceipt = value
             reconcileReceipt(&next[index], after: old, source: source)
@@ -365,7 +395,9 @@ extension SessionStore {
         guard let id = target.lease.sessionID else { return nil }
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         var checkedHistory = false
+        // 通知交接允许无连接的本机读回，但缓存预览还没有本轮的完成证据。等待期间也要复核。
         while !Task.isCancelled, isSelectionLeaseCurrent(target.lease), notificationNavigation.reading == nil,
+              !isCachedPreviewSession(id),
               let session = sessionsByID[id], session.codexStateConnection == target.connectionID,
               session.codexReceipt == target.receipt, !session.blocksHistoryRead,
               isHistorySessionUnread(session) {

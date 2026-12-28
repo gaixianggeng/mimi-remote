@@ -63,6 +63,10 @@ extension SessionStore {
             ? payload
             : await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
         guard appStore.activeHostScope == hostScope else { return false }
+        if !payload.isEmpty, let resume, isReadOnlyForSubmission(resume) {
+            if isSelectionLeaseCurrent(createIntent) { setErrorMessage(L10n.text("ui.read_only")) }
+            return false
+        }
         if !payload.isEmpty, let error = RuntimeFeatureSupport.submissionError(for: payload, session: submissionContext.session) {
             if isSelectionLeaseCurrent(createIntent) { setErrorMessage(error) }
             return false

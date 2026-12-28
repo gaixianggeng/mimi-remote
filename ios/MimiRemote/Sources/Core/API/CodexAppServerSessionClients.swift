@@ -1181,6 +1181,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
     }
 
     private func rememberRoute(from event: AgentEvent) {
+        guard event.partialSession == nil else { return }
         switch event {
         case .session(let session):
             bundle.routes.remember(session)
@@ -1729,7 +1730,7 @@ extension CodexAppServerSessionRuntime {
         lastLiveSignalAtBySessionID.removeValue(forKey: sessionID)
 
         let status = closesSession ? "closed" : SessionStatus.completed.rawValue
-        _ = withUpdatedSession(sessionID) { session in
+        _ = withUpdatedSession(sessionID, emitting: .snapshot) { session in
             session.activeTurnID = nil
             session.status = status
             session.pendingApproval = nil

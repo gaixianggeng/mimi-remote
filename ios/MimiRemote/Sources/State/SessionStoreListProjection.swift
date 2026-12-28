@@ -47,16 +47,27 @@ extension SessionStore {
         SessionIndexStore.replacingSessions(current, with: fresh, projectID: projectID)
     }
 
-    func replaceSessionsIfChanged(with fresh: [AgentSession], projectID: String?, runtimeProvider: String? = nil) {
-        let nextFresh = fresh.map { sessionPreparedForStorage($0) }
+    func replaceSessionsIfChanged(
+        with fresh: [AgentSession],
+        projectID: String?,
+        runtimeProvider: String? = nil,
+        liveIDs: Set<SessionID>? = nil
+    ) {
+        var nextFresh: [AgentSession] = []
+        var indexByID: [SessionID: Int] = [:]
+        nextFresh.reserveCapacity(fresh.count)
+        for row in fresh {
+            _ = mergeSessionIntoBatch(row, sessions: &nextFresh, indexByID: &indexByID)
+        }
         let next = SessionIndexStore.replacingSessions(
             sessions, with: nextFresh, projectID: projectID, runtimeProvider: runtimeProvider
         )
         ingestSessionContexts(next)
-        guard next != sessions else {
-            return
+        if let liveIDs {
+            commitLiveSessionIndex(next, liveIDs: liveIDs)
+        } else if next != sessions {
+            sessions = next
         }
-        sessions = next
     }
 
     func pageSessionsPreservingSelection(_ fresh: [AgentSession], projectID: String) -> [AgentSession] {
@@ -89,7 +100,8 @@ extension SessionStore {
         _ fresh: [AgentSession],
         projectID: String,
         runtimeProvider: String? = nil,
-        preserveAllLoaded: Bool = false
+        preserveAllLoaded: Bool = false,
+        preserveCachedPreviews: Bool = true
     ) -> [AgentSession] {
         acknowledgeRecentActivityProjections(in: fresh)
         let freshIDs = Set(fresh.map(\.id))
@@ -149,6 +161,12 @@ extension SessionStore {
         // 已由 agentd 全局裁剪授权的 ID；下一次完整全局遍历会负责清除已消失项。
         result.append(contentsOf: controlledGlobalSessions)
 
+        if preserveCachedPreviews, !cachedPreviewSessionIDs.isEmpty {
+            result.append(contentsOf: canonicalProjectSessions.filter {
+                cachedPreviewSessionIDs.contains($0.id) && knownIDs.insert($0.id).inserted
+            })
+        }
+
         guard preserveAllLoaded
                 || sessionProjectsWithAdditionalPages.contains(projectID)
                 || isShowingAllSessions(projectID: projectID) else {
@@ -157,6 +175,7 @@ extension SessionStore {
 
         let olderLoadedSessions = canonicalProjectSessions.filter { session in
             guard shouldRetainSessionMissingFromFreshPage(session),
+                  !cachedPreviewSessionIDs.contains(session.id),
                   !knownIDs.contains(session.id) else {
                 return false
             }
@@ -342,6 +361,13 @@ extension SessionStore {
             cwdMissing: item.cwdMissing,
             context: item.context
         )
+        projected.sessionIndexPreviewOrigin = item.sessionIndexPreviewOrigin
+        projected.isUnavailableSessionPreview = item.isUnavailableSessionPreview
+        // 点读可能先后经历史、重连与 upsert 投影。需在填入展示路径时保留原始来源。
+        projected.hasInferredNotificationDirectory = item.hasInferredNotificationDirectory || (
+            item.dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && sessionsByID[item.id]?.hasInferredNotificationDirectory == true
+        )
         projected.piModel = item.piModel
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
@@ -367,12 +393,12 @@ extension SessionStore {
         workspacesByID[session.projectID] ?? workspaceForPath(session.dir)
     }
 
-    func workspaceForPath(_ rawPath: String) -> AgentWorkspace? {
+    func workspaceForPath(_ rawPath: String, in candidates: [AgentWorkspace]? = nil) -> AgentWorkspace? {
         let path = WorkspacePathIdentity.hostDirectoryPath(rawPath)
         guard !path.isEmpty else {
             return nil
         }
-        return recentWorkspaces
+        return (candidates ?? recentWorkspaces)
             .filter { workspace in
                 let workspacePath = WorkspacePathIdentity.hostDirectoryPath(workspace.path)
                 return remoteHostPath(path, isWithin: workspacePath)
@@ -416,20 +442,27 @@ extension SessionStore {
         return prepared
     }
 
-    func mergeSessionPage(_ pageSessions: [AgentSession]) {
-        guard !pageSessions.isEmpty else {
-            return
-        }
+    func mergeSessionPage(
+        _ pageSessions: [AgentSession],
+        isLivePage: Bool = true,
+        completedScope: WorkspaceDirectorySessionScopeKey? = nil
+    ) {
         var next = sessions
         var indexByID = sessionIndexByID
         let prepared = pageSessions.map {
             mergeSessionIntoBatch($0, sessions: &next, indexByID: &indexByID)
         }
         ingestSessionContexts(prepared)
-        guard next != sessions else {
+        guard isLivePage else {
+            if next != sessions { sessions = next }
             return
         }
-        sessions = next
+        let liveIDs = Set(pageSessions.map(\.id))
+        if let completedScope {
+            let stale = staleCachedPreviewSessionIDs(in: next, scope: completedScope, keepingLiveIDs: liveIDs)
+            if !stale.isEmpty { next.removeAll { stale.contains($0.id) } }
+        }
+        commitLiveSessionIndex(next, liveIDs: liveIDs)
     }
 
     /// fastIndexed 可能晚于 authoritative 返回，或在翻页边界重复同一 ID。
@@ -448,12 +481,25 @@ extension SessionStore {
             return
         }
         let qualitySafeSessions = pageSessions.map { incoming in
-            guard let existing = sessionsByID[incoming.id] else {
+            guard !cachedPreviewSessionIDs.contains(incoming.id),
+                  let existing = sessionsByID[incoming.id] else {
                 return incoming
             }
             return preservingScannedContent(existing, refreshing: incoming)
         }
         mergeSessionPage(qualitySafeSessions)
+    }
+
+    func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
+        var result = incoming
+        // 预览中的旧时间不能覆盖真实记录。终端活动应按 Pi 实际更新时间推进。
+        if !cachedPreviewSessionIDs.contains(incoming.id),
+           let existingRecency = sessionsByID[incoming.id]?.recencyAt,
+           existingRecency > (incoming.recencyAt ?? .distantPast) {
+            result.recencyAt = existingRecency
+        }
+        result.advancePiListActivity()
+        return result
     }
 
     func setSessionListProjection(
@@ -485,7 +531,7 @@ extension SessionStore {
         let projection = SessionListProjection(
             preview: preview,
             updatedAt: Date(),
-            baseRemoteUpdatedAt: existingProjection?.baseRemoteUpdatedAt ?? existingSession?.updatedAt,
+            baseRemoteUpdatedAt: existingProjection.map(\.baseRemoteUpdatedAt) ?? existingSession?.updatedAt,
             basePreview: existingProjection?.basePreview ?? existingSession?.preview,
             source: source,
             clientMessageID: clientMessageID
@@ -765,6 +811,7 @@ extension SessionStore {
 
             do {
                 let client = try self.clientFactory()
+                let read = self.beginWorkspaceTrackingRead()
                 let page = try await client.searchSessions(query: searchTerm, cursor: nil, limit: 50)
                 // 部分 transport 在取消后仍可能交付已完成响应；generation 是最终防线，禁止旧查询污染新结果。
                 guard !Task.isCancelled,
@@ -776,7 +823,7 @@ extension SessionStore {
                 else {
                     return
                 }
-                self.applyRemoteSessionSearchPage(page, replacing: true, requestedCursor: nil)
+                self.applyRemoteSessionSearchPage(page, replacing: true, requestedCursor: nil, read: read)
             } catch {
                 // 搜索属于列表增强：旧服务 method unavailable、弱网或临时鉴权失败都只回退本地过滤，
                 // 不能把普通搜索失败升级成全局连接/鉴权终态。
@@ -789,6 +836,7 @@ extension SessionStore {
         sessionSearchLoadMoreTask = nil
         sessionSearchLoadingCursor = nil
         remoteSessionSearchSnippetByID = [:]
+        previewRecoverySearchReads.removeAll()
         remoteSessionSearchResults = []
         remoteSessionSearchNotice = nil
         sessionSearchNextCursor = nil
@@ -808,11 +856,52 @@ extension SessionStore {
         isLoadingMoreSessionSearchResults = false
     }
 
+    // 全局发现与搜索要等收到结果才能将每一行关联到工作区。
+    func beginWorkspaceTrackingRead() -> SessionListRead {
+        let read = SessionListRead(key: WorkspaceSessionFirstPageKey(
+            hostScope: appStore.activeHostScope, workspaceID: "", workspacePath: "", runtimeProvider: ""
+        ), tracksReturnedWorkspace: true, originalWorkspaces: recentWorkspaces)
+        pendingSessionListReads.add(read)
+        return read
+    }
+
+    // 远端搜索命中不直接修改会话索引。只有用户点开当前搜索的真实同目录行时才恢复。
+    func canRecoverSearchedPreview(_ item: AgentSession) -> Bool {
+        guard let read = previewRecoverySearchReads[item.id],
+              read.key.hostScope == appStore.activeHostScope, read.canSeed(item.id),
+              read.invalidatedWorkspaces?.contains(item.projectID) != true,
+              connectionTermination == nil, !appStore.requiresRePairing,
+              !archivedSessionIDs.contains(item.id), !unavailableWorkspaceIDs.contains(item.projectID),
+              !deferredGlobalRevocations(for: read.key.hostScope).contains(item.id),
+              let workspace = workspacesByID[item.projectID],
+              matchesSessionIndexDirectory(item.dir, workspace.path),
+              isSessionSearchActive, remoteSessionSearchResults.contains(item) else { return false }
+        return true
+    }
+
+    func recoverSearchedPreview(_ item: AgentSession) -> AgentSession? {
+        guard canRecoverSearchedPreview(item) else { return nil }
+        mergeSessionPage([item])
+        return sessionsByID[item.id]
+    }
+
+    func removeSearchResults(inWorkspace projectID: String) {
+        let removedIDs = Set(remoteSessionSearchResults.lazy.filter { $0.projectID == projectID }.map(\.id))
+        guard !removedIDs.isEmpty else { return }
+        for id in removedIDs {
+            previewRecoverySearchReads.removeValue(forKey: id)
+            remoteSessionSearchSnippetByID.removeValue(forKey: id)
+        }
+        remoteSessionSearchResults.removeAll { removedIDs.contains($0.id) }
+    }
+
     func applyRemoteSessionSearchPage(
         _ page: ThreadSearchPage,
         replacing: Bool,
-        requestedCursor: String?
+        requestedCursor: String?,
+        read: SessionListRead? = nil
     ) {
+        if replacing { previewRecoverySearchReads.removeAll() }
         if replacing || !page.unavailableRuntimeProviders.isEmpty {
             let providers = page.unavailableRuntimeProviders.map {
                 $0 == "deepseek" ? "DeepSeek" : $0.capitalized
@@ -830,7 +919,19 @@ extension SessionStore {
 
         for result in page.results {
             let alignedSession = alignSessionToKnownWorkspace(result.session)
-            sessionsByID[alignedSession.id] = alignedSession
+            let id = alignedSession.id
+            if let read, !canApplyDiscoveredSession(result.session, from: read)
+                || read.invalidatedWorkspaces?.contains(alignedSession.projectID) == true { continue }
+            if invalidatedSessionPreviewIDs.contains(id) {
+                previewRecoverySearchReads.removeValue(forKey: id)
+                guard let read, read.key.hostScope == appStore.activeHostScope,
+                      !unavailableWorkspaceIDs.contains(alignedSession.projectID),
+                      let workspace = workspacesByID[alignedSession.projectID],
+                      result.session.cwdMissing != true,
+                      matchesSessionIndexDirectory(result.session.dir, workspace.path) else { continue }
+                previewRecoverySearchReads[id] = read
+            }
+            sessionsByID[id] = alignedSession
             let snippet = result.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
             if snippet.isEmpty {
                 snippetsByID.removeValue(forKey: alignedSession.id)
@@ -892,7 +993,7 @@ extension SessionStore {
             session.preview,
             session.project,
             session.dir,
-            session.displayStatusText,
+            SessionListPresentation.rowStatus(for: session, isCachedPreview: isCachedPreviewSession(session.id)).title,
             session.id,
             session.resumeID
         ].contains { value in
@@ -904,6 +1005,7 @@ extension SessionStore {
         // canonical sessions 仍保留 child，供父子导航、历史和实时观察使用；
         // 只有顶层 presentation 排除 child，避免同一父会话的派生 Thread 被平铺成重复会话。
         !session.isSubagentThread
+            && !session.isUnavailableSessionPreview
             && (!archivedSessionIDs.contains(session.id) || session.id == selectedSessionID || session.isRunning)
     }
 
@@ -972,6 +1074,7 @@ extension SessionStore {
     }
 
     func pruneSessionScopedState(validSessionIDs: Set<SessionID>) {
+        pruneCachedPreviewSessionIDs(validSessionIDs: validSessionIDs)
         codexSessionSync.prune(validSessionIDs)
         trimListContexts(keeping: validSessionIDs)
         // 会话分页只保留当前已知列表和被选中保留的 session；旧 session 的 cursor/token/activity

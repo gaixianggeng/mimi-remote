@@ -1241,6 +1241,13 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
+            if !sessionStore.cachedPreviewSessionIDs.isEmpty,
+               projection.visibleSessions.contains(where: { sessionStore.isCachedPreviewSession($0.id) }) {
+                SessionIndexCacheStatusBannerRow(
+                    tokens: tokens,
+                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
+                )
+            }
             let familyPartition = projection.familyPartition
             let hasAttention = !familyPartition.attention.isEmpty
             let hasActive = !familyPartition.active.isEmpty
@@ -1435,6 +1442,7 @@ struct SessionListView: View {
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
+                    isCachedPreview: actionState.isCachedPreview,
                     isSelected: isSelected,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
@@ -1460,7 +1468,7 @@ struct SessionListView: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(
                 SessionIndexRow.accessibilityValue(
-                    status: session.displayStatus(foregroundActivity: foregroundActivity),
+                    status: actionState.displayStatus(foregroundActivity: foregroundActivity),
                     sessionStatus: session.status,
                     isUnread: isUnread,
                     showsNeutralHistoryStatus: false,

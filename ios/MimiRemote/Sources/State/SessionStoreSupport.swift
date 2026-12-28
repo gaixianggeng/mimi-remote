@@ -121,7 +121,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
     /// 权威展示窗口达到单批预算但仍欠填时，保存下一批唯一允许继续的 opaque cursor。
     let continuationCursor: String?
     /// 仅记录当前权威 cursor 链实际扫描过的有序 ID；不能用整个工作区缓存冒充权威种子。
-    let scannedSessionIDs: [SessionID]
+    var scannedSessionIDs: [SessionID]
     let completedAt: Date
     /// 仅观测：当前权威首屏 cursor 链累计实际推进的远端页数（`.samePageRetry` 不计入；不参与业务判等）。
     var observedAdvancedPageCount: Int = 0
@@ -140,7 +140,7 @@ struct SessionListFirstPageResult {
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
-    let requestLineage: UUID?
+    let requestLineage: SessionListRead?
 }
 
 enum SessionListRequestSource: String {
@@ -213,7 +213,7 @@ struct SessionListFirstPageInFlight {
     let id: UUID
     let task: Task<SessionsPage, Error>
     let traversalControl: SessionListFirstPageTraversalControl
-    let requestLineage: UUID
+    let requestLineage: SessionListRead
     var fillsPresentationWindow: Bool = true
 }
 
@@ -1569,18 +1569,33 @@ struct SessionRestoreSnapshot: Codable, Equatable {
     let profileID: String?
     let endpoint: String
     let session: AgentSession
+    /// 预览的来源代次只在进程内有效。跨启动只保留约束，不能把占位内容当作联机详情兜底。
+    let requiresCurrentIndexEntry: Bool?
 
     init(profileID: String, endpoint: String, session: AgentSession) {
         self.profileID = profileID
-        self.endpoint = endpoint
-        self.session = session
+        self.endpoint = session.sessionIndexPreviewOrigin == nil ? endpoint : ""
+        self.session = Self.restoreReference(session)
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
     }
 
     /// 兼容 V1 测试和旧 SceneStorage；新写入一律使用 profileID。
     init(endpoint: String, session: AgentSession) {
         profileID = nil
         self.endpoint = endpoint
-        self.session = session
+        self.session = Self.restoreReference(session)
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
+    }
+
+    /// 预览只能按身份从当前索引找回。场景存储也不复制工作区名称、目录和显示文案。
+    private static func restoreReference(_ session: AgentSession) -> AgentSession {
+        guard session.sessionIndexPreviewOrigin != nil else { return session }
+        let runtime = session.runtimeProvider ?? session.source
+        return AgentSession(
+            id: session.id, projectID: session.projectID, project: "", dir: "", title: "",
+            status: "idle", source: runtime, runtimeProvider: runtime, resumeID: nil,
+            createdAt: nil, updatedAt: nil, canAcceptDirectInput: false
+        )
     }
 
     func matches(profileID currentProfileID: String?, endpoint currentEndpoint: String) -> Bool {
@@ -1855,17 +1870,6 @@ extension SessionStore {
         // 派生来源不会改变；只带部分字段的快照不能把已知的父会话抹掉。
         result.spawnedFromThreadID = result.spawnedFromThreadID ?? existing.spawnedFromThreadID
         result.sessionOrigin = result.sessionOrigin ?? existing.sessionOrigin
-        return result
-    }
-
-    func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        var result = incoming
-        // 最近用户活动在单次 App 生命周期内只前进不后退，避免服务端秒级时间或设备时钟差造成回跳。
-        if let existingRecency = sessionsByID[incoming.id]?.recencyAt,
-           existingRecency > (incoming.recencyAt ?? .distantPast) {
-            result.recencyAt = existingRecency
-        }
-        result.advancePiListActivity()
         return result
     }
 

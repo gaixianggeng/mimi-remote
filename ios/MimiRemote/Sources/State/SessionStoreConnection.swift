@@ -667,6 +667,7 @@ extension SessionStore {
         // 网络连接并取消重试。新凭据提交成功后 commitPreparedConnection 会显式解除该状态。
         connectionTermination = reason
         cancelRemoteSessionSearchRequestsPreservingResults()
+        // AppStore 的同步观察者同时处理这里与预检直接报告的凭据失效。
         appStore.markCredentialsInvalid()
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
@@ -970,6 +971,10 @@ extension SessionStore {
             return
         }
 
+        let read = beginIndependentSessionListRequest(
+            for: workspace, hostScope: appStore.activeHostScope, runtimeProvider: "claude"
+        )
+        defer { pendingSessionListReads.remove(read) }
         var cursor: String?
         var visitedCursors = Set<String>()
         while true {
@@ -982,10 +987,22 @@ extension SessionStore {
             )
             guard !Task.isCancelled,
                   webSocketReconnectGeneration == reconnectGeneration,
-                  selectedSessionID == session.id else {
+                  selectedSessionID == session.id,
+                  read.key.hostScope == appStore.activeHostScope, read.canSeed(session.id),
+                  connectionTermination == nil, !appStore.requiresRePairing else {
                 throw CancellationError()
             }
-            if page.sessions.contains(where: { $0.id == session.id }) {
+            if let match = page.sessions.first(where: { $0.id == session.id }) {
+                // 重连授权页也是新联机依据。仅恢复此条，不能把授权分页当作列表末页。
+                if invalidatedSessionPreviewIDs.contains(session.id) {
+                    guard !unavailableWorkspaceIDs.contains(workspace.id),
+                          let current = workspacesByID[workspace.id],
+                          standardizedSessionListPath(current.path) == read.key.workspacePath,
+                          SessionIndexStore.isSession(match, inRuntime: "claude"),
+                          match.cwdMissing != true, matchesSessionIndexDirectory(match.dir, current.path)
+                    else { throw AgentAPIError.invalidResponse }
+                    mergeSessionPage([self.session(match, in: current)])
+                }
                 return
             }
             guard page.hasMore else {
@@ -1061,6 +1078,7 @@ extension SessionStore {
             observeNativePromptSuggestion(event, lease: lease)
             return
         }
+        guard let event = eventForSessionProjection(event, sessionID: lease.sessionID) else { return }
         let sessionID = lease.sessionID
         let replayAckSocket = replayBoundarySocket(for: event, fallbackSessionID: sessionID)
         defer {
@@ -1131,6 +1149,8 @@ extension SessionStore {
         )
         HostSwitchSignpost.event("runtime_event_reducer_finished")
         guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
+        // 订阅快照经 actor 返回时可能已失去目录依据。保留正文事件，不采纳失效的行及其附带状态。
+        if output.upsertSessions.contains(where: { invalidatedSessionPreviewIDs.contains($0.id) }) { return }
         // reducer 的 actor 跳转期间可能已收到新轮次。落地前重新校验，确保旧完成
         // 既不会清新 activeTurnID，也不会单独把新轮次的状态覆写为 completed。
         if case .turnCompleted(let metadata) = event,
@@ -1370,6 +1390,17 @@ extension SessionStore {
         }
         let ownsSessionMutationBatch = beginEventReducerSessionMutationBatch()
         for session in output.upsertSessions {
+            guard !invalidatedSessionPreviewIDs.contains(session.id) else { continue }
+            // applyRuntimeEvent 已在归并前后核对主机和传输。Claude、AGY 和旧 Codex
+            // 没有共享回执连接，当前订阅返回的真实行同样可以确认预览。普通本地 upsert 仍不确认。
+            if isCachedPreviewSession(session.id) {
+                guard let preview = sessionsByID[session.id],
+                      canConfirmSessionPreview(session, replacing: preview) else { continue }
+                if let connection = session.codexStateConnection {
+                    guard appStore.activeRuntimeBundle?.codex.isCurrentReceiptConnection(connection) == true else { continue }
+                }
+                eventReducerSessionMutationBatch?.confirmedPreviewIDs.insert(session.id)
+            }
             upsert(session)
         }
         for (id, status) in output.statusUpdates {
@@ -1497,12 +1528,16 @@ extension SessionStore {
         }
         // 先退出 batch，再赋值 canonical sessions，保证 didSet 走正常的唯一重建路径。
         eventReducerSessionMutationBatch = nil
-        guard batch.sessions != sessions else {
+        guard !batch.confirmedPreviewIDs.isEmpty || batch.sessions != sessions else {
             // 中间 mutation 最终抵消时保持 no-op：不发布，也不触发昂贵索引重建。
             return
         }
         isPublishingEventReducerSessions = true
-        sessions = batch.sessions
+        if batch.confirmedPreviewIDs.isEmpty {
+            sessions = batch.sessions
+        } else {
+            commitLiveSessionIndex(batch.sessions, liveIDs: batch.confirmedPreviewIDs)
+        }
         isPublishingEventReducerSessions = false
         // 订阅 sessions/didSet 派生状态时到达的 output 必须紧跟本次 canonical 提交，
         // 再继续当前 output 的 status/error/disconnect 副作用，保持同步观察顺序。
@@ -2042,6 +2077,10 @@ extension SessionStore {
 
     func saveSessionListPreferences() {
         let profileID = appStore.notificationRoutingProfileID
+        sessionListPreferenceStore.save(committedSessionListPreferences(profileID: profileID), profileID: profileID)
+    }
+
+    func committedSessionListPreferences(profileID: String) -> SessionListPreferences {
         var preferences = SessionListPreferences(
             pinnedSessionIDs: pinnedSessionIDs,
             archivedSessionIDs: archivedSessionIDs,
@@ -2061,10 +2100,7 @@ extension SessionStore {
                 preferences.archivedSessionIDs.remove(key.sessionID)
             }
         }
-        sessionListPreferenceStore.save(
-            preferences,
-            profileID: profileID
-        )
+        return preferences
     }
 
     func reloadHistoryReadStates() {
@@ -2090,7 +2126,7 @@ extension SessionStore {
         // 同一份 sessions 快照里的完成共享观察时间，避免循环顺序制造虚假的先后关系。
         lazy var snapshotCompletionObservedAt = sessionListNow()
 
-        for session in sessions where !session.isLocalDraft {
+        for session in sessions where !session.isLocalDraft && !cachedPreviewSessionIDs.contains(session.id) {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
@@ -2200,6 +2236,7 @@ extension SessionStore {
 
     func readsHistoryOnSelection(_ session: AgentSession) -> Bool {
         selectedSessionID == session.id && session.codexStateConnection == nil
+            && !isCachedPreviewSession(session.id)
             && notificationNavigation.reading == nil && deferredNotificationRead?.lease != currentSelectionLease()
     }
 
@@ -2494,6 +2531,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -2591,8 +2629,15 @@ extension SessionStore {
             }
             return
         }
+        // 复查可能迟于切机、同 ID 目录迁移或下一次首屏。旧 4xx 不能清掉新目录的缓存。
+        let host = appStore.activeHostScope
+        let generation = appStore.connectionGeneration
+        let request = sessionPageRequestTokenByProjectID[workspace.id]
         let availability = await evaluateWorkspaceAvailability(workspace)
-        guard canApplyAfterAvailabilityCheck() else { return }
+        guard !Task.isCancelled, appStore.connectionGeneration == generation,
+              isCurrentWorkspaceIdentity(workspace, hostScope: host),
+              sessionPageRequestTokenByProjectID[workspace.id] == request,
+              canApplyAfterAvailabilityCheck() else { return }
         switch availability {
         case .unavailable(let message):
             markWorkspaceUnavailable(workspace.id)
@@ -2610,10 +2655,10 @@ extension SessionStore {
     }
 
     func markWorkspaceUnavailable(_ id: String) {
-        guard !unavailableWorkspaceIDs.contains(id) else {
-            return
+        if !unavailableWorkspaceIDs.contains(id) {
+            unavailableWorkspaceIDs.insert(id)
         }
-        unavailableWorkspaceIDs.insert(id)
+        handleWorkspaceMarkedUnavailableForSessionIndexCache(projectID: id)
     }
 
     func clearWorkspaceUnavailable(_ id: String) {
@@ -2623,7 +2668,14 @@ extension SessionStore {
         unavailableWorkspaceIDs.remove(id)
     }
 
-    func sessionForExplicitSelection(_ item: AgentSession) -> AgentSession {
+    func sessionForExplicitSelection(_ item: AgentSession) -> AgentSession? {
+        if let origin = item.sessionIndexPreviewOrigin {
+            guard origin == sessionIndexPreviewOrigin else { return nil }
+            return currentSessionMatchingPreview(item)
+        }
+        if invalidatedSessionPreviewIDs.contains(item.id) {
+            return recoverSearchedPreview(item)
+        }
         if let workspace = workspaceForSession(item) {
             let aligned = session(item, in: workspace)
             upsert(aligned)
@@ -2978,6 +3030,7 @@ extension SessionStore {
         isCreatingPullRequest = false
         isRefreshingPullRequestStatus = false
         unavailableWorkspaceIDs = []
+        clearCachedSessionIndexPreviewState()
         sessions = []
         setExpandedProjectIDs([])
         setShowingAllSessionProjectIDs([])
@@ -3098,7 +3151,13 @@ extension SessionStore {
     }
 
     func upsert(_ session: AgentSession) {
-        let session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
+        guard !invalidatedSessionPreviewIDs.contains(session.id) else { return }
+        var session = sessionPreparedForStorage(alignSessionToKnownWorkspace(session))
+        if isCachedPreviewSession(session.id) {
+            // 当前订阅已确认的行可跨切机恢复。仅本地更新的行仍须拒绝旧代次点击。
+            let confirmed = eventReducerSessionMutationBatch?.confirmedPreviewIDs.contains(session.id) == true
+            session.sessionIndexPreviewOrigin = confirmed ? nil : sessionIndexPreviewOrigin
+        }
         syncRuntimeActivity(with: session)
         contextStore.upsert(from: session)
         if let batch = eventReducerSessionMutationBatch {

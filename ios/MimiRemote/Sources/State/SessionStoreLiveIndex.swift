@@ -33,6 +33,67 @@ extension SessionStore {
         }
     }
 
+    /// 点读可能在新目录找到同一 ID。必须先核对原始归属，再按当前工作区投影。
+    func canConfirmSessionPreview(_ incoming: AgentSession, replacing existing: AgentSession) -> Bool {
+        guard incoming.id == existing.id,
+              !existing.isUnavailableSessionPreview, !invalidatedSessionPreviewIDs.contains(existing.id),
+              connectionTermination == nil, !appStore.requiresRePairing,
+              !unavailableWorkspaceIDs.contains(existing.projectID),
+              SessionIndexStore.isSession(incoming, inRuntime: existing.runtimeProvider ?? existing.source),
+              let workspace = workspacesByID[existing.projectID],
+              incoming.projectID == workspace.id || incoming.projectID == workspace.rootProjectID
+        else { return false }
+        return matchesSessionIndexDirectory(existing.dir, workspace.path)
+            && matchesSessionIndexDirectory(incoming.dir, workspace.path)
+    }
+
+    /// 后台列表、实时订阅和缓冲回放共享同一条规则。不能从快照的字段是否变化推断来源，
+    /// 例如真实的 idle 通知可能与上一次点读完全相同。
+    func eventForSessionProjection(_ event: AgentEvent, sessionID: SessionID) -> AgentEvent? {
+        guard var update = event.partialSession else {
+            let incoming: AgentSession
+            switch event {
+            case .session(let session) where isCachedPreviewSession(session.id):
+                incoming = session
+            case .sessionRow(let row, _) where isCachedPreviewSession(row.id):
+                incoming = AgentSession(row: row)
+            default:
+                return event
+            }
+            guard let existing = sessionsByID[incoming.id],
+                  canConfirmSessionPreview(incoming, replacing: existing) else { return nil }
+            return event
+        }
+        guard update.id == sessionID, let current = sessionsByID[sessionID],
+              !invalidatedSessionPreviewIDs.contains(sessionID), !current.isUnavailableSessionPreview,
+              SessionIndexStore.isSession(current, inRuntime: update.runtimeProvider ?? update.source)
+        else { return nil }
+        if update.eventContent == .rateLimit {
+            updateSession(sessionID) { $0.rateLimit = update.rateLimit }
+            return nil
+        }
+        if isCachedPreviewSession(sessionID) {
+            guard update.eventContent != .local, update.projectID == current.projectID,
+                  matchesSessionIndexDirectory(current.dir, update.dir) else { return nil }
+        }
+        switch update.eventContent {
+        case .title:
+            updateSession(sessionID) { $0.title = update.title }
+        case .goal:
+            if let goal = update.goal {
+                applyThreadGoal(goal, fallbackSessionID: sessionID)
+            } else {
+                clearThreadGoal(sessionID: sessionID)
+            }
+        case .local:
+            update.eventContent = .snapshot
+            return .session(update)
+        case .snapshot, .rateLimit:
+            break
+        }
+        return nil
+    }
+
     /// 终端首条消息还没有对应的列表行。只补查询已打开目录的 Pi 首屏，保留其他页和正在浏览的会话。
     func refreshDiscoveredPiSessions(cwd: String, workspaceID: String, host: HostScope) async {
         guard appStore.activeHostScope == host, WorkspaceMergedSessionRefreshScope.canLoadPages(in: self),
@@ -61,8 +122,21 @@ extension SessionStore {
             guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
                   SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
         }
+        if incoming.eventContent != .snapshot,
+           eventForSessionProjection(.session(incoming), sessionID: incoming.id) == nil { return }
         let previousSession = existing
         let wasRunning = existing.isRunning
+        let wasPreview = isCachedPreviewSession(incoming.id)
+        if wasPreview {
+            // 状态推送不负责重建目录归属。失效、迁移或同 ID 的异目录预览要等真实页面重新确认。
+            guard canConfirmSessionPreview(incoming, replacing: existing) else { return }
+        }
+        // 普通状态推送只能刷新已有的同目录确认。目录撤权或清除后需要新的联机行。
+        if wasPreview || (sessionIndexConfirmedAtByID[existing.id] != nil
+            && existing.projectID == incoming.projectID
+            && matchesSessionIndexDirectory(existing.dir, incoming.dir)) {
+            clearCachedPreviewMarkers(for: [incoming.id])
+        }
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
@@ -72,6 +146,19 @@ extension SessionStore {
         }
         updateSession(incoming.id) { item in
             let previous = item
+            if wasPreview {
+                item.sessionIndexPreviewOrigin = incoming.sessionIndexPreviewOrigin
+                // 实时索引可能早于列表响应。撤下缓存标记时也要替换离线占位文案。
+                if !incoming.title.isEmpty { item.title = incoming.title }
+                if listProjectionBySessionID[incoming.id] == nil {
+                    item.preview = incoming.preview
+                    item.updatedAt = incoming.updatedAt
+                }
+                if recentActivityProjectionBySessionID[incoming.id] == nil {
+                    // 离线日期不能充当真实完成版本，缺失时按联机行的其他版本字段判断。
+                    item.recencyAt = incoming.recencyAt
+                }
+            }
             item.status = incoming.status
             item.activeTurnID = incoming.activeTurnID
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
@@ -91,7 +178,13 @@ extension SessionStore {
             } else if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
                 item.externalSyncState = nil
             }
-            if item.writerHeldElsewhere != true {
+            if incoming.codexStateConnection != nil {
+                // 实时行可能早于目录提交。先按列表相同的连接、版本和推送顺序归并，再发布一次。
+                item.copyCodexConnection(from: incoming)
+                item.codexReceipt = incoming.codexReceipt
+                item.codexPageNotices = incoming.codexPageNotices
+                reconcileCodexState(&item, after: previous)
+            } else if item.writerHeldElsewhere != true {
                 item.desktopTurn = nil
             } else if item.codexStateConnection != nil && item.desktopTurn == nil {
                 item.desktopTurn = .unknown
@@ -116,7 +209,7 @@ extension SessionStore {
             || incoming.externalSyncState?.lastSyncReason == .released
             || (incoming.externalSyncState?.transcriptRevision != nil
                 && incoming.externalSyncState?.transcriptRevision != previousSession.externalSyncState?.transcriptRevision)
-        if existing.codexStateConnection != nil {
+        if existing.codexStateConnection != nil || incoming.codexStateConnection != nil {
             prepareCodexSyncScope()
             if sessionsByID[incoming.id]?.writerHeldElsewhere == true {
                 if hasExternalSyncSignal || existing.writerHeldElsewhere != true {
@@ -128,6 +221,11 @@ extension SessionStore {
                 codexSessionSync.confirmedRunning[incoming.id] = nil
                 codexSessionSync.changed.remove(incoming.id)
             }
+        }
+        if wasPreview, !isCachedPreviewSession(incoming.id), !didChange {
+            // 真实状态恰好等于回放值时，updateSession 不会触发 sessions.didSet。
+            synchronizeHistoryReadStates()
+            scheduleSessionIndexDiskCachePersist()
         }
         guard didChange || hasExternalSyncSignal else {
             return
@@ -169,6 +267,7 @@ extension SessionStore {
                 // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
                 scheduleSessionListReconciliation(projectID: existing.projectID)
             }
+            scheduleSessionIndexDiskCachePersist()
         }
         if let updated = sessionsByID[incoming.id] {
             handleExternalSessionStatusUpdate(
@@ -209,6 +308,8 @@ extension AppStore {
         bundle.setSessionIndexObserver { [weak self, weak bundle] session in
             Task { @MainActor in
                 guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                if let connection = session.codexStateConnection,
+                   !bundle.codex.isCurrentReceiptConnection(connection) { return }
                 self.sessionIndexObserver?(session)
             }
         }
