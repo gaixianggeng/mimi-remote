@@ -47,6 +47,7 @@ struct ConnectionSwitchSupersession {
 
 struct HostSwitchNotice: Equatable {
     let id = UUID()
+    let targetProfileID: String
     let targetName: String
     let targetRoute: ConnectionProfileRoute?
     let thisTimeMethod: HostSwitchConnectionMethod
@@ -311,6 +312,7 @@ extension SessionStore {
                 committedMethod = .unknown
             }
             hostSwitchNotice = HostSwitchNotice(
+                targetProfileID: id,
                 targetName: appStore.activeConnectionProfile?.displayName ?? pendingTargetName,
                 targetRoute: pendingTargetRoute,
                 thisTimeMethod: committedMethod,
@@ -913,6 +915,9 @@ extension SessionStore {
             reloadQueuedTurns()
         } else if appStore.activeHostScope != previousHostScope {
             // 相同设置重新提交也会发布新的 Host 代次。
+            prepareCodexSyncScope()
+            let restored = sessionsWithoutDesktopRunEvidence(sessions)
+            if restored != sessions { sessions = restored }
             resetThreadGoalOperations()
             if appServerModelRefreshLease?.hostScope == previousHostScope {
                 appServerModelRefreshLease = nil
@@ -962,6 +967,15 @@ extension SessionStore {
         )
     }
 
+    // 旧代次的探测不能续期。保留回执和占用，等待新连接复核运行状态。
+    private func sessionsWithoutDesktopRunEvidence(_ rows: [AgentSession]) -> [AgentSession] {
+        var restored = rows
+        for index in restored.indices {
+            if case .running = restored[index].desktopTurn { restored[index].desktopTurn = .unknown }
+        }
+        return restored
+    }
+
     private func applyHostWarmSnapshot(_ snapshot: HostWarmSnapshot) {
         guard snapshot.profileID == appStore.activeHostScope.profileID else {
             return
@@ -969,7 +983,7 @@ extension SessionStore {
         setProjectsIfChanged(snapshot.projects)
         setRecentWorkspacesIfChanged(snapshot.recentWorkspaces)
         setSidebarProjectsIfChanged(snapshot.sidebarProjects)
-        sessions = snapshot.sessions
+        sessions = sessionsWithoutDesktopRunEvidence(snapshot.sessions)
         if let projectID = snapshot.selectedProjectID {
             sessionPageCursorByProjectID[projectID] = snapshot.selectedProjectCursor
             sessionHasMoreByProjectID[projectID] = snapshot.selectedProjectHasMore

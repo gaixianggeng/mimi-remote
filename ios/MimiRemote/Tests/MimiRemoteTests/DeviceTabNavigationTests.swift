@@ -416,8 +416,14 @@ final class DeviceTabNavigationTests: XCTestCase {
         let profile = ConnectionProfile(
             id: "other", displayName: "Mac", endpoint: "https://other.example.invalid", lastSuccessfulAt: nil
         )
+        let current = ConnectionProfile(
+            id: "current", displayName: "Mac", endpoint: "https://current.example.invalid", lastSuccessfulAt: nil
+        )
+        let model = ConnectionProfileSettingsModel(profiles: [current, profile], activeProfileID: current.id)
+        let item = try XCTUnwrap(model.others.first)
+        XCTAssertEqual(item.displayName, "Mac (2)")
         let other = ConnectionOtherComputerRow(
-            item: .init(profile: profile, isCurrent: false),
+            item: item,
             isVerifying: false,
             isSwitchDisabled: false,
             onSwitch: {},

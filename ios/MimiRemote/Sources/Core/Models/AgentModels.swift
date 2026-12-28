@@ -119,7 +119,14 @@ struct AgentSession: Identifiable, Codable, Hashable {
     var writerHeldElsewhere: Bool? = nil
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
     var codexStateConnection: UUID?
+    var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?
+    // 补页期间随已返回的行传递，只有实际落库时才按通知处理。不会写入历史或跨连接复用。
+    var codexPageNotices: [CodexReadReceipt] = []
+    // 同一次补页中被后页覆盖的版本，只用于识别重播，不作为当前回执。
+    var codexPageReplacedRevisions: [String] = []
+    // 同版手动未读在连续补页中首次出现的记录。只用于判断本次停留，入库后清空。
+    var codexPageFirstManual: CodexReadReceipt?
     var desktopTurn: CodexDesktopTurn?
     /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
     var externalSyncState: ExternalSessionSyncState? = nil

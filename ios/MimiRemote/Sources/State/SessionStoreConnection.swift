@@ -2066,7 +2066,7 @@ extension SessionStore {
 
     /// 把会话快照归并到本机已读水位。初次见到的旧历史直接建立已读基线，避免升级后
     /// 所有旧会话一起亮点；只有观察到运行结束或稳定完成版本前进时才产生未读。
-    func synchronizeHistoryReadStates() {
+    func synchronizeHistoryReadStates(releasedDesktopEnd: (id: SessionID, turnID: TurnID)? = nil) {
         #if DEBUG
         historyReadSyncCountForTesting += 1
         #endif
@@ -2079,8 +2079,10 @@ extension SessionStore {
             var state = next[session.id] ?? SessionHistoryReadState()
             let previousState = state
 
-            if session.desktopTurn == .unknown { continue }
-            if session.blocksHistoryRead {
+            // 释放探测已核对同一轮的终态，清除占用前列表行仍可能显示运行或等待复核。
+            let releasedTurn = releasedDesktopEnd?.id == session.id ? releasedDesktopEnd?.turnID : nil
+            if session.desktopTurn == .unknown, releasedTurn == nil { continue }
+            if session.blocksHistoryRead, releasedTurn == nil {
                 state.observedRunning = true
                 // 新一轮运行开始后，上一轮“刚完成”立即失效；终态快照不完整时也不能让旧时间重新泄漏。
                 state.completionObservedAt = nil
@@ -2093,11 +2095,18 @@ extension SessionStore {
                 }
             } else {
                 let readOnSelection = readsHistoryOnSelection(session)
+                let desktopEnd = releasedTurn ?? session.completedDesktopTurnID
+                // 列表可能先带回下一轮的时间，仍沿用上次探测的终态。保留上轮水位，
+                // 以便下一次直接释放占用而没探测到新终态时，仍能比较到这次进展。
+                if let desktopEnd, desktopEnd == state.latestCompletion?.turnID,
+                   !state.observedRunning, releasedTurn == nil {
+                    continue
+                }
                 let completedAfterObservedRunning = state.observedRunning
-                    && (state.pendingExternalTurn != true || session.confirmedBoundary(for: state.pendingTurnID))
+                    && (state.pendingExternalTurn != true || (desktopEnd != nil && desktopEnd == state.pendingTurnID))
                 let version = SessionCompletionVersion(
                     session: session,
-                    completedTurnID: completedAfterObservedRunning ? state.pendingTurnID : nil
+                    completedTurnID: completedAfterObservedRunning ? state.pendingTurnID : desktopEnd
                 )
                 guard version.hasStableSignal else {
                     continue
@@ -2184,7 +2193,8 @@ extension SessionStore {
     }
 
     func canChangeHistoryReadState(_ session: AgentSession) -> Bool {
-        guard !session.blocksHistoryRead else { return false }
+        guard !session.blocksHistoryRead,
+              !session.defersDesktopReceipt(historyReadStateBySessionID[session.id]) else { return false }
         if let receipt = session.codexReceipt {
             return receipt.connectionID == session.codexStateConnection && session.allowsDirectInput
         }
@@ -2203,6 +2213,10 @@ extension SessionStore {
             return
         }
         if deferredNotificationRead?.lease.sessionID == sessionID { deferredNotificationRead = nil }
+        // 主动读回只解除这次停留的本机标记，后续回复仍须经过可见性校验。
+        if codexSessionSync.manualUnread[sessionID] == currentSelectionLease() {
+            codexSessionSync.manualUnread[sessionID] = nil
+        }
         state.readCompletion = latest
         state.manualUnreadCompletion = nil
         historyReadStateBySessionID[sessionID] = state
@@ -2245,6 +2259,7 @@ extension SessionStore {
         var completed: [SessionID: Date] = [:]
         for session in sessions where !session.blocksHistoryRead {
             let state = states[session.id]
+            if session.defersDesktopReceipt(state) { continue }
             if session.codexReceipt?.unread ?? state?.isUnread ?? false { unread.insert(session.id) }
             if let date = state?.completionObservedAt { completed[session.id] = date }
         }
@@ -2717,6 +2732,8 @@ extension SessionStore {
         }
         if selectedSessionID != sessionID {
             selectedSessionID = sessionID
+        } else {
+            sessionVisitStartedAt = DispatchTime.now().uptimeNanoseconds
         }
         let committedLease = currentSelectionLease()
         deferredNotificationRead = reason == .notification && notificationNavigation.reading != nil ? (committedLease, nil) : nil
@@ -2972,6 +2989,7 @@ extension SessionStore {
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
         deferredSessionLibraryCommits.removeAll()
+        codexSessionSync.deferredNotices.removeAll()
         scrollingConversationOwners.removeAll()
         scrollingSessionListOwners.removeAll()
         isWorkspaceHorizontalScrollActive = false
@@ -2994,6 +3012,7 @@ extension SessionStore {
         historyLoadJobsBySessionID = [:]
         historyLoadJobTokenBySessionID = [:]
         historyLoadedSignatureBySessionID = [:]
+        historyReadEvidenceBySessionID = [:]
         historyLoadedQualityBySessionID = [:]
         cancelAllHistoryItemEnrichment()
         deferredFullHistorySessionIDs = []
