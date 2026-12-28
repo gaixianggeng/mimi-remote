@@ -428,7 +428,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/release.yml|.github/workflows/nightly.yml|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-release-source.sh|scripts/verify-release.sh|scripts/ios_testflight_*|config/release/*|docs/nightly-release.md)
+    .github/workflows/release.yml|.github/workflows/nightly.yml|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-release-source.sh|scripts/check-release-studio*.py|scripts/test-release-studio.py|scripts/verify-release.sh|scripts/ios_testflight_*|config/release/*|docs/nightly-release.md)
       has_release_control=true
       ;;
   esac
@@ -448,7 +448,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    packaging/*|.goreleaser.yml|scripts/check-packaging.sh|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/verify-release.sh|scripts/build-*-installer.*|scripts/check-*-installer.*|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh)
+    packaging/*|.goreleaser.yml|scripts/check-packaging.sh|scripts/check-release-studio*.py|scripts/test-release-studio.py|scripts/check-release-prerequisites.sh|scripts/install-linux*.sh|scripts/test-install-linux*.sh|scripts/verify-release.sh|scripts/build-*-installer.*|scripts/check-*-installer.*|scripts/test-macos-installer-signing.sh|scripts/macos-installer-publish.py|scripts/macos-installer-signing.sh)
       has_packaging_control=true
       ;;
   esac

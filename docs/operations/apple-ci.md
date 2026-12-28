@@ -192,7 +192,7 @@ python3 -I -B scripts/ci-queue.py "$RUN_ID" --head "$HEAD_SHA"
 - `ios_full=true` 时，PR Gate 调用 `iOS Full Tests`。Studio 用 `ios_ui` 单独证明预检和 UI，核心由同一份全量结果核对。只有 `full` 的有效凭证或托管全量通过后，才能合并。两种 iOS 凭证不可互换。
 - 托管回退共用 M5 模拟器准备步骤，按 Git 模块树、构建脚本、依赖锁和工具链取缓存。只有 main 推送的核心回归通过后才保存模拟器缓存。
 
-[Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 GitHub 验证和正式发布仍走原有 GitHub 环境。不可用其他 Xcode 的试验数据替代正式记录。
+[Internal TestFlight Nightly](../nightly-release.md) 由 Studio 独立定时执行。手动触发的 iOS 验证和正式发布仍走原有 GitHub 环境。[桌面端发布](studio-release.md)由 Studio 独立完成 Mac 构建、签名与公证。不可用其他 Xcode 的试验数据替代正式记录。
 Studio 对已有快照只读比对，不重录。改动快照基线、完整测试入口或测试清点脚本时，
 Studio 仍用固定的 Xcode 27.3 和 iOS 26.2 跑完整 XCTest，通过后发布 `Studio Apple / full`。
 Studio 发现差异时不发布成功证据，也不在 Studio 上重录。

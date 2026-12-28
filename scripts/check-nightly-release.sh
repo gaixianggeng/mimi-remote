@@ -568,9 +568,8 @@ linux = release_jobs.fetch("linux-smoke")
 fail_check("Release 正式构建必须等待全部来源、安全和构建门禁") unless
   Array(prepare["needs"]).sort ==
     %w[source-trust verify-safety verify verify-windows].sort
-fail_check("Release 必须先生成正式归档再交给 Linux 门禁") unless
-  step(prepare, "Prepare signed release artifacts").dig("with", "args") == "release --clean --skip=publish" &&
-    !prepare.key?("permissions") &&
+fail_check("Release 必须先验签再交给 Linux 门禁") unless
+  !prepare.key?("permissions") &&
     prepare.dig("outputs", "linux_artifacts") == "${{ steps.linux-assets.outputs.artifact-id }}"
 fail_check("Linux 配对检查必须用匹配的两个原生 runner 执行，且只读取受信构建产物") unless
   linux["if"] == "github.repository == 'gaixianggeng/mimi-remote'" &&
@@ -631,11 +630,20 @@ fail_check("Windows 发布 job 必须使用 Windows runner 和最小 contents:wr
   fail_check("Release #{job_name} 没有 checkout source-trust 验证的 immutable SHA") unless
     checkout && checkout.dig("with", "ref").to_s.include?("needs.source-trust.outputs.tag_sha")
 end
-%w[verify prepare-release].each do |job_name|
-  goreleaser_step_name = job_name == "verify" ? "Build release snapshot" : "Prepare signed release artifacts"
-  goreleaser_step = step(release_jobs.fetch(job_name), goreleaser_step_name)
-  fail_check("Release #{job_name} 的 GoReleaser 没有绑定 source-trust 校验的 RELEASE_TAG") unless
-    goreleaser_step.dig("env", "GORELEASER_CURRENT_TAG") == "${{ env.RELEASE_TAG }}"
+{"verify" => "verify", "prepare-release" => "receive", "release" => "promote"}.each do |name, action|
+  job = release_jobs.fetch(name)
+  verifier = step(job, "Checkout trusted release verifier")
+  command = step(job, "Studio #{action}")
+  expected_env = { "TAG_SHA" => "${{ needs.source-trust.outputs.tag_sha }}" }
+  expected_env["GH_TOKEN"] = "${{ github.token }}" unless action == "verify"
+  fail_check("Release #{name} 必须使用受信主线验签并绑定已验证 tag") unless
+    job["runs-on"] == "ubuntu-latest" && !job.key?("continue-on-error") &&
+    verifier.keys.sort == %w[name uses with] && verifier["uses"] == release_trust_checkout["uses"] &&
+    verifier.dig("with", "ref") == "${{ github.sha }}" && verifier.dig("with", "path") == ".studio" &&
+    verifier.dig("with", "persist-credentials") == false &&
+    step_index(job, verifier["name"]) < step_index(job, command["name"]) &&
+    command.keys.sort == %w[env name run] && command["env"] == expected_env &&
+    command["run"] == "python3 -I -B .studio/scripts/check-release-studio.py #{action}"
 end
 fail_check("Release workflow 不得从 dispatch 的 main ref 推导发布版本") if
   release.to_s.include?("GITHUB_REF_NAME")
@@ -1249,7 +1257,9 @@ File.write(workflow_path, YAML.dump(workflow))
 RUBY
   expect_failure 'Homebrew Tap 必须在 checkout 前核对公开 Release 的归档'
   cp "$ROOT_DIR/.github/workflows/release.yml" "$test_root/.github/workflows/release.yml"
-  mutate_release 'args: release --clean --skip=publish' 'args: release --clean'
+  mutate_release 'check-release-studio.py receive' 'check-release-studio.py verify'
+  mutate_release 'check-release-studio.py promote' 'check-release-studio.py verify'
+  mutate_release 'name: Studio verify' $'name: Studio verify\n        continue-on-error: true'
   mutate_release 'GOFLAGS=-json bash ./scripts/test-linux-tailcat-package.sh "$binary"' 'true'
   mutate_release 'run: bash ./scripts/check-release-source.sh --check' 'run: echo bypassed'
   mutate_release 'needs: source-trust' 'needs: []'
@@ -1282,7 +1292,7 @@ RUBY
       - verify-windows'
   mutate_release 'environment: production-release' 'environment: bypass-release'
   mutate_release 'fetch-depth: 0' 'fetch-depth: 1'
-  mutate_release 'GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}' 'GORELEASER_CURRENT_TAG: v0.0.0'
+  mutate_release 'TAG_SHA: ${{ needs.source-trust.outputs.tag_sha }}' 'TAG_SHA: v0.0.0'
   mutate_release 'permissions:
   contents: read' 'permissions:
   contents: write'
