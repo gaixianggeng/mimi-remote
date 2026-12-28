@@ -16,6 +16,28 @@ struct HistoryLoadSignature: Equatable {
     }
 }
 
+/// 旧主机或超长回合会从实时读取回退到普通历史。只有发起请求时的连接和
+/// 会话选择仍有效，才可以用这次拒绝终止当前连接。
+struct AgyHistoryReadOwner {
+    private let connection: ConnectionProbeScope
+    private let selection: SessionSelectionLease
+
+    @MainActor
+    init?(_ store: SessionStore, session: AgentSession?) {
+        guard let session, session.runtimeProvider == "agy", store.selectedSessionID == session.id else { return nil }
+        connection = ConnectionProbeScope(store.appStore)
+        selection = store.currentSelectionLease()
+    }
+
+    @MainActor
+    func handleRefusal(_ error: Error, in store: SessionStore) -> Bool {
+        guard !Task.isCancelled, connection.canVerify(store.appStore),
+              store.isSelectionLeaseCurrent(selection), store.connectionTermination == nil,
+              !store.isAppInBackground, !store.isNetworkUnavailable else { return false }
+        return store.terminateConnectionIfCredentialsInvalid(error)
+    }
+}
+
 // 加载会话历史，处理预算、进度、同步与翻页。
 extension SessionStore {
     func markEmptyHistoryLoaded(for session: AgentSession) {
@@ -194,7 +216,8 @@ extension SessionStore {
             showsProgress: shouldShowProgress,
             requiresForegroundReporting: !quiet,
             foregroundSuccessStatusMessage: quiet ? nil : successStatusMessage,
-            foregroundSelectionLease: quiet ? nil : currentSelectionLease()
+            foregroundSelectionLease: quiet ? nil : currentSelectionLease(),
+            agyHistoryOwner: AgyHistoryReadOwner(self, session: session)
         )
         historyLoadJobsBySessionID[session.id] = job
         if shouldShowSavingsNotice {
@@ -506,6 +529,7 @@ extension SessionStore {
             return false
         }
         let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
+        if current.agyHistoryOwner?.handleRefusal(underlying, in: self) == true { return false }
         if CodexAppServerConnectionError.isAgyAdapterFailure(underlying), !effectiveQuiet {
             let message = UserFacingError(underlying).message
             // 历史请求和实时订阅可能同时失败，只显示一条带重试入口的提示。

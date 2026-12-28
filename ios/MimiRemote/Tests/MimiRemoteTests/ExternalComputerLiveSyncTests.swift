@@ -2198,6 +2198,91 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         XCTAssertTrue(store.conversationStore.messages(for: row.id).isEmpty, "失去读取权后不能写回摘要")
     }
 
+    @MainActor
+    func testAgyOldHostRejectsFullHistoryBeforeReleaseReconnects() async throws {
+        try await checkAgyFallbackRefusal(items: false)
+    }
+
+    @MainActor
+    func testAgyOldHostRejectsItemsDuringFullHistoryFallback() async throws {
+        try await checkAgyFallbackRefusal(items: true)
+    }
+
+    @MainActor
+    func testAgyOldHostRefusalCannotRetireAnotherSelectionOrOldCredentials() async throws {
+        for items in [false, true] {
+            try await checkAgyFallbackRefusal(items: items, leave: true)
+            try await checkAgyFallbackRefusal(items: items, outdated: true)
+        }
+    }
+
+    @MainActor
+    private func checkAgyFallbackRefusal(items: Bool, leave: Bool = false, outdated: Bool = false) async throws {
+        let socket = MockWebSocketClient()
+        let (store, client, project) = makeRichMockTestStore(socket: socket)
+        defer {
+            client.messagesPageHandler = nil
+            client.historyTurnItemsHandler = nil
+            store.stopAllExternalLiveSync()
+            store.disconnectWebSocket()
+        }
+        var row = makeSession(
+            id: "agy-fallback", projectID: project.id, title: "AGY",
+            status: "history", source: "agy", runtimeProvider: "agy"
+        )
+        row.canAcceptDirectInput = true
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        let current = try XCTUnwrap(store.appStore.authenticatedCredentialFingerprint)
+        let rejected = AgentAPIError.credentialsInvalid(status: 401, credentialFingerprint: outdated ? UUID().uuidString : current)
+        client.latestTurnHandler = { _ in
+            throw CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable("thread/turns/list")
+        }
+        client.messagesPageHandler = { _, _, _, _ in
+            if !items {
+                if leave { await MainActor.run { store.setSelectedSessionID(nil) } }
+                throw rejected
+            }
+            let continuation = HistoryTurnItemsContinuation(
+                turnID: "legacy", turn: ["id": .string("legacy"), "status": .string("completed")],
+                turnIndex: 0, itemOffset: 0, cursor: nil, pageLimit: 50, threadIsActive: false,
+                isLatestTurn: true, hasVisibleUserMessageBefore: false
+            )
+            let summary = CodexHistoryMessage(
+                id: "appserver:legacy:summary", role: "user", content: "旧版摘要",
+                createdAt: Date(), turnID: "legacy", itemID: "summary", turnLifecycle: .completed
+            )
+            return HistoryMessagesPage(
+                messages: [summary], itemContinuations: [continuation],
+                turnStates: [HistoryTurnState(id: "legacy", lifecycle: .completed)]
+            )
+        }
+        client.historyTurnItemsHandler = { _, _ in
+            if leave { await MainActor.run { store.setSelectedSessionID(nil) } }
+            throw rejected
+        }
+        var held = row
+        held.canAcceptDirectInput = false
+        held.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: 42)
+        held.externalSyncState = ExternalSessionSyncState(activity: .busy, lastSyncReason: .ownership)
+        store.applyLiveSessionIndexUpdate(held)
+        row.externalSyncState = ExternalSessionSyncState(activity: .idle, transcriptRevision: "end", lastSyncReason: .released)
+        store.applyLiveSessionIndexUpdate(row)
+        let task = try XCTUnwrap(store.externalLiveSyncState.releaseTasksBySessionID[row.id])
+        await task.value
+        await store.historyItemEnrichmentBySessionID[row.id]?.task?.value
+        XCTAssertEqual(client.requestedCursors.count, 1)
+        XCTAssertEqual(client.requestedItemCursors.count, items ? 1 : 0)
+        let shouldTerminate = !leave && !outdated
+        XCTAssertEqual(store.connectionTermination, shouldTerminate ? .credentialsInvalid : nil)
+        XCTAssertEqual(store.appStore.requiresRePairing, shouldTerminate)
+        if shouldTerminate {
+            XCTAssertNil(store.externalLiveSyncState.agyRelease)
+            XCTAssertNil(store.connectedSessionID)
+            if !items { XCTAssertTrue(socket.connectedSessionIDs.isEmpty) }
+        }
+    }
+
     // MARK: - Helpers
 
     @MainActor
@@ -2285,7 +2370,7 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
 
     @MainActor
     private func makeRichMockTestStore(
-        sessions: [AgentSession] = []
+        sessions: [AgentSession] = [], socket: MockWebSocketClient? = nil
     ) -> (SessionStore, ExternalLiveSyncRichMockClient, AgentProject) {
         let project = makeProject(id: "proj-1")
         let appStore = makeIsolatedAppStore()
@@ -2299,7 +2384,8 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
                 workspaces: [AgentWorkspace(project: project)],
                 endpoint: appStore.endpoint
             ),
-            clientFactory: { client }
+            clientFactory: { client },
+            webSocketFactory: { socket ?? MockWebSocketClient() }
         )
         return (store, client, project)
     }

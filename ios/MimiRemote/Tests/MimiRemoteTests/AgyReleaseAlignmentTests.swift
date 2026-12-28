@@ -114,6 +114,56 @@ extension ExternalComputerLiveSyncTests {
     }
 
     @MainActor
+    func testAgyReleaseSurvivesNetworkLossReportedAfterTransientRetriesEnd() async throws {
+        try await checkAgyLateNetworkLoss(hasRevision: true)
+        try await checkAgyLateNetworkLoss(hasRevision: false)
+    }
+
+    @MainActor
+    private func checkAgyLateNetworkLoss(hasRevision: Bool) async throws {
+        var row = agyWritableRow()
+        let (store, box, _) = makeTestStore(sessions: [row], socket: MockWebSocketClient())
+        defer { store.stopAllExternalLiveSync() }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+        store.upsert(row)
+        store.setSelectedSessionID(row.id)
+        var reads = 0
+        box.handler = { _ in
+            reads += 1
+            if reads <= 2 { throw URLError(.timedOut) }
+            return HistoryMessagesPage(messages: [])
+        }
+        if hasRevision {
+            row.externalSyncState = ExternalSessionSyncState(
+                activity: .idle, transcriptRevision: "last", lastSyncReason: .released
+            )
+        } else {
+            store.applyLiveSessionIndexUpdate(agyHeldRow(row))
+        }
+        store.applyLiveSessionIndexUpdate(row)
+        try await waitUntil { reads == 2 && store.externalLiveSyncState.releaseTasksBySessionID[row.id] == nil }
+        store.reconcileExternalLiveSyncForSelectedSession()
+        XCTAssertNil(store.externalLiveSyncState.releaseTasksBySessionID[row.id], "在线时重试必须有上限")
+        XCTAssertNil(store.externalLiveSyncState.agyRelease?.completed)
+
+        // NWPath 的断网通知可能晚于两次历史超时。恢复连接时服务端不一定再发一遍释放。
+        store.applyNetworkReachabilityStatus(.init(sequence: 11, status: .unsatisfied))
+        XCTAssertTrue(store.isNetworkUnavailable)
+        store.applyNetworkReachabilityStatus(.init(sequence: 12, status: .satisfied))
+        await store.networkRecoveryTask?.value
+        await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
+        XCTAssertEqual(reads, 3, "系统晚报断网时应补齐未完成的终态")
+        if hasRevision {
+            XCTAssertEqual(store.externalLiveSyncState.agyRelease?.completed?.transcriptRevision, "last")
+        }
+        store.applyNetworkReachabilityStatus(.init(sequence: 13, status: .unsatisfied))
+        store.applyNetworkReachabilityStatus(.init(sequence: 14, status: .satisfied))
+        await store.networkRecoveryTask?.value
+        await store.externalLiveSyncState.releaseTasksBySessionID[row.id]?.value
+        XCTAssertEqual(reads, 3, "已完成的补读不能在下一次恢复时重复执行")
+    }
+
+    @MainActor
     func testAgyReleaseRetransmittedDuringTimeoutRetriesOnceAndCommitsLatest() async throws {
         try await checkAgyReleaseRetry(URLError(.timedOut), shouldRetry: true)
     }

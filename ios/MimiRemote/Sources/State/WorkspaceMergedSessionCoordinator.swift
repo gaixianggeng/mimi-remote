@@ -543,6 +543,26 @@ final class WorkspaceMergedSessionCoordinator {
         }
     }
 
+    // 单助手页确认连接失败后，已有的混合页仍可展示缓存。只标记同一目录中的
+    // AGY 流，不重置别的助手的游标、已展开范围或正在执行的刷新。
+    func applyAgyListFailure(
+        _ message: String,
+        for key: WorkspaceSessionPresentationKey,
+        to mixed: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore
+    ) {
+        guard !Task.isCancelled, key.runtimeProvider == "agy",
+              key.hostScope == mixed.hostScope, key.hostScope == sessionStore.appStore.activeHostScope,
+              key.workspaceID == mixed.workspaceID, key.workspacePath == mixed.workspacePath,
+              sessionStore.appStore.currentAgyListError == message,
+              var slot = slots[mixed], slot.activeInvocationID == nil,
+              let stream = slot.engine.streams[.agy],
+              stream.hasRestorablePage, !stream.status.isHostDisabled else { return }
+        slot.engine.markFailed(.agy, message: message, retainingPageFrom: stream)
+        slot.errorMessage = message
+        storeSlot(slot, for: mixed)
+    }
+
     // 从单助手页重试成功后，复用已校验的首屏，避免「全部」继续显示旧故障。
     // 只接替同一目录下失败的 AGY 流；翻页中的其他助手保留原游标和可见条数。
     func applyRecoveredAgyPage(

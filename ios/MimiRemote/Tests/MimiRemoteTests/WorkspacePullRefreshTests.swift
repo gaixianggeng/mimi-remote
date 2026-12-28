@@ -1218,6 +1218,37 @@ private func waitForRefreshUI(
 
 extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
     func testReturningToCachedAgyAfterMixedRecoveryReplacesTheOldError() async throws {
+        try await checkAgyFilterRecovery(.uncachedMixed)
+    }
+
+    func testFailureOnSingleAgyIsVisibleWhenReturningToCachedMixedPage() async throws {
+        try await checkAgyFilterRecovery(.failInSingle)
+    }
+
+    func testFailureOnMixedPageIsVisibleWhenReturningToCachedAgy() async throws {
+        try await checkAgyFilterRecovery(.failInMixed)
+    }
+
+    // 下拉回调在切换前后读取同一个绑定，与实际点击筛选时一致。
+    private final class AgyListFilter: ObservableObject {
+        @Published var scope = WorkspaceSessionBrowseScope.single(.agy)
+    }
+
+    private struct AgyFilterWorkspace: View {
+        @ObservedObject var filter: AgyListFilter
+        let projectID: String
+
+        var body: some View {
+            WorkspaceRootView(
+                browseScope: $filter.scope, preferredRuntime: .agy, onStartSession: { _, _ in },
+                embedsNavigationStack: false, initialWorkspaceID: projectID
+            )
+        }
+    }
+
+    private enum CachedFilterScenario { case uncachedMixed, failInSingle, failInMixed }
+
+    private func checkAgyFilterRecovery(_ scenario: CachedFilterScenario) async throws {
         let app = makeIsolatedAppStore()
         _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
             endpoint: "https://desktop.invalid", token: UUID().uuidString
@@ -1257,17 +1288,12 @@ extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
             forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey
         )
         let theme = ThemeStore(defaults: defaults)
-        func workspace(_ scope: WorkspaceSessionBrowseScope) -> some View {
-            WorkspaceRootView(
-                browseScope: .constant(scope), preferredRuntime: .agy, onStartSession: { _, _ in },
-                embedsNavigationStack: false, initialWorkspaceID: project.id
-            )
+        let filter = AgyListFilter()
+        let host = UIHostingController(rootView: AgyFilterWorkspace(filter: filter, projectID: project.id)
             .environmentObject(app)
             .environmentObject(store)
             .environmentObject(theme)
-            .defaultAppStorage(defaults)
-        }
-        let host = UIHostingController(rootView: workspace(.single(.agy)))
+            .defaultAppStorage(defaults))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previous = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
@@ -1291,10 +1317,22 @@ extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
             let rows = ["cached", "fresh", "other", "verified"].map { shows("workspace.session.\($0)") }
             return "\(stage) · 配置 \(app.isConfigured) · 目录 \(store.sidebarProjects.count) "
                 + "请求 AGY \(reads.filter { $0 == "agy" }.count) 其他 \(reads.filter { $0 != "agy" }.count) "
-                + "索引 \(title) 可见 \(rows) 提示 \(shows(banner)) 控件 \(findRefreshControl(in: host.view) != nil)"
+                + "索引 \(title) 可见 \(rows) 提示 \(shows(banner)) 诊断 \(app.currentAgyListError != nil) 控件 \(findRefreshControl(in: host.view) != nil)"
         }
         try await waitForRefreshUI(detail("AGY 首屏未完成")) {
             store.sessionsByID[first.id] != nil && findRefreshControl(in: host.view) != nil && shows("workspace.session.cached")
+        }
+        let partial = "workspace.mergedPartialNoticeBanner"
+        if scenario == .failInSingle {
+            filter.scope = .all
+            try await waitForRefreshUI(detail("预热全部页")) {
+                shows("workspace.session.cached") && shows("workspace.session.other") && !shows(partial)
+            }
+            filter.scope = .single(.agy)
+            try await waitForRefreshUI(detail("回到 AGY 首屏")) {
+                shows("workspace.session.cached") && !shows("workspace.session.other")
+                    && !shows(banner) && findRefreshControl(in: host.view) != nil
+            }
         }
         client.workspacePageHandler = { _, runtime in
             if runtime == "agy" {
@@ -1304,16 +1342,52 @@ extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
             }
             return SessionsPage(sessions: [other])
         }
+        if scenario == .failInMixed {
+            filter.scope = .all
+            try await waitForRefreshUI(detail("全部页首次加载失败后显示局部诊断")) {
+                shows("workspace.session.other") && shows(partial) && app.currentAgyListError != nil
+            }
+            let before = client.requestedWorkspaceRuntimes.count
+            filter.scope = .single(.agy)
+            try await waitForRefreshUI(detail("切回已有缓存的 AGY 时仍应显示当前故障")) {
+                shows("workspace.session.cached") && shows(banner) && !shows("workspace.session.other")
+            }
+            XCTAssertEqual(client.requestedWorkspaceRuntimes.count, before)
+            return
+        }
         try triggerPullRefresh(try XCTUnwrap(findRefreshControl(in: host.view)))
         try await waitForRefreshUI(detail("手动刷新失败后应保留首屏和诊断")) { shows(banner) && shows("workspace.session.cached") }
+        if scenario == .failInSingle {
+            let before = client.requestedWorkspaceRuntimes.count
+            filter.scope = .all
+            try await waitForRefreshUI(detail("全部页缓存掩盖了 AGY 的连接错误")) {
+                shows("workspace.session.cached") && shows("workspace.session.other") && shows(partial)
+            }
+            XCTAssertEqual(client.requestedWorkspaceRuntimes.count, before)
+            filter.scope = .single(.agy)
+            try await waitForRefreshUI(detail("回到仍不可用的 AGY")) {
+                shows(banner) && !shows("workspace.session.other") && findRefreshControl(in: host.view) != nil
+            }
+            client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? verified : other]) }
+            try triggerPullRefresh(try XCTUnwrap(findRefreshControl(in: host.view)))
+            try await waitForRefreshUI(detail("单助手手动恢复")) {
+                shows("workspace.session.verified") && !shows(banner)
+            }
+            filter.scope = .all
+            try await waitForRefreshUI(detail("单助手成功后全部页未恢复")) {
+                shows("workspace.session.verified") && shows("workspace.session.other") && !shows(partial)
+            }
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(before)), ["agy"])
+            return
+        }
         client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? recovered : other]) }
-        host.rootView = workspace(.all)
+        filter.scope = .all
         try await waitForRefreshUI(detail("全部列表应恢复两组会话")) {
             shows("workspace.session.fresh") && shows("workspace.session.other")
         }
         let before = client.requestedWorkspaceRuntimes.count
         client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? verified : other]) }
-        host.rootView = workspace(.single(.agy))
+        filter.scope = .single(.agy)
         try await waitForRefreshUI(detail("回到单助手仍残留旧错误或未显示最新内容")) {
             shows("workspace.session.verified") && !shows(banner) && !shows("workspace.session.other")
         }

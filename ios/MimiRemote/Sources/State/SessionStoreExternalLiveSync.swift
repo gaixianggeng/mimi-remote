@@ -90,6 +90,9 @@ final class AgyReleaseAlignment {
     var completed: ExternalSessionSyncState?
     // 旧主机可能只解除占用而不带 externalSyncState。nil 不能用来判断是否有待处理的释放。
     var needsResume = false
+    // 两次读取都超时后，系统才可能报告离线。只在下一次暂停并恢复后补读，
+    // 不让普通的在线状态刷新重新打开已经耗尽的重试窗口。
+    var retryAfterSuspension = false
     var nextRead = Date.distantPast
     var reconnect = false
 
@@ -213,7 +216,8 @@ extension SessionStore {
         let prior = externalLiveSyncState.agyRelease
         let limit = externalLiveSyncState.agyReadLimit
         let pending = prior.map { state in
-            state.needsResume || externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] != nil
+            state.needsResume || state.retryAfterSuspension
+                || externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] != nil
         } ?? false
         stopAllExternalLiveSync()
         guard canRetainExternalSyncState, let sessionID = selectedSessionID,
@@ -407,6 +411,7 @@ extension SessionStore {
             }
             state.needsResume = isAppInBackground || isNetworkUnavailable || !appStore.isConfigured
             state.latest = signal
+            state.retryAfterSuspension = false
             externalLiveSyncState.agyRelease = state
             if state.needsResume || externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
             if previous?.isExternallyHeldOnComputer != true, !hadWriterConflict,
@@ -467,6 +472,7 @@ extension SessionStore {
                   self.appStore.isConfigured, self.appStore.activeHostScope == hostScope,
                   !self.isAppInBackground,
                   !self.isNetworkUnavailable,
+                  self.connectionTermination == nil, !self.appStore.requiresRePairing,
                   let latest = self.sessionsByID[sessionID],
                   self.canControlSession(latest)
             else {
@@ -515,7 +521,11 @@ extension SessionStore {
                 rememberAgyReadLimit(state.nextRead, for: lease)
             }
             if requested == state.latest {
-                guard case .retry(let backoff) = outcome, backoff != nil, !retried else { return }
+                guard case .retry(.some) = outcome else { return }
+                if retried {
+                    state.retryAfterSuspension = true
+                    return
+                }
                 retried = true
             } else {
                 retried = false

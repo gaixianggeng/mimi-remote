@@ -1276,7 +1276,7 @@ struct WorkspaceRootView: View {
                 guard isCurrent(), case .failed(let message) = workspaceSessionLoadFailureDisposition(
                     error, runtimeProvider: presentationKey.runtimeProvider
                 ) else { return }
-                sessionLoadStates[presentationKey] = .failed(message)
+                recordSessionLoadFailure(error, message: message, project: project, key: presentationKey)
             }
         }
 
@@ -1508,10 +1508,25 @@ struct WorkspaceRootView: View {
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
                 logicalOutcome = .cancelled
             case .failed(let message):
-                sessionLoadStates[presentationKey] = .failed(message)
+                recordSessionLoadFailure(error, message: message, project: project, key: presentationKey)
                 logicalOutcome = .failed
             }
         }
+    }
+
+    private func recordSessionLoadFailure(
+        _ error: Error,
+        message: String,
+        project: AgentProject,
+        key: WorkspaceSessionPresentationKey
+    ) {
+        sessionLoadStates[key] = .failed(message)
+        // 只有 AGY 握手、适配器等连接故障应影响同目录下另一种筛选。
+        // 单次翻页失败、取消和别的助手的错误留在当前页。
+        guard key.runtimeProvider == "agy", SessionStore.isAgyListConnectionFailure(error) else { return }
+        mergedCoordinator.applyAgyListFailure(
+            message, for: key, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+        )
     }
 
     private func startManualCatalogRefresh(hostScope: HostScope) {
@@ -1548,7 +1563,12 @@ struct WorkspaceRootView: View {
     }
 
     private func sessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
-        sessionLoadStates[key] ?? fallbackSessionLoadState(for: key)
+        let state = sessionLoadStates[key] ?? fallbackSessionLoadState(for: key)
+        if key.runtimeProvider == "agy", !state.isLoading, key.hostScope == appStore.activeHostScope,
+           let message = appStore.currentAgyListError {
+            return .failed(message)
+        }
+        return state
     }
 
     private func fallbackSessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
