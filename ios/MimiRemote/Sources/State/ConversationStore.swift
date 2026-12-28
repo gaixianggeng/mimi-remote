@@ -182,6 +182,10 @@ final class ConversationStore: ObservableObject {
         )
     }
 
+    func containsUserMessage(clientMessageID: ClientMessageID, sessionID: SessionID) -> Bool {
+        messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) != nil
+    }
+
     func hasLoadedHistory(sessionID: String) -> Bool {
         loadedHistorySessionIDs.contains(scopedSessionID(for: sessionID))
     }
