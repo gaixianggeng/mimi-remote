@@ -3025,8 +3025,7 @@ extension SessionStore {
         historySavingsNoticesBySessionID = [:]
         loadingEarlierHistorySessionIDs = []
         lastSeenEventSeqBySessionID = [:]
-        listProjectionBySessionID = [:]
-        recentActivityProjectionBySessionID = [:]
+        resetSessionListProjections()
         pendingApprovalDecisionIDsBySessionID = [:]
         pendingSubagentDecisions = [:]
         pendingUserInputResponseIDsBySessionID = [:]

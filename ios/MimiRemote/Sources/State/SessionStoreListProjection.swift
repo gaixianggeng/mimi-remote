@@ -256,9 +256,23 @@ extension SessionStore {
         page.sessions.map { session(sessionPreservingObservedCompletion($0, requestedAt: page.requestedAt), in: workspace) }
     }
 
+    func resetSessionListProjections() {
+        listProjectionBySessionID = [:]
+        recentActivityProjectionBySessionID = [:]
+        piIndexObservedAtBySessionID = [:]
+    }
+
     // AGY 可能在结束前取到 running，等其它目录读完或滚动停下才提交。
     // 只忽略跨过这次结束且无更新证据的旧行，后续请求仍能发现同秒启动的新任务。
     func sessionPreservingObservedCompletion(_ incoming: AgentSession, requestedAt: Date?) -> AgentSession {
+        // 目录批次可能等横滑结束才提交。只保护跨过实时推送的旧行，不比较两台设备的时钟。
+        // 后发的目录请求仍可校准状态，包括 Pi 切换到时间更早的分支。
+        if let requestedAt, let observedAt = piIndexObservedAtBySessionID[incoming.id],
+           requestedAt < observedAt, RuntimeFeatureSupport.isPi(incoming.runtimeProvider ?? incoming.source),
+           let current = sessionsByID[incoming.id], RuntimeFeatureSupport.isPi(current.runtimeProvider ?? current.source),
+           (incoming.updatedAt ?? .distantPast) <= (current.updatedAt ?? .distantPast) {
+            return current
+        }
         // 即使没有回执，也能用取页时间识别晚于同连接运行探测才提交的旧占用结论。
         if incoming.writerHeldElsewhere == false, let connection = incoming.codexStateConnection,
            let requestedAt, let current = sessionsByID[incoming.id], current.codexStateConnection == connection,
@@ -971,6 +985,7 @@ extension SessionStore {
             historySavingsNoticesBySessionID = historySavingsNoticesBySessionID.filter { validSessionIDs.contains($0.key) }
         }
         listProjectionBySessionID = listProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
+        piIndexObservedAtBySessionID = piIndexObservedAtBySessionID.filter { validSessionIDs.contains($0.key) }
         recentActivityProjectionBySessionID = recentActivityProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
         initialHistoryLoadingSessionIDs.formIntersection(validSessionIDs)
         missingRunningSessionStateByID = missingRunningSessionStateByID.filter { sessionID, _ in

@@ -753,3 +753,103 @@ final class SessionLibraryScopeTests: XCTestCase {
         )
     }
 }
+
+extension SessionLibraryScopeTests {
+    func testDeferredPiPageKeepsLiveActivityAndAcceptsFreshRows() async throws {
+        let app = makeIsolatedAppStore()
+        let workspace = AgentWorkspace(id: "work", name: "Example", path: "/work/example")
+        let runtime = CodexAppServerSessionRuntime(endpoint: "", token: "", runtimeProvider: "pi")
+        let time: Double = 1_790_000_000
+        let id = "pi-" + String(repeating: "a", count: 32)
+        let other = "pi-" + String(repeating: "b", count: 32)
+        func thread(_ id: String, _ updated: Double) -> CodexAppServerJSONValue {
+            .object([
+                "id": .string(id), "cwd": .string(workspace.path), "preview": .string("From Pi"),
+                "createdAt": .double(time - 30), "updatedAt": .double(updated), "recencyAt": .null,
+                "canAcceptDirectInput": .bool(true), "status": .object(["type": .string("idle")]),
+                "piModel": .object(["id": .string("example-model"), "source": .string("live")])
+            ])
+        }
+        let page = await runtime.threadListPage(
+            from: .object(["data": .array([thread(other, time + 0.5), thread(id, time)])]),
+            projects: [workspace.project], fallbackProject: workspace.project
+        )
+        let row = try XCTUnwrap(page.sessions.first { $0.id == id })
+        let store = makeStore(workspace: workspace, sessions: page.sessions, appStore: app)
+        store.recordWorkspaceDirectorySessionPage(page.sessions, in: workspace, runtimeProvider: "pi", replacing: true)
+        let markerID = "pi-" + String(repeating: "c", count: 32)
+        let markerPage = await runtime.threadListPage(
+            from: .object(["data": .array([thread(markerID, time - 10)])]),
+            projects: [workspace.project], fallbackProject: workspace.project
+        )
+        let marker = try XCTUnwrap(markerPage.sessions.first)
+        func scoped() -> [AgentSession] {
+            store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "pi")
+        }
+        XCTAssertEqual(scoped().first?.id, other)
+        XCTAssertNil(store.recentActivityProjectionBySessionID[id])
+        await runtime.rememberForkedSession(row)
+        let before = store.sessionListNow().addingTimeInterval(-1)
+        let lineage = store.currentSessionListRequestLineage(
+            workspace: workspace, hostScope: app.activeHostScope, runtimeProvider: "pi"
+        )
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi", page: SessionsPage(sessions: page.sessions + [marker], requestedAt: before),
+            requestedCursor: nil, requestLineage: lineage
+        )
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: app.activeHostScope, generation: app.connectionGeneration,
+            consistency: .fastIndexed, restartsFromFirst: false, settlement: .firstUsablePage
+        )
+        XCTAssertNil(store.sessionsByID[markerID])
+        let (events, sink) = AsyncStream<AgentSession>.makeStream()
+        await runtime.setSessionIndexObserver { sink.yield($0) }
+        await runtime.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+            "threadId": .string(id), "status": .object(["type": .string("active"), "activeFlags": .array([])]),
+            "updatedAt": .double(time + 0.75)
+        ])))
+        sink.finish()
+        for await session in events { store.applyLiveSessionIndexUpdate(session) }
+        func checkLiveRow() throws {
+            let live = try XCTUnwrap(scoped().first { $0.id == id })
+            XCTAssertEqual(live.title, "From Pi")
+            XCTAssertEqual(live.preview, "From Pi")
+            XCTAssertEqual(live.piModel?.id, "example-model")
+            XCTAssertTrue(live.isRunning)
+            XCTAssertEqual(scoped().first?.id, id)
+            XCTAssertEqual(SessionIndexStore.orderingDate(for: live), Date(timeIntervalSince1970: time + 0.75))
+        }
+        try checkLiveRow()
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNotNil(store.sessionsByID[markerID])
+        try checkLiveRow()
+
+        // 同一毫秒的旧快照也不能回滚。时间确实更新的行和后发的整页则能校准状态。
+        var sameTick = row
+        sameTick.updatedAt = Date(timeIntervalSince1970: time + 0.75)
+        var newer = row
+        newer.updatedAt = Date(timeIntervalSince1970: time + 1)
+        func projected(_ item: AgentSession, at started: Date) throws -> AgentSession {
+            let single = SessionsPage(sessions: [item], requestedAt: started)
+            return try XCTUnwrap(store.sessions(single, in: workspace).first)
+        }
+        XCTAssertTrue(try projected(sameTick, at: before).isRunning)
+        XCTAssertFalse(try projected(newer, at: before).isRunning)
+        let after = store.sessionListNow().addingTimeInterval(1)
+        XCTAssertFalse(try projected(row, at: after).isRunning)
+
+        let running = try XCTUnwrap(store.sessionsByID[id])
+        var stopped = row
+        stopped.updatedAt = newer.updatedAt
+        store.applyLiveSessionIndexUpdate(stopped)
+        XCTAssertFalse(try projected(running, at: before).isRunning)
+        XCTAssertTrue(try projected(running, at: after).isRunning)
+
+        // 另一台主机可出现相同 ID。清空连接后旧主机的观察时间不能参与判断。
+        store.clearConnectionData()
+        store.sessions = [running]
+        XCTAssertFalse(try projected(row, at: before).isRunning)
+        await runtime.shutdownForHostSwitch()
+    }
+}

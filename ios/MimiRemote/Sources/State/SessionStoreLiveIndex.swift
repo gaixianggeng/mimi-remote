@@ -66,6 +66,10 @@ extension SessionStore {
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
+        if RuntimeFeatureSupport.isPi(incoming.runtimeProvider ?? incoming.source),
+           RuntimeFeatureSupport.isPi(existing.runtimeProvider ?? existing.source) {
+            piIndexObservedAtBySessionID[incoming.id] = sessionListNow()
+        }
         updateSession(incoming.id) { item in
             let previous = item
             item.status = incoming.status

@@ -562,6 +562,7 @@ final class SessionStore: ObservableObject {
     var sessionArchiveMutationToken: UInt64 = 0
     var sessionArchiveMutationsByKey: [ScopedSessionID: SessionArchiveMutation] = [:]
     var listProjectionBySessionID: [SessionID: SessionListProjection] = [:]
+    var piIndexObservedAtBySessionID: [SessionID: Date] = [:]
     var recentActivityProjectionBySessionID: [SessionID: SessionRecentActivityProjection] = [:]
     // 队列订阅不依赖当前页面；用户切到其他会话后，原 thread 仍能在完成时继续 FIFO 派发。
     var queuedSessionSockets: [SessionID: any SessionWebSocketClient] = [:]
