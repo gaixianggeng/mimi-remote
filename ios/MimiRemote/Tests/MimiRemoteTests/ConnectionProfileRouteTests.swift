@@ -234,6 +234,46 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(closes, 1)
     }
 
+    func testRejectedSettingsRetestKeepsNumberedHostMismatchUntilVerifiedHandshake() async throws {
+        let suite = "ConnectionProfileRouteTests.Retest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "first")
+        defer { fixture.invalidate() }
+        let recorder = GatewayProbeURLRecorder()
+        let store = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, agentAPISession: fixture.session,
+            gatewayProbeTransportFactory: { AutoInitializingGatewayProbeTransport(recorder: recorder) }
+        )
+        for id in ["first", "second"] {
+            try await store.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: "https://\(id).example.invalid", token: UUID().uuidString,
+                profileTarget: .newProfile(id: id, displayName: "Studio"), installationID: id
+            ))
+        }
+        let rejection = AgentAPIError.server(status: 426, message: "upgrade required")
+        XCTAssertFalse(store.finishConnectionPreflight(with: rejection, usesTailcatExperiment: false))
+
+        await store.testConnection(endpoint: store.connectionEndpoint, token: store.token)
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Studio (2)")
+        XCTAssertEqual(store.lastConnectionTestReport?.stages.last?.kind, .version)
+        XCTAssertEqual(store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertTrue(fixture.configRequestHosts.isEmpty)
+        store.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: store.activeHostScope)
+        XCTAssertEqual(store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertEqual(store.lastError, mismatch.localizedDescription)
+        XCTAssertFalse(store.allowsAutomaticSessionTraffic)
+
+        fixture.respondWithInstallationID("second")
+        await store.testConnection(endpoint: store.connectionEndpoint, token: store.token)
+        let handshakes = await recorder.snapshot()
+        XCTAssertEqual(handshakes.count, 1)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.allowsAutomaticSessionTraffic)
+    }
+
     func testValidateConnectionUsesClaudeOnlyGateway() async throws {
         let suiteName = "ConnectionProfileRouteTests.Validate.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -476,7 +516,7 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var requestedConfigHosts: [String] = []
     private var heldRelayProbe: XCTestExpectation?
-    private let installationID: String
+    private var installationID: String
     private let failingConfigHosts: Set<String>
     private let fixtureID: String
     let session: URLSession
@@ -499,6 +539,10 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
 
     var configRequestHosts: [String] {
         lock.withLock { requestedConfigHosts }
+    }
+
+    func respondWithInstallationID(_ value: String) {
+        lock.withLock { installationID = value }
     }
 
     func holdNextRelayProbe(_ began: XCTestExpectation) {
@@ -526,7 +570,7 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
             return (200, try JSONEncoder().encode(VersionResponse(
                 name: "agentd",
                 version: "0.1.0",
-                installationID: installationID,
+                installationID: lock.withLock { installationID },
                 platform: "macos"
             )))
         case "/api/app-server/config":

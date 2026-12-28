@@ -285,7 +285,7 @@ extension SessionStore {
         guard deferredSessionLibraryCommits.contains(where: { commit in
             switch commit {
             case let .selectedProjectPoll(_, result, scope, gen, _):
-                return scope == host && gen == generation && containsRow(result.page)
+                return scope == host && gen == sessionListGeneration && containsRow(result.page)
             case let .directoryBatch(entries, scope, gen, _, _, _):
                 return scope == host && gen == generation && entries.contains { containsRow($0.page) }
             case let .controlledGlobal(pages, _, _, _, scope, gen):
