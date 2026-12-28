@@ -569,7 +569,14 @@ fail_check("Release 正式构建必须等待全部来源、安全和构建门禁
   Array(prepare["needs"]).sort ==
     %w[source-trust verify-safety verify verify-windows].sort
 fail_check("Release 必须先验签再交给 Linux 门禁") unless
-  !prepare.key?("permissions") &&
+  prepare["permissions"] == { "contents" => "write" } &&
+    !prepare.to_s.include?("secrets.") &&
+    steps(prepare).map { |item| item["name"] } == [
+      "Checkout", "Checkout trusted release verifier", "Studio receive",
+      "Stage Linux archives and checksums", "Stage remaining release artifacts", "Stage Homebrew Formula"
+    ] &&
+    steps(prepare).select { |item| item.key?("run") } == [step(prepare, "Studio receive")] &&
+    steps(prepare).first.dig("with", "persist-credentials") == false &&
     prepare.dig("outputs", "linux_artifacts") == "${{ steps.linux-assets.outputs.artifact-id }}"
 fail_check("Linux 配对检查必须用匹配的两个原生 runner 执行，且只读取受信构建产物") unless
   linux["if"] == "github.repository == 'gaixianggeng/mimi-remote'" &&
@@ -1257,6 +1264,7 @@ File.write(workflow_path, YAML.dump(workflow))
 RUBY
   expect_failure 'Homebrew Tap 必须在 checkout 前核对公开 Release 的归档'
   cp "$ROOT_DIR/.github/workflows/release.yml" "$test_root/.github/workflows/release.yml"
+  mutate_release $'      contents: write\n    outputs:' $'      contents: write\n      actions: write\n    outputs:'
   mutate_release 'check-release-studio.py receive' 'check-release-studio.py verify'
   mutate_release 'check-release-studio.py promote' 'check-release-studio.py verify'
   mutate_release 'name: Studio verify' $'name: Studio verify\n        continue-on-error: true'

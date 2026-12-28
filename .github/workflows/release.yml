@@ -201,6 +201,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production-release
+    # 仅用于访问未公开的草稿。此任务只下载和验签，公开操作留给 release。
+    permissions:
+      contents: write
     outputs:
       linux_artifacts: ${{ steps.linux-assets.outputs.artifact-id }}
       other_artifacts: ${{ steps.other-assets.outputs.artifact-id }}

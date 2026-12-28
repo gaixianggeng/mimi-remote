@@ -26,6 +26,6 @@
    python3 -I -B scripts/check-release-studio.py dispatch --tag "$tag" --sha "$sha" --directory "$stage"
    ```
 
-5. GitHub 从当前主线加载 Release，检查来源、完整历史、签名回执、Tap 前置条件和 Windows 安装器。按固定草稿 ID 下载并验签核对所有附件。两种原生 Linux 架构均须用同一份归档通过配对测试。公开前再次核验主线、标签、草稿和实测文件，原地发布草稿。Windows 附件与 Tap 由后续独立任务发布。核对公开附件、摘要和 Tap 版本。
+5. GitHub 从当前主线加载 Release，检查来源、完整历史、签名回执、Tap 前置条件和 Windows 安装器。受 `production-release` 保护的 `prepare-release` 任务仅用 `contents: write` 访问未公开草稿，按固定草稿 ID 下载并验签核对所有附件，禁止在此步骤执行标签代码或写入仓库。两种原生 Linux 架构均须用同一份归档通过配对测试。公开前再次核验主线、标签、草稿和实测文件，原地发布草稿。Windows 附件与 Tap 由后续独立任务发布。核对公开附件、摘要和 Tap 版本。
 
 上传中断时仅用相同回执和产物补齐草稿缺项。已存在的陌生文件、同名异内容、非本人草稿或已公开版本均会被拒绝。发布后仅补跑失败的下游任务，保留原归档。按照 [CI 排队处置](apple-ci.md#托管-runner-排队熔断与分流) 跟踪 GitHub 任务。
