@@ -1427,6 +1427,7 @@ extension ConversationDataFlowTests {
         let contexts = store.contextStore
         let when = Date(timeIntervalSince1970: 3)
         var ids: [String] = []
+        let kinds = ["command", "file_change", "mcp_tool", "subagent", "web_search", "dynamic_tool"]
         for batch in 0..<4 {
             let rows = (0..<limit).map { historyRow("summary-\(batch)-\($0)") }
             store.replaceSessionsIfChanged(with: rows, projectID: "sample")
@@ -1434,7 +1435,8 @@ extension ConversationDataFlowTests {
                 let id = row.id
                 ids.append(id)
                 let task = SessionContextTask(
-                    id: "task-\(id)", kind: "command", title: "Sample", status: ids.count == 3 ? "running" : "completed"
+                    id: "task-\(id)", kind: ids.count == 4 ? "unknown" : kinds[ids.count % kinds.count],
+                    title: "Sample", status: ids.count == 3 ? "running" : "completed"
                 )
                 let page = SessionContextSnapshot(
                     sessionID: id, threadID: id, status: .init(type: "idle"),
@@ -1442,7 +1444,9 @@ extension ConversationDataFlowTests {
                     sources: [.init(id: "thread_source", kind: "session", label: "codex", subtitle: nil)]
                 )
                 if ids.count == 1 || ids.count == 2 {
-                    let external = SessionContextTask(id: "separate", kind: "command", title: "Earlier", status: "completed")
+                    let external = SessionContextTask(
+                        id: "separate", kind: "web_search", title: "Earlier", status: "completed"
+                    )
                     if ids.count == 1 { contexts.upsert(.init(sessionID: id, tasks: [external]), fallbackSessionID: nil) }
                     store.ingestMemberHistory(page, sessionID: id, earlier: false)
                     if ids.count == 2 { contexts.upsert(.init(sessionID: id, tasks: [external]), fallbackSessionID: nil) }
@@ -1453,12 +1457,17 @@ extension ConversationDataFlowTests {
             }
         }
         store.replaceSessionsIfChanged(with: [], projectID: "sample")
-        let kept = ids.filter { contexts.context(for: $0) != nil }
-        XCTAssertLessThanOrEqual(kept.count, 2 * limit + 3)
+        // The first four rows have an independent update, an active task or an unknown kind.
+        let cold = ids.dropFirst(4).filter { contexts.context(for: $0) != nil }
+        XCTAssertLessThanOrEqual(cold.count, 2 * limit)
         for id in ids.prefix(2) {
             XCTAssertTrue(try XCTUnwrap(contexts.context(for: id)).tasks.contains { $0.id == "separate" })
         }
         XCTAssertEqual(contexts.context(for: ids[2])?.tasks.first?.status, "running")
+        XCTAssertEqual(contexts.context(for: ids[3])?.tasks.first?.kind, "unknown")
+        for id in ids.dropFirst(4).prefix(kinds.count) {
+            XCTAssertNil(contexts.context(for: id))
+        }
         XCTAssertEqual(contexts.context(for: try XCTUnwrap(ids.last))?.tasks.first?.status, "completed")
     }
 }
@@ -1470,11 +1479,14 @@ extension ConversationDataFlowTests {
         let when = Date(timeIntervalSince1970: 3)
         let ids = (0..<(limit * 4)).map { "direct-\($0)" }
         store.selectedSessionID = ids[0]
+        let kinds = ["command", "file_change", "mcp_tool", "subagent", "web_search", "dynamic_tool"]
         func visit(_ id: String) {
             let page = SessionContextSnapshot(
                 sessionID: id, threadID: id, status: .init(type: "idle"),
                 environment: .init(runtimeProvider: "codex"),
-                tasks: [.init(id: "task-\(id)", kind: "command", title: "Sample", status: "completed")]
+                tasks: kinds.map {
+                    SessionContextTask(id: "\($0)-\(id)", kind: $0, title: "Sample", status: "completed")
+                }
             )
             store.ingestMemberHistory(page, sessionID: id, earlier: false)
             store.conversationStore.appendSystem("sample", sessionID: id, createdAt: when)
@@ -1485,7 +1497,8 @@ extension ConversationDataFlowTests {
         XCTAssertNil(contexts.context(for: ids[1]))
         XCTAssertEqual(ids.filter { contexts.context(for: $0) != nil }.count, limit + 1)
         visit(ids[1])
-        XCTAssertEqual(try XCTUnwrap(contexts.context(for: ids[1])).tasks.first?.id, "task-\(ids[1])")
+        let restored = try XCTUnwrap(contexts.context(for: ids[1]))
+        XCTAssertEqual(Set(restored.tasks.map(\.id)), Set(kinds.map { "\($0)-\(ids[1])" }))
         XCTAssertEqual(ids.filter { contexts.context(for: $0) != nil }.count, limit + 1)
     }
 }

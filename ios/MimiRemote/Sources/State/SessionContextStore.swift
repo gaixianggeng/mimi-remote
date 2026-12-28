@@ -329,7 +329,8 @@ final class SessionContextStore: ObservableObject {
 
     private static func isFinishedHistoryTask(_ item: SessionContextTask) -> Bool {
         switch item.kind {
-        case "command", "file_change", "mcp_tool": break
+        // Only the task kinds that thread/read reconstructs from completed tool calls.
+        case "command", "file_change", "mcp_tool", "subagent", "web_search", "dynamic_tool": break
         default: return false
         }
         switch item.status {
