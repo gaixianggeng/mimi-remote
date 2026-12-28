@@ -47,6 +47,9 @@ extension SessionStore {
 
     /// 只解析并合并恢复候选，不改变前台选择。是否接受候选由 Root 的 route revision 决定。
     func resolveSessionForRestore(_ snapshot: SessionRestoreSnapshot) async -> AgentSession? {
+        if snapshot.requiresCurrentIndexEntry == true {
+            guard connectionTermination == nil, !appStore.requiresRePairing else { return nil }
+        }
         guard snapshot.matches(
                   profileID: appStore.activeHostScope.profileID,
                   endpoint: appStore.endpoint
@@ -66,7 +69,10 @@ extension SessionStore {
                 source: .restore
             )
             let page = result.page
-            guard isCurrentSessionListRequest(generation), isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else { return nil }
+            guard isCurrentSessionListRequest(generation), isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+                  let lineage = result.requestLineage,
+                  isCurrentSessionListRequestLineage(lineage, workspace: workspace, runtimeProvider: result.runtimeProvider, page: page)
+            else { return nil }
             mergeFastIndexedSessionPagePreservingAuthoritativeFields(
                 sessions(page, in: workspace),
                 workspace: workspace,
@@ -91,10 +97,13 @@ extension SessionStore {
         // 失败时允许用本地快照兜底，但前提仍是原 HostScope 和工作区身份有效。
         // forget / ID 迁移 / 切换 Mac 期间的旧快照不能把已经移除的会话复活。
         guard isCurrentSessionListRequest(generation), isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else { return nil }
+        if snapshot.requiresCurrentIndexEntry == true {
+            return currentSessionMatchingPreview(snapshot.session)
+        }
 
         let restored = sessionsByID[snapshot.session.id] ?? session(snapshot.session, in: workspace)
         guard restored.projectID == workspace.id else { return nil }
-        mergeSessionPage([restored])
+        mergeSessionPage([restored], isLivePage: false)
         return restored
     }
 
@@ -285,6 +294,7 @@ extension SessionStore {
         }
 
         isLoading = false
+        clearCachedSessionIndexPreviewState()
         setErrorMessage(nil)
         setStatusMessage(L10n.text("ui.debug_ui_sample_loaded"))
         setProjectsIfChanged([mimiDemo.project, sampleApp.project])
@@ -827,6 +837,9 @@ extension SessionStore {
                 }
             }
             guard let projectID else {
+                if sidebarProjects.isEmpty {
+                    commitLiveSessionIndex(sessions.filter { !isCachedPreviewSession($0.id) }, liveIDs: [])
+                }
                 if isSelectionLeaseCurrent(foregroundLease) {
                     if selectedSessionID != nil, !keepsUnassignedDraft {
                         _ = commitSelection(

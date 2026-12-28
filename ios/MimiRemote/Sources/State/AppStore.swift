@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 @MainActor
@@ -23,6 +24,9 @@ final class AppStore: ObservableObject {
     // 每次写入都递增，被取消的探测据此判断期间是否有更新的结论（见 AppStoreConnectionTesting）。
     @Published var connectionStatus: ConnectionStatus = .idle { didSet { connectionStatusRevision &+= 1 } }
     private(set) var connectionStatusRevision: UInt64 = 0
+    var agyObservationRevision: UInt64 = 0
+    var agySettledRevision: UInt64 = 0
+    @Published var agyListFailure: AgyListObservation.Failure?
     @Published private(set) var connectionTermination: ConnectionTerminationStatus?
     @Published var lastError: String?
     @Published var lastConnectionTestDurationMillis: Int?
@@ -94,6 +98,8 @@ final class AppStore: ObservableObject {
     /// 换档案就换一份新表，旧 bundle 的迟到写入只落在旧表里。
     private var runtimeRoutes = AppServerRuntimeRouteStore()
     private var runtimeRoutesHostKey: String?
+    let piThreadListChanges = PassthroughSubject<String, Never>()
+    var piBranchObserver: ((SessionID) -> Void)?
     /// SessionStore 注入：Runtime 对没有被页面订阅的会话收到的权威快照（#683）。
     /// 只保存一份；bundle 换代（切主机、快速切换）时由 `activeRuntimeBundle` 的 didSet 重新挂上。
     var codexReceiptObserver: ((SessionID, CodexReadReceipt) -> Void)?
@@ -260,20 +266,6 @@ final class AppStore: ObservableObject {
         defaults.removeObject(forKey: retiredConnectionModeKey)
         hasPendingKeychainRecovery = initialPendingKeychainRecovery
         hasLoadedLocalHostState = true
-    }
-
-    var isConfigured: Bool {
-        let hasCredentials = !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard hasCredentials else { return false }
-#if DEBUG
-        if debugLaunchConfiguration.endpoint != nil || debugLaunchConfiguration.token != nil {
-            return true
-        }
-#endif
-        // 迁移失败且尚无档案时继续允许旧单连接工作；一旦已经有档案，只有成功读取
-        // 当前档案专属 Token 才能进入工作台，不能把残留 legacy Token 当成 active 凭据。
-        return connectionProfiles.isEmpty || activeConnectionProfile != nil
     }
 
     /// 模式开关与代理端点分开保存。代理启动失败时仍保持 Tailcat-only，禁止隐式回退。
@@ -975,6 +967,9 @@ final class AppStore: ObservableObject {
         )
         if let candidateRuntime {
             adoptRuntimeRoutes(candidateRuntime.routes)
+            if let message = prepared.hostContext?.agyFailureMessage {
+                finishAgyListObservation(beginAgyListObservation(), message: message)
+            }
         }
         // prepare 已对这组凭据验证过 version、config 和 gateway 初始化，提交成功就是「已连接」。
         // 不在这里改写的话，上一轮配对失败留下的 .failed 会被新连接继承，会话页整页报旧错误（#730）。
@@ -1120,6 +1115,7 @@ final class AppStore: ObservableObject {
         token: String,
         route: ConnectionTestRoute = .tailscale,
         affectsConnectionStatus: Bool = true,
+        onVerifiedAgyFailure: ((String) -> Void)? = nil,
         onReport: ((ConnectionTestReport) -> Void)? = nil
     ) async throws -> String {
         try Task.checkCancellation()
@@ -1244,6 +1240,14 @@ final class AppStore: ObservableObject {
                 await captureTailscaleNetworkPath(client: client)
             }
             try publishReport()
+            if let onVerifiedAgyFailure,
+               AppServerRuntimeBundle.preferredAvailableRuntimeProvider(in: config) == "agy",
+               CodexAppServerConnectionError.isAgyAdapterFailure(error),
+               (try? version.requireCompatible()) != nil,
+               let identity = Self.normalizedInstallationID(version.installationID),
+               identity == Self.normalizedInstallationID(activeConnectionProfile?.installationID) {
+                onVerifiedAgyFailure(UserFacingError(error).message)
+            }
             throw error
         }
 
@@ -1437,7 +1441,8 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                let negotiation = try await verifyPreflightCandidate(
+                let observation = beginAgyListObservation()
+                let verified = try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
                     timeout: candidate.timeout, identityTimeout: effectiveProbeTimeout,
                     retryTransient: usesTailcatExperiment && !force,
@@ -1447,7 +1452,10 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
-                if let negotiation {
+                if let message = verified.agyFailureMessage {
+                    finishAgyListObservation(observation, message: message)
+                }
+                if let negotiation = verified.negotiation {
                     replaceCapabilityNegotiation(negotiation, preserving: activeHostState)
                     needsCapabilityRefreshAfterDisconnect = false
                 }
@@ -1767,11 +1775,12 @@ final class AppStore: ObservableObject {
                 allowsA2UIArtifact: version.capabilityNegotiation.decision(for: CodexHTMLAccess.a2uiCapability) == .enabled,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
+                configProvider: { try await client.appServerConfig() },
                 transportFactory: gatewayTransportFactory
             )
             do {
                 // 不给 initialize 人为增加最小超时，保证整个快速链路不会突破预热总时限。
-                try await bundle.prepareForHostActivation(handshakeTimeout: remaining)
+                let agyFailureMessage = try await bundle.prepareForHostActivation(handshakeTimeout: remaining)
                 try Task.checkCancellation()
                 guard deadline.timeIntervalSinceNow > 0 else {
                     throw URLError(.timedOut)
@@ -1803,7 +1812,8 @@ final class AppStore: ObservableObject {
                             tokenFingerprint: Self.tokenFingerprint(token)
                         ),
                         runtimeBundle: bundle,
-                        expiresAt: deadline
+                        expiresAt: deadline,
+                        agyFailureMessage: agyFailureMessage
                     ),
                     capabilityNegotiation: version.capabilityNegotiation
                 )

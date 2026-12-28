@@ -1057,6 +1057,26 @@ final class CodexAppServerProtocolTests: XCTestCase {
         XCTAssertNil(params["approvalPolicy"])
     }
 
+    func testPiSteerConfirmsPhonePermissionsEvenForDesktopTurns() throws {
+        let project = AgentProject(id: "repo", name: "Repo", path: "/Users/me/repo")
+        let builder = CodexAppServerRequestBuilder(allowlistedProjects: [project])
+        for mode in [ComposerPermissionMode.readOnly, .fullAccess] {
+            var options = CodexAppServerTurnOptions.default
+            options.runtimeProvider = "pi"
+            mode.apply(to: &options)
+            let request = try builder.turnSteer(
+                threadID: "pi-session", cwd: project.path,
+                payload: CodexAppServerTurnPayload(prompt: "继续", options: options),
+                expectedTurnID: "desktop-turn"
+            )
+            let params = try XCTUnwrap(request.params?.objectValue)
+            XCTAssertEqual(params["sandboxPolicy"]?.objectValue?["type"]?.stringValue,
+                           mode == .fullAccess ? "dangerFullAccess" : "readOnly")
+            XCTAssertEqual(params["approvalPolicy"]?.stringValue == "never", mode == .fullAccess)
+            XCTAssertNil(params["model"])
+        }
+    }
+
     func testRequestBuilderForwardsStructuredInputAndAdvancedOptions() throws {
         let project = AgentProject(id: "repo", name: "Repo", path: "/Users/me/repo")
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: [project])

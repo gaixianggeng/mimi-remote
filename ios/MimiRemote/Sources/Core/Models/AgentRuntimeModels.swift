@@ -1285,6 +1285,16 @@ struct AgentDelta: Codable, Hashable {
     let text: String
     let role: MessageRole?
     let kind: MessageKind?
+    /// Pi 的流式增量与历史快照共享同一个 item 内的 UTF-8 结束位置。
+    var utf8End: Int? = nil
+
+    func canAppend(_ next: AgentDelta) -> Bool {
+        guard role == next.role, kind == next.kind else { return false }
+        guard let end = utf8End, let nextEnd = next.utf8End else {
+            return utf8End == nil && next.utf8End == nil
+        }
+        return end >= 0 && nextEnd >= end && nextEnd - end == next.text.utf8.count
+    }
 }
 
 struct LogDelta: Codable, Hashable {
@@ -1430,7 +1440,20 @@ enum WebSocketStatus: Equatable {
     case connecting
     case connected
     case failed(String)
+    case agyAdapterFailed(String)
     case terminated(ConnectionTerminationStatus)
+
+    var requiresAgyRetry: Bool {
+        if case .agyAdapterFailed = self { return true }
+        return false
+    }
+
+    var failureMessage: String? {
+        switch self {
+        case .failed(let message), .agyAdapterFailed(let message): return message
+        default: return nil
+        }
+    }
 
     var title: String {
         switch self {
@@ -1440,7 +1463,7 @@ enum WebSocketStatus: Equatable {
             return L10n.text("ui.connecting_699ade16")
         case .connected:
             return L10n.text("ui.live_connection")
-        case .failed:
+        case .failed, .agyAdapterFailed:
             return L10n.text("ui.connection_failed")
         case .terminated(let reason):
             return reason.title

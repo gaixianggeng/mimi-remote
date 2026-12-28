@@ -29,7 +29,7 @@ struct A2UIConversationScope: Equatable {
         switch provider {
         case .codex, .claude, .agy:
             return true
-        case .deepseek:
+        case .deepseek, .pi:
             return false
         }
     }

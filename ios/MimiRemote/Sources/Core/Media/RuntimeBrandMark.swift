@@ -7,9 +7,12 @@ enum RuntimeBrandMark: Equatable {
     case claude
     case antigravity
     case deepSeek
+    case pi
 
     var assetName: String {
         switch self {
+        case .pi:
+            return "terminal"
         case .openAI:
             return "OpenAIMonoblossom"
         case .claude:
@@ -45,7 +48,7 @@ enum RuntimeBrandMark: Equatable {
         case .antigravity:
             // 官方 PNG 的彩色拱形宽 200px，画布宽 276px，仅补偿透明留白。
             return 200.0 / 276.0
-        case .claude:
+        case .claude, .pi:
             return 1
         case .deepSeek:
             // 官方 viewBox 就是墨迹紧致包围盒（两轴实测 100% 占满），没有留白要补偿。
@@ -72,11 +75,11 @@ struct RuntimeBrandMarkIcon: View {
     var body: some View {
         let inkSize = size / mark.inkRatio
 
-        Image(mark.assetName)
+        (mark == .pi ? Image(systemName: mark.assetName) : Image(mark.assetName))
             .resizable()
             // 标记带各自的品牌配色（Claude 的橙、OpenAI 的黑白双版、DeepSeek 的蓝），
             // 模板着色会把它们抹平成同一个色块。
-            .renderingMode(.original)
+            .renderingMode(mark == .pi ? .template : .original)
             .scaledToFit()
             .frame(width: inkSize, height: inkSize)
             .frame(width: size, height: size)

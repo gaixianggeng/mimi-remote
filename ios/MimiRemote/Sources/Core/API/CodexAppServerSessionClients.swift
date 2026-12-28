@@ -1057,7 +1057,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
             } catch {
                 activeClient?.disconnect()
                 activeClient = nil
-                onStatus?(.failed(error.localizedDescription))
+                onStatus?(.appServerFailure(error))
                 return
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
@@ -1181,6 +1181,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
     }
 
     private func rememberRoute(from event: AgentEvent) {
+        guard event.partialSession == nil else { return }
         switch event {
         case .session(let session):
             bundle.routes.remember(session)
@@ -1317,7 +1318,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
                     if isCredentialInvalidatingError(error) {
                         statusHandler?(.terminated(.credentialsInvalid))
                     } else {
-                        statusHandler?(.failed(error.localizedDescription))
+                        statusHandler?(.appServerFailure(error))
                     }
                 }
             }
@@ -1445,7 +1446,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session, .unknown:
+        case .session, .piBranchChanged, .unknown:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -1729,7 +1730,7 @@ extension CodexAppServerSessionRuntime {
         lastLiveSignalAtBySessionID.removeValue(forKey: sessionID)
 
         let status = closesSession ? "closed" : SessionStatus.completed.rawValue
-        _ = withUpdatedSession(sessionID) { session in
+        _ = withUpdatedSession(sessionID, emitting: .snapshot) { session in
             session.activeTurnID = nil
             session.status = status
             session.pendingApproval = nil
@@ -1772,5 +1773,22 @@ extension CodexAppServerSessionWebSocketClient {
             }
         }
         return true
+    }
+}
+
+extension CodexAppServerConnectionError {
+    /// 只接受网关明确归属于 AGY 的适配器错误，不将鉴权失败、断网或其他通道的错误降级。
+    static func isAgyAdapterFailure(_ error: Error) -> Bool {
+        guard case CodexAppServerConnectionError.appServer(let rpc) = error,
+              rpc.code == -32081, let code = rpc.data?.objectValue?["code"]?.stringValue else { return false }
+        return code == "AGY_ADAPTER_START_FAILED" || code == "AGY_ADAPTER_LIMIT_EXCEEDED"
+            || code == "AGY_ADAPTER_UNAVAILABLE"
+    }
+}
+
+private extension WebSocketStatus {
+    static func appServerFailure(_ error: Error) -> Self {
+        CodexAppServerConnectionError.isAgyAdapterFailure(error)
+            ? .agyAdapterFailed(UserFacingError(error).message) : .failed(error.localizedDescription)
     }
 }

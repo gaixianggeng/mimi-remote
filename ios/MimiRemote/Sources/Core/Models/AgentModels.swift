@@ -80,6 +80,31 @@ struct AgentWorkspace: Identifiable, Codable, Hashable {
     }
 }
 
+struct PiSessionModel: Hashable {
+    enum Source: String { case live, history, `default` }
+    let source: Source
+    let id: String
+    let name: String?
+    let provider: String?
+
+    init?(_ value: CodexAppServerJSONValue?) {
+        guard let source = value?["source"]?.stringValue.flatMap(Source.init(rawValue:)),
+              let id = value?["id"]?.stringValue?.trimmedNonEmpty else { return nil }
+        self.source = source
+        self.id = id
+        name = value?["name"]?.stringValue?.trimmedNonEmpty
+        provider = value?["provider"]?.stringValue?.trimmedNonEmpty
+    }
+
+    init?(draftDefault option: CodexAppServerModelOption?) {
+        guard let option, option.isDefault, option.runtimeProvider == "pi", option.model != "pi-default" else { return nil }
+        source = .default
+        id = option.model
+        name = option.title
+        provider = option.provider
+    }
+}
+
 struct AgentSession: Identifiable, Codable, Hashable {
     let id: SessionID
     let projectID: String
@@ -92,6 +117,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     let resumeID: String?
     // Harness 目录的下一轮模型投影，只在内存中用于展示。
     var harnessModelSelection: HarnessModelSelection?
+    // Pi 在电脑上选模型，不把展示值写进草稿或下一次提交。
+    var piModel: PiSessionModel?
     var createdAt: Date?
     var updatedAt: Date?
     var recencyAt: Date?
@@ -118,6 +145,14 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
     // Volatile. These fields never enter CodingKeys, the send path or writer authorization.
+    // 点击和真正选择之间可能已提交实时页。仅在内存中标记磁盘行的来源，不进入 CodingKeys。
+    var sessionIndexPreviewOrigin: UUID?
+    // 只标记派发给订阅者的临时副本，不写入运行时上下文或持久化数据。
+    var eventContent: SessionEventContent = .snapshot
+    // 目录已失效。只保留在当前详情中，切走即移除，真正的联机行仍可接替。
+    var isUnavailableSessionPreview = false
+    // 通知直读没有返回 cwd，界面沿用工作区路径。该路径本身不能证明离线归属。
+    var hasInferredNotificationDirectory = false
     var codexStateConnection: UUID?
     var codexStateConnectionCreatedAt: UInt64?
     var codexReceipt: CodexReadReceipt?
@@ -192,7 +227,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// 旧 App Server 的普通顶层 thread 没有 capability 字段，继续沿用既有可写行为；
     /// 子会话缺字段或原目录已缺失则 fail-closed，避免把协议未知或目录失效误当成可直接输入。
     var allowsDirectInput: Bool {
-        if cwdMissing == true {
+        if isUnavailableSessionPreview || cwdMissing == true {
             return false
         }
         return canAcceptDirectInput ?? !isSubagentThread
@@ -557,7 +592,7 @@ struct RuntimeActivityDisplay: Equatable {
                 tone: .warning,
                 systemImage: "antenna.radiowaves.left.and.right.slash"
             )
-        case .disconnected, .failed:
+        case .disconnected, .failed, .agyAdapterFailed:
             return RuntimeActivityDisplay(
                 detailText: L10n.format("ui.value_connection_disconnected_unable_to_confirm_running_status", runningText),
                 tone: .warning,

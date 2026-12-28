@@ -205,6 +205,26 @@ final class PairingWindowStoreTests: XCTestCase {
 
     // MARK: - Issuance gates: assistant_any, network_any, service_daemon, approval vs main-app login item
 
+    func testPiOnlyPairingRequiresExplicitEvidenceOnAssistantSummary() async throws {
+        for flag in [true, false, nil] as [Bool?] {
+            let evidence = flag.map { ",\"pi_ready\":\($0)" } ?? ""
+            let ready = flag == true
+            let json = """
+            {"id":"assistant_any","group":"assistant","state":"ok","title":"可用助手",
+             "detail":"检查通过。","blocking":false\(evidence)}
+            """
+            let summary = try JSONDecoder().decode(OnboardingCheck.self, from: Data(json.utf8))
+            let report = Self.makePairReport(assistantReady: false, assistantSummary: summary)
+            let store = PairingWindowStore(dependencies: Self.makeDependencies(report: report))
+            await store.handleAppear()
+            await store.issuePairingQR()
+            XCTAssertEqual(store.canIssuePairingQR, ready)
+            XCTAssertEqual(store.activePairing?.hasTicket == true, ready)
+            XCTAssertEqual(store.preflightError == nil, ready)
+            store.handleDisappear()
+        }
+    }
+
     func testIssuanceRequiresAssistantAnyNetworkAnyAndServiceDaemonOK() async {
         let pairCalls = CallCounter()
         let cases: [(String, OnboardingPreflightReport)] = [
@@ -502,6 +522,7 @@ final class PairingWindowStoreTests: XCTestCase {
     nonisolated static func makePairReport(
         serviceReady: Bool = true,
         assistantReady: Bool = true,
+        assistantSummary: OnboardingCheck? = nil,
         tailscaleEnabled: Bool = true,
         tailscaleAvailable: Bool = true,
         tailcatEnabled: Bool = true,
@@ -627,7 +648,7 @@ final class PairingWindowStoreTests: XCTestCase {
                 code: "deepseek_not_running", fix: .openURL(.harness),
                 enabled: false, available: false
             ),
-            assistantAnyCheck,
+            assistantSummary ?? assistantAnyCheck,
             tsCheck,
             tcCheck,
             lanCheck,

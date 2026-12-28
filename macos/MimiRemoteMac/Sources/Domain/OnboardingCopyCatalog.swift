@@ -517,6 +517,13 @@ enum OnboardingCopyCatalog {
         guard check.group == check.id.group, check.id.platforms.contains(context.platform) else {
             return .failure(.invalidTuple("\(check.id.rawValue) group/platform mismatch"))
         }
+        if let piReady = check.piReady {
+            guard piReady, check.id == .assistantAny, check.state == .ok,
+                  context.stage == .pair, context.configured == true, context.platform != .windows
+            else {
+                return .failure(.invalidTuple("unexpected Pi pairing evidence"))
+            }
+        }
         if context.surface == .native {
             let isPermission = check.id.group == .permission
             let isApproval = check.id == .serviceDaemon && check.code == "service_requires_approval"
@@ -712,7 +719,7 @@ enum OnboardingCopyCatalog {
                 }
             }
             if check.id == .assistantAny || check.id == .networkAny {
-                let groupEligible = eligibleByGroup[check.group] ?? false
+                let groupEligible = eligibleByGroup[check.group] == true || check.piReady == true
                 guard (check.state == .ok) == groupEligible,
                       check.blocking == (report.stage == .pair && !groupEligible)
                 else {

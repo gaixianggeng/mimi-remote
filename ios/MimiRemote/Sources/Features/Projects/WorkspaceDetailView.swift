@@ -28,6 +28,26 @@ enum WorkspaceSessionLoadState: Equatable {
     }
 }
 
+/// 电脑在线不代表当前助手可用。有上次加载的会话时保留列表，把同一条诊断放到行首。
+struct WorkspaceRuntimeListNotice: Equatable {
+    let title: String
+    let message: String
+
+    static func resolve(
+        scope: WorkspaceSessionBrowseScope,
+        state: WorkspaceSessionLoadState,
+        diagnostic: RuntimeChannelDiagnostic?
+    ) -> Self? {
+        guard let runtime = scope.singleRuntimeChoice else { return nil }
+        if runtime == .agy, state.isLoading { return nil }
+        if let diagnostic {
+            return Self(title: diagnostic.localizedTitle, message: diagnostic.localizedMessage)
+        }
+        guard runtime == .agy, case .failed(let message) = state else { return nil }
+        return Self(title: L10n.text("ui.workspace_agy_refresh_failed_title"), message: message)
+    }
+}
+
 enum WorkspaceDetailRowDensityPolicy {
     /// 仅在容器宽度为正时解析是否满足宽表阈值，避免 0 宽首帧或微小抖动反复写回 `@State`。
     static func measuredPrefersTable(forContainerWidth width: CGFloat) -> Bool? {
@@ -72,6 +92,7 @@ struct WorkspaceDetailGroupingSnapshot {
     let revision = UUID()
     let sections: [SessionFamilySection<WorkspaceSessionGroup>]
     let sectionCountsByGroup: [WorkspaceSessionGroup: Int]
+    let cachedPreviewTitles: [SessionID: String]
     let identityFallback: SessionIndexRowIdentityFallback
     let recentFirstStaleIndex: Int?
     let nextAttentionExpiry: Date?
@@ -127,6 +148,7 @@ final class WorkspaceDetailGroupingCache {
         let sessionsBaseAddress: UnsafeRawPointer?
         let members: MemberActivityGroups
         let pinnedSessionIDs: Set<SessionID>
+        let cachedPreviewSessionIDs: Set<SessionID>
         let unreadHistorySessionIDs: Set<SessionID>
         let attentionTimeBucket: WorkspaceDetailTimeBucket
         let boundaryTimeBucket: WorkspaceDetailTimeBucket
@@ -169,7 +191,8 @@ final class WorkspaceDetailGroupingCache {
         boundaryNow: Date,
         calendar: Calendar,
         timeZone: TimeZone,
-        members: MemberActivityGroups = .init()
+        members: MemberActivityGroups = .init(),
+        cachedPreviewSessionIDs: Set<SessionID> = []
     ) -> WorkspaceDetailGroupingSnapshot {
         let attentionBucket = WorkspaceDetailTimeBucket(
             date: attentionNow,
@@ -190,6 +213,7 @@ final class WorkspaceDetailGroupingCache {
            entry.attentionValidityWindow.contains(attentionNow),
            entry.boundaryValidityWindow.contains(boundaryNow),
            entry.pinnedSessionIDs == pinnedSessionIDs,
+           entry.cachedPreviewSessionIDs == cachedPreviewSessionIDs,
            entry.unreadHistorySessionIDs == unreadHistorySessionIDs,
            Self.sessionsMatch(
                current: recentSessions,
@@ -244,6 +268,9 @@ final class WorkspaceDetailGroupingCache {
         let snapshot = WorkspaceDetailGroupingSnapshot(
             sections: sections,
             sectionCountsByGroup: sectionCountsByGroup,
+            cachedPreviewTitles: SessionListPresentation.cachedPreviewTitles(
+                in: recentSessions, previewIDs: cachedPreviewSessionIDs
+            ),
             identityFallback: identityFallback,
             recentFirstStaleIndex: recentFirstStaleIndex,
             nextAttentionExpiry: nextAttentionExpiry
@@ -254,6 +281,7 @@ final class WorkspaceDetailGroupingCache {
             sessionsBaseAddress: Self.bufferAddress(of: retainedSessions),
             members: members,
             pinnedSessionIDs: pinnedSessionIDs,
+            cachedPreviewSessionIDs: cachedPreviewSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionTimeBucket: attentionBucket,
             boundaryTimeBucket: boundaryBucket,
@@ -535,10 +563,16 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             boundaryNow: currentDate(),
             calendar: calendar,
             timeZone: timeZone,
-            members: sessionStore.appStore.memberIndex.groups
+            members: sessionStore.appStore.memberIndex.groups,
+            cachedPreviewSessionIDs: sessionStore.cachedPreviewSessionIDs
         )
         let sections = grouping.sections
         WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
+        let runtimeNotice = WorkspaceRuntimeListNotice.resolve(
+            scope: browseScope, state: sessionLoadState, diagnostic: runtimeDiagnostic
+        )
+        let loadingAgy = browseScope.singleRuntimeChoice == .agy && sessionLoadState.isLoading
+        let needsPlaceholders = loadingAgy ? recentSessions.isEmpty : !hasInitialSessionContent
 
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
@@ -564,11 +598,15 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
                 mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
-            } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
-                runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
+            } else if let runtimeNotice, !recentSessions.isEmpty {
+                runtimeDiagnosticBanner(runtimeNotice, tokens: tokens)
+            } else if loadingAgy, !recentSessions.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel(L10n.text("ui.loading_recent_conversations"))
             }
 
-            if sessionLoadState.isLoading, !hasInitialSessionContent {
+            if sessionLoadState.isLoading, needsPlaceholders {
                 // 首屏窗口还没凑满：稳定显示骨架屏，避免切换时先渲染欠填的半截列表再逐批变多。
                 recentSessionPlaceholders(rowDensity: rowDensity, tokens: tokens)
             } else if browseScope.isAll, recentSessions.isEmpty, mergedCompleteness == .allUnavailable {
@@ -617,15 +655,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
                 .accessibilityIdentifier("workspace.mergedPartialEmpty")
-            } else if !browseScope.isAll, recentSessions.isEmpty, let runtimeDiagnostic {
+            } else if recentSessions.isEmpty, let runtimeNotice {
                 ContentUnavailableView {
-                    Label(runtimeDiagnostic.localizedTitle, systemImage: "exclamationmark.triangle")
+                    Label(runtimeNotice.title, systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(runtimeDiagnostic.localizedMessage)
+                    Text(runtimeNotice.message)
                 } actions: {
                     Button(L10n.text("ui.reload"), action: onRefreshSessions)
+                        .accessibilityIdentifier("workspace.runtimeRetry")
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace.runtimeDiagnostic")
             } else if recentSessions.isEmpty, case .failed(let message) = sessionLoadState {
                 ContentUnavailableView {
@@ -701,6 +741,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 sessionGroupBody(
                     group,
                     families: section.families,
+                    cachedPreviewTitles: grouping.cachedPreviewTitles,
                     firstStaleIndex: group == .recent ? grouping.recentFirstStaleIndex : nil,
                     identityFallback: identityFallback,
                     showsLoadMore: group == lastSectionKey,
@@ -732,6 +773,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private func sessionGroupBody(
         _ group: WorkspaceSessionGroup,
         families: [SessionFamily],
+        cachedPreviewTitles: [SessionID: String],
         firstStaleIndex: Int?,
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
@@ -753,6 +795,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             if !currentFamilies.isEmpty {
                 sessionRowsContent(
                     families: currentFamilies,
+                    cachedPreviewTitles: cachedPreviewTitles,
                     identityFallback: identityFallback,
                     showsLoadMore: false,
                     rowDensity: rowDensity,
@@ -764,6 +807,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
             sessionRowsContent(
                 families: staleFamilies,
+                cachedPreviewTitles: cachedPreviewTitles,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
                 rowDensity: rowDensity,
@@ -772,6 +816,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         } else {
             sessionRowsContent(
                 families: families,
+                cachedPreviewTitles: cachedPreviewTitles,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
                 rowDensity: rowDensity,
@@ -787,6 +832,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ViewBuilder
     private func sessionRowsContent(
         families: [SessionFamily],
+        cachedPreviewTitles: [SessionID: String],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
         rowDensity: SessionIndexRowDensity,
@@ -807,6 +853,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
+                    isCachedPreview: actionState.isCachedPreview,
                     isSelected: session.id == sessionStore.selectedSessionID,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
@@ -814,6 +861,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
+                    preparedTitle: cachedPreviewTitles[session.id],
                     identityFallback: identityFallback,
                     leadingSlot: .geometricGlyph,
                     showsRuntimeBadge: browseScope.isAll,
@@ -832,7 +880,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(
                 sessionAccessibilityValue(
-                    for: session,
+                    for: actionState,
                     foregroundActivity: foregroundActivity,
                     isUnread: isUnread,
                     identityFallback: identityFallback
@@ -917,16 +965,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func sessionAccessibilityValue(
-        for session: AgentSession,
+        for actionState: SessionRowActionState,
         foregroundActivity: SessionForegroundActivity?,
         isUnread: Bool,
         identityFallback: SessionIndexRowIdentityFallback
     ) -> String {
+        let session = actionState.session
         let identity: String? = SessionListPresentation.normalizedBranch(session.gitBranchName).map {
             "\(L10n.text("ui.branch")) \($0)"
         } ?? SessionIndexRow.identityFallbackAccessibilityLabel(for: session, fallback: identityFallback)
         return SessionIndexRow.accessibilityValue(
-            status: session.displayStatus(foregroundActivity: foregroundActivity),
+            status: actionState.displayStatus(foregroundActivity: foregroundActivity),
             sessionStatus: session.status,
             isUnread: isUnread,
             showsNeutralHistoryStatus: false,
@@ -1121,7 +1170,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func runtimeDiagnosticBanner(
-        _ diagnostic: RuntimeChannelDiagnostic,
+        _ notice: WorkspaceRuntimeListNotice,
         tokens: ThemeTokens
     ) -> some View {
         HStack(alignment: .top, spacing: 10) {
@@ -1130,17 +1179,23 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .foregroundStyle(tokens.warning)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
-                Text(diagnostic.localizedTitle)
+                Text(notice.title)
                     .font(themeStore.uiFont(.footnote, weight: .semibold))
                     .foregroundStyle(tokens.primaryText)
-                Text(diagnostic.localizedMessage)
+                Text(notice.message)
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(L10n.text("ui.reload"), action: onRefreshSessions)
-                .font(themeStore.uiFont(.caption, weight: .semibold))
+            Button(action: onRefreshSessions) {
+                Text(L10n.text("ui.reload"))
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .fixedSize()
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("workspace.runtimeRetry")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -1149,6 +1204,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(tokens.warning.opacity(0.35), lineWidth: 1)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.runtimeDiagnosticBanner")
     }
 }
@@ -1289,12 +1345,8 @@ struct WorkspaceMergedDetailPageView: View {
             currentDate: currentDate,
             onRefreshSessions: {
                 Task {
-                    await mergedCoordinator.refresh(
-                        project: project,
-                        key: mergedKey,
-                        sessionStore: sessionStore,
-                        restartFromFirst: true,
-                        reason: .manual
+                    await mergedCoordinator.reloadAfterFailure(
+                        project: project, key: mergedKey, sessionStore: sessionStore
                     )
                 }
             },

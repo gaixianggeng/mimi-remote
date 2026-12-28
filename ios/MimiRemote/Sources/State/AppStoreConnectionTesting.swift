@@ -337,7 +337,7 @@ extension AppStore {
         timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
         scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
-    ) async throws -> HostCapabilityNegotiation? {
+    ) async throws -> (negotiation: HostCapabilityNegotiation?, agyFailureMessage: String?) {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
             ? versionProbe : nil
@@ -350,13 +350,24 @@ extension AppStore {
             guard scope.canVerify(self) else { throw CancellationError() }
             // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
             async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
-            try await probe(endpoint, token, timeout)
+            var agyFailureMessage: String?
+            do {
+                try await probe(endpoint, token, timeout)
+            } catch {
+                // 仅网关明确返回的 AGY 适配器错误可与主机故障分开。不能跳过身份和协议校验，
+                // 也不能把未验证的本机候选当作已配对的电脑。
+                guard CodexAppServerConnectionError.isAgyAdapterFailure(error), identityProbe != nil else {
+                    throw error
+                }
+                agyFailureMessage = UserFacingError(error).message
+            }
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
             if let version, let profile {
+                if agyFailureMessage != nil { try version.requireCompatible() }
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
-                return version.capabilityNegotiation
+                return (version.capabilityNegotiation, agyFailureMessage)
             }
             // 本机直连或尚未绑定安装身份的档案不阻塞探测，但在网关就绪后仍尽力读取版本以协商 A2UI/HTML 能力。
             if identityProbe == nil,
@@ -364,9 +375,9 @@ extension AppStore {
                let bestEffortVersion = try? await versionProbe(endpoint, token, min(identityTimeout, 2)),
                (try? bestEffortVersion.requireCompatible()) != nil,
                scope.canVerify(self) {
-                return bestEffortVersion.capabilityNegotiation
+                return (bestEffortVersion.capabilityNegotiation, nil)
             }
-            return nil
+            return (nil, nil)
         }
     }
 
@@ -386,6 +397,11 @@ extension AppStore {
         let scope = ConnectionProbeScope(self)
         let affectsConnectionStatus = statusPolicy == .update
             || (statusPolicy == .automatic && !probeSnapshot.status.isConnected)
+        // 只保留已连接且身份一致的当前电脑。其他目标或凭据的诊断不能改写它的 AGY 状态。
+        let observesCurrent = affectsConnectionStatus && probeSnapshot.status.isConnected &&
+            endpoint == connectionEndpoint && isCurrentCredentialFingerprint(connectionCredentialFingerprint(token))
+        let observation = observesCurrent ? beginAgyListObservation() : nil
+        var agyMessage: String?
         var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
@@ -393,6 +409,7 @@ extension AppStore {
                 token: token,
                 route: route,
                 affectsConnectionStatus: affectsConnectionStatus,
+                onVerifiedAgyFailure: { agyMessage = $0 },
                 onReport: { report = $0 }
             )
         } catch {
@@ -406,7 +423,10 @@ extension AppStore {
             let ownsTestingStatus = affectsConnectionStatus && connectionStatusRevision == probeSnapshot.revision &+ 1
             let confirmedRejection = statusPolicy == .automatic
                 && connectionStatusRevision == probeSnapshot.revision && isDefinitiveConnectionRejection(error)
-            if ownsTestingStatus || confirmedRejection {
+            if ownsTestingStatus, let observation, let agyMessage {
+                restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                finishAgyListObservation(observation, message: agyMessage)
+            } else if ownsTestingStatus || confirmedRejection {
                 preserveDefinitiveProbeFailure(error)
                 connectionStatus = .failed(error.localizedDescription)
                 lastError = error.localizedDescription
@@ -590,5 +610,36 @@ struct ConnectionProbeScope: Equatable {
         let current = Self(store)
         return host == current.host && credentialGeneration == current.credentialGeneration
             && tokenFingerprint == current.tokenFingerprint && current.canVerify(store)
+    }
+}
+
+/// 配置标为可用后，常驻适配器仍可能启动失败。只用实际列表请求的结果撤销该提示。
+struct AgyListObservation {
+    let scope: ConnectionProbeScope
+    let revision: UInt64
+
+    struct Failure: Equatable {
+        let scope: ConnectionProbeScope
+        let message: String
+    }
+}
+
+extension AppStore {
+    func beginAgyListObservation() -> AgyListObservation {
+        agyObservationRevision &+= 1
+        return AgyListObservation(scope: ConnectionProbeScope(self), revision: agyObservationRevision)
+    }
+
+    func finishAgyListObservation(_ observation: AgyListObservation, message: String?) {
+        guard !Task.isCancelled, observation.scope.canVerify(self),
+              observation.revision > agySettledRevision else { return }
+        agySettledRevision = observation.revision
+        let next = message.map { AgyListObservation.Failure(scope: observation.scope, message: $0) }
+        if agyListFailure != next { agyListFailure = next }
+    }
+
+    var currentAgyListError: String? {
+        guard let agyListFailure, agyListFailure.scope.canVerify(self) else { return nil }
+        return agyListFailure.message
     }
 }

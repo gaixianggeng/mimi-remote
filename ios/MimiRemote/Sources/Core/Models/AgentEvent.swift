@@ -65,6 +65,7 @@ enum AgentEvent {
     case goalUpdated(ThreadGoal, AgentEventMetadata)
     case goalCleared(AgentEventMetadata)
     case promptSuggestion(AgentPromptSuggestion, AgentEventMetadata)
+    case piBranchChanged(SessionID)
     case turnStarted(AgentEventMetadata)
     case assistantDelta(AgentDelta, AgentEventMetadata)
     case messageCompleted(AgentMessage, AgentEventMetadata)
@@ -81,7 +82,22 @@ enum AgentEvent {
     case unknown(String)
 }
 
+/// 局部事件带着完整上下文以兼容订阅者，但只有线程快照能确认磁盘预览。
+enum SessionEventContent: Hashable, Sendable {
+    case snapshot
+    case title
+    case goal
+    case rateLimit
+    /// 本地推断或独立交互只适用于已经联机的行。
+    case local
+}
+
 extension AgentEvent {
+    var partialSession: AgentSession? {
+        guard case let .session(row) = self, row.eventContent != .snapshot else { return nil }
+        return row
+    }
+
     var contiguousPayloadByteCount: Int? {
         switch self {
         case .assistantDelta(let delta, _):
@@ -98,12 +114,11 @@ extension AgentEvent {
         switch (self, next) {
         case let (.assistantDelta(previousDelta, previousMetadata), .assistantDelta(nextDelta, nextMetadata))
             where Self.sameItem(previousMetadata, nextMetadata)
-                && previousDelta.role == nextDelta.role
-                && previousDelta.kind == nextDelta.kind:
+                && previousDelta.canAppend(nextDelta):
             var text = previousDelta.text
             text.append(contentsOf: nextDelta.text)
             return .assistantDelta(
-                AgentDelta(text: text, role: nextDelta.role, kind: nextDelta.kind),
+                AgentDelta(text: text, role: nextDelta.role, kind: nextDelta.kind, utf8End: nextDelta.utf8End),
                 nextMetadata
             )
         case let (.logDelta(previousDelta, previousMetadata), .logDelta(nextDelta, nextMetadata))
@@ -695,7 +710,10 @@ struct CodexAppServerEventProjector {
                 return nil
             }
             return .assistantDelta(
-                AgentDelta(text: text, role: .assistant, kind: agentMessageKind(from: params, metadata: metadata)),
+                AgentDelta(
+                    text: text, role: .assistant, kind: agentMessageKind(from: params, metadata: metadata),
+                    utf8End: runtimeProvider == "pi" ? params["utf8End"]?.intValue : nil
+                ),
                 metadata
             )
         case "turn/plan/updated":

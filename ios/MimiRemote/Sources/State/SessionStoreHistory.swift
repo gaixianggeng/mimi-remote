@@ -16,8 +16,66 @@ struct HistoryLoadSignature: Equatable {
     }
 }
 
+/// 旧主机或超长回合会从实时读取回退到普通历史。只有发起请求时的连接和
+/// 会话选择仍有效，才可以用这次拒绝终止当前连接。
+struct AgyHistoryReadOwner {
+    private let connection: ConnectionProbeScope
+    private let selection: SessionSelectionLease
+
+    @MainActor
+    init?(_ store: SessionStore, session: AgentSession?) {
+        guard let session, session.runtimeProvider == "agy", store.selectedSessionID == session.id else { return nil }
+        connection = ConnectionProbeScope(store.appStore)
+        selection = store.currentSelectionLease()
+    }
+
+    @MainActor
+    func handleRefusal(_ error: Error, in store: SessionStore) -> Bool {
+        guard !Task.isCancelled, connection.canVerify(store.appStore),
+              store.isSelectionLeaseCurrent(selection), store.connectionTermination == nil,
+              !store.isAppInBackground, !store.isNetworkUnavailable else { return false }
+        return store.terminateConnectionIfCredentialsInvalid(error)
+    }
+}
+
 // 加载会话历史，处理预算、进度、同步与翻页。
 extension SessionStore {
+    func piBranchChanged(sessionID: SessionID) {
+        guard let session = sessionsByID[sessionID],
+              RuntimeFeatureSupport.isPi(session.runtimeProvider ?? session.source) else { return }
+        if let job = historyLoadJobsBySessionID[sessionID] {
+            cancelHistoryLoadJob(job, sessionID: sessionID)
+        }
+        _ = beginHistoryLoadJob(sessionID: sessionID)
+        _ = beginHistoryPageRequest(sessionID: sessionID)
+        resetPiBranchHistory(sessionID: sessionID)
+        let host = appStore.activeHostScope
+        Task { [weak self] in
+            guard let self, self.appStore.activeHostScope == host, self.selectedSessionID == sessionID else { return }
+            await self.loadHistory(for: session, force: true, reason: .authoritativeReopen)
+        }
+    }
+
+    private func resetPiBranchHistory(sessionID: SessionID) {
+        let profile = appStore.activeHostScope.profileID
+        for key in historyFirstPageInFlightByKey.keys where key.profileID == profile && key.sessionID == sessionID {
+            historyFirstPageInFlightByKey.removeValue(forKey: key)?.task.cancel()
+        }
+        historyFirstPageCacheByKey = historyFirstPageCacheByKey.filter {
+            $0.key.profileID != profile || $0.key.sessionID != sessionID
+        }
+        historyLoadedSignatureBySessionID.removeValue(forKey: sessionID)
+        freshEmptyHistorySignatureBySessionID.removeValue(forKey: sessionID)
+        historyLoadedQualityBySessionID.removeValue(forKey: sessionID)
+        historyReplayBoundaryBySessionID.removeValue(forKey: sessionID)
+        historyFirstPageMarkers.removeValue(forKey: sessionID)
+        historySessionsWithAdditionalPages.remove(sessionID)
+        earlierHistoryFailures.remove(sessionID)
+        closeHistoryPagination(sessionID: sessionID)
+        cancelHistoryItemEnrichment(sessionID: sessionID)
+        conversationStore.reset(sessionID: sessionID, keepingPendingInput: true)
+    }
+
     func markEmptyHistoryLoaded(for session: AgentSession) {
         conversationStore.replaceHistorySnapshot([], sessionID: session.id)
         historyLoadedSignatureBySessionID[session.id] = HistoryLoadSignature(session: session)
@@ -194,7 +252,8 @@ extension SessionStore {
             showsProgress: shouldShowProgress,
             requiresForegroundReporting: !quiet,
             foregroundSuccessStatusMessage: quiet ? nil : successStatusMessage,
-            foregroundSelectionLease: quiet ? nil : currentSelectionLease()
+            foregroundSelectionLease: quiet ? nil : currentSelectionLease(),
+            agyHistoryOwner: AgyHistoryReadOwner(self, session: session)
         )
         historyLoadJobsBySessionID[session.id] = job
         if shouldShowSavingsNotice {
@@ -503,6 +562,17 @@ extension SessionStore {
         }
         if let failure = error as? HistoryFirstPageFetchFailure,
            !isCurrentHistoryPageRequest(sessionID: sessionID, token: failure.token) {
+            return false
+        }
+        let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
+        if current.agyHistoryOwner?.handleRefusal(underlying, in: self) == true { return false }
+        if CodexAppServerConnectionError.isAgyAdapterFailure(underlying), !effectiveQuiet {
+            let message = UserFacingError(underlying).message
+            // 历史请求和实时订阅可能同时失败，只显示一条带重试入口的提示。
+            setHistoryLoadNotice(
+                sessionID: sessionID, kind: job.loadMode == .full ? .fullFailed : .summaryFailed,
+                message: message, coveredErrorMessage: message
+            )
             return false
         }
         if let policyFailure = historyPolicyFailure(from: error) {
@@ -1039,6 +1109,11 @@ extension SessionStore {
                 clearForegroundActivity(sessionID: session.id)
                 clearRuntimeActivity(sessionID: session.id)
             }
+            if webSocketStatus.requiresAgyRetry,
+               webSocketStatusLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id),
+               let current = sessionsByID[session.id] {
+                connectWebSocket(current, allowNonRunning: true)
+            }
             // 手动刷新当前会话只等待历史页接口；列表/运行态校准放到后台，
             // 避免 thread/list 之类的慢接口把“刷新历史”按钮继续卡住。
             Task { [weak self] in
@@ -1117,6 +1192,10 @@ extension SessionStore {
         isRecovery: Bool = false,
         deferActiveTurnConvergence: Bool = false
     ) {
+        // 手机新建线程在首屏读取前只有原始分支的实时回显。断线期间切树后不能把这些行拼回去。
+        if let branch = page.piBranchID, branch != (historyFirstPageMarkers[sessionID]?.piBranchID ?? "root") {
+            resetPiBranchHistory(sessionID: sessionID)
+        }
         // 只记录真正被页面采用的读取；取消、过期及仅校准状态的读取不能推进回放边界。
         historyReplayBoundaryBySessionID[sessionID] = page.replayBoundary
         ingestMemberHistory(page.context, sessionID: sessionID, earlier: false)
@@ -1275,7 +1354,7 @@ extension SessionStore {
     func reconcileSessionStateAfterHistoryRefresh(_ session: AgentSession, selection: SessionSelectionLease) async {
         guard selection.sessionID == session.id, isSelectionLeaseCurrent(selection), !Task.isCancelled else { return }
         let provider = Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
-        if session.isRunning || provider == "agy" || provider == "claude" {
+        if session.isRunning || provider == "agy" || provider == "claude" || provider == "pi" {
             do {
                 let client = try clientFactory()
                 let response = try await client.session(id: session.id, afterSeq: logStore.lastSeq(for: session.id))
@@ -1323,8 +1402,9 @@ extension SessionStore {
             } else {
                 economyHistorySessions.remove(sessionID)
             }
-            let markers = page.historyMarkers
+            var markers = page.historyMarkers
             let previous = historyFirstPageMarkers[sessionID]
+            markers.piBranchID = markers.piBranchID ?? previous?.piBranchID
             let hasGap = page.hasMoreBefore && !markers.isEmpty
                 && previous?.isEmpty == false && previous?.isDisjoint(with: markers) == true
             if page.resetsPaginationContext || economy {
@@ -1340,7 +1420,7 @@ extension SessionStore {
                     original: previous, checkpoint: checkpoint, newerTurns: markers.turns
                 ))
             }
-            if !markers.isEmpty || page.resetsPaginationContext {
+            if !markers.isEmpty || page.resetsPaginationContext || page.piBranchID != nil {
                 historyFirstPageMarkers[sessionID] = markers
             }
             if hasGap || page.resetsPaginationContext || economy || wasEconomy {

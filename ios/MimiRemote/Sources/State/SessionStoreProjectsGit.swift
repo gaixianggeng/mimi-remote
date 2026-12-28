@@ -26,7 +26,7 @@ private final class PendingSessionLibraryPages {
         for (index, entry) in directory.enumerated() where entry.runtimeProvider == "codex" {
             guard let position = row(in: entry.page), store.isCurrentWorkspaceIdentity(entry.workspace) else { continue }
             if let lineage = entry.requestLineage,
-               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace) { continue }
+               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, page: entry.page) { continue }
             append((index, position, value))
             return
         }
@@ -542,6 +542,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -571,6 +572,7 @@ extension SessionStore {
         }
         saveSessionListPreferences()
         rebuildSessionIndexes(trigger: "pin_toggle")
+        scheduleSessionIndexDiskCachePersist()
     }
 
     func toggleSessionArchived(_ session: AgentSession) {
@@ -665,6 +667,11 @@ extension SessionStore {
             // 同步写入指定 Profile 后 defer 才释放 pending；这样任何通用偏好保存都仍会
             // 过滤其他未确认事务，同时旧 Profile 的成功不会污染当前 Profile 内存。
             persistSessionArchivePreferenceState(target, key: key)
+            if shouldArchive {
+                removeArchivedSessionFromDiskCache(sessionID: session.id, profileID: hostScope.profileID)
+            } else {
+                scheduleSessionIndexDiskCachePersist()
+            }
             // 归档/取消归档成功后立即失效该 Profile 对应工作区的 2s 首屏短缓存，避免短时间内切回看到归档前旧页。
             sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { entry in
                 guard entry.key.profileID == hostScope.profileID else { return true }
@@ -723,6 +730,11 @@ extension SessionStore {
             return
         }
         applySessionArchivePreferenceState(target, sessionID: session.id)
+        if archived {
+            removeArchivedSessionFromDiskCache(sessionID: session.id)
+        } else {
+            scheduleSessionIndexDiskCachePersist()
+        }
         if archived && clearProjections {
             listProjectionBySessionID.removeValue(forKey: session.id)
             recentActivityProjectionBySessionID.removeValue(forKey: session.id)
@@ -1156,6 +1168,9 @@ extension SessionStore {
             let runtimeProvider = try await primarySessionRuntimeProvider(client: lease.client)
             guard generation == appStore.connectionGeneration else { return }
             requestToken = beginSessionPageRequest(projectID: projectID)
+            let continuationRead = beginIndependentSessionListRequest(
+                for: workspace, hostScope: lease.scope, runtimeProvider: runtimeProvider
+            )
             defer {
                 if isProjectsGitHostCurrent(lease) {
                     finishSessionPageRequest(projectID: projectID, token: requestToken ?? 0)
@@ -1174,11 +1189,13 @@ extension SessionStore {
                 excludingListableSessionIDs: Set(sessions(forProjectID: projectID).map(\.id)),
                 // 新的刷新/分页 token 取代旧请求后，旧 cursor 链必须在下一页前停止。
                 isRequestCurrent: { [weak self] in
-                    guard let self, let requestToken else { return false }
+                    guard let self, let requestToken, continuationRead.workspaceIsValid else {
+                        return false
+                    }
                     return self.isCurrentSessionPageRequest(projectID: projectID, token: requestToken)
                 }
             )
-            guard generation == appStore.connectionGeneration, canApplyProjectsGitResult(lease),
+            guard generation == appStore.connectionGeneration, canApplyProjectsGitResult(lease), continuationRead.accepts(page),
                   isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return
             }
@@ -1232,7 +1249,7 @@ extension SessionStore {
     }
 
     /// 为单一全局侧栏加载跨工作区轻量索引。只取 thread/list 首屏，不读取任何消息历史。
-    func refreshSessionLibraryIndex(authoritative: Bool = false) async {
+    func refreshSessionLibraryIndex(authoritative: Bool = false, onlyRuntime: String? = nil) async {
         let hostScope = appStore.activeHostScope
         let generation = appStore.connectionGeneration
         while !Task.isCancelled, generation == appStore.connectionGeneration {
@@ -1247,7 +1264,7 @@ extension SessionStore {
                 await existing.task.value
                 retireSessionLibraryIndexRefreshJob(id: existing.id)
                 guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return }
-                if authoritative, !existing.authoritative {
+                if existing.onlyRuntime != onlyRuntime || (authoritative && !existing.authoritative) {
                     // 手动权威刷新可以等待正在执行的弱刷新，但不能被它冒充完成。
                     continue
                 }
@@ -1259,6 +1276,7 @@ extension SessionStore {
                 guard let self, !Task.isCancelled, self.appStore.connectionGeneration == generation else { return }
                 await self.performSessionLibraryIndexRefresh(
                     jobID: jobID,
+                    onlyRuntime: onlyRuntime,
                     authoritative: authoritative,
                     hostScope: hostScope
                 )
@@ -1268,6 +1286,7 @@ extension SessionStore {
                 hostScope: hostScope,
                 routeGeneration: generation,
                 authoritative: authoritative,
+                onlyRuntime: onlyRuntime,
                 task: task
             )
             await task.value
@@ -1283,6 +1302,7 @@ extension SessionStore {
 
     private func performSessionLibraryIndexRefresh(
         jobID: UUID,
+        onlyRuntime: String?,
         authoritative: Bool,
         hostScope: HostScope
     ) async {
@@ -1295,7 +1315,7 @@ extension SessionStore {
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
         defer {
-            if appStore.activeHostScope == hostScope, appStore.connectionGeneration == generation,
+            if onlyRuntime == nil, appStore.activeHostScope == hostScope, appStore.connectionGeneration == generation,
                !Task.isCancelled, succeededRequestCount > 0 {
                 lastSessionLibraryIndexRefreshAt = sessionListNow()
             }
@@ -1308,8 +1328,11 @@ extension SessionStore {
             return
         }
 
-        scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
-        let primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        var primaryRuntimeProvider: String?
+        if onlyRuntime == nil {
+            scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
+            primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        }
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, sessionLibraryIndexRefreshJob?.id == jobID else { return }
         // 复用补页监听，入口已限定当前连接；旧任务退出时只撤下自己的监听。
@@ -1332,14 +1355,18 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
-        var needsFirstLibraryContent = !sessions.contains(where: isListableSession)
+        var needsFirstLibraryContent = !sessions.contains(where: isListableLiveSession)
         let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
             !directoryScopedSessionsUnsorted(
                 workspaceID: workspace.id,
                 runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-            ).contains(where: isListableSession)
+            ).contains(where: isListableLiveSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
+        // 只在同一轮后台索引内合并握手失败。下一轮、手动重试和其他助手不共用此状态。
+        var skippedRuntimes = Set(RuntimeFeatureSupport.runtimeProviders.filter {
+            onlyRuntime != nil && $0 != onlyRuntime
+        })
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
@@ -1353,19 +1380,20 @@ extension SessionStore {
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                skippingRuntimes: skippedRuntimes
             ) { entry in
                 pages.addDirectoryEntry(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
-                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableLiveSession) {
                     needsFirstLibraryContent = false
                 }
                 if needsPriorityContent, self.directoryScopedSessionsUnsorted(
                     workspaceID: workspace.id,
                     runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-                ).contains(where: self.isListableSession) {
+                ).contains(where: self.isListableLiveSession) {
                     needsPriorityContent = false
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }
@@ -1375,12 +1403,13 @@ extension SessionStore {
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: authoritative,
-                    settlement: .firstUsablePage
+                    settlement: onlyRuntime == nil ? .firstUsablePage : nil
                 )
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
+            skippedRuntimes.formUnion(outcome.failedHandshakeRuntimes)
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
@@ -1393,7 +1422,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: authoritative,
-            settlement: succeededRequestCount > 0 ? .completedDirectoryPhase : nil
+            settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
         )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
@@ -1405,6 +1434,7 @@ extension SessionStore {
         // 的排序状态机。撤权按已完整遍历的 runtime 结算，不能把其他通道刚发现的
         // 会话当成“已不存在”删掉。
         do {
+            let discoveryRead = beginWorkspaceTrackingRead()
             let controlledIDsBeforeTraversal = controlledGlobalSessionIDs
             var discoveredSessionIDs: Set<SessionID> = []
             // 撤权按 runtime 独立结算：Claude bridge 未启用或不健康是常态，
@@ -1423,7 +1453,7 @@ extension SessionStore {
             var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
-                $0 != "codex" || !controlledGlobalDiscoveryUnavailable
+                !skippedRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
             }
             var round = 0
             while !pendingRuntimes.isEmpty {
@@ -1456,7 +1486,8 @@ extension SessionStore {
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }
-                        reconcileArchivedSessions(page.sessions, snapshot: archiveSnapshot)
+                        let currentRows = page.sessions.filter { canApplyDiscoveredSession($0, from: discoveryRead) }
+                        reconcileArchivedSessions(currentRows, snapshot: archiveSnapshot)
                         recordCarStatusHostObservation(at: sessionListNow())
                         reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
                         let pageSessionIDs = Set(page.sessions.map(\.id))
@@ -1526,7 +1557,8 @@ extension SessionStore {
                         settledControlledGlobalIDs: nil,
                         hostScope: hostScope,
                         generation: generation,
-                        authoritative: authoritative
+                        authoritative: authoritative,
+                        discoveryRead: discoveryRead
                     )
                 }
                 round += 1
@@ -1567,7 +1599,8 @@ extension SessionStore {
                 settledControlledGlobalIDs: settledIDs,
                 hostScope: hostScope,
                 generation: generation,
-                authoritative: authoritative
+                authoritative: authoritative,
+                discoveryRead: discoveryRead
             )
         }
 
@@ -1628,7 +1661,7 @@ extension SessionStore {
         if status == .unsatisfied {
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
-            stopAllExternalLiveSync()
+            suspendExternalLiveSync()
             // 访问码失效是更高优先级的确定性终态，离线提示不能覆盖重新配对指引。
             guard connectionTermination == nil, !appStore.requiresRePairing else {
                 cancelWebSocketReconnect(resetAttempts: false)
@@ -1886,105 +1919,5 @@ extension SessionStore {
         guard selectedProjectID != nil else { return }
         // 可见轮询在离线期间不会发 REST；恢复后补一次轻量刷新，不等待原轮询 sleep 到期。
         await refreshSelectedProjectSessions(showLoading: false)
-    }
-
-    var canAutomaticallyRefreshSessionList: Bool {
-        !Task.isCancelled && !isAppInBackground && !isNetworkUnavailable
-            && connectionTermination == nil && appStore.allowsAutomaticSessionTraffic
-    }
-
-    func pollSelectedProjectSessionsWhileVisible() async {
-        while !Task.isCancelled {
-            if connectionTermination != nil || appStore.requiresRePairing {
-                return
-            }
-            await sessionListSleep(sessionListPollingDelayNanoseconds())
-            if Task.isCancelled {
-                return
-            }
-#if DEBUG
-            guard !isDebugWorkbenchUISeedActive else {
-                continue
-            }
-#endif
-            guard appStore.isConfigured, canAutomaticallyRefreshSessionList else { continue }
-            let scope = ConnectionProbeScope(appStore)
-            if let selectedProjectID {
-                await refreshSessions(forProjectID: selectedProjectID, showLoading: false, isBackgroundPoll: true)
-            }
-            // 选中目录的请求在途时，线路可能被切换，或刚收到新的握手拒绝。
-            guard scope.canVerify(appStore), canAutomaticallyRefreshSessionList else { continue }
-            // 「会话」页允许没有当前工作区。另一端创建的 Harness 会话只能从全局目录
-            // 被发现，因此全局兜底不能被 selectedProjectID 这项页面局部状态挡住。
-            await refreshSessionLibraryIndexIfStale()
-        }
-    }
-
-    func refreshSessionLibraryIndexIfStale() async {
-        if let lastSessionLibraryIndexRefreshAt,
-           sessionListNow().timeIntervalSince(lastSessionLibraryIndexRefreshAt) < sessionLibraryIndexPollingInterval {
-            return
-        }
-        await refreshSessionLibraryIndex()
-    }
-
-    func sessionListPollingDelayNanoseconds() -> UInt64 {
-        // 快档只补偿「本该有前台事件流却断开」的选中会话：断开期间它的输出与状态只能靠轮询。
-        // 停在列表页、看电脑端持有或其他只读会话时本来就没有可写事件流，行状态另有运行时
-        // 推送（#683）；这时也用快档，常驻轮询会把列表翻页压进 gateway 的次数预算（#716）。
-        guard webSocketStatus != .connected,
-              let session = selectedSession,
-              !session.isLocalDraft,
-              canControlSession(session) else {
-            return sessionListConnectedPollingDelayNanoseconds
-        }
-        return sessionListDisconnectedPollingDelayNanoseconds
-    }
-
-}
-
-extension SessionStore {
-    func scheduleSessionListRecovery(
-        workspace: AgentWorkspace, runtime: String, consistency: SessionListConsistency,
-        message: String, failure: SessionListPolicyFailure, remainingRetries: Int = 1
-    ) {
-        guard selectedProjectID == workspace.id else { return }
-        sessionListRecovery?.task.cancel()
-        let scope = ConnectionProbeScope(appStore)
-        let id = UUID()
-        let sleep = sessionListSleep
-        let deadline = sessionListNow().addingTimeInterval(Double(failure.retryAfterNanoseconds) / 1_000_000_000)
-        let task = Task { @MainActor [weak self] in
-            await sleep(failure.retryAfterNanoseconds)
-            guard let self, self.sessionListRecovery?.id == id else { return }
-            defer {
-                if !Task.isCancelled, self.sessionListRecovery?.id == id { self.sessionListRecovery = nil }
-            }
-            guard self.sessionListNow() >= deadline, self.canAutomaticallyRefreshSessionList,
-                  scope.canVerify(self.appStore), self.selectedProjectID == workspace.id,
-                  self.isCurrentWorkspaceIdentity(workspace, hostScope: scope.host) else { return }
-            // 已有列表继续可用。恢复只刷新当前目录，不改变选择或吞掉发送等新错误。
-            await self.refreshSessions(
-                forProjectID: workspace.id, showLoading: false, clearErrorOnSuccess: false,
-                updateStatusMessage: false, reportErrorOnFailure: false, reuseRecent: false,
-                consistency: consistency, activatesProject: false,
-                recoveryRuntime: runtime, remainingListRecoveryRetries: remainingRetries
-            )
-        }
-        sessionListRecovery = (id, workspace.id, runtime, message, scope, task)
-    }
-
-    func finishSessionListRecovery(projectID: String, runtime: String) {
-        guard let recovery = sessionListRecovery, recovery.projectID == projectID,
-              recovery.runtime == runtime else { return }
-        sessionListRecovery = nil
-        recovery.task.cancel()
-        if statusMessage == recovery.message { statusMessage = nil }
-        if operationFeedback?.kind == .info, operationFeedback?.message == recovery.message {
-            operationFeedback = nil
-        }
-        if errorMessageOrigin == .connectionProbe, errorMessage == recovery.message {
-            setErrorMessage(nil)
-        }
     }
 }

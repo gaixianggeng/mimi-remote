@@ -1217,6 +1217,42 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertTrue(assistant.timestampCaptionText.contains(L10n.text("ui.recently")))
     }
 
+    func testPiStreamingSnapshotAndReplayedDeltasShareOneTextPosition() throws {
+        let store = ConversationStore()
+        let sessionID = "pi-resume"
+        let prefix = "Turn 3: "
+        store.setHistory([CodexHistoryMessage(
+            id: "appserver:turn:item", role: "assistant", content: prefix, createdAt: nil,
+            turnID: "turn", itemID: "item", sendStatus: .sending
+        )], sessionID: sessionID)
+        var projector = CodexAppServerEventProjector()
+        func event(_ text: String, through cumulative: String) throws -> AgentEvent {
+            try XCTUnwrap(projector.project(.init(method: "item/agentMessage/delta", params: .object([
+                "threadId": .string(sessionID), "turnId": .string("turn"), "itemId": .string("item"),
+                "delta": .string(text), "utf8End": .int(Int64(cumulative.utf8.count))
+            ])), runtimeProvider: "pi"))
+        }
+        func apply(_ event: AgentEvent) {
+            guard case .assistantDelta(let delta, let metadata) = event else { return XCTFail("expected delta") }
+            store.applyAssistantDelta(delta, metadata: metadata, fallbackSessionID: sessionID)
+        }
+
+        apply(try event(prefix, through: prefix))
+        store.flushPendingAssistantDelta(sessionID: sessionID)
+        XCTAssertEqual(store.messages(for: sessionID).map(\.content), [prefix])
+
+        // A replay can overlap only part of a coalesced chunk. Identical text at
+        // a new byte position is still real output, even before the UI flushes.
+        let replay = try event(prefix, through: prefix)
+        let tail = try event("好🙂", through: prefix + "好🙂")
+        XCTAssertNil(replay.mergingContiguous(with: replay))
+        apply(try XCTUnwrap(replay.mergingContiguous(with: tail)))
+        apply(try event("好🙂", through: prefix + "好🙂"))
+        apply(try event("好🙂", through: prefix + "好🙂好🙂"))
+        store.flushPendingAssistantDelta(sessionID: sessionID)
+        XCTAssertEqual(store.messages(for: sessionID).map(\.content), [prefix + "好🙂好🙂"])
+    }
+
     func testHistoryHydrationKeepsLiveActivityPayloadWhenSnapshotLacksPayload() throws {
         let store = ConversationStore()
         let sessionID = "sess_activity_payload_merge"
