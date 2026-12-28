@@ -18,6 +18,17 @@ TAG = "v1.2.3"
 SHA = "a" * 40
 
 
+class StudioPermissions(unittest.TestCase):
+    def test_package_modes_do_not_leak_to_private_steps(self):
+        with patch.dict(os.environ, USER="builder"):
+            builder = runpy.run_path(str(Path(__file__).with_name("check-release-studio-build.py")))
+        with tempfile.TemporaryDirectory() as folder:
+            for package, expected in [(True, 0o755), (False, 0o700)]:
+                name = "public" if package else "private"
+                builder["run"]("/bin/mkdir", name, cwd=folder, package=package)
+                self.assertEqual(Path(folder, name).stat().st_mode & 0o777, expected)
+
+
 class StudioRelease(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

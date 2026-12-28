@@ -42,8 +42,11 @@ def report(message):
     print(time.strftime("%Y-%m-%dT%H:%M:%S%z"), message, flush=True)
 
 
-def run(*args, env=ENV, cwd=None, data=None):
-    result = subprocess.run(args, env=env, cwd=cwd, input=data, capture_output=True)
+def run(*args, env=ENV, cwd=None, data=None, package=False):
+    # Build public executables with normal mode bits inside private workspaces.
+    # The controller, credential handling and handoff keep their restrictive mask.
+    result = subprocess.run(args, env=env, cwd=cwd, input=data, capture_output=True,
+                            umask=0o022 if package else 0o077)
     if result.returncode:
         # Never print command arguments, subprocess logs, identities or notarization responses.
         output = result.stdout + result.stderr
@@ -122,17 +125,17 @@ def build_signed(src, dest, tag, sha, number, tmp):
     run("bash", "./scripts/check-macos-release-signing.sh", cwd=src, env=signed)
     report("Build, sign and notarize universal DMG")
     run("bash", "./scripts/build-macos-installer.sh", "--version", tag[1:],
-        "--build-number", str(number), "--output-dir", "dist-macos", cwd=src, env=signed)
+        "--build-number", str(number), "--output-dir", "dist-macos", cwd=src, env=signed, package=True)
     report("Verify stapled DMG, Gatekeeper and Finder")
     run("bash", "./scripts/check-macos-installer.sh", "--require-notarization",
         "dist-macos/Mimi-Remote-Mac.dmg", cwd=src)
     report("Sign and notarize Darwin binaries, build Linux archives and formula")
     release = dict(signed, GOTOOLCHAIN="local", GORELEASER_CURRENT_TAG=tag,
                    TAP_DEPLOY_KEY="build-only-not-used", MIMI_MACOS_SIGNING="required")
-    run(tmp / "goreleaser", "release", "--clean", "--skip=publish", cwd=src, env=release)
+    run(tmp / "goreleaser", "release", "--clean", "--skip=publish", cwd=src, env=release, package=True)
     run("bash", "./scripts/check-release-artifacts.sh", cwd=src,
         env=dict(ENV, MIMI_REQUIRE_MACOS_SIGNATURE="1"))
-    run("bash", "./scripts/package-skill.sh", "dist-skill", cwd=src)
+    run("bash", "./scripts/package-skill.sh", "dist-skill", cwd=src, package=True)
     source(src, tag, sha)
     report("Seal release receipt")
     files = {name: gate["digest"](src / name) for name in gate["names"](tag)}
@@ -170,7 +173,7 @@ def build(args):
         report("Checkout official tag")
         run("git", "clone", "--quiet", "--no-checkout", "--reference-if-able",
             HOME / "Developer/mimi-nightly/repo", "--dissociate", URL, src)
-        run("git", "checkout", "--quiet", "--detach", sha, cwd=src)
+        run("git", "checkout", "--quiet", "--detach", sha, cwd=src, package=True)
         source(src, tag, sha)
         require(run("bun", "--version").strip() == (src / "bridges/claude-sdk/.bun-version").read_bytes().strip(),
                 "unexpected Bun")
@@ -182,13 +185,13 @@ def build(args):
         report("Full snapshot including DMG")
         run("bash", "./scripts/verify-release.sh", "verify", cwd=src,
             env=dict(ENV, GORELEASER_CURRENT_TAG=tag, MIMI_MACOS_SNAPSHOT_VERSION=tag[1:],
-                     MIMI_MACOS_SNAPSHOT_MODE="dmg"))
+                     MIMI_MACOS_SNAPSHOT_MODE="dmg"), package=True)
         source(src, tag, sha)
         if args.sign:
             with ram_workspace() as tmp:
                 signed_src = tmp / "src"
                 run("git", "clone", "--quiet", "--no-checkout", "--reference", src, URL, signed_src)
-                run("git", "checkout", "--quiet", "--detach", sha, cwd=signed_src)
+                run("git", "checkout", "--quiet", "--detach", sha, cwd=signed_src, package=True)
                 source(signed_src, tag, sha)
                 build_signed(signed_src, dest, tag, sha, args.build_number, tmp)
     report("Verified " + ("signed release" if args.sign else "snapshot") + " " + tag)
