@@ -1053,6 +1053,10 @@ extension SessionStore {
         isCurrentTransport: @MainActor () -> Bool = { true }
     ) async {
         guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
+        if case .piBranchChanged(let id) = event {
+            if id == lease.sessionID { piBranchChanged(sessionID: id) }
+            return
+        }
         if case .promptSuggestion = event {
             observeNativePromptSuggestion(event, lease: lease)
             return
@@ -1576,7 +1580,7 @@ extension SessionStore {
 
     func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session:
+        case .session, .piBranchChanged:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -1746,7 +1750,7 @@ extension SessionStore {
                 turnOutputTokensBySessionID[sessionID] = next
             }
         case .permissionProfileUpdated, .collaborationModeUpdated,
-             .goalUpdated, .goalCleared, .promptSuggestion, .unknown:
+             .goalUpdated, .goalCleared, .promptSuggestion, .piBranchChanged, .unknown:
             return
         }
     }
@@ -3034,8 +3038,7 @@ extension SessionStore {
         historySavingsNoticesBySessionID = [:]
         loadingEarlierHistorySessionIDs = []
         lastSeenEventSeqBySessionID = [:]
-        listProjectionBySessionID = [:]
-        recentActivityProjectionBySessionID = [:]
+        resetSessionListProjections()
         pendingApprovalDecisionIDsBySessionID = [:]
         pendingSubagentDecisions = [:]
         pendingUserInputResponseIDsBySessionID = [:]
@@ -3130,9 +3133,7 @@ extension SessionStore {
     }
 
     func ingestSessionContexts(_ items: [AgentSession]) {
-        for session in items {
-            contextStore.upsert(from: session)
-        }
+        contextStore.upsertSessions(items)
     }
 
     func ingestHistoryContext(_ context: SessionContextSnapshot?, fallbackSessionID: SessionID) {

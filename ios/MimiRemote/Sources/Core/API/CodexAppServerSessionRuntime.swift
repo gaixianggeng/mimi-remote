@@ -90,6 +90,14 @@ enum CodexAppServerSessionRuntimeError: LocalizedError {
     }
 }
 
+/// Pi 的回执按 thread + clientUserMessageId 查找。首轮发送失败也不能丢掉已创建的线程。
+struct PiInitialTurnFailure: LocalizedError {
+    let response: CreateSessionResponse
+    let underlying: Error
+
+    var errorDescription: String? { underlying.localizedDescription }
+}
+
 struct CodexAppServerScanCursor: Hashable {
     let cwd: String?
     let cursor: String?
@@ -191,6 +199,8 @@ enum CodexAppServerTurnSubmissionOutcome: Equatable {
 
 struct CodexAppServerPendingTurnStartObservation {
     let attemptID: UUID
+    let clientMessageID: ClientMessageID?
+    var piStartedTurnID: TurnID?
     var terminalStatusByTurnID: [TurnID: String] = [:]
     var sawUnidentifiedTerminal = false
     var threadClosed = false
@@ -212,7 +222,11 @@ actor CodexAppServerSessionRuntime {
     let endpoint: String
     let token: String
     let runtimeProvider: String
-    var allowsA2UIArtifact: Bool
+    var hostAllowsA2UIArtifact: Bool
+    // 按握手能声明的能力判断是否需要重连。其他通道启用 A2UI 时，Pi 仍复用原连接。
+    var allowsA2UIArtifact: Bool {
+        hostAllowsA2UIArtifact && CodexHTMLCatalog.a2uiRuntimeProviders.contains(runtimeProvider)
+    }
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -289,6 +303,7 @@ actor CodexAppServerSessionRuntime {
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var receiptObserver: (@Sendable (SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
+    var piHistoryObserver: (@Sendable (PiHistoryChange) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
     var a2uiClock: @Sendable () -> Date = Date.init
@@ -401,7 +416,7 @@ actor CodexAppServerSessionRuntime {
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
-        self.allowsA2UIArtifact = allowsA2UIArtifact
+        self.hostAllowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
         self.htmlReader = htmlReader
         self.a2uiReader = a2uiReader
@@ -1141,11 +1156,14 @@ actor CodexAppServerSessionRuntime {
         let proposalInitialTurnStarted = payload.mimiTaskProposal != nil
             && result?.objectValue?["mimiTaskProposal"]?
                 .objectValue?["initialTurnStarted"]?.boolValue == true
+        // Pi 首发失败时也会把线程交给 Store。仅凭 thread/start 不能认定回合已开始，
+        // 否则重试会进入运行中队列，永远等不到不存在的 turn/completed。
+        let isNewPiThread = runtimeProvider == "pi" && resumeID.isEmpty && payload.clientMessageID != nil
         var session = try agentSession(
             from: thread,
             projects: projects,
             fallbackProject: project,
-            forceRunning: !proposalInitialTurnStarted
+            forceRunning: !proposalInitialTurnStarted && !isNewPiThread
         )
         emitActivePermissionProfile(from: result, threadID: session.id)
         let cwd = session.dir
@@ -1188,24 +1206,33 @@ actor CodexAppServerSessionRuntime {
             }
         }
 
+        var initialTurnError: Error?
         if !turnPayload.isEmpty, !usesSharedServerQueue, !proposalInitialTurnStarted {
-            _ = try await submitInitialTurnOutcome(
-                sessionID: session.id,
-                payload: turnPayload,
-                clientMessageID: payload.clientMessageID,
-                restingStatus: sessionStatus(from: thread["status"], forceRunning: false)
-            )
+            do {
+                _ = try await submitInitialTurnOutcome(
+                    sessionID: session.id,
+                    payload: turnPayload,
+                    clientMessageID: payload.clientMessageID,
+                    restingStatus: sessionStatus(from: thread["status"], forceRunning: false)
+                )
+            } catch where isNewPiThread {
+                initialTurnError = error
+            }
             // 通知可能在 turn/start ACK 前已经把会话推进到 terminal/closed/下一轮。
             // 直接采用 Runtime 的最新投影，不能用 ACK 再无条件覆盖。
             session = contextsBySessionID[session.id]?.session ?? session
         }
 
-        return CreateSessionResponse(
+        let response = CreateSessionResponse(
             session: session,
             wsURL: try Self.gatewayURL(endpoint: endpoint, sessionID: session.id, runtimeProvider: runtimeProvider).absoluteString,
             requiresQueuedInitialInput: usesSharedServerQueue && !turnPayload.isEmpty && !proposalInitialTurnStarted,
             initialInputAlreadyStarted: proposalInitialTurnStarted ? true : nil
         )
+        if let initialTurnError {
+            throw PiInitialTurnFailure(response: response, underlying: initialTurnError)
+        }
+        return response
     }
 
     func stopSession(id: SessionID) async throws {
@@ -1734,6 +1761,7 @@ actor CodexAppServerSessionRuntime {
             }
         )
         page.replayBoundary = boundary
+        if runtimeProvider == "pi" { page.piBranchID = object["piBranchId"]?.stringValue }
         return page
     }
 
@@ -2507,6 +2535,7 @@ actor CodexAppServerSessionRuntime {
              .collaborationModeUpdated,
              .goalUpdated,
              .goalCleared,
+             .piBranchChanged,
              .turnStarted,
              .approvalRequest,
              .approvalResolved,
@@ -2890,7 +2919,7 @@ actor CodexAppServerSessionRuntime {
                         activeTurnID: activeTurnID
                     )
                 }
-                let attemptID = beginPendingTurnStartObservation(sessionID: sessionID)
+                let attemptID = beginPendingTurnStartObservation(sessionID: sessionID, clientMessageID: clientMessageID)
                 activeAttemptID = attemptID
                 // turn/start 不能在同一个 helper 里裸重发：旧 frame 可能已经与 executing
                 // handoff 重叠，下一次必须先重新 thread/resume，再创建新的 turn/start observation。
@@ -2907,10 +2936,17 @@ actor CodexAppServerSessionRuntime {
                 break
             } catch {
                 if let activeAttemptID {
-                    _ = takePendingTurnStartObservation(
+                    responseObservation = takePendingTurnStartObservation(
                         sessionID: sessionID,
                         attemptID: activeAttemptID
                     )
+                    // Pi 先推送 started，再回 ACK。只在本次消息有精确回执时沿用正常的终态对账。
+                    if responseObservation?.piStartedTurnID != nil,
+                       case .uncertain = CodexAppServerSessionWebSocketClient.turnSendOutcome(for: error) {
+                        await retireCurrentConnectionAfterRecoverableError(connection, error: error)
+                        result = nil
+                        break
+                    }
                 }
                 if !didRetryAfterStaleInitialization,
                    await recoverConnectionAfterStaleInitialization(connection, error: error) {
@@ -2933,7 +2969,7 @@ actor CodexAppServerSessionRuntime {
             }
         }
         let responseTurn = result?["turn"]?.objectValue
-        let turnID = responseTurn?["id"]?.stringValue
+        let turnID = responseTurn?["id"]?.stringValue ?? responseObservation?.piStartedTurnID
         if let turnID {
             turnsStartedByThisRuntime.insert(turnID)
         }
@@ -3013,10 +3049,10 @@ actor CodexAppServerSessionRuntime {
         return .active(turnID: turnID)
     }
 
-    func beginPendingTurnStartObservation(sessionID: SessionID) -> UUID {
+    func beginPendingTurnStartObservation(sessionID: SessionID, clientMessageID: ClientMessageID? = nil) -> UUID {
         let attemptID = UUID()
         pendingTurnStartObservationsBySessionID[sessionID] = CodexAppServerPendingTurnStartObservation(
-            attemptID: attemptID
+            attemptID: attemptID, clientMessageID: clientMessageID
         )
         return attemptID
     }
@@ -4158,6 +4194,30 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
+        if notification.method == "_mimi/pi/modelChanged" {
+            if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
+                _ = withUpdatedSession(id) { $0.piModel = PiSessionModel(notification.params?["piModel"]) }
+            }
+            return
+        }
+        if notification.method == "_mimi/pi/threadListChanged" {
+            if runtimeProvider == "pi", let cwd = notification.params?["cwd"]?.stringValue {
+                piHistoryObserver?(.list(cwd: cwd))
+            }
+            return
+        }
+        if notification.method == "_mimi/pi/branchChanged" {
+            if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
+                bufferedEventsBySessionID.removeValue(forKey: id)
+                // 活跃页面必须按和正文相同的顺序消费切树，防止已在途的旧回复覆盖新分支。
+                if eventMailboxesBySessionID[id]?.isEmpty == false {
+                    emit(.piBranchChanged(id))
+                } else {
+                    piHistoryObserver?(.branch(sessionID: id))
+                }
+            }
+            return
+        }
         if notification.method == "thread/readState/changed" {
             receiveReadReceipt(notification.params)
             return

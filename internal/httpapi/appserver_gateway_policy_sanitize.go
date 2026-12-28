@@ -60,6 +60,11 @@ func sanitizedGatewayThreadSandbox(runtimeID string, params map[string]any) stri
 
 func sanitizedGatewayTurnParams(runtimeID string, params map[string]any, cwd string) map[string]any {
 	safe := copyGatewayParams(params, "threadId", "cwd", "input", "clientUserMessageId", "model", "serviceTier", "effort", "summary", "personality")
+	if runtimeID == appServerRuntimePiID {
+		if branch, ok := gatewayStringParam(params, "piBranchId"); ok {
+			safe["piBranchId"] = branch
+		}
+	}
 	if collaborationMode, ok := sanitizedGatewayCollaborationMode(params["collaborationMode"]); ok {
 		safe["collaborationMode"] = collaborationMode
 	}

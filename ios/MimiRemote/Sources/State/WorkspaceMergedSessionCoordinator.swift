@@ -101,6 +101,7 @@ final class WorkspaceMergedSessionCoordinator {
     private static let maxCachedProjections = 64
 
     private var slots: [WorkspaceMergedPresentationKey: Slot] = [:]
+    private var pendingRuntimeRefresh: [WorkspaceMergedPresentationKey: AsyncStream<Void>.Continuation] = [:]
     private var observationSlots: [WorkspaceMergedPresentationKey: WorkspaceMergedPageObservationSlot] = [:]
     private var nextSlotRevision: UInt64 = 0
     private var projectionCacheByKey: [WorkspaceMergedPresentationKey: ProjectionCacheEntry] = [:]
@@ -122,6 +123,10 @@ final class WorkspaceMergedSessionCoordinator {
         nextSlotRevision &+= 1
         next.revision = nextSlotRevision
         slots[key] = next
+        if next.activeInvocationID == nil, let waiter = pendingRuntimeRefresh.removeValue(forKey: key) {
+            waiter.yield(())
+            waiter.finish()
+        }
         projectionCacheByKey.removeValue(forKey: key)
         observationSlots[key]?.markChanged()
     }
@@ -612,8 +617,37 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore
     ) async -> Bool {
-        guard key.enabledRuntimes.contains(runtime), var slot = slots[key], slot.activeInvocationID == nil,
-              sessionStore.appStore.activeHostScope == key.hostScope else { return false }
+        await reloadRuntime(runtime, project: project, key: key, sessionStore: sessionStore, probe: true)
+    }
+
+    func refreshRuntime(
+        _ runtime: WorkspaceSessionRuntimeChoice,
+        project: AgentProject,
+        key: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore
+    ) async {
+        // 终端发来列表变更时，不能打断用户的重试或续页，也不能丢掉这次变更。
+        // 同一目录的连续通知合并到最后一个等待者。离开目录只结束等待，不再发请求。
+        while slots[key]?.activeInvocationID != nil {
+            guard !Task.isCancelled, key.hostScope == sessionStore.appStore.activeHostScope else { return }
+            let (stream, waiter) = AsyncStream<Void>.makeStream()
+            pendingRuntimeRefresh.updateValue(waiter, forKey: key)?.finish()
+            var iterator = stream.makeAsyncIterator()
+            guard await iterator.next() != nil else { return }
+        }
+        _ = await reloadRuntime(runtime, project: project, key: key, sessionStore: sessionStore, probe: false)
+    }
+
+    private func reloadRuntime(
+        _ runtime: WorkspaceSessionRuntimeChoice,
+        project: AgentProject,
+        key: WorkspaceMergedPresentationKey,
+        sessionStore: SessionStore,
+        probe: Bool
+    ) async -> Bool {
+        guard !Task.isCancelled, key.enabledRuntimes.contains(runtime),
+              sessionStore.appStore.activeHostScope == key.hostScope,
+              var slot = slots[key], slot.activeInvocationID == nil else { return false }
         // 探测期间也占用本页的调用权。切页会撤销它，可用性变化不应另起一轮混合分页。
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
@@ -624,8 +658,10 @@ final class WorkspaceMergedSessionCoordinator {
                 storeSlot(current, for: key)
             }
         }
-        guard await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider),
-              !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
+        if probe {
+            guard await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider) else { return false }
+        }
+        guard !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
               var current = slots[key], current.activeInvocationID == invocationID else { return false }
         let previousCount = current.engine.streams[runtime]?.displayEntries.count ?? 0
         current.previousRefreshStreams[runtime] = current.engine.streams[runtime]
@@ -655,6 +691,7 @@ final class WorkspaceMergedSessionCoordinator {
     }
 
     func cancelActiveRefresh(for key: WorkspaceMergedPresentationKey) {
+        pendingRuntimeRefresh.removeValue(forKey: key)?.finish()
         guard var slot = slots[key], slot.activeInvocationID != nil else { return }
         slot.finishInvocation(wasInterrupted: true)
         storeSlot(slot, for: key)
@@ -665,6 +702,7 @@ final class WorkspaceMergedSessionCoordinator {
             .union(observationSlots.keys.filter { $0.workspaceID == workspaceID })
             .union(projectionCacheByKey.keys.filter { $0.workspaceID == workspaceID })
         for key in removedKeys {
+            pendingRuntimeRefresh.removeValue(forKey: key)?.finish()
             slots[key] = nil
             projectionCacheByKey.removeValue(forKey: key)
             observationSlots.removeValue(forKey: key)?.markChanged()
@@ -672,6 +710,8 @@ final class WorkspaceMergedSessionCoordinator {
     }
 
     func resetAll() {
+        for waiter in pendingRuntimeRefresh.values { waiter.finish() }
+        pendingRuntimeRefresh.removeAll()
         slots.removeAll()
         projectionCacheByKey.removeAll()
         let activeObservationSlots = Array(observationSlots.values)
@@ -695,6 +735,7 @@ final class WorkspaceMergedSessionCoordinator {
             }
         guard !staleKeys.isEmpty else { return }
         for staleKey in staleKeys {
+            pendingRuntimeRefresh.removeValue(forKey: staleKey)?.finish()
             slots[staleKey] = nil
             projectionCacheByKey.removeValue(forKey: staleKey)
             observationSlots.removeValue(forKey: staleKey)?.markChanged()

@@ -72,6 +72,7 @@ extension WorkspaceSessionRuntimeChoice {
         case .claude: "Claude"
         case .agy: "Agy"
         case .deepseek: "DeepSeek"
+        case .pi: "Pi"
         }
     }
 
@@ -87,6 +88,8 @@ extension WorkspaceSessionRuntimeChoice {
             return isDark ? Color(red: 0.94, green: 0.54, blue: 0.42) : Color(red: 0.82, green: 0.34, blue: 0.24)
         case .deepseek:
             return isDark ? Color(red: 0.46, green: 0.76, blue: 0.96) : Color(red: 0.14, green: 0.48, blue: 0.78)
+        case .pi:
+            return .teal
         }
     }
 
@@ -94,12 +97,7 @@ extension WorkspaceSessionRuntimeChoice {
         guard let presentation = SessionRuntimePresentation.listPresentation(for: session) else {
             return false
         }
-        switch (self, presentation.kind) {
-        case (.codex, .codex), (.claude, .claude), (.agy, .antigravity), (.deepseek, .deepSeek):
-            return true
-        default:
-            return false
-        }
+        return rawValue == presentation.kind.rawValue
     }
 }
 

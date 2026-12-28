@@ -1445,7 +1445,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session, .unknown:
+        case .session, .piBranchChanged, .unknown:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),

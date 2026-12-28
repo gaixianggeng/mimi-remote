@@ -121,26 +121,71 @@ struct TurnProgressLayout: Equatable {
 final class MemberDirectoryNames {
     private(set) var labels: [SessionID: String] = [:]
 
-    func update(_ rows: [SessionContextSubagent]) {
-        let next = Self.makeLabels(rows)
-        if labels != next { labels = next }
+    // Reserve both actual names and generated labels. A second use of an
+    // actual name changes the first member's label as well as the new one.
+    @ObservationIgnored private var firstOwner: [String: Int] = [:]
+    @ObservationIgnored private var defaultName: String?
+
+    func update(_ rows: [SessionContextSubagent], appendedOne: Bool = false) {
+        let fallback = L10n.text("ui.sub_agent")
+        if appendedOne, defaultName == fallback, rows.count == labels.count + 1,
+           let last = rows.last, labels[last.id] == nil, append(last, to: rows) { return }
+
+        let next = Self.directoryLabels(rows)
+        firstOwner = next.firstOwner
+        defaultName = fallback
+        if labels != next.labels { labels = next.labels }
+    }
+
+    private func append(_ member: SessionContextSubagent, to rows: [SessionContextSubagent]) -> Bool {
+        let name = member.displayName
+        let index = rows.count - 1
+        guard let first = firstOwner[name] else {
+            firstOwner[name] = index
+            labels[member.id] = name
+            return true
+        }
+        let original = rows[first]
+        let originalName = original.displayName
+        // An incoming real name like "Review #1" can displace a generated
+        // label. Rebuild with all real names reserved before numbering.
+        guard originalName == name else { return false }
+        if labels[original.id] == name {
+            let firstLabel = Self.numbered(originalName, at: first, in: &firstOwner)
+            let newLabel = Self.numbered(name, at: index, in: &firstOwner)
+            labels.merge([original.id: firstLabel, member.id: newLabel]) { _, new in new }
+        } else {
+            labels[member.id] = Self.numbered(name, at: index, in: &firstOwner)
+        }
+        return true
+    }
+
+    private static func numbered(_ name: String, at index: Int, in owners: inout [String: Int]) -> String {
+        var label = name
+        repeat { label += " #\(index + 1)" } while owners[label] != nil
+        owners[label] = index
+        return label
     }
 
     static func makeLabels(_ rows: [SessionContextSubagent]) -> [SessionID: String] {
+        directoryLabels(rows).labels
+    }
+
+    private static func directoryLabels(
+        _ rows: [SessionContextSubagent]
+    ) -> (labels: [SessionID: String], firstOwner: [String: Int]) {
         let names = rows.map(\.displayName)
-        var taken = Set<String>()
+        var firstOwner = [String: Int]()
         var repeated = Set<String>()
-        for name in names where !taken.insert(name).inserted { repeated.insert(name) }
+        for (offset, name) in names.enumerated() {
+            if firstOwner[name] == nil { firstOwner[name] = offset } else { repeated.insert(name) }
+        }
         var result: [SessionID: String] = [:]
         for (offset, row) in rows.enumerated() {
             let name = names[offset]
-            var label = name
-            if repeated.contains(name) {
-                repeat { label += " #\(offset + 1)" } while !taken.insert(label).inserted
-            }
-            result[row.id] = label
+            result[row.id] = repeated.contains(name) ? numbered(name, at: offset, in: &firstOwner) : name
         }
-        return result
+        return (result, firstOwner)
     }
 }
 
@@ -460,6 +505,7 @@ final class TurnProgressStore {
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
     @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
 
+    @ObservationIgnored var liveMembersToRetain: ((ScopedSessionID) -> Set<SessionID>)?
     @ObservationIgnored var didRemoveScope: ((ScopedSessionID) -> Void)?
 
     private struct Owner {
@@ -506,11 +552,27 @@ final class TurnProgressStore {
         slots[scope]?[turn]
     }
 
-    func remove(scope: ScopedSessionID) {
+    func hasState(for scope: ScopedSessionID) -> Bool {
+        slots[scope] != nil || owners[scope] != nil || latestSequence[scope] != nil || layouts[scope] != nil
+    }
+
+    func removeDirectory(for scope: ScopedSessionID) {
         directories.removeValue(forKey: scope)?.update([])
-        latestSequence[scope] = nil
+    }
+
+    func remove(scope: ScopedSessionID, evictingTranscript: Bool = false) {
+        // Cards belong to the evicted transcript. In-flight members can still
+        // be visible, so keep their event ordering until the connection resets.
+        let retained = evictingTranscript && owners[scope] != nil ? liveMembersToRetain?(scope) : nil
+        if let retained, !retained.isEmpty, let current = owners[scope] {
+            let live = current.filter { retained.contains($0.key) && !$0.value.history }
+            owners[scope] = live.isEmpty ? nil : live
+        } else {
+            owners[scope] = nil
+        }
+        removeDirectory(for: scope)
+        if owners[scope] == nil { latestSequence[scope] = nil }
         slots[scope] = nil
-        owners[scope] = nil
         if layouts[scope] != nil { layouts[scope] = nil }
         didRemoveScope?(scope)
     }
@@ -528,6 +590,7 @@ final class TurnProgressStore {
     func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool, restoresChecklist: Bool = false) {
         if retiringConnection {
             owners[scope] = nil
+            if slots[scope] == nil { latestSequence[scope] = nil }
             if layouts[scope]?.latestLiveTurn != nil { layouts[scope]?.latestLiveTurn = nil }
             for slot in slots[scope]?.values ?? [:].values { slot.retireConnection(restoresChecklist: restoresChecklist) }
         } else if var known = owners[scope] {

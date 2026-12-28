@@ -465,7 +465,7 @@ extension ConversationDataFlowTests {
 
     func testGlobalLibraryFirstPageFailureDoesNotBlockOtherRuntimeFirstPages() async {
         let project = makeProject(id: "startup_partial")
-        let expectedSources: Set<String> = ["claude", "agy", "deepseek"]
+        let expectedSources: Set<String> = ["claude", "agy", "pi", "deepseek"]
         var store: SessionStore!
         var requests: [String] = []
         let client = MockSessionStoreClient(
@@ -490,7 +490,7 @@ extension ConversationDataFlowTests {
 
         await store.refreshSessionLibraryIndex()
 
-        XCTAssertEqual(requests, ["codex", "claude", "agy", "deepseek", "claude", "agy", "deepseek"])
+        XCTAssertEqual(requests, ["codex", "claude", "agy", "pi", "deepseek", "claude", "agy", "pi", "deepseek"])
         XCTAssertEqual(Set(store.sessions.map(\.source)), expectedSources)
     }
 

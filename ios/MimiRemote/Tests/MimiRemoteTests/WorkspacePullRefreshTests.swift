@@ -5,6 +5,72 @@ import XCTest
 
 @MainActor
 final class WorkspacePullRefreshTests: XCTestCase {
+    func testPiListChangeDuringAgyRetryPreservesBothStreams() async throws {
+        try await exercisePiDuringRetry(leavingWorkspace: false)
+    }
+
+    func testLeavingWorkspaceDiscardsPiListChangeWaitingForAgyRetry() async throws {
+        try await exercisePiDuringRetry(leavingWorkspace: true)
+    }
+
+    private func exercisePiDuringRetry(leavingWorkspace: Bool) async throws {
+        let project = makeProject(id: "pi-during-retry")
+        let workspace = AgentWorkspace(project: project)
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["pi": true, "agy": true]
+        )
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        let app = makeIsolatedAppStore()
+        app.endpoint = "http://localhost:8787"
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.recentWorkspaces = [workspace]
+        store.availableRuntimeProviders = ["pi", "agy"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: app.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.pi, .agy]
+        )
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        let gate = PullRefreshRequestGate()
+        defer { gate.release() }
+        let rows = ["pi", "agy"].map { runtime in
+            makeSession(
+                id: runtime, projectID: project.id, title: runtime, status: SessionStatus.history.rawValue,
+                source: runtime, runtimeProvider: runtime, resumeID: runtime
+            )
+        }
+        let initial = client.requestedWorkspaceRuntimes.count
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { await gate.wait() }
+            return SessionsPage(sessions: rows.filter { $0.id == runtime })
+        }
+        let retry = Task { await coordinator.retryUnavailable(runtime: .agy, project: project, key: key, sessionStore: store) }
+        try await waitForRefreshUI("AGY retry did not start") { gate.hasStarted }
+        // A desktop turn arrives while the user is still reloading another assistant.
+        Task { @MainActor in
+            if leavingWorkspace { coordinator.cancelActiveRefresh(for: key) }
+            gate.release()
+        }
+        await coordinator.refreshRuntime(.pi, project: project, key: key, sessionStore: store)
+        let success = await retry.value
+        if leavingWorkspace {
+            XCTAssertFalse(success)
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(initial)), ["agy"])
+            return
+        }
+        XCTAssertTrue(success)
+        XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(initial)), ["agy", "pi"])
+        let result = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(Set(result.visibleSessions.map(\.id)), ["agy", "pi"])
+    }
+
     /// 下拉只服务会话列表：指示器只等会话请求，目录同步退到后台，
     /// 全程不请求任何工作区 Git 摘要。
     ///

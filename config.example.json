@@ -32,6 +32,11 @@
       "CLAUDE_BRIDGE_BYPASS_PERMISSIONS": "false"
     }
   },
+  "pi": {
+    "enabled": false,
+    "adapter_bin": "mimi-pi-adapter",
+    "bin": "pi"
+  },
   "deepseek": {
     "enabled": false,
     "base_url": "http://127.0.0.1:5173",
