@@ -65,7 +65,7 @@ jobs:
       - source-trust
       - verify-safety
     if: github.repository == 'gaixianggeng/mimi-remote'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: production-release
     steps:
@@ -74,80 +74,30 @@ jobs:
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Checkout trusted release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
-          cache: true
+          ref: ${{ github.sha }}
+          path: .studio
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-release-studio.py
+            /scripts/check-release-prerequisites.sh
 
-      - name: Install universal macOS Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - name: Setup Bun
-        # 安装包内嵌的 Claude 适配器用 Bun 编译，版本固定为 .bun-version（#660）。
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: bridges/claude-sdk/.bun-version
-
-      - name: Install repository safety tools
-        run: command -v rg >/dev/null 2>&1 || brew install ripgrep
-
-      - name: Check packaging sources
-        run: bash ./scripts/check-packaging.sh
-
-      - name: Build Codex Skill package
-        run: bash ./scripts/package-skill.sh dist-skill
+      - name: Studio verify
+        env:
+          TAG_SHA: ${{ needs.source-trust.outputs.tag_sha }}
+        run: python3 -I -B .studio/scripts/check-release-studio.py verify
 
       - name: Verify public release prerequisites
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
-        run: bash ./scripts/check-release-prerequisites.sh
-
-      - name: Verify macOS signing prerequisites
-        env:
-          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
-          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-        run: bash ./scripts/check-macos-release-signing.sh
-
-      - name: Check go mod tidy
-        run: |
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum
-
-      - name: Test
-        run: |
-          go vet ./...
-          go test ./... -count=1
-
-      - name: Build Mac installer snapshot
-        run: |
-          bash ./scripts/build-macos-installer.sh \
-            --snapshot \
-            --version "${RELEASE_TAG#v}" \
-            --build-number "$GITHUB_RUN_NUMBER" \
-            --output-dir dist-macos
-
-      - name: Check Mac installer snapshot
-        run: bash ./scripts/check-macos-installer.sh dist-macos/Mimi-Remote-Mac.dmg
-
-      - name: Build release snapshot
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: "v2.15.3"
-          args: release --snapshot --clean --skip=publish
-        env:
-          GOTOOLCHAIN: local
-          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
-          TAP_DEPLOY_KEY: snapshot-only-not-used
-
-      - name: Check release artifacts
-        run: bash ./scripts/check-release-artifacts.sh
+          TMPDIR: /dev/shm
+        run: bash .studio/scripts/check-release-prerequisites.sh
 
   verify-windows:
     needs:
@@ -248,9 +198,12 @@ jobs:
       - verify
       - verify-windows
     if: github.repository == 'gaixianggeng/mimi-remote'
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production-release
+    # 仅用于访问未公开的草稿。此任务只下载和验签，公开操作留给 release。
+    permissions:
+      contents: write
     outputs:
       linux_artifacts: ${{ steps.linux-assets.outputs.artifact-id }}
       other_artifacts: ${{ steps.other-assets.outputs.artifact-id }}
@@ -261,63 +214,24 @@ jobs:
         with:
           ref: ${{ needs.source-trust.outputs.tag_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - name: Checkout trusted release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version-file: go.mod
-          cache: true
+          ref: ${{ github.sha }}
+          path: .studio
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-release-studio.py
+            /scripts/check-release-prerequisites.sh
 
-      - name: Install universal macOS Rust targets
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - name: Setup Bun
-        # 安装包内嵌的 Claude 适配器用 Bun 编译，版本固定为 .bun-version（#660）。
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: bridges/claude-sdk/.bun-version
-
-      - name: Build Codex Skill package
-        run: bash ./scripts/package-skill.sh dist-skill
-
-      - name: Build, sign, and notarize Mac installer
+      - name: Studio receive
         env:
-          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
-          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-        run: |
-          bash ./scripts/build-macos-installer.sh \
-            --version "${RELEASE_TAG#v}" \
-            --build-number "$GITHUB_RUN_NUMBER" \
-            --output-dir dist-macos
-
-      - name: Check signed Mac installer
-        run: bash ./scripts/check-macos-installer.sh --require-notarization dist-macos/Mimi-Remote-Mac.dmg
-
-      - name: Prepare signed release artifacts
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
-        with:
-          distribution: goreleaser
-          version: "v2.15.3"
-          args: release --clean --skip=publish
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
-          TAP_DEPLOY_KEY: build-only-not-used
-          GOTOOLCHAIN: local
-          MIMI_MACOS_SIGNING: required
-          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
-          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
-          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
-
-      - name: Check signed release artifacts
-        env:
-          MIMI_REQUIRE_MACOS_SIGNATURE: "1"
-        run: bash ./scripts/check-release-artifacts.sh
+          TAG_SHA: ${{ needs.source-trust.outputs.tag_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .studio/scripts/check-release-studio.py receive
 
       - name: Stage Linux archives and checksums
         id: linux-assets
@@ -337,7 +251,6 @@ jobs:
           name: remaining-release-${{ github.run_attempt }}
           path: |
             dist/*_darwin_*.tar.gz
-            dist/CHANGELOG.md
             dist-macos/Mimi-Remote-Mac.dmg*
             dist-skill/install-mimi-remote.zip*
           if-no-files-found: error
@@ -415,6 +328,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout trusted release verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .studio
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/check-release-studio.py
+            /scripts/check-release-prerequisites.sh
+
       - name: Require both prepared artifact IDs
         env:
           LINUX_ARTIFACT_ID: ${{ needs.prepare-release.outputs.linux_artifacts }}
@@ -431,30 +355,18 @@ jobs:
         with:
           artifact-ids: ${{ needs.prepare-release.outputs.other_artifacts }}
           merge-multiple: true
-      - name: Publish verified artifacts
+      - name: Check downloaded checksums
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum --strict --check checksums.txt)
           (cd dist-macos && sha256sum --strict --check Mimi-Remote-Mac.dmg.sha256)
           (cd dist-skill && sha256sum --strict --check install-mimi-remote.zip.sha256)
-          if ! draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$RELEASE_TAG" --notes-file dist/CHANGELOG.md
-            draft=true
-          fi
-          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            dist/*.tar.gz dist/checksums.txt dist-macos/Mimi-Remote-Mac.dmg{,.sha256} dist-skill/install-mimi-remote.zip{,.sha256}
-          assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
-          for archive in dist/*_linux_*.tar.gz; do
-            digest="$(sha256sum "$archive" | cut -d' ' -f1)"
-            jq -e --arg name "${archive##*/}" --arg digest "sha256:$digest" \
-              'any(.assets[]; .name == $name and .digest == $digest)' <<< "$assets"
-          done
-          if [[ "$draft" == true ]]; then
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
-          fi
+      - name: Studio promote
+        env:
+          TAG_SHA: ${{ needs.source-trust.outputs.tag_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .studio/scripts/check-release-studio.py promote
 
   # Tap 推送失败可单独重跑，避免再次替换已公开的 Release 附件。
   publish-homebrew:
