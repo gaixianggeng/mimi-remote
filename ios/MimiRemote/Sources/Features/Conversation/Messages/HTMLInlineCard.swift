@@ -88,12 +88,14 @@ private struct HTMLInlinePreview: View {
                 Text(problem.localizedDescription)
                     .font(theme.uiFont(.footnote)).foregroundStyle(tokens.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(action: reload) {
-                    Text(L10n.text("ui.retry"))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                if problem.allowsRetry {
+                    Button(action: reload) {
+                        Text(L10n.text("ui.retry"))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("conversation.html.inline.retry")
                 }
-                .accessibilityIdentifier("conversation.html.inline.retry")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
@@ -191,8 +193,10 @@ private struct HTMLInlinePreview: View {
                 Button(L10n.text("ui.html_comparison"), systemImage: "rectangle.split.2x1") { compare(before) }
                     .accessibilityIdentifier("conversation.html.inline.compare")
             }
-            Button(L10n.text("ui.refresh"), systemImage: "arrow.clockwise", action: reload)
-                .accessibilityIdentifier("conversation.html.inline.refresh")
+            if session.failure?.allowsRetry != false {
+                Button(L10n.text("ui.refresh"), systemImage: "arrow.clockwise", action: reload)
+                    .accessibilityIdentifier("conversation.html.inline.refresh")
+            }
             if let systemPreview {
                 Button(L10n.text("ui.html_system_preview"), systemImage: "doc", action: systemPreview)
             }

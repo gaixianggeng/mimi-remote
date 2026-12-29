@@ -41,7 +41,9 @@ struct DebugAgyHTMLPreviewFixture: View {
         let text: String
         switch provider {
         case "codex": text = DebugHTMLHistoryTransport.text
-        case "claude": text = L10n.text("ui.debug_html_claude")
+        case "claude":
+            let second = args.contains("--debug-html-pair") ? "\n\n[Timer 2](./ordinary.html)" : ""
+            text = L10n.text("ui.debug_html_claude") + second
         default: text = """
         \(L10n.text("ui.debug_html_compare"))
 
@@ -122,20 +124,22 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
     static let timerPath = "/tmp/agy-preview-fixture/timer.html"
     private static let readCount = OSAllocatedUnfairLock(initialState: 0)
 
-    private static func document(at path: String) -> String {
+    private static func document(at path: String) throws -> Data {
         let args = ProcessInfo.processInfo.arguments
         let revision = readCount.withLock { count in count += 1; return count }
         switch path {
-        case Self.path: return Self.html
+        case Self.path: return Data(Self.html.utf8)
         case timerPath:
-            if args.contains("--debug-html-missing-module") { return #"<script src="./missing-module.js"></script>"# }
+            if args.contains("--debug-html-missing-module") { return Data(#"<script src="./missing-module.js"></script>"#.utf8) }
             if args.contains("--debug-html-revision"), revision > 1 {
-                return DebugHTMLPreviewSample.timer
+                return Data(DebugHTMLPreviewSample.timer
                     .replacingOccurrences(of: "minutes: 25", with: "minutes: 15")
-                    .replacingOccurrences(of: "#214c45", with: "#29304c")
+                    .replacingOccurrences(of: "#214c45", with: "#29304c").utf8)
             }
-            return DebugHTMLPreviewSample.timer
-        default: return "<h1>Ordinary file preview</h1>"
+            return try DebugHTMLPreviewSample.selectedPage()
+        default:
+            if args.contains("--debug-html-pair") { return try DebugHTMLPreviewSample.selectedPage() }
+            return Data("<h1>Ordinary file preview</h1>".utf8)
         }
     }
 
@@ -238,13 +242,23 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
         let input = try? JSONSerialization.jsonObject(with: stream) as? [String: String]
         if url.path == "/api/artifacts/read", input == ["artifactId": DebugHTMLHistoryTransport.artifactID],
            request.value(forHTTPHeaderField: CodexHTMLAccess.header)?.count == 64 {
-            let document = try! HTMLPreviewDocument(bytes: Data(DebugHTMLPreviewSample.timer.utf8))
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [
-                "Content-Type": "application/octet-stream", "X-Mimi-Content-Version": document.version
-            ])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: document.bytes)
-            client?.urlProtocolDidFinishLoading(self)
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("--debug-html-legacy-limit") {
+                respond(url, status: 413)
+            } else if args.contains("--debug-html-offline-once"),
+                      Self.readCount.withLock({ count in count += 1; return count }) == 1 {
+                respond(url, status: 503)
+            } else if let content = try? DebugHTMLPreviewSample.selectedPage(), !content.isEmpty {
+                if let document = try? HTMLPreviewDocument(bytes: content) {
+                    respond(url, status: 200, headers: [
+                        "Content-Type": "application/octet-stream", "X-Mimi-Content-Version": document.version
+                    ], data: document.bytes)
+                } else {
+                    respond(url, status: 413, headers: ["X-Mimi-Artifact-Max-Bytes": String(HTMLPreviewDocument.maximumSize)])
+                }
+            } else {
+                respond(url, status: 500)
+            }
             return
         }
         guard url.path == "/api/files/read", let path = input?["path"],
@@ -252,13 +266,26 @@ final class AgyHTMLFixtureProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.noPermissionsToReadFile))
             return
         }
-        let content = Data(Self.document(at: path).utf8)
-        let data = try! JSONEncoder().encode(FileReadResponse(
+        guard let content = try? Self.document(at: path) else {
+            respond(url, status: 500)
+            return
+        }
+        if let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "max_bytes" })?.value,
+           let limit = Int(raw), content.count > limit {
+            respond(url, status: 413)
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let data = try! encoder.encode(FileReadResponse(
             path: path, name: URL(fileURLWithPath: path).lastPathComponent, contentType: "text/html",
             size: Int64(content.count), contentBase64: content.base64EncodedString()
         ))
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-                                       headerFields: ["Content-Type": "application/json"])!
+        respond(url, status: 200, headers: ["Content-Type": "application/json"], data: data)
+    }
+
+    private func respond(_ url: URL, status: Int, headers: [String: String] = [:], data: Data = Data()) {
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)

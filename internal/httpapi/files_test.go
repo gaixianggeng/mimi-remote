@@ -1,13 +1,16 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -490,6 +493,34 @@ func TestFileReadRejectsLargeFile(t *testing.T) {
 	rec, _ := readPreviewFile(t, server.handler, filePath)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("超限文件应被拒绝，got=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFileReadHTMLClientLimits(t *testing.T) {
+	server := newTestServer(t)
+	path := filepath.Join(configuredProjectPath(t, server.handler), "timer.html")
+	for _, size := range []int{1<<20 - 1, 1 << 20, 1<<20 + 1, 1_336_509, 2 << 20, 2<<20 + 1} {
+		const end = "<button>完成</button>"
+		body := append(bytes.Repeat([]byte(" "), size-len(end)), end...)
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, limit := range []int{1 << 20, 2 << 20} {
+			rec := httptest.NewRecorder()
+			url := "/api/files/read?max_bytes=" + strconv.Itoa(limit)
+			server.handler.ServeHTTP(rec, authedRequest(t, http.MethodPost, url, map[string]string{"path": path}))
+			if size > limit {
+				if rec.Code != http.StatusRequestEntityTooLarge || bytes.Contains(rec.Body.Bytes(), []byte("content_base64")) {
+					t.Fatalf("size=%d limit=%d: expected rejection without content", size, limit)
+				}
+				continue
+			}
+			var result fileReadPayload
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+				result.Size != int64(size) || !bytes.Equal(result.Content, body) {
+				t.Fatalf("size=%d limit=%d: expected complete project file", size, limit)
+			}
+		}
 	}
 }
 
