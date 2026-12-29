@@ -1388,6 +1388,7 @@ extension SessionStore {
                 }
                 eventReducerSessionMutationBatch?.confirmedPreviewIDs.insert(session.id)
             }
+            recordPiSnapshotIfNeeded(session)
             upsert(session)
         }
         for (id, status) in output.statusUpdates {

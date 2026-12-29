@@ -5,6 +5,66 @@ import XCTest
 
 @MainActor
 final class WorkspacePullRefreshTests: XCTestCase {
+    func testPiDiscoveryPreservesLastPageDuringTransientFailureAndReplacesItAfterRecovery() async throws {
+        let project = makeProject(id: "pi-discovery")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["pi": true, "claude": true]
+        )
+        client.workspacePageHandler = { _, runtime in
+            let provider = try XCTUnwrap(runtime)
+            let seconds = provider == "pi" ? 12 : 9
+            let date = Date(timeIntervalSince1970: Double(seconds))
+            let row = makeSession(
+                id: provider, projectID: project.id, title: provider, status: SessionStatus.history.rawValue,
+                source: provider, runtimeProvider: provider, resumeID: provider, updatedAt: date, recencyAt: date
+            )
+            return SessionsPage(
+                sessions: [row], nextCursor: nil, hasMore: false,
+                rawSortEvidenceBySessionID: [row.id: .epochMs(Int64(seconds * 1_000))]
+            )
+        }
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["claude", "pi"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: app.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.claude, .pi]
+        )
+        func ids() -> [SessionID] {
+            coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id)
+        }
+
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(ids(), ["pi", "claude"])
+        let outcomes: [Error?] = [CancellationError(), URLError(.timedOut), URLError(.timedOut), nil]
+        for error in outcomes {
+            let gate = PullRefreshRequestGate()
+            defer { gate.release() }
+            client.workspacePageHandler = { _, runtime in
+                XCTAssertEqual(runtime, "pi")
+                await gate.wait()
+                if let error { throw error }
+                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+            }
+            let reload = Task {
+                await coordinator.refreshRuntime(.pi, project: project, key: key, sessionStore: store)
+            }
+            try await waitForRefreshUI("Pi 刷新尚未开始") { gate.hasStarted }
+            let pending = coordinator.projection(for: key, sessionStore: store)
+            XCTAssertEqual(pending.visibleSessions.map(\.id), ["pi", "claude"], "等待发现新会话时不能移除旧行")
+            XCTAssertEqual(pending.totalLoadedListableCount, 1, "旧 Pi 行不能算作已加载的新页")
+            gate.release()
+            await reload.value
+            XCTAssertEqual(ids(), error == nil ? ["claude"] : ["pi", "claude"])
+        }
+        XCTAssertEqual(client.requestedWorkspaceRuntimes.filter { $0 == "claude" }.count, 1)
+    }
+
     func testPiListChangeDuringAgyRetryPreservesBothStreams() async throws {
         try await exercisePiDuringRetry(leavingWorkspace: false)
     }

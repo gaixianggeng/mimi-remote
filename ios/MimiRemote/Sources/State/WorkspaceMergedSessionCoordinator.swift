@@ -680,7 +680,8 @@ final class WorkspaceMergedSessionCoordinator {
               var current = slots[key], current.activeInvocationID == invocationID else { return false }
         let previousCount = current.engine.streams[runtime]?.displayEntries.count ?? 0
         current.previousRefreshStreams[runtime] = current.engine.streams[runtime]
-        current.engine.resetStreamToIdle(runtime)
+        // 终端通知触发的后台刷新保留当前行，手动探测不可用助手仍从空状态重试。
+        current.engine.resetStreamToIdle(runtime, retainingPreview: !probe)
         current.budget = SessionListRPCBudgetLedger()
         storeSlot(current, for: key)
         let result = await pumpPages(

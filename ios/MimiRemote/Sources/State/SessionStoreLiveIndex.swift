@@ -112,6 +112,12 @@ extension SessionStore {
         )
     }
 
+    /// 订阅和列表推送都可能先于横滑结束时提交的旧目录页到达。
+    func recordPiSnapshotIfNeeded(_ session: AgentSession) {
+        guard RuntimeFeatureSupport.isPi(session.runtimeProvider ?? session.source) else { return }
+        piIndexObservedAtBySessionID[session.id] = sessionListNow()
+    }
+
     /// 只更新 Store 里已经存在的行；新会话仍由列表刷新带入，避免别的工作区的会话被插到当前列表头部。
     /// 当前有前台连接的会话由事件链路负责，这里不重复写。
     func applyLiveSessionIndexUpdate(_ incoming: AgentSession) {
@@ -140,9 +146,8 @@ extension SessionStore {
         var didChange = false
         var clearedApproval = false
         var clearedUserInput = false
-        if RuntimeFeatureSupport.isPi(incoming.runtimeProvider ?? incoming.source),
-           RuntimeFeatureSupport.isPi(existing.runtimeProvider ?? existing.source) {
-            piIndexObservedAtBySessionID[incoming.id] = sessionListNow()
+        if RuntimeFeatureSupport.isPi(existing.runtimeProvider ?? existing.source) {
+            recordPiSnapshotIfNeeded(incoming)
         }
         updateSession(incoming.id) { item in
             let previous = item

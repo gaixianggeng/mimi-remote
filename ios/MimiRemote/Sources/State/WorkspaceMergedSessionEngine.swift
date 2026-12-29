@@ -61,8 +61,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         let runtime: WorkspaceSessionRuntimeChoice
         var status: StreamStatus = .idle
         var rawEntries: [RawEntry] = []
-        /// 同工作区手动刷新超时时，上次可见的数据只用于展示。
-        var retainedTimedOutEntries: [RawEntry] = []
+        /// 单路刷新期间或首屏超时后，旧行只用于展示，不参与分页和完整性计算。
+        var retainedPreviewEntries: [RawEntry] = []
         var nextCursor: String?
         var hasMore: Bool = true
         var integrity: RuntimeSessionListIntegrity = .trusted
@@ -80,7 +80,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
             lhs.runtime == rhs.runtime
                 && lhs.status == rhs.status
                 && lhs.rawEntries == rhs.rawEntries
-                && lhs.retainedTimedOutEntries == rhs.retainedTimedOutEntries
+                && lhs.retainedPreviewEntries == rhs.retainedPreviewEntries
                 && lhs.nextCursor == rhs.nextCursor
                 && lhs.hasMore == rhs.hasMore
                 && lhs.integrity == rhs.integrity
@@ -98,11 +98,11 @@ struct WorkspaceMergedSessionEngine: Equatable {
         }
 
         var displayEntries: [RawEntry] {
-            retainedTimedOutEntries.isEmpty ? rawEntries : retainedTimedOutEntries
+            retainedPreviewEntries.isEmpty ? rawEntries : retainedPreviewEntries
         }
 
         var hasRestorablePage: Bool {
-            hasLoadedAnyPage || !retainedTimedOutEntries.isEmpty
+            hasLoadedAnyPage || !retainedPreviewEntries.isEmpty
         }
 
         var canFetchMore: Bool {
@@ -147,7 +147,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         guard var stream = streams[runtime] else { return }
         stream.status = .unavailable(reason)
         stream.hasMore = false
-        stream.retainedTimedOutEntries.removeAll()
+        stream.retainedPreviewEntries.removeAll()
         streams[runtime] = stream
     }
 
@@ -156,13 +156,17 @@ struct WorkspaceMergedSessionEngine: Equatable {
     ) {
         guard var stream = streams[runtime] else { return }
         stream.status = .failed(message)
-        stream.retainedTimedOutEntries = previous?.displayEntries ?? []
+        stream.retainedPreviewEntries = previous?.displayEntries ?? []
         streams[runtime] = stream
     }
 
-    mutating func resetStreamToIdle(_ runtime: WorkspaceSessionRuntimeChoice) {
-        guard streams[runtime] != nil else { return }
-        streams[runtime] = StreamState(runtime: runtime)
+    mutating func resetStreamToIdle(_ runtime: WorkspaceSessionRuntimeChoice, retainingPreview: Bool = false) {
+        guard let previous = streams[runtime] else { return }
+        var stream = StreamState(runtime: runtime)
+        if retainingPreview {
+            stream.retainedPreviewEntries = previous.displayEntries
+        }
+        streams[runtime] = stream
     }
 
     /// 将所有残留 `.loading` 状态归位到安全终态（已加载页按 `hasMore` 回到 `.ready`/`.exhausted`，否则 `.idle`），
@@ -202,7 +206,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
                       stream.status != .loading {
                 stream.status = .hostDisabled
                 stream.hasMore = false
-                stream.retainedTimedOutEntries.removeAll()
+                stream.retainedPreviewEntries.removeAll()
                 streams[runtime] = stream
                 didMutate = true
             }
@@ -237,7 +241,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         if isRefresh {
             stream = StreamState(runtime: runtime)
         }
-        stream.retainedTimedOutEntries.removeAll()
+        stream.retainedPreviewEntries.removeAll()
         stream.rpcCount += 1
 
         // 1) 合并外部 Store 已知子会话归属。
@@ -484,7 +488,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
         let anyLoaded = activeStreams.contains(where: \.hasLoadedAnyPage)
         let allUnavailableOrFailed = activeStreams.allSatisfy { $0.status.isUnavailableOrFailed }
-        let hasRetainedRows = activeStreams.contains { !$0.retainedTimedOutEntries.isEmpty }
+        let hasRetainedRows = activeStreams.contains { !$0.retainedPreviewEntries.isEmpty }
         let activeRuntimeProviders = Set(activeStreams.map { $0.runtime.runtimeProvider })
         let streamByProvider = Dictionary(uniqueKeysWithValues: activeStreams.map {
             ($0.runtime.runtimeProvider, $0)
@@ -563,7 +567,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         var rankedByKey: [CanonicalSessionKey: RankedEntry] = [:]
 
         for stream in activeStreams {
-            let isRetained = !stream.retainedTimedOutEntries.isEmpty
+            let isRetained = !stream.retainedPreviewEntries.isEmpty
             for raw in stream.displayEntries {
                 // 过滤归档与已识别的子会话（复用 isSubagentThread 合并归属，P1-2a/2b）。
                 guard !archivedKeys.contains(raw.canonicalKey) else { continue }

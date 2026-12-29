@@ -983,3 +983,47 @@ extension SessionLibraryScopeTests {
         await runtime.shutdownForHostSwitch()
     }
 }
+
+extension SessionLibraryScopeTests {
+    func testPiSubscribedStatusSurvivesDeferredPageAfterSelectionChanges() async throws {
+        let workspace = AgentWorkspace(id: "work", name: "Example", path: "/work/example")
+        let app = makeIsolatedAppStore()
+        var old = disambiguationSession(id: "pi-first", project: workspace.project, title: "First", runtime: "pi")
+        old.recencyAt = nil
+        let other = disambiguationSession(id: "pi-second", project: workspace.project, title: "Second", runtime: "pi")
+        let marker = disambiguationSession(id: "pi-third", project: workspace.project, title: "Third", runtime: "pi")
+        let store = makeStore(workspace: workspace, sessions: [old, other], appStore: app)
+        store.recordWorkspaceDirectorySessionPage([old, other], in: workspace, runtimeProvider: "pi", replacing: true)
+        let host = app.activeHostScope
+        store.setSelectedSessionID(old.id)
+        store.webSocket = MockWebSocketClient()
+        store.connectedSessionID = old.id
+        store.connectedHostScope = host
+        store.setWebSocketStatus(.connected)
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi",
+            page: SessionsPage(sessions: [old, other, marker], requestedAt: store.sessionListNow().addingTimeInterval(-1)),
+            requestedCursor: nil, requestLineage: store.currentSessionListRequestLineage(
+                workspace: workspace, hostScope: host, runtimeProvider: "pi"
+            )
+        )
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: host, generation: app.connectionGeneration,
+            consistency: .fastIndexed, restartsFromFirst: false, settlement: .firstUsablePage
+        )
+        XCTAssertNil(store.sessionsByID[marker.id])
+        var live = old
+        live.status = SessionStatus.running.rawValue
+        live.updatedAt = Date(timeIntervalSince1970: 5)
+        await store.applyRuntimeEvent(.session(live), lease: HostSessionLease(hostScope: host, sessionID: old.id))
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true)
+        store.disconnectWebSocket()
+        store.setSelectedSessionID(other.id)
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true)
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNotNil(store.sessionsByID[marker.id])
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true, "切走后延迟的目录页不能撤销终端运行态")
+        XCTAssertEqual(store.sessionsByID[old.id]?.updatedAt, live.updatedAt)
+    }
+}
