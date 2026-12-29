@@ -1674,6 +1674,8 @@ extension SessionStore {
         }
         return SessionsPage(
             sessions: preservesWireOrder ? listable : SessionIndexStore.sortedSessions(listable),
+            // 限流时回退的过期页只供当前筛选展示，不能作为其他筛选的新快照。
+            requestedAt: canonicalFirstPageResult?.isStale == true ? nil : page.requestedAt,
             nextCursor: page.nextCursor,
             hasMore: page.hasMore,
             listMeta: page.listMeta,

@@ -1494,6 +1494,7 @@ struct WorkspaceRootView: View {
                     cursor: nil,
                     limit: SessionStore.initialSessionPageLimit,
                     restartFromFirst: restartFromFirst,
+                    preservesWireOrder: true,
                     isRequestCurrent: presentationKey.runtimeProvider == "agy" ? isCurrent : nil
                 )
             }
@@ -1513,11 +1514,9 @@ struct WorkspaceRootView: View {
                 retainingCachedPreviewIDs: sessionStore.cachedPreviewSessionIDs
             )
             runtimeSessionPagesByKey[presentationKey] = nextState
-            if presentationKey.runtimeProvider == "agy" {
-                mergedCoordinator.applyRecoveredAgyPage(
-                    page, for: presentationKey, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
-                )
-            }
+            mergedCoordinator.applySingleRuntimeFirstPage(
+                page, for: presentationKey, to: workspaceMergedPresentationKey(for: project), sessionStore: sessionStore
+            )
             workspaceSessionVisibleLimitByKey[presentationKey] = SessionStore.initialSessionPageLimit
             sessionLoadStates[presentationKey] = .loaded
             logicalOutcome = .ok

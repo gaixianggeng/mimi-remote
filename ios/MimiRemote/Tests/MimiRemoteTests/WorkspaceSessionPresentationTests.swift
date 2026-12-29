@@ -4,6 +4,117 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testSingleRuntimeFirstPageReplacesOnlyOlderMergedMembership() async throws {
+        let project = makeProject(id: "workspace_late_codex")
+        let previous = makeSession(
+            id: "previous", projectID: project.id, title: "已结束", status: "history", source: "codex"
+        )
+        let running = makeSession(
+            id: "running", projectID: project.id, title: "进行中", status: "running", source: "codex",
+            runtimeProvider: "codex", activeTurnID: "turn", updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        let client = MutableSessionPageClient(projects: [project], page: SessionsPage(sessions: [previous]))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let mixed = WorkspaceMergedPresentationKey(
+            hostScope: store.appStore.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.codex]
+        )
+        let single = WorkspaceSessionPresentationKey(
+            hostScope: mixed.hostScope, workspaceID: project.id, workspacePath: project.path, runtimeProvider: "codex"
+        )
+        func visibleIDs() -> [SessionID] {
+            coordinator.projection(for: mixed, sessionStore: store).visibleSessions.map(\.id)
+        }
+        func readSingle() async throws -> SessionsPage {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: project.id, runtimeProvider: "codex", cursor: nil,
+                limit: 20, restartFromFirst: true, preservesWireOrder: true
+            )
+        }
+
+        await coordinator.refresh(project: project, key: mixed, sessionStore: store)
+        XCTAssertFalse(coordinator.needsInitialPages(for: mixed))
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        client.page = SessionsPage(sessions: [running, previous])
+        let live = try await readSingle()
+        XCTAssertEqual(live.sessions.map(\.id), [running.id, previous.id])
+        XCTAssertEqual(visibleIDs(), [previous.id], "末页不能凭缓存时间或运行标记复活会话")
+        let wrongScope = WorkspaceSessionPresentationKey(
+            hostScope: single.hostScope, workspaceID: project.id, workspacePath: "/other", runtimeProvider: "codex"
+        )
+        coordinator.applySingleRuntimeFirstPage(live, for: wrongScope, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        coordinator.cancelActiveRefresh(forWorkspaceID: project.id)
+        XCTAssertEqual(visibleIDs(), [running.id, previous.id])
+        XCTAssertFalse(coordinator.needsInitialPages(for: mixed))
+        XCTAssertEqual(client.requestedSessionCursors.count, 2, "切回已有列表不追加请求")
+
+        client.page = SessionsPage(sessions: [previous])
+        let deleted = try await readSingle()
+        coordinator.applySingleRuntimeFirstPage(deleted, for: single, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id], "迟到首屏不能覆盖已确认的删除")
+    }
+
+    func testMergedWindowKeepsRunningSessionBeyondTwentyWithoutLosingPagination() {
+        let host = makeIsolatedAppStore().activeHostScope
+        var engine = WorkspaceMergedSessionEngine(hostScope: host, enabledRuntimes: [.codex, .agy])
+        let recent = (0..<20).map { index in
+            let runtime = index.isMultiple(of: 2) ? "codex" : "agy"
+            return makeSession(
+                id: "recent-\(index)", projectID: "workspace", title: "近期 \(index)", status: "history",
+                source: runtime, runtimeProvider: runtime, updatedAt: Date(timeIntervalSince1970: Double(100 - index))
+            )
+        }
+        var running = makeSession(
+            id: "running", projectID: "workspace", title: "较早开始", status: "running", source: "codex",
+            runtimeProvider: "codex", activeTurnID: "turn", updatedAt: Date(timeIntervalSince1970: 5)
+        )
+        let all = recent + [running]
+        let preview = engine.projection(targetVisibleCount: 20, cachedFallbackSessions: all)
+        let expected = Set(recent.prefix(19).map(\.id) + [running.id])
+        XCTAssertEqual(Set(preview.visibleSessions.map(\.id)), expected)
+        for runtime in [WorkspaceSessionRuntimeChoice.codex, .agy] {
+            let rows = all.filter { $0.runtimeProvider == runtime.runtimeProvider }
+            engine.ingestPage(
+                runtime: runtime,
+                page: SessionsPage(sessions: rows, listMeta: SessionListMeta(complete: true)), isRefresh: true
+            )
+        }
+        let key = CanonicalSessionKey(session: running, hostScope: host)
+        let first = engine.projection(targetVisibleCount: 20, cachedFallbackSessions: all)
+        XCTAssertEqual(first.visibleSessions.count, 20)
+        XCTAssertEqual(Set(first.visibleSessions.map(\.id)), expected)
+        XCTAssertEqual(first.visibleSessions.filter { $0.activityState.isRunning }.map(\.id), [running.id])
+        XCTAssertEqual(first.strictCommittedCount, 21)
+        XCTAssertTrue(first.canLoadMore)
+        let expanded = engine.projection(targetVisibleCount: 40, cachedFallbackSessions: all)
+        XCTAssertEqual(expanded.visibleSessions.map(\.id), all.map(\.id))
+        XCTAssertFalse(expanded.canLoadMore)
+
+        running.activeTurnID = nil
+        running.status = SessionStatus.completed.rawValue
+        let finished = engine.projection(targetVisibleCount: 20, canonicalByKey: [key: running])
+        XCTAssertEqual(finished.visibleSessions.map(\.id), recent.map(\.id))
+        let archived = engine.projection(targetVisibleCount: 20, archivedKeys: [key])
+        XCTAssertEqual(archived.visibleSessions.map(\.id), recent.map(\.id))
+        XCTAssertFalse(archived.canLoadMore)
+
+        running.status = SessionStatus.waitingForApproval.rawValue
+        let waiting = engine.projection(targetVisibleCount: 20, canonicalByKey: [key: running])
+        XCTAssertEqual(Set(waiting.visibleSessions.map(\.id)), expected)
+        XCTAssertEqual(waiting.visibleSessions.filter { $0.activityState.needsYou }.map(\.id), [running.id])
+    }
+
     func testWorkspaceNeighborPrefetchWaitsForEachRuntimeSpecificFirstPage() {
         XCTAssertTrue(
             WorkspaceSessionPresentation.needsFirstPagePrefetch(cachedPageState: nil),

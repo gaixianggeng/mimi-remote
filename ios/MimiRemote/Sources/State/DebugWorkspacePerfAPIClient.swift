@@ -12,6 +12,8 @@ struct DebugWorkspacePerfClientConfig: Equatable, Sendable {
     var pageSize: Int = 15
     /// 开启后在前页混入大量 subagent 子会话，强制触发 `sessionListPageFillingPresentationWindow` 多页补齐。
     var childDensePages: Bool = false
+    /// 第一个工作区的旧末页之后才出现一条运行中会话，双助手混排时恰好排在第 21 位。
+    var lateRunningSession: Bool = false
     /// 开启后对首个冷页 `codex` 列表请求注入一次瞬态 `-32080`，用于验证 `pumpPages` 退避重试上下文。
     var injectRateLimitOnce: Bool = false
     var rateLimitRetryAfterMilliseconds: Int = 40
@@ -180,7 +182,7 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
             let isRoot = idx == 0
             let id = isRoot ? parentID : "\(workspace.id)-\(normalized)-s-\(String(format: "%02d", idx))"
             let status: String
-            if workspaceIndex == 0 && idx == 0 && normalized == "codex" {
+            if workspaceIndex == 0 && normalized == "codex" && (idx == 0 || (cfg.lateRunningSession && idx == 10)) {
                 status = SessionStatus.running.rawValue
             } else if idx % 11 == 10 {
                 status = SessionStatus.failed.rawValue
@@ -356,7 +358,15 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
             ))
         }
 
-        let allRows = syntheticSessions(for: workspace, runtimeProvider: normalized)
+        var allRows = syntheticSessions(for: workspace, runtimeProvider: normalized)
+        if normalized == "codex", workspace.id == seededWorkspaces.first?.id, cursor == nil,
+           state.withLock({ store in
+               store.config.lateRunningSession && !store.records.contains {
+                   $0.workspaceID == workspace.id && $0.runtimeProvider == normalized && $0.outcome == .ok
+               }
+           }) {
+            allRows.removeLast()
+        }
         if normalized == "deepseek" {
             // 与原生 Harness `session/list` 无服务端分页契约保持一致。
             outcome = .ok

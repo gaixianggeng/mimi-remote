@@ -644,6 +644,57 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertTrue(descendant(identifier: "composer.textInput").waitForExistence(timeout: 10))
     }
 
+    func testRunningSessionRemainsVisibleAfterChangingFilterAndSwipingBack() throws {
+        launchFixture(
+            mode: "all", pageState: "cold", pageDelayMs: 35,
+            extraArguments: ["--debug-perf-late-running-session"]
+        )
+        try resetToFirstWorkspace()
+        let codex = descendant(identifier: "workspace.session.perf-ws-00-codex-root-00")
+        let claude = descendant(identifier: "workspace.session.perf-ws-00-claude-root-00")
+        let late = descendant(identifier: "workspace.session.perf-ws-00-codex-s-10")
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        func choose(_ runtime: String) {
+            let option = descendant(identifier: "workspace.sessions.runtime.\(runtime)")
+            if !option.exists {
+                descendant(identifier: "workspace.sessions.runtimePicker").tap()
+            }
+            XCTAssertTrue(option.waitForExistence(timeout: 5))
+            option.tap()
+        }
+        func roundTrip() throws {
+            try swipePagerLeftExpectingSelection(targetIndex: 1)
+            let neighbor = descendant(identifier: "workspace.session.perf-ws-01-codex-root-00")
+            XCTAssertTrue(neighbor.waitForExistence(timeout: 6))
+            let context = makePagerDragContext()
+            context.end.press(forDuration: 0.05, thenDragTo: context.start)
+            XCTAssertTrue(waitUntilSelected(chipIndex: 0, timeout: 6))
+        }
+        XCTAssertTrue(codex.waitForExistence(timeout: 10))
+        XCTAssertTrue(claude.waitForExistence(timeout: 10))
+        XCTAssertFalse(late.exists)
+        capture("initial-mixed")
+        try roundTrip()
+        choose("codex")
+        XCTAssertTrue(late.waitForExistence(timeout: 8))
+        XCTAssertTrue(claude.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(late.isHittable)
+        capture("single-codex")
+        choose("all")
+        XCTAssertTrue(claude.waitForExistence(timeout: 8))
+        XCTAssertTrue(late.isHittable)
+        try roundTrip()
+        XCTAssertTrue(claude.waitForExistence(timeout: 8))
+        XCTAssertTrue(late.isHittable)
+        XCTAssertLessThan(late.frame.minY, claude.frame.minY)
+        capture("mixed-after-return")
+    }
+
     func testWideWorkspaceSwitchDuringStreaming() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
         launchFixture(

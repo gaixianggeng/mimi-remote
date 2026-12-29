@@ -43,6 +43,10 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
             options.harnessWakeupIntervalMilliseconds = parsed
         }
         options.clientConfig.harnessEnabled = options.harnessEnabled
+        if arguments.contains("--debug-perf-late-running-session") {
+            options.clientConfig.lateRunningSession = true
+            options.clientConfig.sessionsPerWorkspace = 11
+        }
         if arguments.contains("--debug-perf-deepseek-only") {
             options.clientConfig.runtimeProvidersOverride = ["deepseek"]
         }

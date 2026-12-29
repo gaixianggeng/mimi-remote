@@ -568,42 +568,57 @@ final class WorkspaceMergedSessionCoordinator {
         storeSlot(slot, for: mixed)
     }
 
-    // 从单助手页重试成功后，复用已校验的首屏，避免「全部」继续显示旧故障。
-    // 只接替同一目录下失败的 AGY 流；翻页中的其他助手保留原游标和可见条数。
-    func applyRecoveredAgyPage(
+    // 已耗尽的合并流不再补入普通缓存。单助手取到更新的权威首屏后，直接接替对应的流，
+    // 让新成员可见，也让新结果中已删除的成员退出。其他助手保留原游标和已展开的范围。
+    func applySingleRuntimeFirstPage(
         _ page: SessionsPage,
         for key: WorkspaceSessionPresentationKey,
         to mixed: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore
     ) {
-        guard !Task.isCancelled, key.runtimeProvider == "agy",
+        guard !Task.isCancelled, let runtime = WorkspaceSessionRuntimeChoice(rawValue: key.runtimeProvider),
               key.hostScope == mixed.hostScope, key.hostScope == sessionStore.appStore.activeHostScope,
               key.workspaceID == mixed.workspaceID, key.workspacePath == mixed.workspacePath,
-              !sessionStore.confirmedUnavailableRuntimeProviders.contains("agy"),
-              sessionStore.appStore.currentAgyListError == nil,
+              !sessionStore.confirmedUnavailableRuntimeProviders.contains(key.runtimeProvider),
+              runtime != .agy || sessionStore.appStore.currentAgyListError == nil,
               var slot = slots[mixed], slot.activeInvocationID == nil,
-              let status = slot.engine.streams[.agy]?.status,
-              status.isUnavailableOrFailed || status.isHostDisabled else { return }
-        let previousCount = slot.engine.streams[.agy]?.displayEntries.count ?? 0
+              let stream = slot.engine.streams[runtime],
+              page.sessions.allSatisfy({ SessionIndexStore.isSession($0, inRuntime: key.runtimeProvider) })
+        else { return }
+        let recoveringAgy = runtime == .agy && (stream.status.isUnavailableOrFailed || stream.status.isHostDisabled)
+        if !recoveringAgy {
+            // 未耗尽的流仍会合并 Store 的新成员。不要用另一个未完首屏回退它的续页游标。
+            guard stream.status == .exhausted || (stream.status == .ready && !page.hasMore),
+                  let requestedAt = page.requestedAt,
+                  requestedAt > (stream.lastPageRequestedAt ?? .distantPast),
+                  SessionListMeta.resolvedIntegrity(
+                      from: page.listMeta, runtimeProvider: key.runtimeProvider, isControlledGlobal: false
+                  ).isTrusted,
+                  SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false) == .advance
+            else { return }
+        }
         slot.engine.ingestPage(
-            runtime: .agy,
+            runtime: runtime,
             page: page,
             knownOwnership: sessionStore.knownSubagentOwnershipByCanonicalKey(hostScope: key.hostScope),
             isRefresh: true
         )
         storeSlot(slot, for: mixed)
-        preserveExpandedWindow(afterRecoveringAgyIn: mixed, previousCount: previousCount, sessionStore: sessionStore)
+        preserveExpandedWindow(
+            in: mixed, runtime: runtime, previousCount: stream.displayEntries.count, sessionStore: sessionStore
+        )
     }
 
-    // 短尾页的可见上限可能刚好等于已加载条数。让新增的 AGY 行占用自己的空间，
+    // 短尾页的可见上限可能刚好等于已加载条数。让新增的行占用自己的空间，
     // 避免把已经展开的其他助手挤回「显示更多」；普通首屏仍遵守初始条数。
     private func preserveExpandedWindow(
-        afterRecoveringAgyIn key: WorkspaceMergedPresentationKey,
+        in key: WorkspaceMergedPresentationKey,
+        runtime: WorkspaceSessionRuntimeChoice,
         previousCount: Int,
         sessionStore: SessionStore
     ) {
         guard var slot = slots[key], slot.visibleLimit > SessionStore.initialSessionPageLimit,
-              let count = slot.engine.streams[.agy]?.displayEntries.count, count > previousCount else { return }
+              let count = slot.engine.streams[runtime]?.displayEntries.count, count > previousCount else { return }
         let loaded = projection(for: key, sessionStore: sessionStore).displayableCount
         let next = min(loaded, slot.visibleLimit + (count - previousCount))
         guard next > slot.visibleLimit else { return }
@@ -677,7 +692,7 @@ final class WorkspaceMergedSessionCoordinator {
             onlyRuntime: runtime
         )
         if runtime == .agy, result.succeededCount > 0, slots[key]?.activeInvocationID == invocationID {
-            preserveExpandedWindow(afterRecoveringAgyIn: key, previousCount: previousCount, sessionStore: sessionStore)
+            preserveExpandedWindow(in: key, runtime: runtime, previousCount: previousCount, sessionStore: sessionStore)
         }
         return result.succeededCount > 0
     }

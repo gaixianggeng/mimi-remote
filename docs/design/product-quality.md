@@ -28,6 +28,7 @@
 | iOS「我的」页剩余额度 | 最大辅助字号下展开和收起 iPad 侧栏，换用长电脑名，观察刷新前后 | 标题和电脑名可换行，文字与刷新热区分开，刷新中仍有读屏名称。普通字号空间充足时保持同一行 | [#1734](https://github.com/gaixianggeng/mimi-remote/issues/1734) · [额度布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |
 | iOS 紧凑「我的」浮层 | 在窄窗口和手机上切换中英文、常规与最大辅助字号，查看单个和多个额度并刷新 | 标题、比例、重置时间和空状态跟随系统字号，长文能换行。刷新按钮保留至少 44 pt 的热区，刷新时位置稳定。普通字号半高浮层仍能展示会话偏好 | [#1738](https://github.com/gaixianggeng/mimi-remote/issues/1738) · [紧凑额度回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |
 | iPad 横竖屏轮换 | 在长会话编辑短稿和长稿，保持键盘展开或先收起，在跟随末尾和回看旧消息时分别往返旋转。iPad mini 再选一条旧回复，转屏后点回到底部。大屏 iPad 还要在短对话中保留长草稿和键盘，停在第二条消息，转到能显示全文的竖屏再转回，连续两轮。再分别在拼音选词中、键盘打开后进入详情浮层时转屏，转横后关闭详情 | 输入栏与回底按钮紧邻键盘或底部安全区，回看时原文仍可见，即使竖屏能显示全文，转回后也保留原阅读位置。点击回底后末条消息完整显示在输入栏上方。旋转保留草稿，无需打字即可按新宽度调整高度。双栏下不中断组词，打开的详情面板可继续查看和关闭 | [#1424](https://github.com/gaixianggeng/mimi-remote/issues/1424) · [布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/WorkbenchLayoutModeCommitTests.swift) · [时间线底距](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationTimelineCollectionLayoutTests.swift) · [阅读位置](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationTimelineHistoryScrollTests.swift) |
+| iOS 工作区助手筛选 | 让「全部助手」先加载至末页，在单助手中出现较早开始的运行会话，切回并左右滑动工作区，再展开列表 | 运行中的会话在两个筛选中都能从「进行中」找到。混排超过首批条数时仍可见，展开不重复，结束后按时间归位，已删除会话不因旧缓存回来 | [#1602](https://github.com/gaixianggeng/mimi-remote/issues/1602) · [筛选与横滑回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/WorkspaceSwipePerformanceUITests.swift) |
 
 ## 如何更新
 
