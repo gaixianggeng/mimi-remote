@@ -509,6 +509,21 @@ final class HTMLArtifactTests: XCTestCase {
         XCTAssertEqual(session.failure, .rendering)
     }
 
+    func testInlineHeightFitsTheChatWithoutLosingTheDocumentMeasurement() {
+        let session = HTMLWebSession()
+        session.measureInlineContent(2_500)
+        let tall = session.fittedHeight(in: 680, context: 96)
+        XCTAssertGreaterThan(tall, 516)
+        XCTAssertGreaterThan(session.fittedHeight(in: 680, context: 52), tall)
+        XCTAssertLessThan(session.fittedHeight(in: 680, context: 200), tall)
+        XCTAssertLessThanOrEqual(session.fittedHeight(in: 285, context: 96), 285 - 88)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), tall)
+        session.measureInlineContent(99.8)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), 100)
+        session.measureInlineContent(.infinity)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), 100)
+    }
+
     func testInlineSizeReaderIsIsolatedAndStopsAfterDetachingThePage() async throws {
         let view = try await loadPreview("<style>body { margin: 0; height: 112px }</style><button>Ready</button>")
         let session = HTMLWebSession()

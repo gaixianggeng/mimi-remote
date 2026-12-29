@@ -3,6 +3,7 @@ import SwiftUI
 struct HTMLInlineCard: View {
     let key: HTMLPreviewKey
     let preferred: Bool
+    let hasFollowingContent: Bool
     var systemPreview: (() -> Void)? = nil
     @Environment(\.conversationHTMLContext) private var context
 
@@ -10,7 +11,8 @@ struct HTMLInlineCard: View {
         Group {
             if let context, let player = context.previews.player, player.request.key == key,
                player.request.scope == context.scope, context.scope.permits(key.artifact) {
-                HTMLInlinePreview(player: player, previews: context.previews, systemPreview: systemPreview)
+                HTMLInlinePreview(player: player, previews: context.previews,
+                                  hasFollowingContent: hasFollowingContent, systemPreview: systemPreview)
                     .id(player.request.id)
             } else {
                 HTMLPreviewCard(key: key, systemPreview: systemPreview)
@@ -23,10 +25,13 @@ struct HTMLInlineCard: View {
 private struct HTMLInlinePreview: View {
     let player: HTMLPreviewPlayer
     let previews: ConversationHTMLPreviews
+    let hasFollowingContent: Bool
+    @ScaledMetric(relativeTo: .body) private var contextHeight: CGFloat = 96
     let systemPreview: (() -> Void)?
     @EnvironmentObject private var store: SessionStore
     @EnvironmentObject private var theme: ThemeStore
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var horizontalSize
     @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var feedback: HTMLFeedback?
     @State private var comparing: HTMLVersionComparison?
@@ -35,6 +40,9 @@ private struct HTMLInlinePreview: View {
     private var request: HTMLPreviewRequest { player.request }
     private var session: HTMLWebSession { player.session }
     private var tokens: ThemeTokens { theme.tokens(for: scheme) }
+    private var viewportHeight: CGFloat {
+        session.fittedHeight(in: previews.timelineHeight, context: hasFollowingContent ? contextHeight : 52)
+    }
     private var isCurrent: Bool {
         previews.player === player && previews.presented == nil && store.canDisplayHTML(request)
     }
@@ -54,9 +62,11 @@ private struct HTMLInlinePreview: View {
                 .disabled(capturing || previews.switching || !isCurrent)
         }
         .frame(maxWidth: 580, alignment: .leading)
-        .background(tokens.elevatedSurface, in: shape)
+        .background(tokens.inputBackground, in: shape)
         .clipShape(shape)
-        .overlay { shape.strokeBorder(tokens.border) }
+        .overlay { shape.strokeBorder(tokens.border).allowsHitTesting(false) }
+        .padding(.horizontal, horizontalSize == .compact ? -8 : 0)
+        .padding(.bottom, hasFollowingContent ? -ConversationMetrics.paragraphSpacing / 2 : 0)
         .tint(tokens.accent)
         .accessibilityElement(children: .contain)
         .onAppear {
@@ -102,13 +112,13 @@ private struct HTMLInlinePreview: View {
         } else if let surface = player.surface, isCurrent {
             AgyHTMLWebView(surface: surface, inline: true)
                 .id(ObjectIdentifier(surface))
-                .frame(height: session.inlineHeight)
+                .frame(height: viewportHeight)
                 .task(id: session.ready) { await session.followInlineSize() }
                 .onChange(of: session.retriedStartup, initial: true) { _, _ in player.retryStartup() }
                 .overlay { if !session.ready { ProgressView() } }
         } else {
             Color.clear
-                .frame(height: session.inlineHeight)
+                .frame(height: viewportHeight)
                 .overlay { if isCurrent { ProgressView() } }
         }
     }
@@ -167,18 +177,38 @@ private struct HTMLInlinePreview: View {
                         capture(destination, annotate: false)
                     }
                 }
-                icon("arrow.up.left.and.arrow.down.right", "ui.html_enlarge", "expand") {
-                    guard isCurrent else { return }
-                    previews.open(request.key, in: request.scope)
-                }
             }
             menu
+            if session.ready { expand }
         }
         .font(theme.uiFont(.footnote, weight: .medium))
         .foregroundStyle(tokens.secondaryText)
         .padding(.leading, session.metadata?.variants.count ?? 0 > 1 ? 0 : 14)
-        .padding(.trailing, 4)
+        .padding(.trailing, 8)
         .buttonStyle(.plain)
+    }
+
+    private var expand: some View {
+        Button {
+            guard isCurrent else { return }
+            previews.open(request.key, in: request.scope)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                if !dynamicType.isAccessibilitySize, (session.metadata?.variants.count ?? 0) < 2 {
+                    Text(L10n.text("ui.html_expand")).fixedSize()
+                }
+            }
+            .font(theme.uiFont(.footnote, weight: .semibold))
+            .padding(.horizontal, 10)
+            .frame(minWidth: 44, minHeight: 30)
+            .foregroundStyle(tokens.primaryActionForeground)
+            .background(tokens.primaryAction, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(L10n.text("ui.html_enlarge"))
+        .accessibilityIdentifier("conversation.html.inline.expand")
     }
 
     private var menu: some View {
@@ -205,7 +235,7 @@ private struct HTMLInlinePreview: View {
             }
             .accessibilityIdentifier("conversation.html.inline.collapse")
         } label: {
-            Image(systemName: "ellipsis").font(.body).frame(width: 44, height: 44).contentShape(Rectangle())
+            Image(systemName: "ellipsis").font(theme.uiFont(.body)).frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .accessibilityLabel(L10n.text("ui.more_actions"))
         .accessibilityIdentifier("conversation.html.inline.more")
@@ -222,7 +252,7 @@ private struct HTMLInlinePreview: View {
 
     private func icon(_ symbol: String, _ label: String, _ id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.body).frame(width: 44, height: 44).contentShape(Rectangle())
+            Image(systemName: symbol).font(theme.uiFont(.body)).frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .accessibilityLabel(L10n.text(label))
         .accessibilityIdentifier("conversation.html.inline." + id)

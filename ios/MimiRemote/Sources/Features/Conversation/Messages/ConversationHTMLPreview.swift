@@ -95,6 +95,8 @@ struct HTMLLastView {
 /// One owner above the List. A row holds no live page, network task or unscoped document copy.
 @Observable @MainActor
 final class ConversationHTMLPreviews {
+    // Shared by the timeline and its reusable cells. Only the active card reads this.
+    var timelineHeight: CGFloat = 0
     var presented: HTMLPreviewRequest?
     private(set) var player: HTMLPreviewPlayer?
     private(set) var switching = false

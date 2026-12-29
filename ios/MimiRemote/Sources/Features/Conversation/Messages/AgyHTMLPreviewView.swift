@@ -16,6 +16,7 @@ struct HTMLPreviewView: View {
     @State private var isClosing = false
     @State private var capturing = false
     @State private var showsSliders = false
+    @State private var reading = false
     @State private var feedback: HTMLFeedback?
     @State private var comparison: HTMLVersionComparison?
     let request: HTMLPreviewRequest
@@ -30,27 +31,34 @@ struct HTMLPreviewView: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         ZStack {
-            VStack(spacing: 0) {
-                header
-                Divider()
-                if let notice = player.notice {
-                    Text(verbatim: notice)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .padding(.horizontal).padding(.vertical, 6)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                previewContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .allowsHitTesting(!capturing && !isClosing)
-                if session.ready {
-                    Divider()
-                    if inlineSliders, showsSliders, session.metadata?.controls.isEmpty == false {
-                        HTMLAdjustmentPanel(session: session, compact: true)
+            GeometryReader { geometry in
+                VStack(spacing: 0) {
+                    if reading && session.ready {
+                        readingControls
+                            .frame(height: max(44, geometry.safeAreaInsets.top), alignment: .bottom)
                     } else {
-                        footer
+                        header
+                            .padding(.top, geometry.safeAreaInsets.top)
+                        if let notice = player.notice {
+                            Text(verbatim: notice)
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .padding(.horizontal).padding(.vertical, 6)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    previewContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .allowsHitTesting(!capturing && !isClosing)
+                    if session.ready, !reading {
+                        if inlineSliders, showsSliders, session.metadata?.controls.isEmpty == false {
+                            HTMLAdjustmentPanel(session: session, compact: true)
+                        } else {
+                            footer
+                        }
                     }
                 }
+                .ignoresSafeArea(.container, edges: .top)
             }
             .accessibilityHidden(feedback != nil)
             .allowsHitTesting(feedback == nil)
@@ -67,6 +75,10 @@ struct HTMLPreviewView: View {
         }
         .background(tokens.surface.ignoresSafeArea())
         .preferredColorScheme(themeStore.preferredColorScheme)
+        .statusBarHidden(reading && session.ready)
+        .onChange(of: session.ready) { _, ready in
+            if !ready { reading = false }
+        }
         .tint(tokens.accent)
         .onChange(of: session.metadata?.controls.isEmpty) { _, empty in
             if empty != false { showsSliders = false }
@@ -83,17 +95,44 @@ struct HTMLPreviewView: View {
     }
 
     // Keep navigation and capture outside WebKit's zoomable viewport.
-    private var header: some View {
-        HStack(spacing: 12) {
-            Button(action: close) {
-                Text(L10n.text("ui.close")).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    private var closeButton: some View {
+        Button(action: close) {
+            Image(systemName: "xmark")
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel(L10n.text("ui.close"))
+        .accessibilityIdentifier("conversation.agyHTML.close")
+    }
+
+    // Reserve a separate strip for leaving reading mode. Page taps and
+    // vertical pans always belong to WebKit, including at the edges.
+    private var readingControls: some View {
+        HStack(spacing: 0) {
+            closeButton
+            Spacer()
+            Button { reading = false } label: {
+                Label(L10n.text("ui.html_show_tools"), systemImage: "chevron.down")
+                    .font(themeStore.uiFont(.footnote, weight: .medium))
+                    .labelStyle(.titleAndIcon)
+                    .lineLimit(1)
+                    .frame(maxWidth: 110, minHeight: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(themeStore.tokens(for: colorScheme).accent)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityIdentifier("conversation.agyHTML.close")
+            .accessibilityIdentifier("conversation.html.showTools")
+        }
+        .font(.system(size: 16, weight: .medium))
+        .buttonStyle(.plain)
+        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+        .padding(.leading, 16).padding(.trailing, 24)
+    }
+
+    private var header: some View {
+        HStack(spacing: 0) {
+            closeButton
             Text(verbatim: title)
-                .font(themeStore.uiFont(.headline)).lineLimit(1).truncationMode(.middle)
+                .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle)
                 .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityAddTraits(.isHeader)
@@ -103,19 +142,17 @@ struct HTMLPreviewView: View {
                 }
                 .accessibilityLabel(L10n.text("ui.html_comparison"))
                 .accessibilityIdentifier("conversation.html.compare")
-                .disabled(capturing || isClosing)
             }
             if let metadata = session.metadata, session.ready, !metadata.controls.isEmpty {
                 Button { showsSliders.toggle() } label: {
                     if inlineSliders && showsSliders {
-                        Text(L10n.text("ui.done")).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        Image(systemName: "checkmark").frame(width: 44, height: 44).contentShape(Rectangle())
                     } else {
                         Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                 }
                 .accessibilityLabel(L10n.text(inlineSliders && showsSliders ? "ui.done" : "ui.html_adjust"))
                 .accessibilityIdentifier("conversation.html.adjust")
-                .disabled(capturing || isClosing)
                 .popover(isPresented: Binding(
                     get: { !inlineSliders && showsSliders },
                     set: { if !inlineSliders { showsSliders = $0 } }
@@ -123,9 +160,39 @@ struct HTMLPreviewView: View {
                     HTMLAdjustmentPanel(session: session, compact: false)
                 }
             }
+            if session.ready {
+                if let destination = store.quoteDestination(for: request.selection) {
+                    if destination.acceptsImage {
+                        Button { capture(for: destination, annotate: true) } label: {
+                            Image(systemName: "pencil.tip.crop.circle")
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L10n.text("ui.html_mark"))
+                        .accessibilityIdentifier("conversation.html.annotate")
+                    }
+                    Button { capture(for: destination, annotate: false) } label: {
+                        Image(systemName: "quote.opening")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(L10n.text(destination.acceptsImage ? "ui.html_quote_frame" : "ui.html_quote_text"))
+                    .accessibilityIdentifier("conversation.html.quote")
+                }
+                Button {
+                    showsSliders = false
+                    reading = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(L10n.text("ui.html_hide_tools"))
+                .accessibilityIdentifier("conversation.html.hideTools")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .disabled(capturing || isClosing)
+        .buttonStyle(.plain)
+        .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
+        .font(.system(size: 17, weight: .medium))
+        .padding(.horizontal, 8)
     }
 
     @ViewBuilder private var previewContent: some View {
@@ -153,7 +220,7 @@ struct HTMLPreviewView: View {
     }
 
     private var footer: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             if let metadata = session.metadata, metadata.variants.count > 1 {
                 HStack(spacing: 12) {
                     sceneButton(metadata, direction: -1)
@@ -163,36 +230,15 @@ struct HTMLPreviewView: View {
                     sceneButton(metadata, direction: 1)
                 }
             }
-            if let destination = store.quoteDestination(for: request.selection) {
-                if !destination.acceptsImage {
-                    Text(L10n.text("ui.html_text_only_hint")).font(.footnote).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 14) {
-                    if destination.acceptsImage {
-                        Button { capture(for: destination, annotate: true) } label: {
-                            Label(L10n.text("ui.html_mark"), systemImage: "pencil.tip.crop.circle")
-                                .frame(minHeight: 32)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("conversation.html.annotate")
-                    }
-                    Button { capture(for: destination, annotate: false) } label: {
-                        Label(L10n.text(destination.acceptsImage ? "ui.html_quote_frame" : "ui.html_quote_text"),
-                              systemImage: "quote.opening")
-                            .frame(minHeight: 32)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(themeStore.tokens(for: colorScheme).primaryAction)
-                    .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
-                    .accessibilityIdentifier("conversation.html.quote")
-                }
-                .disabled(capturing || isClosing)
-            } else {
-                Text(L10n.text("ui.html_quote_unavailable")).font(.footnote).foregroundStyle(.secondary)
+            let destination = store.quoteDestination(for: request.selection)
+            if destination?.acceptsImage != true {
+                Text(L10n.text(destination == nil
+                               ? "ui.html_quote_unavailable" : "ui.html_text_only_hint"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     private func sceneButton(_ metadata: HTMLPreviewMetadata, direction: Int) -> some View {
@@ -376,7 +422,6 @@ final class HTMLWebSurface {
     private var sizeObservation: NSKeyValueObservation?
     private var refit: Task<Void, Never>?
     private var inline = false
-    static let maximumHeight: CGFloat = 516
 
     init(page: AgyHTMLPreviewPage, session: HTMLWebSession) {
         self.page = page
@@ -408,8 +453,7 @@ final class HTMLWebSurface {
                 // Provide the initial fit and a fallback for documents without
                 // a measurable body. The isolated reader can also shrink a row.
                 if !session.ready {
-                    let measured = min(Self.maximumHeight, max(64, ceil(height)))
-                    if abs(measured - session.inlineHeight) >= 1 { session.inlineHeight = measured }
+                    session.measureInlineContent(height)
                 }
                 self.updateScrollMode()
             }
@@ -419,6 +463,7 @@ final class HTMLWebSurface {
 
     func mount(in container: UIView, inline: Bool) {
         guard view.superview !== container else { return }
+        let returningAtEnd = inline && !self.inline && atEnd
         self.inline = inline
         coordinator.canResetScale = coordinator.wasZoomed
         refit?.cancel()
@@ -426,7 +471,7 @@ final class HTMLWebSurface {
         view.accessibilityIdentifier = inline ? "conversation.html.inline.web" : "conversation.agyHTML.web"
         let scroll = view.scrollView
         scroll.bounces = !inline
-        view.frame = container.bounds
+        resize(to: container.bounds)
         container.addSubview(view)
         updateScrollMode()
         if let pinch = scroll.pinchGestureRecognizer {
@@ -434,7 +479,25 @@ final class HTMLWebSurface {
             pinch.removeTarget(coordinator, action: #selector(Coordinator.beganZoom(_:)))
             if !inline { pinch.addTarget(coordinator, action: #selector(Coordinator.beganZoom(_:))) }
         }
-        requestRefit()
+        requestRefit(keepEnd: returningAtEnd)
+    }
+
+    private var atEnd: Bool {
+        let scroll = view.scrollView
+        let bottom = scroll.contentSize.height - view.bounds.height
+        return view.bounds.height > 0 && bottom > 1 && abs(scroll.contentOffset.y - bottom) <= 1
+            && !scroll.isTracking && !scroll.isDecelerating && !scroll.isZooming && scroll.zoomScale <= 1.01
+    }
+
+    // WebKit preserves the top offset. Keep the last row visible instead
+    // when the toolbar returns while the reader is at the end.
+    func resize(to frame: CGRect) {
+        let keepEnd = view.bounds.height > frame.height && atEnd
+        view.frame = frame
+        if keepEnd {
+            let scroll = view.scrollView
+            scroll.contentOffset.y = max(0, scroll.contentSize.height - frame.height)
+        }
     }
 
     // Only a document taller than its row should consume vertical swipes.
@@ -446,14 +509,20 @@ final class HTMLWebSurface {
     // After the first pinch WebKit can preserve the visible CSS width when
     // reparented, magnifying the page on return to a larger viewport. Refit
     // after layout, but never undo a pinch in the current presentation.
-    private func requestRefit() {
+    private func requestRefit(keepEnd: Bool = false) {
         let scroll = view.scrollView
-        guard coordinator.canResetScale, !view.bounds.isEmpty, scroll.zoomScale > 1.01 else { return }
+        guard !view.bounds.isEmpty, keepEnd || (coordinator.canResetScale && scroll.zoomScale > 1.01) else { return }
         refit?.cancel()
         refit = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            guard let self, coordinator.canResetScale, view.window != nil,
+            guard let self, view.window != nil,
                   !scroll.isZooming, !scroll.isZoomBouncing, !scroll.isZoomAnimating else { return }
+            // Returning to the card also changes the CSS width. WebKit can
+            // restore its old offset when it finishes that asynchronous layout.
+            if keepEnd, scroll.zoomScale <= 1.01, !scroll.isTracking, !scroll.isDecelerating {
+                scroll.contentOffset.y = max(0, scroll.contentSize.height - view.bounds.height)
+            }
+            guard coordinator.canResetScale else { return }
             let scale = min(scroll.maximumZoomScale, max(1, scroll.minimumZoomScale))
             guard abs(scroll.zoomScale - scale) > 0.01 else { return }
             coordinator.canResetScale = false
@@ -563,7 +632,7 @@ final class HTMLWebHolder: UIView {
             mounted = true
             surface.mount(in: self, inline: inline)
         } else if surface.view.superview === self, surface.view.frame != bounds {
-            surface.view.frame = bounds
+            surface.resize(to: bounds)
             surface.updateScrollMode()
         }
     }
