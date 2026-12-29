@@ -458,15 +458,18 @@ extension ConversationDataFlowTests {
         let entry = waitingEntry()
         store.queuedRunningTurnsBySessionID["active"] = [entry]
         store.queuedTurnStartedIDBySessionID["active"] = "current"
+        store.pendingQueueHistoryChecks.runningTurnBySessionID["active"] = "current"
         disk.failOnAttempt = 1
 
         XCTAssertFalse(store.deleteQueuedTurn(clientMessageID: entry.id))
         XCTAssertEqual(store.queuedTurns(sessionID: "active"), [entry])
         XCTAssertEqual(store.queuedTurnStartedIDBySessionID["active"], "current")
+        XCTAssertEqual(store.pendingQueueHistoryChecks.runningTurnBySessionID["active"], "current")
         XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
         XCTAssertTrue(store.deleteQueuedTurn(clientMessageID: entry.id))
         XCTAssertTrue(store.queuedTurns(sessionID: "active").isEmpty)
         XCTAssertNil(store.queuedTurnStartedIDBySessionID["active"])
+        XCTAssertNil(store.pendingQueueHistoryChecks.runningTurnBySessionID["active"])
         XCTAssertNil(store.queuedTurnStorageErrorMessage)
     }
 
@@ -1941,5 +1944,389 @@ extension ConversationDataFlowTests {
                 XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), [item.id], mode)
             }
         }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    private func makeDeliveryGap(shared: Bool = false) -> (
+        SessionStore, MockWebSocketClient, QueueWriteRecorder, OrderedHistoryPageClient
+    ) {
+        let session = makeSession(
+            id: "active", projectID: "project", title: "Queue", status: shared ? "running" : "completed",
+            source: "codex", activeTurnID: shared ? "current" : nil
+        )
+        let history = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: [session]))
+        let socket = MockWebSocketClient()
+        if shared { socket.turnDeliveryMode = .sharedServerQueue }
+        let disk = QueueWriteRecorder()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk, clientFactory: { history }, webSocketFactory: { socket },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.sessions = [session]
+        store.sessionControlStateByID["active"] = .takenOver
+        store.queuedSessionSockets["active"] = socket
+        store.queuedSessionReadyIDs.insert("active")
+        store.queuedRunningTurnsBySessionID["active"] = ["first", "second"].map {
+            QueuedTurnEntry(
+                sessionID: "active", payload: .init(prompt: "repeat"), clientMessageID: $0,
+                intent: .standard, expectedTurnID: shared ? "current" : nil
+            )
+        }
+        return (store, socket, disk, history)
+    }
+
+    private func gapHistory(_ id: String, turn: String = "current") -> CodexHistoryMessage {
+        .init(role: "user", content: "repeat", createdAt: Date(timeIntervalSince1970: 8),
+              clientMessageID: id, turnID: turn)
+    }
+
+    private func acceptFirstQueuedTurn(_ store: SessionStore) {
+        store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+        store.handleTurnSendOutcome(
+            clientMessageID: "first", sessionID: "active", outcome: .accepted(turnID: "new")
+        )
+    }
+
+    func testTerminalHistoryWithoutItemsReleasesOnlyMatchingAcceptedTurn() throws {
+        for cold in [true, false] {
+            let (store, socket, disk, _) = makeDeliveryGap()
+            acceptFirstQueuedTurn(store)
+            if cold {
+                let saved = try XCTUnwrap(disk.savedQueues.last)
+                let encoded = try JSONEncoder().encode(saved)
+                let restored = try JSONDecoder().decode([QueuedTurnEntry].self, from: encoded)
+                disk.initial = .init(
+                    profileID: store.appStore.notificationRoutingProfileID, queuesBySessionID: ["active": restored]
+                )
+                store.queuedTurnAwaitingStartSessionIDs.removeAll()
+                store.reloadQueuedTurns()
+            }
+            func page(_ turn: String, _ status: ConversationTurnLifecycle) {
+                store.applyHistoryFirstPage(.init(
+                    messages: [], turnStates: [.init(id: turn, lifecycle: status)]
+                ), sessionID: "active")
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            }
+            page("old", .completed)
+            store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "old")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+            page("new", .inProgress)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+            page("new", .completed)
+            page("new", .completed)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
+        }
+    }
+
+    func testTerminalFirstPageAloneSettlesTheExactAcceptedTurn() {
+        let (store, socket, _, _) = makeDeliveryGap()
+        acceptFirstQueuedTurn(store)
+        store.applyHistoryFirstPage(.init(
+            messages: [], turnStates: [.init(id: "old", lifecycle: .completed)]
+        ), sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+        store.applyHistoryFirstPage(.init(
+            messages: [], turnStates: [.init(id: "new", lifecycle: .completed)]
+        ), sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
+    }
+
+    func testEarlierRunningHistoryCannotStrandNextTurnAfterNewerCompletion() async {
+        for pageFirst in [false, true] {
+            let (store, socket, _, _) = makeDeliveryGap()
+            let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+            func current(_ n: EventSequence) -> AgentEventMetadata {
+                .init(seq: n, sessionID: "active", turnID: "new",
+                      itemID: nil, messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil)
+            }
+            store.queuedRunningTurnsBySessionID["active"]?[0].dispatchState = .needsConfirmation
+            if !pageFirst { await store.applyRuntimeEvent(.turnStarted(current(10)), lease: lease, sendsNotification: false) }
+            store.applyHistoryFirstPage(.init(
+                messages: [gapHistory("first")], turnStates: [.init(id: "current", lifecycle: .inProgress)]
+            ), sessionID: "active")
+            if pageFirst { await store.applyRuntimeEvent(.turnStarted(current(10)), lease: lease, sendsNotification: false) }
+            XCTAssertTrue(socket.sentTurns.isEmpty, "pageFirst=\(pageFirst)")
+            await store.applyRuntimeEvent(.turnCompleted(current(11)), lease: lease, sendsNotification: false)
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["second"], "pageFirst=\(pageFirst)")
+        }
+    }
+
+    func testFreshRecoveryCanConfirmTheAcceptedTurnFromEmptyTerminalHistory() async {
+        for terminal in [false, true] {
+            let (store, socket, _, history) = makeDeliveryGap()
+            acceptFirstQueuedTurn(store)
+            let load = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            history.resolveHistoryRequest(at: 0, with: .init(
+                messages: [], turnStates: [.init(id: "new", lifecycle: terminal ? .completed : .inProgress)]
+            ))
+            await load.value
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), terminal ? ["first", "second"] : ["first"])
+        }
+    }
+
+    func testRetiringBackgroundConnectionLeavesForegroundRequestAlone() {
+        let (store, foreground, _, _) = makeDeliveryGap(shared: true)
+        store.selectedSessionID = "active"
+        store.connectedSessionID = "active"
+        store.connectedHostScope = store.appStore.activeHostScope
+        store.webSocket = foreground
+        store.webSocketStatus = .connected
+        let background = MockWebSocketClient()
+        background.turnDeliveryMode = .sharedServerQueue
+        store.queuedSessionSockets["active"] = background
+        store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+        store.stopQueuedSessionMonitoring(sessionID: "active")
+        store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+        XCTAssertEqual(store.queuedServerSubmissionAwaitingOutcomeBySessionID["active"], "first")
+        XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.dispatchState, .dispatching)
+        XCTAssertEqual(foreground.sentTurns.map(\.clientMessageID), ["first"])
+        XCTAssertTrue(background.sentTurns.isEmpty)
+    }
+
+    func testHistoryProofCannotSendIntoAnInProgressDirectTurn() {
+        for busy in [true, false] {
+            let (store, socket, _, _) = makeDeliveryGap()
+            store.queuedRunningTurnsBySessionID["active"]?[0].dispatchState = .needsConfirmation
+            store.applyHistoryFirstPage(.init(
+                messages: [gapHistory("first")],
+                turnStates: [.init(id: "current", lifecycle: busy ? .inProgress : .completed)]
+            ), sessionID: "active")
+            XCTAssertEqual(store.queuedTurns(sessionID: "active").map(\.id), ["second"])
+            if busy {
+                XCTAssertTrue(socket.sentTurns.isEmpty)
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+                XCTAssertTrue(socket.sentTurns.isEmpty)
+                store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+            }
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["second"])
+        }
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testRetiredSharedSubmissionStopsBlockingTheReplacementConnection() {
+        for proof in [false, true] {
+            let (store, socket, disk, _) = makeDeliveryGap(shared: true)
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+            if proof {
+                store.applyHistoryFirstPage(.init(messages: [gapHistory("first")]), sessionID: "active")
+            }
+            store.stopQueuedSessionMonitoring(sessionID: "active")
+            let replacement = MockWebSocketClient()
+            replacement.turnDeliveryMode = .sharedServerQueue
+            store.queuedSessionSockets["active"] = replacement
+            store.queuedSessionReadyIDs.insert("active")
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            if proof {
+                XCTAssertEqual(replacement.sentTurns.map(\.clientMessageID), ["second"])
+                XCTAssertFalse(store.queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.contains("first"))
+            } else {
+                XCTAssertNil(store.queuedServerSubmissionAwaitingOutcomeBySessionID["active"])
+                XCTAssertEqual(disk.savedQueues.last?.first?.dispatchState, .needsConfirmation)
+                XCTAssertTrue(replacement.sentTurns.isEmpty)
+            }
+        }
+    }
+
+    func testRecoveryRejectsObsoleteOrNonAuthoritativeTerminalPages() async {
+        for mode in ["route", "profile", "cancel", "economy", "notice", "lateRunning", "old", "unknown"] {
+            let (store, socket, disk, history) = makeDeliveryGap()
+            acceptFirstQueuedTurn(store)
+            let writes = disk.attempts
+            let load = Task { await store.reconcilePersistedQueuedTurns() }
+            await history.waitForHistoryRequestCount(1)
+            switch mode {
+            case "route": store.networkPathGeneration += 1
+            case "profile": store.currentQueuedTurnProfileID = "other"
+            case "cancel": load.cancel()
+            default: break
+            }
+            var states = [HistoryTurnState(id: mode == "old" ? "old" : "new", lifecycle: .completed)]
+            if mode == "lateRunning" || mode == "unknown" {
+                states.append(.init(id: "later", lifecycle: mode == "unknown" ? .unknown : .inProgress))
+            }
+            history.resolveHistoryRequest(at: 0, with: .init(
+                messages: [], loadMode: mode == "economy" ? .economy : .full,
+                notice: mode == "notice" ? "incomplete" : nil, turnStates: states
+            ))
+            await load.value
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"], mode)
+            XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.waitsForAcceptedTurnStart, true, mode)
+            XCTAssertEqual(disk.attempts, writes + (mode == "lateRunning" ? 1 : 0), mode)
+            XCTAssertEqual(disk.savedQueues.last?.first?.expectedTurnID, mode == "lateRunning" ? "later" : "new", mode)
+        }
+    }
+
+    func testQueueRecoveryDoesNotSendBehindRunningDeliveryUntilMatchingEnd() async {
+        let (store, socket, _, history) = makeDeliveryGap()
+        store.queuedRunningTurnsBySessionID["active"]?[0].dispatchState = .needsConfirmation
+        let load = Task { await store.reconcilePersistedQueuedTurns() }
+        await history.waitForHistoryRequestCount(1)
+        history.resolveHistoryRequest(at: 0, with: .init(
+            messages: [gapHistory("first")], turnStates: [.init(id: "current", lifecycle: .inProgress)]
+        ))
+        await load.value
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "stale")
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        let page = HistoryMessagesPage(messages: [], turnStates: [.init(id: "current", lifecycle: .completed)])
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["second"])
+    }
+
+    func testFailedTerminalQueueWriteCanRecoverWithoutPrematureSend() {
+        let (store, socket, disk, _) = makeDeliveryGap()
+        acceptFirstQueuedTurn(store)
+        disk.rejectWrites = true
+        let page = HistoryMessagesPage(messages: [], turnStates: [.init(id: "new", lifecycle: .completed)])
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+        XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.waitsForAcceptedTurnStart, true)
+        disk.rejectWrites = false
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
+        XCTAssertEqual(disk.savedQueues.last?.first?.dispatchState, .dispatching)
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testUnchangedImageQueueEditsSkipWritesButPersistPayloadAndOptionChanges() throws {
+        let (store, disk) = makeQueueWriteFixture()
+        var entry = waitingEntry("media")
+        let url = "data:image/png;base64," + String(repeating: "a+/b", count: 256 * 1_024)
+        entry.payload = .init(input: [.text("café"), .image(url: url, detail: .high)])
+        store.queuedRunningTurnsBySessionID["active"] = [entry]
+        for _ in 0..<20 {
+            XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        }
+        XCTAssertEqual(disk.attempts, 0)
+        var change = entry.payload
+        change.input[0] = .text("cafe\u{301}")
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: change))
+        XCTAssertEqual(disk.attempts, 1)
+        XCTAssertEqual(disk.savedQueues.last?.first?.payload.textPrompt.utf8.count, 6)
+        change.input[1] = .image(url: url, detail: .low)
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: change))
+        change.input[1] = .image(url: url + "AAAA", detail: .low)
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: change))
+        change.options.networkAccess.toggle()
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: change))
+        XCTAssertEqual(disk.attempts, 4)
+        let saved = try XCTUnwrap(disk.savedQueues.last?.first)
+        XCTAssertTrue(saved.payload == change)
+        disk.rejectWrites = true
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: change))
+        XCTAssertFalse(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        XCTAssertTrue(store.queuedTurns(sessionID: "active").first?.payload == change)
+        XCTAssertEqual(disk.attempts, 5)
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testQueuedEditRequiresMatchingHostAndRetriesKnownStorageFailure() {
+        let (store, disk) = makeQueueWriteFixture()
+        var entry = waitingEntry()
+        entry.payload = .init(input: [.text("old"), .image(url: "data:image/png;base64,AAAA", detail: .low)])
+        store.queuedRunningTurnsBySessionID["active"] = [entry]
+        store.currentQueuedTurnProfileID = "previous-host"
+        XCTAssertFalse(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        XCTAssertFalse(store.updateQueuedTurn(clientMessageID: entry.id, payload: .init(prompt: "changed")))
+        XCTAssertEqual(disk.attempts, 0)
+        store.currentQueuedTurnProfileID = store.appStore.notificationRoutingProfileID
+        disk.rejectWrites = true
+        XCTAssertFalse(store.updateQueuedTurn(clientMessageID: entry.id, payload: .init(prompt: "changed")))
+        XCTAssertEqual(store.queuedTurns(sessionID: "active").first?.payload, entry.payload)
+        XCTAssertFalse(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+        disk.rejectWrites = false
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertTrue(store.updateQueuedTurn(clientMessageID: entry.id, payload: entry.payload))
+        XCTAssertEqual(disk.attempts, 3)
+        XCTAssertEqual(disk.savedQueues.last?.first?.payload, entry.payload)
+    }
+
+    func testReplayedStartAndCompletionCannotReplaceAnExactAcceptedQueueTurn() async {
+        let (store, socket, disk, _) = makeDeliveryGap()
+        store.reconcileQueuedTurnsAfterTurnCompletion(sessionID: "active", completedTurnID: "current")
+        store.handleTurnSendOutcome(
+            clientMessageID: "first", sessionID: "active", outcome: .accepted(turnID: "new")
+        )
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "active")
+        await store.applyRuntimeEvent(.turnStarted(queueEventMetadata(22)), lease: lease, sendsNotification: false)
+        await store.applyRuntimeEvent(.turnCompleted(queueEventMetadata(23)), lease: lease, sendsNotification: false)
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+        XCTAssertEqual(disk.savedQueues.last?.first?.expectedTurnID, "new")
+        XCTAssertEqual(disk.savedQueues.last?.first?.waitsForAcceptedTurnStart, true)
+        store.applyHistoryFirstPage(.init(
+            messages: [], turnStates: [.init(id: "new", lifecycle: .completed)]
+        ), sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
+    }
+}
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testQueueWaitsThroughNextRunningTurnThenAdvancesFromItsTerminalStateAlone() async {
+        for recovery in [false, true] {
+            let (store, socket, disk, history) = makeDeliveryGap()
+            acceptFirstQueuedTurn(store)
+            let busy = HistoryMessagesPage(messages: [], turnStates: [
+                .init(id: "new", lifecycle: .completed), .init(id: "later", lifecycle: .inProgress)
+            ])
+            if recovery {
+                let load = Task { await store.reconcilePersistedQueuedTurns() }
+                await history.waitForHistoryRequestCount(1)
+                history.resolveHistoryRequest(at: 0, with: busy)
+                await load.value
+            } else {
+                store.applyHistoryFirstPage(busy, sessionID: "active")
+            }
+            store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+            let writes = disk.attempts
+            store.applyHistoryFirstPage(busy, sessionID: "active")
+            XCTAssertEqual(disk.attempts, writes)
+            if recovery {
+                disk.initial = .init(
+                    profileID: store.appStore.notificationRoutingProfileID,
+                    queuesBySessionID: ["active": disk.savedQueues.last ?? []]
+                )
+                store.queuedTurnAwaitingStartSessionIDs.removeAll()
+                store.pendingQueueHistoryChecks = QueuedHistoryChecks()
+                store.reloadQueuedTurns()
+                store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+                XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+            }
+            let finished = HistoryMessagesPage(messages: [], turnStates: [.init(id: "later", lifecycle: .completed)])
+            store.applyHistoryFirstPage(finished, sessionID: "active")
+            store.applyHistoryFirstPage(finished, sessionID: "active")
+            XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
+        }
+    }
+
+    func testQueuePageAndDispatchWaitForMatchingHostDuringProfileTransition() {
+        let (store, socket, disk, _) = makeDeliveryGap()
+        acceptFirstQueuedTurn(store)
+        let before = disk.attempts
+        store.currentQueuedTurnProfileID = "previous-host"
+        let page = HistoryMessagesPage(messages: [], turnStates: [.init(id: "new", lifecycle: .completed)])
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        store.dispatchNextQueuedRunningTurnIfIdle(sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first"])
+        XCTAssertEqual(disk.attempts, before)
+        store.currentQueuedTurnProfileID = store.appStore.notificationRoutingProfileID
+        store.applyHistoryFirstPage(page, sessionID: "active")
+        XCTAssertEqual(socket.sentTurns.map(\.clientMessageID), ["first", "second"])
     }
 }
