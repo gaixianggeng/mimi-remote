@@ -43,6 +43,10 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
             options.harnessWakeupIntervalMilliseconds = parsed
         }
         options.clientConfig.harnessEnabled = options.harnessEnabled
+        if arguments.contains("--debug-perf-late-running-session") {
+            options.clientConfig.lateRunningSession = true
+            options.clientConfig.sessionsPerWorkspace = 11
+        }
         if arguments.contains("--debug-perf-deepseek-only") {
             options.clientConfig.runtimeProvidersOverride = ["deepseek"]
         }
@@ -677,6 +681,9 @@ struct DebugWorkspacePerfFixtureView: View {
             probeButton("perf.fixture.refreshSnapshot") { host.refreshSnapshot() }
             probeButton("perf.fixture.resetCounters") { host.resetCounters() }
             probeButton("perf.fixture.resetCold") { host.resetCold() }
+            if host.options.clientConfig.lateRunningSession {
+                probeButton("perf.fixture.startLateSession") { host.apiClient.startLateSession() }
+            }
             probeButton("perf.fixture.toggleStreaming") { host.setBackgroundStreaming(!host.isBackgroundStreaming) }
             probeButton("perf.fixture.toggleHarness") { host.setHarnessEnabled(!host.isHarnessEnabled) }
             probeButton("perf.fixture.actionBegin.firstEnter") { host.beginPageAction(.firstEnter) }

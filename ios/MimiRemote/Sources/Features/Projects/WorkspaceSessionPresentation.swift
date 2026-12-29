@@ -197,8 +197,23 @@ enum WorkspaceSessionPresentation {
         cachedPageState?.hasLoadedFirstPage != true
     }
 
-    static func visibleSessions(_ sessions: [AgentSession], limit: Int) -> [AgentSession] {
-        Array(sessions.prefix(max(1, limit)))
+    /// 分组发生在截取窗口之后。为已加载的进行中和等待用户响应的会话留出名额。
+    /// 只影响展示，不改变分页游标、计数或各组内的时间顺序。
+    static func visibleSessions(_ sessions: some Collection<AgentSession>, limit: Int) -> [AgentSession] {
+        let capacity = max(1, limit)
+        guard sessions.count > capacity else { return Array(sessions) }
+        var active: [AgentSession] = []
+        var recent: [AgentSession] = []
+        for session in sessions {
+            let state = session.activityState
+            if state.isRunning || state.needsYou {
+                active.append(session)
+                if active.count == capacity { break }
+            } else if recent.count < capacity {
+                recent.append(session)
+            }
+        }
+        return active + recent.prefix(capacity - active.count)
     }
 
     static func canLoadMore(

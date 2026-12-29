@@ -70,6 +70,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         var verifiedTailBoundMs: Int64?
         var orderViolated: Bool = false
         var hasLoadedAnyPage: Bool = false
+        var lastPageRequestedAt: Date?
         var nextStreamOrdinal: Int = 0
         var rpcCount: Int = 0
         /// 仅观测：下一次真正翻页的 0-based 页索引（`.samePageRetry` 不递增，不改 `rpcCount` 业务语义，也不参与业务判等）。
@@ -87,6 +88,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 && lhs.verifiedTailBoundMs == rhs.verifiedTailBoundMs
                 && lhs.orderViolated == rhs.orderViolated
                 && lhs.hasLoadedAnyPage == rhs.hasLoadedAnyPage
+                && lhs.lastPageRequestedAt == rhs.lastPageRequestedAt
                 && lhs.nextStreamOrdinal == rhs.nextStreamOrdinal
                 && lhs.rpcCount == rhs.rpcCount
         }
@@ -351,6 +353,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         // 4) 按推进语义更新水位线、倒挂检测与耗尽状态（P1-3d）。
         let previousCursor = stream.nextCursor
         stream.hasLoadedAnyPage = true
+        stream.lastPageRequestedAt = page.requestedAt
         stream.nextCursor = page.nextCursor
 
         switch disposition {
@@ -497,7 +500,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 archivedKeys: archivedKeys
             )
             return WorkspaceMergedProjection(
-                visibleSessions: Array(preview.prefix(clampedTarget)),
+                visibleSessions: WorkspaceSessionPresentation.visibleSessions(preview, limit: clampedTarget),
                 displayableCount: preview.count,
                 totalLoadedListableCount: preview.count,
                 strictCommittedCount: 0,
@@ -738,7 +741,9 @@ struct WorkspaceMergedSessionEngine: Equatable {
             completeness = .completeExhausted
         }
 
-        let visibleSessions = Array(sortedAll.prefix(clampedTarget).map(\.session))
+        let visibleSessions = WorkspaceSessionPresentation.visibleSessions(
+            sortedAll.lazy.map(\.session), limit: clampedTarget
+        )
         let canLoadMore = sortedAll.count > clampedTarget || anyCanFetchMore || anyLoading
 
         return WorkspaceMergedProjection(

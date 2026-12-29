@@ -637,7 +637,7 @@ extension AgyReplayRecoveryTests {
             let single = WorkspaceSessionPresentationKey(
                 hostScope: app.activeHostScope, workspaceID: project.id, workspacePath: path, runtimeProvider: runtime
             )
-            coordinator.applyRecoveredAgyPage(page, for: single, to: mixed, sessionStore: store)
+            coordinator.applySingleRuntimeFirstPage(page, for: single, to: mixed, sessionStore: store)
         }
         apply(project.path + "/other")
         apply(project.path, runtime: "claude")
