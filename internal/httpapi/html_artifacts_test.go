@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,34 @@ func (f htmlFixture) read(t *testing.T, id string, status int) *httptest.Respons
 		t.Error("failed read disclosed content")
 	}
 	return rec
+}
+
+func TestHTMLArtifactSizeBoundaries(t *testing.T) {
+	f := newHTMLFixture(t)
+	id := f.live(t).ArtifactID
+	const oldLimit = 1 << 20
+	const limit = 2 << 20
+	for _, size := range []int{oldLimit - 1, oldLimit, oldLimit + 1, 1_336_509, limit, limit + 1} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			const end = "<button>完成</button>"
+			body := append(bytes.Repeat([]byte(" "), size-len(end)), end...)
+			if err := os.WriteFile(f.path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if size > limit {
+				rec := f.read(t, id, http.StatusRequestEntityTooLarge)
+				if rec.Header().Get("X-Mimi-Artifact-Max-Bytes") != strconv.Itoa(limit) {
+					t.Fatal("size rejection must report the current HTML limit")
+				}
+				return
+			}
+			rec := f.read(t, id, http.StatusOK)
+			digest := sha256.Sum256(body)
+			if !bytes.Equal(rec.Body.Bytes(), body) || rec.Header().Get("X-Mimi-Content-Version") != hex.EncodeToString(digest[:]) {
+				t.Fatal("preview or version mismatch")
+			}
+		})
+	}
 }
 
 func TestHTMLArtifactReadRequiresStrictAuthenticationAndCurrentSocket(t *testing.T) {

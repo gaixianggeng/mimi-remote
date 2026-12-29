@@ -406,7 +406,12 @@ struct CodexHTMLReader {
         }
         guard let http = response as? HTTPURLResponse, http.url == url else { throw HTMLPreviewFailure.unavailable }
         if http.statusCode == 404 { return nil }
-        if http.statusCode == 413 { throw HTMLPreviewFailure.tooLarge }
+        if http.statusCode == 413 {
+            // Older hosts enforce 1 MiB and do not report their limit.
+            let limit = http.value(forHTTPHeaderField: "X-Mimi-Artifact-Max-Bytes")
+            throw limit == String(HTMLPreviewDocument.maximumSize)
+                ? HTMLPreviewFailure.tooLarge : HTMLPreviewFailure.hostSizeLimit
+        }
         guard http.statusCode == 200, http.mimeType == "application/octet-stream",
               let version = http.value(forHTTPHeaderField: "X-Mimi-Content-Version") else {
             throw HTMLPreviewFailure.unavailable
@@ -417,6 +422,8 @@ struct CodexHTMLReader {
             if data.count >= HTMLPreviewDocument.maximumSize { throw HTMLPreviewFailure.tooLarge }
             data.append(byte)
         }
+        if http.expectedContentLength >= 0, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+           data.count != http.expectedContentLength { throw HTMLPreviewFailure.invalid }
         let document = try HTMLPreviewDocument(bytes: data)
         guard document.version == version else { throw HTMLPreviewFailure.invalid }
         return document

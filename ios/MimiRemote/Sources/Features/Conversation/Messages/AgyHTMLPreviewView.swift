@@ -135,10 +135,12 @@ struct HTMLPreviewView: View {
             } description: {
                 if error != .unavailable { Text(error.localizedDescription) }
             } actions: {
-                Button(L10n.text("ui.retry")) {
-                    player.retry(in: store, previous: previews.lastView(request.key, in: request.scope),
-                                 tokens: themeStore.tokens(for: colorScheme))
-                }.buttonStyle(.bordered)
+                if error.allowsRetry {
+                    Button(L10n.text("ui.retry")) {
+                        player.retry(in: store, previous: previews.lastView(request.key, in: request.scope),
+                                     tokens: themeStore.tokens(for: colorScheme))
+                    }.buttonStyle(.bordered)
+                }
             }
         } else if let surface = player.surface {
             AgyHTMLWebView(surface: surface, inline: false)

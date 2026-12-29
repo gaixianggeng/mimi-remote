@@ -23,6 +23,54 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         XCTAssertFalse(app.buttons["composer.attachment.remove"].exists)
     }
 
+    func testLargePreviewRendersItsLastScriptAndKeepsSelectionWhenEnlarged() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--debug-agy-html-preview-fixture", "--debug-html-codex",
+                               "--debug-html-bytes", "1336509", "--debug-seed-store-ui", "-app.language", "zh-Hans"]
+        app.launch()
+        defer { app.terminate() }
+        let inline = app.webViews["conversation.html.inline.web"].firstMatch
+        let plan = inline.descendants(matching: .any)["方案 B"].firstMatch
+        XCTAssertTrue(plan.waitForExistence(timeout: 15))
+        plan.tap()
+        inline.descendants(matching: .any)["15 分钟"].firstMatch.tap()
+        app.buttons["conversation.html.inline.expand"].tap()
+        let enlarged = app.webViews["conversation.agyHTML.web"].firstMatch
+        XCTAssertTrue(enlarged.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 6))
+        app.buttons["conversation.agyHTML.close"].tap()
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 6))
+    }
+
+    func testSizeLimitsHideRetryButTemporaryFailureCanRecover() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let base = ["--debug-agy-html-preview-fixture", "--debug-seed-store-ui", "-app.language", "zh-Hans"]
+        defer { app.terminate() }
+        for provider in ["--debug-html-codex", "--debug-html-claude"] {
+            app.launchArguments = base + [provider, "--debug-html-bytes", "2097153"]
+            app.launch()
+            XCTAssertTrue(app.staticTexts["交互预览最多支持 2 MiB。请让助手缩小文件，或在电脑上打开。"].waitForExistence(timeout: 15))
+            XCTAssertFalse(app.buttons["conversation.html.inline.retry"].exists)
+            XCTAssertFalse(app.webViews.firstMatch.exists)
+            app.buttons["conversation.html.inline.more"].tap()
+            XCTAssertTrue(app.buttons["conversation.html.inline.collapse"].waitForExistence(timeout: 4))
+            XCTAssertFalse(app.buttons["conversation.html.inline.refresh"].exists)
+            app.terminate()
+        }
+        app.launchArguments = base + ["--debug-html-codex", "--debug-html-legacy-limit"]
+        app.launch()
+        XCTAssertTrue(app.staticTexts["文件超过电脑端的预览上限。旧版最多支持 1 MiB，请更新电脑端 Mimi 或在电脑上打开。"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["conversation.html.inline.retry"].exists)
+        app.terminate()
+        app.launchArguments = base + ["--debug-html-codex", "--debug-html-offline-once"]
+        app.launch()
+        let retry = app.buttons["conversation.html.inline.retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        retry.tap()
+        XCTAssertTrue(app.webViews.firstMatch.staticTexts["25:00"].firstMatch.waitForExistence(timeout: 12))
+    }
+
     func testMissingModuleExplainsTheLimitationAndLeavesTheDraftAlone() {
         continueAfterFailure = false
         let app = XCUIApplication()

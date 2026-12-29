@@ -59,6 +59,30 @@ final class DebugHTMLHistoryTransport: CodexAppServerTransport {
 }
 
 enum DebugHTMLPreviewSample {
+    // Padding before the script makes the interactive timer prove the tail arrived intact.
+    static func paddedTimer(bytes: Int) -> Data {
+        let padding = max(0, bytes - timer.utf8.count - 7)
+        return Data(("<!--" + String(repeating: " ", count: padding) + "-->" + timer).utf8)
+    }
+
+    // The simulator can replay a standalone, offline test page from its own temp directory.
+    static func selectedPage() throws -> Data {
+        let arguments = ProcessInfo.processInfo.arguments
+        #if targetEnvironment(simulator)
+        if arguments.contains("--debug-html-sample") {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("preview-fixture.html")
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            return try file.read(upToCount: HTMLPreviewDocument.maximumSize + 1) ?? Data()
+        }
+        #endif
+        if let flag = arguments.firstIndex(of: "--debug-html-bytes"), arguments.indices.contains(flag + 1),
+           let size = Int(arguments[flag + 1]), (1...HTMLPreviewDocument.maximumSize + 1).contains(size) {
+            return paddedTimer(bytes: size)
+        }
+        return Data(timer.utf8)
+    }
+
     // Keep translated strings in text and attributes, outside executable JavaScript.
     private static func escaped(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
