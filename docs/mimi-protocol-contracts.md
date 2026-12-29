@@ -71,9 +71,11 @@ capability 只决定功能是否可用，不替代协议兼容判断。旧服务
 `blockId` 及短期 `artifactId`。只有稳定的 `blockId` 用于匹配正文占位。未声明支持的旧连接沿用原格式。
 
 `POST /api/artifacts/read` 必须携带认证、协议头与原连接绑定值，请求体接受 `artifactId`
-和可选的 `knownContentVersion`。成功时返回最多 1 MiB 的 `application/octet-stream`、
+和可选的 `knownContentVersion`。成功时返回最多 2 MiB 的 `application/octet-stream`、
 `X-Mimi-Content-Version` 和 `Cache-Control: no-store`。已知版本一致时可返回 204。
-引用不可用时返回 404，超限时返回 413。有效引用遇到连接或全局读取并发上限时返回
+引用不可用时返回 404，HTML 超限时返回 413 和 `X-Mimi-Artifact-Max-Bytes: 2097152`，不返回部分内容。
+旧主机可能在超过 1 MiB 时返回无上限头的 413。客户端按主机限制提示，不自动重试，也不放宽本地限制。
+有效引用遇到连接或全局读取并发上限时返回
 429 和 `Retry-After: 1`，客户端只重试同一引用一次，不触发历史重放。能力被关闭时沿用统一的能力拒绝响应。
 授权信息仅在连接内存中使用。绑定值、短期引用和页面内容不得写入日志或聊天历史。
 详见 [HTML 预览与引用](design/gh-1589-html-preview.md)。

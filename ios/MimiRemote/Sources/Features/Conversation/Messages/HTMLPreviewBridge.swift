@@ -244,7 +244,24 @@ struct HTMLPreviewMetadata: Decodable {
 @Observable @MainActor
 final class HTMLWebSession {
     @ObservationIgnored weak var webView: WKWebView?
-    var inlineHeight: CGFloat = 176
+    private(set) var inlineHeight: CGFloat = 176
+
+    func measureInlineContent(_ height: CGFloat) {
+        guard height.isFinite, height > 0 else { return }
+        let measured = max(64, ceil(height))
+        if measured != inlineHeight { inlineHeight = measured }
+    }
+
+    // Keep the document measurement independent of the chat viewport. The
+    // composer and rotation can change the latter without resizing the body.
+    func fittedHeight(in timeline: CGFloat, context: CGFloat) -> CGFloat {
+        guard timeline > 0 else { return min(inlineHeight, 516) }
+        // Leave a toolbar and a few lines of chat visible. In landscape
+        // and with the keyboard up, limit the space reserved for text.
+        let room = floor(timeline - 44 - min(context, timeline * 0.42))
+        return min(inlineHeight, max(100, min(room, 640)))
+    }
+
     var metadata: HTMLPreviewMetadata?
     var failure: HTMLPreviewFailure?
     private(set) var retriedStartup = false
@@ -271,8 +288,7 @@ final class HTMLWebSession {
                 prior = height
                 let scroll = webView.scrollView
                 if !scroll.isZooming, scroll.zoomScale <= 1.01 {
-                    let measured = min(HTMLWebSurface.maximumHeight, max(64, ceil(height)))
-                    if abs(inlineHeight - measured) >= 1 { inlineHeight = measured }
+                    measureInlineContent(height)
                 }
                 // A page can continuously animate its layout. Bound native updates.
                 do { try await Task.sleep(for: .milliseconds(120)) } catch { return }

@@ -21580,6 +21580,22 @@
         }
       }
     },
+    "ui.html_expand": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大"
+          }
+        }
+      }
+    },
     "ui.html_feedback": {
       "localizations": {
         "en": {
@@ -21608,6 +21624,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览截图"
+          }
+        }
+      }
+    },
+    "ui.html_hide_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起工具栏"
           }
         }
       }
@@ -21820,6 +21852,22 @@
         }
       }
     },
+    "ui.html_show_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示工具栏"
+          }
+        }
+      }
+    },
     "ui.html_system_preview": {
       "localizations": {
         "en": {
@@ -21868,18 +21916,34 @@
         }
       }
     },
-    "ui.html_too_large": {
+    "ui.html_host_size_limit": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This interactive preview exceeds 1 MB. Open it on your computer."
+            "value": "This file exceeds your computer’s preview limit. Older versions support up to 1 MiB. Update Mimi on your computer or open the file there."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "交互预览超过 1 MB，请在电脑上打开。"
+            "value": "文件超过电脑端的预览上限。旧版最多支持 1 MiB，请更新电脑端 Mimi 或在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interactive previews support files up to 2 MiB. Ask the agent to reduce the file size or open it on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交互预览最多支持 2 MiB。请让助手缩小文件，或在电脑上打开。"
           }
         }
       }

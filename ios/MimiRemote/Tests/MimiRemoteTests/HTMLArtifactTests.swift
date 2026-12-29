@@ -509,6 +509,21 @@ final class HTMLArtifactTests: XCTestCase {
         XCTAssertEqual(session.failure, .rendering)
     }
 
+    func testInlineHeightFitsTheChatWithoutLosingTheDocumentMeasurement() {
+        let session = HTMLWebSession()
+        session.measureInlineContent(2_500)
+        let tall = session.fittedHeight(in: 680, context: 96)
+        XCTAssertGreaterThan(tall, 516)
+        XCTAssertGreaterThan(session.fittedHeight(in: 680, context: 52), tall)
+        XCTAssertLessThan(session.fittedHeight(in: 680, context: 200), tall)
+        XCTAssertLessThanOrEqual(session.fittedHeight(in: 285, context: 96), 285 - 88)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), tall)
+        session.measureInlineContent(99.8)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), 100)
+        session.measureInlineContent(.infinity)
+        XCTAssertEqual(session.fittedHeight(in: 680, context: 96), 100)
+    }
+
     func testInlineSizeReaderIsIsolatedAndStopsAfterDetachingThePage() async throws {
         let view = try await loadPreview("<style>body { margin: 0; height: 112px }</style><button>Ready</button>")
         let session = HTMLWebSession()
@@ -876,13 +891,15 @@ final class HTMLArtifactTests: XCTestCase {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [BoundedHTMLReadProtocol.self]
         let apiClient = AgentAPIClient(endpoint: "https://bounded.invalid", token: "tok", session: URLSession(configuration: configuration))
-        do {
-            _ = try await apiClient.readFile(path: "/project/huge.html", maxBytes: 1024)
-            XCTFail("Expected client streaming cap to abort with 413")
-        } catch let AgentAPIError.server(status, _) {
-            XCTAssertEqual(status, 413)
+        for limit in [1024, 2048] {
+            do {
+                _ = try await apiClient.readFile(path: "/project/huge.html", maxBytes: limit)
+                XCTFail("Expected client streaming cap to abort with 413")
+            } catch let AgentAPIError.server(status, _) {
+                XCTAssertEqual(status, 413)
+            }
+            XCTAssertEqual(BoundedHTMLReadProtocol.lastQuery, "max_bytes=\(limit)")
         }
-        XCTAssertEqual(BoundedHTMLReadProtocol.lastQuery, "max_bytes=1024")
     }
 
     func testAutoPreviewLifecycleSkipsStreamingFailedAndInterruptedTurns() {
@@ -1167,7 +1184,9 @@ private final class BoundedHTMLReadProtocol: URLProtocol {
             url: request.url!,
             statusCode: 200,
             httpVersion: nil,
-            headerFields: ["Content-Type": "application/json", "Content-Length": "\(oversized.count)"]
+            headerFields: request.url?.query == "max_bytes=1024"
+                ? ["Content-Type": "application/json", "Content-Length": "\(oversized.count)"]
+                : ["Content-Type": "application/json"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: oversized)
@@ -1255,6 +1274,36 @@ final class CodexHTMLAccessTests: XCTestCase {
         await transport.close()
     }
 
+    func testBoundedCodexAndProjectDocumentsKeepTheLastScript() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HTMLResponseFixture.self]
+        let reader = CodexHTMLReader(configuration: configuration)
+        let access = CodexHTMLAccess(binding: String(repeating: "b", count: 64), artifactID: block)
+        let oldLimit = 1 << 20
+        XCTAssertEqual(HTMLPreviewDocument.maximumSize, 2 << 20)
+        for size in [oldLimit - 1, oldLimit, oldLimit + 1, 1_336_509, 2 << 20] {
+            let payload = DebugHTMLPreviewSample.paddedTimer(bytes: size)
+            XCTAssertEqual(payload.count, size)
+            let file = FileReadResponse(path: "/project/timer.html", name: "timer.html", contentType: "text/html",
+                                        size: Int64(size), contentBase64: payload.base64EncodedString())
+            let project = try HTMLPreviewDocument(file: file)
+            let document = try await reader.read(endpoint: "https://size-\(size).invalid", token: "fixture", access: access)
+            XCTAssertEqual(project.bytes, payload)
+            XCTAssertEqual(document?.bytes, payload)
+            XCTAssertEqual(document?.version, project.version)
+        }
+        let overflow = DebugHTMLPreviewSample.paddedTimer(bytes: (2 << 20) + 1)
+        let file = FileReadResponse(path: "/project/timer.html", name: "timer.html", contentType: "text/html",
+                                    size: Int64(overflow.count), contentBase64: overflow.base64EncodedString())
+        XCTAssertThrowsError(try HTMLPreviewDocument(file: file)) { error in
+            XCTAssertEqual(error as? HTMLPreviewFailure, .tooLarge)
+        }
+        XCTAssertFalse(HTMLPreviewFailure.tooLarge.allowsRetry)
+        XCTAssertFalse(HTMLPreviewFailure.hostSizeLimit.allowsRetry)
+        XCTAssertTrue(HTMLPreviewFailure.unavailable.allowsRetry)
+        XCTAssertTrue(HTMLPreviewFailure.rendering.allowsRetry)
+    }
+
     func testReaderRejectsCorruptionAndUnsupportedStatusWithoutUsingThePageChannel() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [HTMLResponseFixture.self]
@@ -1262,7 +1311,9 @@ final class CodexHTMLAccessTests: XCTestCase {
         let access = CodexHTMLAccess(binding: String(repeating: "b", count: 64), artifactID: String(repeating: "a", count: 32))
         let absent = try await reader.read(endpoint: "https://missing.invalid", token: "fixture", access: access)
         XCTAssertNil(absent)
-        for (host, expected) in [("large", HTMLPreviewFailure.tooLarge), ("partial", .invalid), ("redirect", .unavailable),
+        for (host, expected) in [("large", HTMLPreviewFailure.hostSizeLimit), ("current", .tooLarge),
+                                 ("declared", .tooLarge), ("size-2097153", .tooLarge), ("short", .invalid),
+                                 ("partial", .invalid), ("redirect", .unavailable),
                                  ("unauthorized", .unavailable), ("wrong-type", .unavailable), ("wrong-version", .invalid)] {
             do {
                 _ = try await reader.read(endpoint: "https://\(host).invalid", token: "fixture", access: access)
@@ -1300,6 +1351,16 @@ private final class HTMLResponseFixture: URLProtocol {
             status = 429
         case "missing.invalid": status = 404
         case "large.invalid": status = 413
+        case "current.invalid":
+            status = 413
+            fields["X-Mimi-Artifact-Max-Bytes"] = "2097152"
+        case "declared.invalid": fields["Content-Length"] = "2097153"
+        case "short.invalid": fields["Content-Length"] = "5"
+        case let host? where host.hasPrefix("size-"):
+            let size = Int(host.dropFirst(5).prefix(while: { $0.isNumber }))!
+            body = DebugHTMLPreviewSample.paddedTimer(bytes: size)
+            fields["X-Mimi-Content-Version"] = (try? HTMLPreviewDocument(bytes: body).version) ?? version
+            if size == 1_336_509 { fields["Content-Length"] = String(size) }
         case "partial.invalid": body = data.dropLast()
         case "wrong-version.invalid": fields["X-Mimi-Content-Version"] = "unknown"
         case "wrong-type.invalid": fields["Content-Type"] = "text/html"
@@ -1309,7 +1370,9 @@ private final class HTMLResponseFixture: URLProtocol {
         }
         let result = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: fields)!
         client?.urlProtocol(self, didReceive: result, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: body)
+        for start in stride(from: 0, to: body.count, by: 64 * 1024) {
+            client?.urlProtocol(self, didLoad: body.subdata(in: start..<min(body.count, start + 64 * 1024)))
+        }
         client?.urlProtocolDidFinishLoading(self)
     }
 }
