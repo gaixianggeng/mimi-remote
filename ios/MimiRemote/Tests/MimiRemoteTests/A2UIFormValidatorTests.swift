@@ -61,6 +61,38 @@ final class A2UIFormValidatorTests: XCTestCase {
         }
     }
 
+    func testPhoneDefaultsAreSharedOnlyByTheHTMLChoices() {
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            let english = language == .english
+            let prompt = A2UIP0Prompt.generationPrompt(for: language)
+            let options = prompt.components(separatedBy: "\n• ")
+            XCTAssertEqual(options.count, 4)
+            guard options.count == 4 else { continue }
+            XCTAssertTrue(options[0].hasPrefix(english ? "Use the format I request" : "请按我指定的格式交付"))
+            XCTAssertTrue(options[1].contains("Markdown"))
+            XCTAssertTrue(options[2].contains(".html"))
+            XCTAssertTrue(options[3].contains("A2UI 1.0"))
+
+            let guidance = L10n.text("ui.a2ui_html_guidance", language: language)
+            let redo = A2UIP0Prompt.redoHTMLPrompt(for: language)
+            XCTAssertTrue(options[2].hasSuffix(guidance))
+            XCTAssertTrue(redo.hasSuffix(guidance))
+            for other in [options[1], options[3], A2UIP0Prompt.visiblePrompt(for: language)] {
+                XCTAssertFalse(other.contains("device-width"))
+            }
+            let terms = english
+                ? ["platform", "prototype", "By default", "before scrolling", "light and dark", "easy-to-tap", "Aim for"]
+                : ["平台", "原型", "默认", "首屏", "深浅色", "易点", "尽量"]
+            for term in terms + ["device-width", "360–430", "SVG", "1 MiB"] {
+                XCTAssertTrue(guidance.contains(term), "Missing \(term) in \(language)")
+            }
+            for request in [prompt, redo] {
+                XCTAssertTrue(request.contains("(./result.html)"))
+                XCTAssertTrue(request.contains(english ? "no external resources or host APIs" : "不依赖外部资源或宿主功能"))
+            }
+        }
+    }
+
     func testValidationFailureCanRedoAsHTMLPolicyExcludesOversizedPayloads() {
         XCTAssertFalse(A2UIValidationFailure.payloadTooLarge(actualBytes: 200_000, limitBytes: 131_072).canRedoAsHTML)
         XCTAssertFalse(A2UIValidationFailure.lineTooLarge(lineNumber: 1, actualBytes: 70_000, limitBytes: 65_536).canRedoAsHTML)

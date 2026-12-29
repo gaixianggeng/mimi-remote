@@ -240,7 +240,9 @@ final class TransportStabilityRecoveryTests: XCTestCase {
             }
 
             try await waitUntil(timeout: 2) {
-                !(await connection.isReadyForRequests())
+                // 探活失败先标记断开，再由独立任务关闭连接。
+                guard !(await connection.isReadyForRequests()) else { return false }
+                return await spy.inner.closeCallCount() >= 1
             }
             let pingTimeouts = await spy.recordedPingTimeouts()
             let closeCount = await spy.inner.closeCallCount()

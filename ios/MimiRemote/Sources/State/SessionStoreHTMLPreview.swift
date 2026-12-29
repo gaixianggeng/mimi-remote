@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 struct HTMLPreviewDocument: Sendable {
-    static let maximumSize = 1_024 * 1_024
+    static let maximumSize = 2 * 1_024 * 1_024
     let bytes: Data
     let version: String
 
@@ -25,13 +25,18 @@ struct HTMLPreviewDocument: Sendable {
 }
 
 enum HTMLPreviewFailure: LocalizedError {
-    case unavailable, invalid, tooLarge, dependency, rendering
+    case unavailable, invalid, tooLarge, hostSizeLimit, dependency, rendering
+
+    var allowsRetry: Bool {
+        self != .tooLarge && self != .hostSizeLimit
+    }
 
     var errorDescription: String? {
         switch self {
         case .unavailable: L10n.text("ui.html_unavailable")
         case .invalid: L10n.text("ui.file_preview_content_is_invalid")
         case .tooLarge: L10n.text("ui.html_too_large")
+        case .hostSizeLimit: L10n.text("ui.html_host_size_limit")
         case .dependency: L10n.text("ui.html_dependency")
         case .rendering: L10n.text("ui.html_render_failed")
         }

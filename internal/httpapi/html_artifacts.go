@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ import (
 const (
 	htmlArtifactCapability = "interactive_artifact_v1"
 	htmlBindingHeader      = "X-Mimi-Artifact-Binding"
-	htmlMaxSize            = 1 << 20
+	htmlMaxSize            = 2 << 20
 	htmlGrantTTL           = 15 * time.Minute
 	htmlMaxGrantsPerClient = 256
 	htmlMaxConcurrentReads = 4
@@ -319,6 +320,9 @@ func (r *Router) readHTMLArtifact(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if errors.Is(err, errHTMLTooLarge) {
+		if g.descriptor.Kind == htmlArtifactKind {
+			w.Header().Set("X-Mimi-Artifact-Max-Bytes", strconv.Itoa(htmlMaxSize))
+		}
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}

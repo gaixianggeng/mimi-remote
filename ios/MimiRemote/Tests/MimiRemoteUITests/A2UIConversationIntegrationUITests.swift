@@ -160,13 +160,18 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
 
         generate.tap()
         let updatedDraft = (composerInput.value as? String) ?? ""
-        XCTAssertTrue(updatedDraft.contains("保留原回复草稿"))
+        XCTAssertTrue(updatedDraft.hasPrefix(initialDraft + "\n"))
         XCTAssertTrue(updatedDraft.contains("A2UI 1.0"))
         XCTAssertTrue(updatedDraft.contains(".a2ui.jsonl"))
         XCTAssertTrue(updatedDraft.contains(".html"))
+        XCTAssertTrue(updatedDraft.contains("首屏"))
+        XCTAssertTrue(updatedDraft.hasSuffix("我的需求："))
         XCTAssertTrue(updatedDraft.contains("Markdown"))
         XCTAssertTrue(updatedDraft.contains("createSurface"))
         XCTAssertTrue(composerInput.isEnabled)
+        composerInput.tap()
+        composerInput.typeText("Desktop only")
+        XCTAssertTrue((composerInput.value as? String)?.contains("Desktop only") == true)
         retainScreenshot(app, as: "a2ui-generate-draft-zh")
     }
 
@@ -203,6 +208,8 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["a2ui.review.comment"].firstMatch.exists)
         XCTAssertTrue(summary.label.contains(".html"))
         XCTAssertTrue(summary.label.contains("UTF-8"))
+        XCTAssertTrue(summary.label.contains("light and dark"))
+        XCTAssertTrue(summary.label.contains("1 MiB"))
         retainScreenshot(app, as: "a2ui-malformed-redo-review-dark")
 
         app.buttons["a2ui.review.cancel"].firstMatch.tap()
@@ -216,8 +223,7 @@ final class A2UIConversationIntegrationUITests: XCTestCase {
         XCTAssertTrue(summary.waitForNonExistence(timeout: 6))
 
         let updatedDraft = (composerInput.value as? String) ?? ""
-        XCTAssertTrue(updatedDraft.contains("Keep existing reply draft"))
-        XCTAssertTrue(updatedDraft.contains(reviewed))
+        XCTAssertEqual(updatedDraft, initialDraft + "\n\n" + reviewed)
         XCTAssertFalse(updatedDraft.contains("/tmp/"))
         XCTAssertFalse(updatedDraft.contains("rollout.a2ui.jsonl"))
         XCTAssertTrue(app.buttons["composer.attachment.remove"].exists)
