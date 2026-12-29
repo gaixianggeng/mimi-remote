@@ -195,7 +195,56 @@ final class QueuedTurnActiveTurnGapTests: XCTestCase {
         XCTAssertNil(fixture.store.selectedSession?.activeTurnID, "unknown Turn 不能被绑定为当前回合")
     }
 
+    func testOfflineQueueAdvancesOnceViaReloadWithAStatusOnlyReceipt() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let disk = FileQueuedTurnStore(directoryURL: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try await makeConnectedFixture(suffix: "receipt", activeTurnID: "original", queueStore: disk)
+        let (store, socket) = (fixture.store, fixture.socket)
+        let id = fixture.session.id
+        let profile = store.appStore.notificationRoutingProfileID
+        let first = await store.sendTurn(.init(prompt: "first"))
+        let second = await store.sendTurn(.init(prompt: "second"))
+        XCTAssertTrue(first && second)
+        XCTAssertTrue(socket.sentTurns.isEmpty)
+        let queue = try XCTUnwrap(try disk.load(profileID: profile).queuesBySessionID[id])
+        XCTAssertEqual(queue.map(\.payload.textPrompt), ["first", "second"])
+        let previous = turnMetadata(sessionID: id, turnID: "original", seq: 1)
+        socket.emitEvent(.turnCompleted(previous))
+        try await waitForSentTurnCount(1, socket: socket)
+        socket.onTurnSendOutcome?(queue[0].id, .accepted(turnID: "accepted"))
+        let limit = ContinuousClock.now + .seconds(3)
+        while store.selectedQueuedTurns.first?.waitsForAcceptedTurnStart != true && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let persisted = try XCTUnwrap(try disk.load(profileID: profile).queuesBySessionID[id]?.first)
+        XCTAssertEqual(persisted.id, queue[1].id)
+        XCTAssertEqual(persisted.expectedTurnID, "accepted")
+        XCTAssertEqual(persisted.waitsForAcceptedTurnStart, true)
+        func refresh(_ turn: String, _ lifecycle: ConversationTurnLifecycle) async throws {
+            fixture.client.messagesPageHandler = { _ in
+                .init(messages: [], turnStates: [.init(id: turn, lifecycle: lifecycle)])
+            }
+            let session = try XCTUnwrap(store.selectedSession)
+            let didLoad = await store.loadHistory(for: session, force: true)
+            XCTAssertTrue(didLoad)
+        }
+        socket.emitEvent(.turnCompleted(previous))
+        try await refresh("original", .completed)
+        try await refresh("accepted", .inProgress)
+        XCTAssertEqual(socket.sentTurns.map(\.payload.textPrompt), ["first"])
+        try await refresh("accepted", .completed)
+        try await refresh("accepted", .completed)
+        try await waitForSentTurnCount(2, socket: socket)
+        XCTAssertEqual(socket.sentTurns.map(\.payload.textPrompt), ["first", "second"])
+        XCTAssertEqual(socket.sentTurns.compactMap(\.clientMessageID), queue.map(\.id))
+        let reloaded = try XCTUnwrap(try disk.load(profileID: profile).queuesBySessionID[id])
+        XCTAssertEqual(reloaded.map(\.id), [queue[1].id])
+        XCTAssertEqual(reloaded.first?.dispatchState, .dispatching)
+    }
+
     private struct ConnectedFixture {
+        let client: MockSessionStoreClient
         let session: AgentSession
         let store: SessionStore
         let socket: MockWebSocketClient
@@ -208,7 +257,8 @@ final class QueuedTurnActiveTurnGapTests: XCTestCase {
         latestTurn: HistoryTurnState? = nil,
         latestTurnSequence: [HistoryTurnState]? = nil,
         retryDelays: [UInt64] = [0],
-        supportsLatestTurnHistoryPage: Bool = true
+        supportsLatestTurnHistoryPage: Bool = true,
+        queueStore: (any QueuedTurnPersisting)? = nil
     ) async throws -> ConnectedFixture {
         let project = makeProject(id: "proj-turn-gap-\(suffix)")
         let session = makeSession(
@@ -237,6 +287,7 @@ final class QueuedTurnActiveTurnGapTests: XCTestCase {
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
+            queuedTurnStore: queueStore,
             clientFactory: { client },
             webSocketFactory: {
                 let socket = MockWebSocketClient()
@@ -251,7 +302,9 @@ final class QueuedTurnActiveTurnGapTests: XCTestCase {
         let socket = try XCTUnwrap(sockets.first)
         socket.emitStatus(.connected)
         try await waitForWebSocketStatus(.connected, store: store)
-        return ConnectedFixture(session: session, store: store, socket: socket, latestTurnRequests: requestLog)
+        return ConnectedFixture(
+            client: client, session: session, store: store, socket: socket, latestTurnRequests: requestLog
+        )
     }
 
     private func turnMetadata(sessionID: SessionID, turnID: TurnID, seq: EventSequence) -> AgentEventMetadata {

@@ -3,6 +3,8 @@ import Foundation
 // A second recovery can finish ahead of the first one. The last waiter
 // only wakes an already approved retry, never one from an obsolete path.
 struct QueuedHistoryChecks {
+    // 独立于列表里的运行标记。历史能先于列表确认队列前面仍有回合在运行。
+    var runningTurnBySessionID: [SessionID: TurnID] = [:]
     private var active: [UUID: Set<ClientMessageID>] = [:]
     private var ready: [SessionID: (id: ClientMessageID, generation: Int)] = [:]
 
@@ -78,17 +80,54 @@ extension SessionStore {
         Set(messages.compactMap { $0.role == "user" ? $0.clientMessageID : nil })
     }
 
+    // 仅首屏能说明最新回合。旧页可以证明某条消息已送达，不能证明现在已空闲。
+    private func observeQueueHistory(_ states: [HistoryTurnState], sessionID: SessionID) -> TurnID? {
+        guard let latest = states.last, let queue = queuedRunningTurnsBySessionID[sessionID],
+              let session = sessionsByID[sessionID], canUseQueuedSessionIndex(session) else { return nil }
+
+        if latest.lifecycle == .inProgress {
+            // 新的实时 started 优先于先前请求返回的历史页。若历史本身包含这个回合
+            // 的终态和下一轮运行态，则后者仍须阻止派发。
+            let live = session.activeTurnID ?? queuedTurnStartedIDBySessionID[sessionID]
+            if let live, live != latest.id,
+               !states.contains(where: { $0.id == live && $0.lifecycle.isTerminal }) { return nil }
+            if conversationStore.turnLifecycle(sessionID: sessionID, turnID: latest.id)?.isTerminal != true {
+                pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] = latest.id
+            }
+            return nil
+        }
+
+        let terminal = states.reversed().prefix { $0.lifecycle.isTerminal }
+        let running = pendingQueueHistoryChecks.runningTurnBySessionID[sessionID]
+        if let running, terminal.contains(where: { $0.id == running }) {
+            pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] = nil
+        }
+        guard session.activeTurnID == nil, !session.isRunning,
+              pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] == nil else { return nil }
+        let barrier = queue.first { $0.dispatchState == .waiting && $0.waitsForAcceptedTurnStart == true }
+        guard let expected = barrier?.expectedTurnID ?? running,
+              terminal.contains(where: { $0.id == expected }) else { return nil }
+        return expected
+    }
+
     func reconcilePendingPermissionTurnBoundaries(
         sessionID: SessionID,
-        historyMessages: [CodexHistoryMessage]
+        historyMessages: [CodexHistoryMessage],
+        latestTurnStates: [HistoryTurnState] = []
     ) {
         let head = queuedRunningTurnsBySessionID[sessionID]?.first?.id
         let boundary = pendingPermissionTurnBoundary(for: sessionID)?.clientMessageID
-        guard head != nil || boundary != nil else { return }
+        guard head != nil || boundary != nil, isCurrentQueueProfile else { return }
+        let completed = observeQueueHistory(latestTurnStates, sessionID: sessionID)
         guard applyQueueHistoryEvidence(
             sessionID: sessionID, deliveredIDs: Self.deliveredQueueIDs(in: historyMessages),
+            latestTurnStates: latestTurnStates,
             permissionStartIDs: Self.permissionStartClientMessageIDs(in: historyMessages)
         ) else { return }
+        if let completed {
+            reconcileQueuedTurnsAfterTurnCompletion(sessionID: sessionID, completedTurnID: completed)
+            return
+        }
         let headChanged = head != queuedRunningTurnsBySessionID[sessionID]?.first?.id
         let boundaryChanged = boundary != pendingPermissionTurnBoundary(for: sessionID)?.clientMessageID
         if (headChanged || boundaryChanged),
@@ -103,6 +142,7 @@ extension SessionStore {
     func applyQueueHistoryEvidence(
         sessionID: SessionID,
         deliveredIDs: Set<ClientMessageID>,
+        latestTurnStates: [HistoryTurnState] = [],
         startedTurnIDs: Set<TurnID> = [],
         permissionStartIDs: Set<ClientMessageID> = []
     ) -> Bool {
@@ -128,6 +168,11 @@ extension SessionStore {
             removed.insert(item.id)
             return true
         }
+        // 同一首屏确认 A 已结束且 B 正在运行时，把等待条件随回执一起持久化。
+        // 下一页可能只剩 B 的终态，重启后也不应继续等 A 或趁列表空闲抢发。
+        let running = pendingQueueHistoryChecks.runningTurnBySessionID[sessionID]
+        let successor = latestTurnStates.last?.lifecycle == .inProgress && latestTurnStates.last?.id == running
+            ? running : nil
         var changed = !removed.isEmpty
         for index in queue.indices {
             let item = queue[index]
@@ -137,10 +182,17 @@ extension SessionStore {
                 queue[index].lastError = nil
                 changed = true
             } else if item.dispatchState == .waiting, item.waitsForAcceptedTurnStart == true,
-                      item.expectedTurnID.map(startedTurnIDs.contains) == true {
-                queue[index].waitsForAcceptedTurnStart = nil
-                queue[index].blockedCompletionID = nil
-                changed = true
+                      let accepted = item.expectedTurnID {
+                if let successor, successor != accepted,
+                   latestTurnStates.last(where: { $0.id == accepted })?.lifecycle.isTerminal == true {
+                    queue[index].expectedTurnID = successor
+                    queue[index].blockedCompletionID = accepted
+                    changed = true
+                } else if startedTurnIDs.contains(accepted) {
+                    queue[index].waitsForAcceptedTurnStart = nil
+                    queue[index].blockedCompletionID = nil
+                    changed = true
+                }
             }
         }
         let canAdvance = matchingPermissionBoundary(sessionID: sessionID, startedIDs: starts) != nil
@@ -219,7 +271,7 @@ extension SessionStore {
     func reconcilePersistedQueuedTurns(only sessionIDs: Set<SessionID>? = nil) async {
         guard !Task.isCancelled else { return }
         retryQueuedTurnRestoreIfNeeded()
-        guard !queuedRunningTurnsBySessionID.isEmpty,
+        guard !queuedRunningTurnsBySessionID.isEmpty, isCurrentQueueProfile,
               connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable
@@ -303,7 +355,8 @@ extension SessionStore {
             let acceptedTurnIDs = Set(currentQueue.compactMap { item in
                 item.dispatchState == .waiting && item.waitsForAcceptedTurnStart == true ? item.expectedTurnID : nil
             })
-            if !reconcilableIDs.isEmpty || !orphanPermissionIDs.isEmpty || hasPersistedAcceptedStartBarrier {
+            if !reconcilableIDs.isEmpty || !orphanPermissionIDs.isEmpty || hasPersistedAcceptedStartBarrier
+                || pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] != nil {
                 // Concurrent first-page refreshes, turn completions and user
                 // retries must wait for all outstanding checks of this ID.
                 let check = pendingQueueHistoryChecks.begin(reconcilableIDs)
@@ -316,6 +369,7 @@ extension SessionStore {
                     }
                 }
                 var deliveredIDs = Set<ClientMessageID>()
+                var latestTurnStates: [HistoryTurnState] = []
                 var startedTurnIDs = Set<TurnID>()
                 var permissionStartIDs = Set<ClientMessageID>()
                 var before: String?
@@ -335,6 +389,7 @@ extension SessionStore {
                     // A receipt for this exact message still counts on the same host.
                     // A previous network path cannot release a barrier or start a new send.
                     guard isCurrentRecovery() else { break }
+                    if before == nil { latestTurnStates = page.authoritativeQueueTurnStates }
                     startedTurnIDs.formUnion(page.messages.compactMap { message -> TurnID? in
                         guard let turnID = message.turnID?
                             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -360,13 +415,20 @@ extension SessionStore {
                           seenCursors.insert(cursor).inserted else { break }
                     before = cursor
                 }
+                let completed = isCurrentRecovery() ? observeQueueHistory(latestTurnStates, sessionID: sessionID) : nil
+                let canConfirmStart = isCurrentRecovery() && completed == nil
+                    && pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] == nil
                 guard applyQueueHistoryEvidence(
                     sessionID: sessionID,
                     deliveredIDs: deliveredIDs,
-                    startedTurnIDs: isCurrentRecovery() ? startedTurnIDs : [],
+                    latestTurnStates: isCurrentRecovery() ? latestTurnStates : [],
+                    startedTurnIDs: canConfirmStart ? startedTurnIDs : [],
                     permissionStartIDs: isCurrentRecovery() ? permissionStartIDs : []
                 ) else { continue }
                 guard isCurrentRecovery() else { return }
+                if let completed {
+                    reconcileQueuedTurnsAfterTurnCompletion(sessionID: sessionID, completedTurnID: completed)
+                }
                 pendingQueueHistoryChecks.deferRetryIfNeeded(
                     sessionID: sessionID, item: queuedRunningTurnsBySessionID[sessionID]?.first,
                     path: pathGeneration, excluding: check
@@ -391,5 +453,13 @@ extension SessionStore {
             ensureQueuedSessionMonitoring(sessionID: sessionID)
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
         }
+    }
+}
+
+extension HistoryMessagesPage {
+    var authoritativeQueueTurnStates: [HistoryTurnState] {
+        guard loadMode == .full, (notice ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return [] }
+        return turnStates
     }
 }

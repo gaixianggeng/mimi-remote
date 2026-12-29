@@ -618,6 +618,8 @@ final class SessionStore: ObservableObject {
     var queuedSessionSocketGenerationByID: [SessionID: Int] = [:]
     var queuedSessionCredentialFingerprintByID: [SessionID: String] = [:]
     var queuedSessionReadyIDs: Set<SessionID> = []
+    // 仅追踪实际由后台连接接手的派发。用户切回同名会话后，前台可能已经在发另一条。
+    var queuedBackgroundDispatchBySessionID: [SessionID: ClientMessageID] = [:]
     var queuedSessionReconnectTasks: [SessionID: Task<Void, Never>] = [:]
     var queuedSessionReconnectAttemptBySessionID: [SessionID: Int] = [:]
     var queuedTurnStartedIDBySessionID: [SessionID: TurnID] = [:]
@@ -1568,6 +1570,7 @@ final class SessionStore: ObservableObject {
             unpersistedQueueReceipts.removeAll()
         }
         currentQueuedTurnProfileID = profileID
+        queuedBackgroundDispatchBySessionID.removeAll()
         queuedServerSubmissionAwaitingOutcomeBySessionID.removeAll()
         queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.removeAll()
         interruptedAtQueueLimit.removeAll()
@@ -1618,6 +1621,12 @@ final class SessionStore: ObservableObject {
             permissionTurnRetryRequirementsByClientMessageID = [:]
             reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_restore_failed"))
         }
+    }
+
+    // 上次写入失败、恢复未完成或存在待保存的回执时，原样编辑也要重试正常保存路径。
+    var canSkipUnchangedQueueSave: Bool {
+        queuedTurnRestoreFailure == nil && queuedTurnStorageErrorMessage == nil
+            && interruptedAtQueueLimit.isEmpty && unpersistedQueueReceipts.isEmpty
     }
 
     func persistQueuedTurns() throws {
@@ -1701,6 +1710,7 @@ final class SessionStore: ObservableObject {
         let previousPermissionBoundaries = pendingPermissionTurnBoundariesBySessionID
         let previousRetryRequirements = permissionTurnRetryRequirementsByClientMessageID
         let previousStartedIDs = queuedTurnStartedIDBySessionID
+        let previousRunning = pendingQueueHistoryChecks.runningTurnBySessionID
         mutation()
         do {
             try persistQueuedTurns()
@@ -1725,6 +1735,7 @@ final class SessionStore: ObservableObject {
             pendingPermissionTurnBoundariesBySessionID = previousPermissionBoundaries
             permissionTurnRetryRequirementsByClientMessageID = previousRetryRequirements
             queuedTurnStartedIDBySessionID = previousStartedIDs
+            pendingQueueHistoryChecks.runningTurnBySessionID = previousRunning
             let reason = (error as? CocoaError)?.code == .fileWriteOutOfSpace
                 ? L10n.text("ui.queue_free_space_before_retry")
                 : L10n.text("ui.please_try_again_later")
@@ -1757,6 +1768,7 @@ final class SessionStore: ObservableObject {
         if queue.isEmpty {
             queuedRunningTurnsBySessionID.removeValue(forKey: sessionID)
             queuedTurnStartedIDBySessionID.removeValue(forKey: sessionID)
+            pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] = nil
         } else {
             queuedRunningTurnsBySessionID[sessionID] = queue
         }

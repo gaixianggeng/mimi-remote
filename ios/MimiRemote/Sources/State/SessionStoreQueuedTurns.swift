@@ -227,12 +227,42 @@ extension SessionStore {
         }
     }
 
+    // 不变的图文编辑无需重新编码整台电脑的队列。比较原始 UTF-8，保留不同规范化
+    // 形式的输入；复杂文本和其他附件沿用正常保存路径。
+    private func isUnchangedQueueEdit(
+        _ old: CodexAppServerTurnPayload, _ new: CodexAppServerTurnPayload
+    ) -> Bool {
+        guard old.options == new.options, old.input.count == new.input.count else { return false }
+        // 图片 URL 可能有数 MiB。避免逐字节迭代，也不为普通 Swift 字符串分配字节数组。
+        func identicalUTF8(_ original: String, _ edited: String) -> Bool {
+            var a = original
+            var b = edited
+            return a.withUTF8 { left in
+                b.withUTF8 { right in
+                    guard left.count == right.count else { return false }
+                    guard let lhs = left.baseAddress, let rhs = right.baseAddress else { return left.isEmpty }
+                    return lhs == rhs || memcmp(lhs, rhs, left.count) == 0
+                }
+            }
+        }
+        return zip(old.input, new.input).allSatisfy { previous, current in
+            switch (previous, current) {
+            case let (.text(a, left), .text(b, right)):
+                return left.isEmpty && right.isEmpty && identicalUTF8(a, b)
+            case let (.image(a, left), .image(b, right)):
+                return left == right && identicalUTF8(a, b)
+            default:
+                return false
+            }
+        }
+    }
+
     @discardableResult
     func updateQueuedTurn(
         clientMessageID: ClientMessageID,
         payload: CodexAppServerTurnPayload
     ) -> Bool {
-        guard !payload.isEmpty,
+        guard isCurrentQueueProfile, !payload.isEmpty,
               let location = queuedTurnLocation(clientMessageID: clientMessageID),
               let queuedTurn = queuedRunningTurnsBySessionID[location.sessionID]?[location.index],
               queuedTurn.dispatchState != .dispatching,
@@ -240,14 +270,8 @@ extension SessionStore {
         else {
             return false
         }
-        // Saving an unchanged plain-text edit need not re-encode unrelated images.
-        // Compare UTF-8 so different normalizations of the user's input survive.
-        if queuedTurn.lastError == nil, !queuedTurn.intent.startsGoal,
-           queuedTurn.payload.options == payload.options,
-           queuedTurn.payload.input.count == 1, payload.input.count == 1,
-           case .text(let old, let oldElements) = queuedTurn.payload.input[0], oldElements.isEmpty,
-           case .text(let text, let elements) = payload.input[0], elements.isEmpty,
-           old.utf8.elementsEqual(text.utf8) {
+        if canSkipUnchangedQueueSave, queuedTurn.lastError == nil, !queuedTurn.intent.startsGoal,
+           isUnchangedQueueEdit(queuedTurn.payload, payload) {
             return true
         }
         return mutateAndPersistQueuedTurns {
@@ -370,12 +394,20 @@ extension SessionStore {
     /// 只在本会话的等待条件变化时落盘，事件去重和后续派发仍由调用方处理。
     func updateQueuedTurnBindings(sessionID: SessionID, event: QueuedTurnBindingEvent) {
         guard var queue = queuedRunningTurnsBySessionID[sessionID] else { return }
+        if case .started(let id) = event, queuedTurnStartedIDBySessionID[sessionID] == id {
+            pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] = nil
+        }
         var changed = false
         for index in queue.indices where queue[index].dispatchState == .waiting {
             let expectedTurnID: TurnID?
             let clearBarrier: Bool
             switch event {
             case .started(let turnID):
+                // 重放上轮 started + completed，不能改写刚由 ACK 确认的新回合。
+                if queue[index].waitsForAcceptedTurnStart == true {
+                    if queue[index].blockedCompletionID == turnID { continue }
+                    if let accepted = queue[index].expectedTurnID, accepted != turnID { continue }
+                }
                 expectedTurnID = turnID
                 clearBarrier = true
             case .idleSnapshot:
@@ -414,6 +446,14 @@ extension SessionStore {
         sessionID id: SessionID,
         completedTurnID: TurnID
     ) {
+        guard isCurrentQueueProfile else { return }
+        if pendingQueueHistoryChecks.runningTurnBySessionID[id] == completedTurnID {
+            pendingQueueHistoryChecks.runningTurnBySessionID[id] = nil
+        }
+        // 直连 ACK 已给出回合 ID 时，只能由这一轮的完成事件推进队首。
+        if let head = queuedRunningTurnsBySessionID[id]?.first, head.dispatchState == .waiting,
+           head.waitsForAcceptedTurnStart == true, let expected = head.expectedTurnID,
+           expected != completedTurnID { return }
         let hasPersistedAcceptedTurnBarrier = queuedRunningTurnsBySessionID[id]?.contains(where: {
             $0.dispatchState == .waiting
                 && $0.waitsForAcceptedTurnStart == true
@@ -460,6 +500,10 @@ extension SessionStore {
         return true
     }
 
+    var isCurrentQueueProfile: Bool {
+        currentQueuedTurnProfileID == appStore.notificationRoutingProfileID
+    }
+
     func canUseQueuedSessionIndex(_ session: AgentSession) -> Bool {
         connectionTermination == nil && !appStore.requiresRePairing
             && session.cwdMissing != true
@@ -472,6 +516,7 @@ extension SessionStore {
         sessionID: SessionID,
         allowsRunningWithoutActiveTurn: Bool = false
     ) {
+        guard isCurrentQueueProfile, !isNetworkUnavailable else { return }
         if unpersistedQueueReceipts[sessionID] != nil,
            !applyQueueHistoryEvidence(sessionID: sessionID, deliveredIDs: []) { return }
         guard let session = sessionsByID[sessionID],
@@ -503,7 +548,8 @@ extension SessionStore {
             && !queuedGuidanceDispatchClientMessageIDs.contains(next.clientMessageID)
         // shared queue 由 App Server 绑定当前 turn；expectedTurnID 只是直连 steer 的本地旧约束。
         guard usesServerQueue || next.expectedTurnID == nil else { return }
-        guard usesServerQueue || session.activeTurnID == nil else { return }
+        guard usesServerQueue || (session.activeTurnID == nil
+            && pendingQueueHistoryChecks.runningTurnBySessionID[sessionID] == nil) else { return }
         guard usesServerQueue || canControlSession(session) else {
             setStatusMessage(L10n.text("ui.message_to_be_sent_is_waiting_please_take"))
             return
@@ -524,6 +570,7 @@ extension SessionStore {
             return
         }
 
+        queuedBackgroundDispatchBySessionID[sessionID] = socket === queuedSessionSockets[sessionID] ? next.id : nil
         if case .goal(let objective, let tokenBudget) = next.intent {
             Task { @MainActor [weak self, socket] in
                 guard let self else { return }
@@ -884,10 +931,7 @@ extension SessionStore {
         // 用户重入原会话时允许前台连接接管展示，但已经提交的 steer 必须由旧连接等到 ACK。
         guard !preservingPendingGuidance
                 || pendingGuidanceBySessionID[sessionID]?.isEmpty != false else { return }
-        markDispatchingQueuedTurnsNeedsConfirmation(
-            sessionID: sessionID,
-            message: L10n.text("ui.the_connection_has_been_interrupted_sending_results_requires")
-        )
+        retireBackgroundQueueDispatch(sessionID: sessionID)
         queuedSessionSocketGenerationByID[sessionID, default: 0] += 1
         queuedSessionReconnectTasks.removeValue(forKey: sessionID)?.cancel()
         if !preservingReconnectBudget {
@@ -993,10 +1037,7 @@ extension SessionStore {
     }
 
     private func retireQueuedSessionSocket(sessionID: SessionID, generation: Int) {
-        markDispatchingQueuedTurnsNeedsConfirmation(
-            sessionID: sessionID,
-            message: L10n.text("ui.the_connection_has_been_interrupted_sending_results_requires")
-        )
+        retireBackgroundQueueDispatch(sessionID: sessionID)
         let socket = queuedSessionSockets.removeValue(forKey: sessionID)
         queuedSessionCredentialFingerprintByID.removeValue(forKey: sessionID)
         queuedSessionSocketGenerationByID[sessionID, default: generation] += 1
@@ -1022,12 +1063,32 @@ extension SessionStore {
         }
     }
 
+    private func retireBackgroundQueueDispatch(sessionID: SessionID) {
+        guard let id = queuedBackgroundDispatchBySessionID.removeValue(forKey: sessionID),
+              queuedServerSubmissionAwaitingOutcomeBySessionID[sessionID] == id
+                || queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
+                    $0.id == id && $0.dispatchState == .dispatching
+                }) == true else { return }
+        markDispatchingQueuedTurnsNeedsConfirmation(
+            sessionID: sessionID,
+            message: L10n.text("ui.the_connection_has_been_interrupted_sending_results_requires")
+        )
+    }
+
     func markDispatchingQueuedTurnsNeedsConfirmation(
         sessionID: SessionID,
         message: String
     ) {
         if let id = unpersistedQueueReceipts[sessionID]?.directStart,
            finishObservedQueueStart(sessionID: sessionID, id: id) { return }
+        guard queuedBackgroundDispatchBySessionID[sessionID] == nil else { return }
+        // 退役 socket 的 queue/add 回调会被代数检查丢弃。只结束本次 RPC 等待，
+        // 已持久化的服务端收据仍须等 started，未确认的发送仍须交给用户确认。
+        if let id = queuedServerSubmissionAwaitingOutcomeBySessionID.removeValue(forKey: sessionID) {
+            queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.remove(id)
+            queuedTurnAwaitingStartSessionIDs.remove(sessionID)
+            queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: sessionID)
+        }
         guard queuedRunningTurnsBySessionID[sessionID]?.contains(where: {
             $0.dispatchState == .dispatching && $0.serverSubmissionID == nil
         }) == true else {

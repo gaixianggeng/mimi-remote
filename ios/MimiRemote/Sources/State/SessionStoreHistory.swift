@@ -1214,7 +1214,8 @@ extension SessionStore {
         )
         reconcilePendingPermissionTurnBoundaries(
             sessionID: sessionID,
-            historyMessages: page.messages
+            historyMessages: page.messages,
+            latestTurnStates: page.authoritativeQueueTurnStates
         )
         replaceHistoryItemEnrichment(page: page, sessionID: sessionID)
         updateHistorySavingsNotice(sessionID: sessionID, page: page)
