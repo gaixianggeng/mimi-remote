@@ -42,6 +42,43 @@ final class AgyHTMLPreviewUITests: XCTestCase {
         XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 6))
     }
 
+    func testReadingModeLeavesWebButtonsUsableAndRestoresToolsWithoutReloading() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--debug-agy-html-preview-fixture", "--debug-html-codex",
+                               "--debug-seed-store-ui", "-app.language", "zh-Hans"]
+        app.launch()
+        defer { app.terminate() }
+        let expand = app.buttons["conversation.html.inline.expand"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 15))
+        expand.tap()
+        let web = app.webViews["conversation.agyHTML.web"].firstMatch
+        let close = app.buttons["conversation.agyHTML.close"]
+        let hide = app.buttons["conversation.html.hideTools"]
+        let show = app.buttons["conversation.html.showTools"]
+        let quote = app.buttons["conversation.html.quote"]
+        XCTAssertTrue(web.staticTexts["25:00"].firstMatch.waitForExistence(timeout: 6))
+        let withTools = web.frame.height
+        hide.tap()
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertFalse(quote.exists)
+        XCTAssertTrue(close.isHittable && show.isHittable)
+        XCTAssertLessThanOrEqual(show.frame.maxY, web.frame.minY + 1)
+        XCTAssertGreaterThan(web.frame.height, withTools)
+        web.descendants(matching: .any)["方案 B"].firstMatch.tap()
+        web.descendants(matching: .any)["15 分钟"].firstMatch.tap()
+        XCTAssertTrue(web.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 4))
+        show.tap()
+        XCTAssertTrue(quote.waitForExistence(timeout: 5) && quote.isHittable)
+        XCTAssertTrue(app.buttons["conversation.html.annotate"].isHittable)
+        XCTAssertTrue(web.staticTexts["15:00"].firstMatch.exists)
+        hide.tap()
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        close.tap()
+        let inline = app.webViews["conversation.html.inline.web"].firstMatch
+        XCTAssertTrue(inline.staticTexts["15:00"].firstMatch.waitForExistence(timeout: 6))
+    }
+
     func testSizeLimitsHideRetryButTemporaryFailureCanRecover() {
         continueAfterFailure = false
         let app = XCUIApplication()

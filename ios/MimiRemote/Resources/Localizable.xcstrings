@@ -21580,6 +21580,22 @@
         }
       }
     },
+    "ui.html_expand": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大"
+          }
+        }
+      }
+    },
     "ui.html_feedback": {
       "localizations": {
         "en": {
@@ -21608,6 +21624,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览截图"
+          }
+        }
+      }
+    },
+    "ui.html_hide_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起工具栏"
           }
         }
       }
@@ -21816,6 +21848,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "页面未能在隔离预览中运行。请重试或在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_show_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示工具栏"
           }
         }
       }
