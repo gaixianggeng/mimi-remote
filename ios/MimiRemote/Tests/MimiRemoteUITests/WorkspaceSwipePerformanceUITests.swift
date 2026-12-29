@@ -680,6 +680,8 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertFalse(late.exists)
         capture("initial-mixed")
         try roundTrip()
+        XCTAssertFalse(late.exists, "工作区往返和重复刷新不应提前创建会话")
+        tapProbe("perf.fixture.startLateSession")
         choose("codex")
         XCTAssertTrue(late.waitForExistence(timeout: 8))
         XCTAssertTrue(claude.waitForNonExistence(timeout: 5))

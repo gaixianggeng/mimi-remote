@@ -681,6 +681,9 @@ struct DebugWorkspacePerfFixtureView: View {
             probeButton("perf.fixture.refreshSnapshot") { host.refreshSnapshot() }
             probeButton("perf.fixture.resetCounters") { host.resetCounters() }
             probeButton("perf.fixture.resetCold") { host.resetCold() }
+            if host.options.clientConfig.lateRunningSession {
+                probeButton("perf.fixture.startLateSession") { host.apiClient.startLateSession() }
+            }
             probeButton("perf.fixture.toggleStreaming") { host.setBackgroundStreaming(!host.isBackgroundStreaming) }
             probeButton("perf.fixture.toggleHarness") { host.setHarnessEnabled(!host.isHarnessEnabled) }
             probeButton("perf.fixture.actionBegin.firstEnter") { host.beginPageAction(.firstEnter) }

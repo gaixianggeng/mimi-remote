@@ -4,6 +4,36 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    #if DEBUG
+    func testLateRunningSessionWaitsForExplicitStartAcrossRefreshes() async throws {
+        var config = DebugWorkspacePerfClientConfig(workspaceCount: 2, sessionsPerWorkspace: 11)
+        config.pageDelayMilliseconds = 0
+        config.lateRunningSession = true
+        let client = DebugWorkspacePerfAPIClient(config: config)
+        let first = client.seededWorkspaces[0]
+        func read() async throws -> [AgentSession] {
+            let page = try await client.sessionsPage(
+                workspace: first, runtimeProvider: "codex", cursor: nil, limit: 20, consistency: .authoritative
+            )
+            XCTAssertFalse(page.hasMore)
+            return page.sessions
+        }
+        for _ in 0..<3 {
+            let rows = try await read()
+            XCTAssertEqual(rows.count, 10)
+        }
+        client.startLateSession()
+        let started = try await read()
+        XCTAssertEqual(started.count, 11)
+        XCTAssertTrue(try XCTUnwrap(started.last).activityState.isRunning)
+        let other = client.syntheticSessions(for: client.seededWorkspaces[1], runtimeProvider: "codex")
+        XCTAssertFalse(try XCTUnwrap(other.last).activityState.isRunning)
+        client.resetState()
+        let reset = try await read()
+        XCTAssertEqual(reset.count, 10)
+    }
+    #endif
+
     func testSingleRuntimeFirstPageReplacesOnlyOlderMergedMembership() async throws {
         let project = makeProject(id: "workspace_late_codex")
         let previous = makeSession(
