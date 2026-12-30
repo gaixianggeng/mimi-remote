@@ -2288,42 +2288,12 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
         await store.sessionIndexDiskCachePersistTask?.value
     }
 
-    func testRenderedSessionListKeepsOfflineRowsUntilLiveFirstPage() async throws {
-        for compact in [false, true] {
-            try await renderCachedListTransition(compact: compact)
-        }
-    }
-
-    private func renderCachedListTransition(compact: Bool) async throws {
-        let (app, profileID) = try await makeConfiguredAppStore(profileID: "ui-demo")
-        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
-        let now = Date(timeIntervalSince1970: 1_750_000_000)
-        let capturedAt = now.addingTimeInterval(-600)
-        let workspace = AgentWorkspace(id: "demo", name: "Sample", path: "/work/demo", lastOpenedAt: now)
-        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
-        recent.save([workspace], profileID: profileID)
-        let preview = makeCachedRecord(
-            id: "cached", projectID: workspace.id,
-            status: "running", recencyAt: capturedAt
-        )
-        let duplicate = makeCachedRecord(id: "cached-twin", projectID: workspace.id, recencyAt: capturedAt)
-        XCTAssertTrue(cache.save(profileID: profileID, records: [duplicate, preview], capturedAt: capturedAt))
-        let live = makeSession(
-            id: preview.id, projectID: workspace.id, title: "准备发布检查", status: "running",
-            source: "codex", runtimeProvider: "codex", preview: "正在核对测试结果", updatedAt: now
-        )
-        let client = MockSessionStoreClient(
-            projects: [workspace.project], sessions: [],
-            workspacePages: [workspace.id: SessionsPage(sessions: [live])]
-        )
-        let store = SessionStore(
-            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
-            recentWorkspaceStore: recent, clientFactory: { client },
-            networkPathStatusSource: StaticNetworkPathStatusSource(.unsatisfied),
-            sessionListNow: { now }, sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
-        )
+    func renderCachedListTransition(compact: Bool, store: SessionStore, live: AgentSession) async throws {
+        let app = store.appStore
+        let preview = try XCTUnwrap(store.sessionsByID[live.id], "首屏没有恢复原运行中的记录")
+        let duplicate = try XCTUnwrap(store.sessionsByID["cached-twin"], "首屏没有恢复仅缓存记录")
         // 屏蔽视图首次出现时的自动轮询，显式控制网络恢复和首屏请求之间的窗口。
-        store.lastSessionLibraryIndexRefreshAt = now
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         let theme = ThemeStore(defaults: makeIsolatedDefaults())
         let root = NavigationStack {
             SessionListView(isPhone: compact, prefersTableDensity: !compact, usesCompactNavigation: compact)
@@ -2433,15 +2403,21 @@ final class SessionIndexDiskCacheTests: XCTestCase, HostedAccessibilityQuerying 
             duplicate.id: L10n.text("ui.session") + " 2 "
         ]
         try await capture("offline", labels: labels, banner: offline.text)
-        store.networkReachabilityStatus = .satisfied
-        let warmup = store.beginConnectionWarmUp()
-        try await capture("syncing", labels: labels, banner: L10n.text("ui.session_cache_syncing"))
-        await store.refreshSessions(forProjectID: workspace.id, showLoading: false, consistency: .authoritative)
-        store.endConnectionWarmUp(warmup)
+        try await refreshColdLaunchList(store, live: live) {
+            try await capture("syncing", labels: labels, banner: L10n.text("ui.session_cache_syncing"))
+        }
         try await capture("live", labels: [live.id: live.title], banner: nil)
         XCTAssertNil(store.sessionsByID[duplicate.id])
-        XCTAssertEqual(store.sessionsByID[preview.id]?.title, live.title)
+        let confirmed = try XCTUnwrap(store.sessionsByID[preview.id])
+        XCTAssertEqual(confirmed.title, live.title)
+        XCTAssertEqual(confirmed.activeTurnID, live.activeTurnID)
+        XCTAssertTrue(confirmed.allowsDirectInput)
+        XCTAssertFalse(store.isShowingCachedSessionIndex)
         await store.sessionIndexDiskCachePersistTask?.value
+        let disk = SessionIndexDiskCache(directoryURL: store.sessionIndexDiskCache.directoryURL)
+        let now = store.sessionListNow()
+        XCTAssertEqual(disk.load(profileID: "qa-a", now: now)?.sessions.map(\.id), [live.id])
+        XCTAssertEqual(disk.load(profileID: "qa-b", now: now)?.sessions.map(\.id), ["secondary"])
     }
 
     // MARK: - Helpers
