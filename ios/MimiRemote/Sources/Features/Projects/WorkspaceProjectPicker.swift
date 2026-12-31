@@ -141,6 +141,10 @@ struct WorkspaceSheetPicker: View {
             .padding(.vertical, 16)
         }
         .scrollDismissesKeyboard(.interactively)
+        .task {
+            // 重开项目选择器时拉取最新活跃会话与目录状态；失败静默保留当前缓存，不中断页面。
+            try? await store.refreshWorkspaceCatalog()
+        }
     }
 }
 

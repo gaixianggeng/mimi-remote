@@ -373,7 +373,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
         NavigationStack {
             if model.startsInBrowser {
                 browserPage
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { cancelButton(tokens: tokens) } }
+                    .toolbar { cancellationToolbarItem(tokens: tokens) }
             } else {
                 WorkspaceSheetPicker(
                     openingID: pendingOpenAction?.projectID, errorMessage: model.localError,
@@ -389,7 +389,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                 .background(tokens.sidebarBackground)
                 .navigationTitle(L10n.text("ui.project_picker_title"))
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { cancelButton(tokens: tokens) } }
+                .toolbar { cancellationToolbarItem(tokens: tokens) }
                 .navigationDestination(isPresented: $model.showsBrowser) {
                     browserPage
                 }
@@ -431,9 +431,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
             .navigationBarBackButtonHidden(model.isOpening)
             .toolbar {
                 if model.isOpening && !model.startsInBrowser {
-                    ToolbarItem(placement: .cancellationAction) {
-                        cancelButton(tokens: themeStore.tokens(for: colorScheme))
-                    }
+                    cancellationToolbarItem(tokens: themeStore.tokens(for: colorScheme))
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     WorkspaceOpenCurrentDirectoryToolbarButton(
@@ -447,6 +445,22 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
             }
             .task { await model.startInitialBrowseIfNeeded() }
             .quickLookPreview($model.previewURL)
+    }
+
+    @ToolbarContentBuilder
+    private func cancellationToolbarItem(tokens: ThemeTokens) -> some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            // 取消是安静文本，不该再套一层系统共享玻璃底板：
+            // 一屏只留「打开」一处实心控件，主次才立得住。
+            ToolbarItem(placement: .cancellationAction) {
+                cancelButton(tokens: tokens)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .cancellationAction) {
+                cancelButton(tokens: tokens)
+            }
+        }
     }
 
     private func requestOpen(_ path: String, projectID: String? = nil, existingID: String? = nil) {
