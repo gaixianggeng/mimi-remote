@@ -4,7 +4,6 @@ import { notificationFrame, RpcError, type OutboundFrame } from "@mimi/appserver
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { logger } from "../util/logging.ts";
 import { isSafeSessionId, type AgySessionOrigin } from "../agy/env.ts";
-import { SessionModels } from "./sessionModels.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type { AcpAvailableCommand, AcpSessionOpenResult } from "../acp/types.ts";
 import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
@@ -226,11 +225,9 @@ export class ThreadManager {
         if (!id || typeof id !== "string" || !isSafeSessionId(id) || id === sourceId || this.runtimes.has(id)) {
           throw RpcError.invalidParams("未确认 Antigravity 副本，请刷新会话列表。");
         }
-        const selected = new SessionModels(opened);
         // fork 不回放历史。以已落盘会话登记，历史照常走 transcript 或一次 load，不能把空数组当成完整历史。
-        const runtime = this.openExisting(id, cwd, {
-          ...settings, model: selected.model, effort: selected.effort,
-        }, null);
+        const runtime = this.openExisting(id, cwd, settings, null);
+        runtime.initializeForkModel(opened);
         await client.sessionClose(id).catch(() => {});
         return runtime;
       } finally {

@@ -242,6 +242,12 @@ export class ThreadRuntime {
 
   get agyModel() { return this.sessionModels.snapshot; }
 
+  // 首次发送前手机只拿到副本回执和 thread/read。仅同步已确认的模型，权限仍按新会话处理。
+  initializeForkModel(open: AcpSessionOpenResult): void {
+    this.sessionModels = new SessionModels(open);
+    this.settings = { ...this.settings, model: this.sessionModels.model, effort: this.sessionModels.effort };
+  }
+
   private publishModel(): void {
     const model = this.agyModel;
     if (!model) return;

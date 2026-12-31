@@ -16,6 +16,29 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
 )
 
+func TestAgyTurnAfterForkPreservesSessionEffort(t *testing.T) {
+	for _, params := range []map[string]any{
+		{"threadId": "copy"},
+		{"threadId": "copy", "effort": nil},
+		{"threadId": "copy", "effort": "  ", gatewayPreserveThreadPermissionsParam: true},
+	} {
+		got := sanitizedGatewayTurnParams(appServerRuntimeAgyID, params, "/workspace")
+		if _, set := got["effort"]; set {
+			t.Errorf("an unspecified effort must keep the current agy session setting, got %v", got["effort"])
+		}
+	}
+	for _, effort := range []string{"none", "low", "medium", "high", "xhigh", "max"} {
+		got := sanitizedGatewayTurnParams(appServerRuntimeAgyID, map[string]any{"effort": effort}, "/workspace")
+		if got["effort"] != effort {
+			t.Errorf("expected explicit agy effort %s, got %v", effort, got["effort"])
+		}
+	}
+	codex := sanitizedGatewayTurnParams(appServerRuntimeCodexID, map[string]any{}, "/workspace")
+	if codex["effort"] != defaultCodexReasoningEffort {
+		t.Fatal("missing Codex default effort")
+	}
+}
+
 func TestAgyForkGatedByChannelAndWorkspace(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {

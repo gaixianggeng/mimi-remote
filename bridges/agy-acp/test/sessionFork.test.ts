@@ -37,6 +37,29 @@ test("fork is a single native copy with independent history, title and approval 
   } finally { await f.close(); }
 });
 
+test("the fork response and first read expose the confirmed model before continuing the copy", async () => {
+  const f = await routerFixture({ sessionCapabilities });
+  try {
+    const source = await f.start();
+    await f.prompt(source, { model: "gemini-4-hydrogen", effort: "high" });
+    await f.waitFor("turn/completed");
+    const { thread } = await f.rpc<{ thread: { id: string } }>("thread/fork", { threadId: source, cwd: f.cwd });
+    const agyModel = {
+      model: "gemini-4-hydrogen", reasoningEffort: "high", supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+    };
+    expect(thread).toMatchObject({ agyModel });
+    const read = await f.rpc("thread/read", { threadId: thread.id, includeTurns: false });
+    expect(read).toMatchObject({ thread: { agyModel } });
+    await f.rpc("thread/turns/list", { threadId: thread.id, limit: 10 });
+    await f.prompt(thread.id);
+    await f.waitFor("turn/completed", 2);
+    const calls = f.world.calls.filter((c) => c.params.sessionId === thread.id);
+    expect(calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+    expect(calls.some((c) => c.method === "session/set_config_option")).toBe(false);
+    expect(f.world.sessions.get(thread.id)?.thoughtLevel).toBe("high");
+  } finally { await f.close(); }
+});
+
 test("rejects desktop sources, unknown points, different workspaces and active sessions before forking", async () => {
   const pause = Promise.withResolvers<void>();
   const f = await routerFixture({
