@@ -17,16 +17,24 @@
                     <TextBlock Text="只读设置模式" Style="{StaticResource BodyStrongTextBlockStyle}"/>
                     <TextBlock Text="{x:Bind ViewModel.GateNotice, Mode=OneWay}" TextWrapping="Wrap"/>
                     <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button Content="通过维护向导确认目录…" Command="{x:Bind ViewModel.ConfirmWorkspaceViaMaintenanceCommand}"
+                            Visibility="{x:Bind ViewModel.IsPendingConfirmation, Mode=OneWay}"/>
+                        <Button Content="下载正式安装包" Command="{x:Bind ViewModel.OpenMaintenanceDownloadCommand}"
+                            Visibility="{x:Bind ViewModel.HasMaintenanceDownloadFallback, Mode=OneWay}"/>
                         <Button Content="前往首次设置" Command="{x:Bind ViewModel.OpenSetupCommand}"/>
                         <Button Content="查看诊断与恢复" Command="{x:Bind ViewModel.OpenDiagnosticsCommand}"/>
                     </StackPanel>
                 </StackPanel>
             </Border>
 
+            <toolkit:SettingsCard Header="工作目录" Description="重新查看首次设置和目录确认。"
+                Visibility="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">
+                <Button Content="打开首次设置" Command="{x:Bind ViewModel.OpenSetupCommand}"/>
+            </toolkit:SettingsCard>
             <toolkit:SettingsCard Header="登录后在托盘运行" Description="后台服务由系统独立管理。"
                 IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">
                 <ToggleSwitch IsOn="{x:Bind ViewModel.Login, Mode=TwoWay}"
-                    IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}" AutomationProperties.Name="登录后在托盘运行"/>
+                    IsEnabled="{x:Bind ViewModel.CanConfigureLogin, Mode=OneWay}" AutomationProperties.Name="登录后在托盘运行"/>
             </toolkit:SettingsCard>
             <toolkit:SettingsCard Header="允许系统通知" Description="服务异常与软件更新时通知你。"
                 IsEnabled="{x:Bind ViewModel.IsGateConfirmed, Mode=OneWay}">

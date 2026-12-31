@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"path/filepath"
 
 	"github.com/gaixianggeng/mimi-remote/internal/config"
@@ -25,9 +27,24 @@ func validateBootstrapFlags(fs *flag.FlagSet, platform string, bootstrap, noPair
 }
 
 func installerWorkspaceConfirmed(path, legacy string) bool {
-	snapshot := config.ReadPreflightSnapshot(path)
-	if !snapshot.Configured && snapshot.Code == "" {
-		snapshot = config.ReadPreflightSnapshot(legacy)
-	}
+	snapshot := readInstallerConfigSnapshot(path, legacy)
 	return snapshot.Configured && snapshot.Confirmed && snapshot.Code == ""
+}
+
+func writeInstallerLANChoice(path, legacy string, out io.Writer) error {
+	snapshot := readInstallerConfigSnapshot(path, legacy)
+	if !snapshot.Configured || snapshot.Code != "" {
+		return errors.New("无法读取已保存的局域网设置")
+	}
+	_, err := fmt.Fprintln(out, snapshot.Config.Network.AllowLAN)
+	return err
+}
+
+func readInstallerConfigSnapshot(path, legacy string) config.PreflightSnapshot {
+	snapshot := config.ReadPreflightSnapshot(path)
+	// 新配置只有确实缺失且没有诊断时，才允许只读回退到旧默认配置。
+	if !snapshot.Configured && snapshot.Code == "" {
+		return config.ReadPreflightSnapshot(legacy)
+	}
+	return snapshot
 }

@@ -5,12 +5,14 @@ $RepositoryRoot = if ($RepositoryRoot) { $RepositoryRoot } else { Join-Path $PSS
 $root = (Resolve-Path $RepositoryRoot).Path
 $iss = Join-Path $root 'packaging\windows\mimi-remote.iss'
 $register = Join-Path $root 'packaging\windows\register-service.ps1'
+$desktop = Join-Path $root 'packaging\windows\stop-desktop.ps1'
 $firewall = Join-Path $root 'packaging\windows\configure-firewall.ps1'
 $signing = Join-Path $root 'packaging\windows\sign-authenticode.ps1'
 $icon = Join-Path $root 'packaging\windows\mimi-remote.ico'
 $trayIconWhite = Join-Path $root 'packaging\windows\mimi-remote-tray-white.ico'
 $trayIconBlack = Join-Path $root 'packaging\windows\mimi-remote-tray-black.ico'
 $build = Join-Path $root 'scripts\build-windows-installer.ps1'
+$clientPublish = Join-Path $root 'scripts\publish-windows-client.ps1'
 $check = Join-Path $root 'scripts\check-windows-installer.ps1'
 $releaseWorkflow = Join-Path $root '.github\workflows\release.yml'
 $windowsDocs = @(
@@ -18,12 +20,24 @@ $windowsDocs = @(
     (Join-Path $root 'README.zh-CN.md'),
     (Join-Path $root 'docs\install-upgrade-rollback.md')
 )
-foreach ($path in @($iss, $register, $firewall, $signing, $icon, $trayIconWhite, $trayIconBlack, $build, $check, $releaseWorkflow) + $windowsDocs) { if (-not (Test-Path -LiteralPath $path)) { throw "Missing required packaging file: $path" } }
+foreach ($path in @($iss, $register, $desktop, $firewall, $signing, $icon, $trayIconWhite, $trayIconBlack, $build, $clientPublish, $check, $releaseWorkflow) + $windowsDocs) { if (-not (Test-Path -LiteralPath $path)) { throw "Missing required packaging file: $path" } }
 $common = Get-Content -LiteralPath (Join-Path $root 'packaging\windows\installer-common.iss') -Raw
 $maintenance = Get-Content -LiteralPath (Join-Path $root 'packaging\windows\maintenance.iss') -Raw
 $source = (Get-Content -LiteralPath $iss -Raw).Replace('#include "installer-common.iss"', $common)
-foreach ($expected in @('{localappdata}\Programs\Mimi Remote', 'agentd.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md', 'StopTailcatHelper', 'fmShareExclusive', 'mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'SetupIconFile=mimi-remote.ico', 'UninstallDisplayIcon={app}\mimi-remote.ico', 'IconFilename: "{app}\mimi-remote.ico"', '{userstartup}\Mimi Remote', 'Parameters: "--show"', 'register-service.ps1', 'configure-firewall.ps1', 'PrivilegesRequired=lowest', 'Flags: unchecked', 'GetCustomSetupExitCode', 'PrivateLanFirewallRule', 'UsePreviousTasks=no', 'StopTrayApp', 'Mimi-Remote-Maintenance.exe', 'AddWorkspacePage', 'OutputBaseFilename={#MyOutputBaseFilename}', 'SignTool={#MySignTool}', 'SignedUninstaller=yes', 'SignedUninstaller=no')) {
+foreach ($expected in @('{localappdata}\Programs\Mimi Remote', 'agentd.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md', 'StopTailcatHelper', 'fmShareExclusive', 'mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'SetupIconFile=mimi-remote.ico', 'UninstallDisplayIcon={app}\mimi-remote.ico', 'IconFilename: "{app}\mimi-remote.ico"', '{userstartup}\Mimi Remote', 'MinVersion=10.0.19045', 'stop-desktop.ps1', 'register-service.ps1', 'configure-firewall.ps1', 'PrivilegesRequired=lowest', 'Flags: unchecked', 'GetCustomSetupExitCode', 'PrivateLanFirewallRule', 'UsePreviousTasks=no', 'StopTrayApp', 'Mimi-Remote-Maintenance.exe', 'AddWorkspacePage', 'OutputBaseFilename={#MyOutputBaseFilename}', 'SignTool={#MySignTool}', 'SignedUninstaller=yes', 'SignedUninstaller=no')) {
     if (-not $source.Contains($expected)) { throw "Installer source is missing required policy: $expected" }
+}
+foreach ($expected in @(
+    'Source: "{#SourceDir}\app\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs',
+    'Source: "{#SourceDir}\stop-desktop.ps1"; DestDir: "{app}"; Flags: ignoreversion',
+    'Name: "{userstartup}\Mimi Remote"; Filename: "{app}\app\MimiRemote.exe"; Parameters: "--background"',
+    'Name: "{group}\Mimi Remote"; Filename: "{app}\app\MimiRemote.exe"',
+    'Filename: "{app}\app\MimiRemote.exe"; Parameters: "--pair"'
+)) {
+    if (-not $source.Contains($expected)) { throw "Installer is missing a native client entry: $expected" }
+}
+if ($source.Contains('Source: "{#SourceDir}\mimi-remote-tray.exe"') -or $source.Contains('Filename: "{app}\mimi-remote-tray.exe"')) {
+    throw 'Installer must ship and launch only the WinUI client.'
 }
 if ($source.Contains('no longer supports Windows as the agentd host') -or $source.Contains('function InitializeSetup(): Boolean')) {
     throw 'Windows installer must not reject the supported local host path before installation.'
@@ -46,10 +60,19 @@ if ($prepareSource.IndexOf('StopTailcatHelper;') -lt $prepareSource.IndexOf('Sto
 }
 foreach ($procedure in @('StopManagedService', 'StopTrayApp')) {
     $start = $source.IndexOf("procedure $procedure;")
-    $body = $source.Substring($start, $source.IndexOf('RaiseException', $start) - $start)
+    $body = $source.Substring($start, $source.IndexOf(([string][char]10 + 'end;'), $start) - $start)
     if (-not $body.Contains('ExecutableIsReleased(') -or $body.Contains('RenameFile(')) {
         throw "$procedure must wait for an exclusive open of the image; a rename succeeds while the process still runs."
     }
+}
+$postInstall = $source.Substring($source.IndexOf('procedure CurStepChanged'))
+if ($postInstall.IndexOf('ApplyInstallerChoices;') -lt 0 -or
+    $postInstall.IndexOf('FinalizeDesktopMigration;') -lt $postInstall.IndexOf('ApplyInstallerChoices;')) {
+    throw 'Complete workspace and LAN bootstrap before migrating desktop shortcuts.'
+}
+$desktopSource = Get-Content -LiteralPath $desktop -Raw
+foreach ($expected in @('app\MimiRemote.exe', 'mimi-remote-tray.exe', '$process.ExecutablePath -notin $images', '$process.SessionId -ne $session')) {
+    if (-not $desktopSource.Contains($expected)) { throw "Desktop shutdown is missing installed-image scoping: $expected" }
 }
 if ($source.IndexOf('function ExecutableIsReleased') -gt $source.IndexOf('procedure StopManagedService;')) {
     throw 'ExecutableIsReleased must be declared before the stop procedures that call it.'
@@ -82,8 +105,12 @@ foreach ($forbidden in @('ShellExec(', 'UninstallString', 'ModifyPath')) {
     if (($source + $maintenance).Contains($forbidden)) { throw "Unsafe maintenance path: $forbidden" }
 }
 foreach ($expected in @('Uninstallable=no', 'PrivilegesRequired=lowest', '#ifdef SignedMaintenance', 'not IsAdmin',
-    'IsAdmin and WizardSilent', 'SetEnvironmentVariableW', 'MaintenanceDirectory', '-EncodedCommand', 'PostInstallFailed := True')) {
+    'IsAdmin and WizardSilent', 'SetEnvironmentVariableW', 'MaintenanceDirectory', 'VOLUME_NAME_GUID',
+    'PinSiblingAgentImage', 'AgentExecutable', 'DeinitializeSetup', '-EncodedCommand', 'PostInstallFailed := True')) {
     if (-not $maintenance.Contains($expected)) { throw "Maintenance boundary missing: $expected" }
+}
+if ($maintenance.Contains("InstallDirectory + '\agentd.exe'")) {
+    throw 'Maintenance wizard must launch agentd.exe via its pinned volume-GUID path instead of a drive-letter path.'
 }
 $registerSource = Get-Content -LiteralPath $register -Raw
 foreach ($expected in @('New-ScheduledTaskTrigger -AtLogOn', 'New-ScheduledTaskPrincipal', '-LogonType Interactive', '-RunLevel Limited', 'New-ScheduledTaskAction -Execute $HostPath', '--log-file `"$LogPath`"', 'ExecutionTimeLimit ([TimeSpan]::Zero)', 'Stop-ScheduledTask -TaskName $TaskName', "State -in @('Running', 'Queued')", 'Scheduled task did not stop within 10 seconds', '$registeredSid -ne $currentSid', '$actions.Count -ne 1', '$actions[0].Arguments -cne $action.Arguments', '$actions[0].WorkingDirectory', '$registered.Principal.LogonType')) {
@@ -150,7 +177,7 @@ if (-not $firewallSource.Contains('if ($created) { Remove-OwnedFirewallRule $cre
 }
 if ($source.Contains('[InstallDelete]')) { throw 'Installer must preserve the blanket InstallDelete prohibition.' }
 if (-not $source.Contains("DeleteFile(ExpandConstant('{group}\Mimi Remote Logs.lnk'))")) { throw 'Upgrade must remove the legacy log shortcut explicitly.' }
-foreach ($script in @($register, $firewall, $signing, $build, $check)) { [void][scriptblock]::Create((Get-Content -LiteralPath $script -Raw)) }
+foreach ($script in @($register, $desktop, $firewall, $signing, $build, $clientPublish, $check)) { [void][scriptblock]::Create((Get-Content -LiteralPath $script -Raw)) }
 $buildSource = Get-Content -LiteralPath $build -Raw
 foreach ($expected in @('signtool verify /pa $maintenance', 'main.maintenanceImageSHA256=$pin', 'maintenance-identity.p7m',
     'mimi.windows.maintenance/v1', 'Where-Object Name -ne $maintenanceName', 'SignedCms', 'broker_sha256')) {
@@ -163,13 +190,15 @@ if (-not $buildSource.Contains('/DMySignTool=mimi-authenticode')) { throw 'Relea
 if (-not $buildSource.Contains('[switch]$AllowUnsignedRelease')) { throw 'Unsigned release builds must require an explicit switch.' }
 if (-not $buildSource.Contains("'unsigned-release'")) { throw 'Unsigned release builds must record their signing mode in metadata.' }
 if (-not $buildSource.Contains('Mimi-Remote-Setup-$Version-unsigned')) { throw 'Unsigned release filenames must identify that they are unsigned.' }
-if (-not $buildSource.Contains('-X main.releaseVersion=$Version')) { throw 'Windows tray builds must embed the installer and GitHub Release version.' }
+if (-not $buildSource.Contains('-PayloadDirectory $clientDirectory -Version $Version @clientSigning')) { throw 'The installer must publish the native desktop payload at the release version.' }
+$clientPublishSource = Get-Content -LiteralPath $clientPublish -Raw
+if (-not $clientPublishSource.Contains('-p:InformationalVersion=$releaseVersion')) { throw 'WinUI must embed the installer and GitHub Release version.' }
 foreach ($expected in @('experiments\tailcat', "`$env:GOTOOLCHAIN = 'auto'", 'tailcat_version = $tailcatVersion', 'The signed Tailcat helper failed its version probe.', 'THIRD_PARTY_NOTICES.md', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
     if (-not $buildSource.Contains($expected)) { throw "Windows installer build is missing the bundled Tailcat helper policy: $expected" }
 }
 $checkSource = Get-Content -LiteralPath $check -Raw
 if (-not $checkSource.Contains("'unsigned-release'")) { throw 'Installer validation must recognize unsigned release metadata.' }
-foreach ($expected in @('mimi-tailcat-experiment.exe', '$metadata.tailcat_version -ne $metadata.version', 'THIRD_PARTY_NOTICES.md', '$ExpectedVersion', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
+foreach ($expected in @('mimi-tailcat-experiment.exe', 'app/MimiRemote.exe', '$metadata.tailcat_version -ne $metadata.version', '$metadata.client_version -ne $metadata.version', 'THIRD_PARTY_NOTICES.md', '$ExpectedVersion', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
     if (-not $checkSource.Contains($expected)) { throw "Installer validation is missing the bundled Tailcat helper policy: $expected" }
 }
 $releaseSource = Get-Content -LiteralPath $releaseWorkflow -Raw
@@ -179,6 +208,33 @@ if (-not $releaseSource.Contains('-AllowUnsignedRelease')) { throw 'Release work
 if (-not $releaseSource.Contains('must either both be configured or both be absent')) { throw 'Partial Windows signing credentials must fail the release.' }
 if (-not $releaseSource.Contains('-RequireSignature')) { throw 'Release workflow must still enforce Authenticode when signing credentials exist.' }
 if (($releaseSource.Split('-ExpectedVersion $env:RELEASE_TAG').Count - 1) -lt 2) { throw 'Release workflow must verify the installer and its Tailcat helper against the release tag in both signing modes.' }
+if (-not $releaseSource.Contains('./scripts/publish-windows-client.ps1')) { throw 'Release workflow must also publish the version-matched WinUI client.' }
+if (-not $releaseSource.Contains("Parameters.ContainsKey('AllowUnsignedRelease')")) { throw 'Release workflow must feature-detect release-client publishing parameters so retries of older tags remain supported.' }
+$publishClient = Get-Content -LiteralPath (Join-Path $root 'scripts\publish-windows-client.ps1') -Raw
+foreach ($expected in @('-p:MimiReleasePublisherSha256=$publisher', 'signtool verify /pa $clientExe', 'Mimi-Remote-Client-$releaseVersion-win-x64.zip', 'Mimi-Remote-Setup-$releaseVersion', 'Signing mode: $signingMode')) {
+    if (-not $publishClient.Contains($expected)) { throw "WinUI client release publishing is missing required policy: $expected" }
+}
+$winUiProject = Get-Content -LiteralPath (Join-Path $root 'windows\src\MimiRemote.App\MimiRemote.App.csproj') -Raw
+if (-not $winUiProject.Contains('AssemblyMetadata Include="MimiReleasePublisherSha256"')) {
+    throw 'WinUI project must embed MimiReleasePublisherSha256 when supplied by release builds.'
+}
+$winUiNative = Get-Content -LiteralPath (Join-Path $root 'windows\src\MimiRemote.App\WindowsMaintenanceNative.cs') -Raw
+if ($winUiNative.Contains('TryExtractVerifiedSelfPublisherSha256')) {
+    throw 'WinUI maintenance verification must not fall back to reading a self-signer from disk.'
+}
+if (-not $common.Contains('MaintenanceUacCancelledExitCode = 1223')) {
+    throw 'Installer common script must propagate distinct UAC cancellation exit code 1223.'
+}
+if (-not $common.Contains("ExecConsoleHidden(AgentExecutable, 'installer-maintenance '") -or
+    -not $common.Contains("ExecAndCaptureOutput(AgentExecutable, 'installer-maintenance read-lan-choice'") -or
+    -not $common.Contains('ExecAndCaptureOutput(AgentExecutable, Parameters')) {
+    throw 'Installer common script must invoke agentd.exe through AgentExecutable so maintenance uses its pinned volume-GUID path.'
+}
+$bootstrapFailureBlock = $choices.Substring($choices.IndexOf('if Code <> 0 then begin'))
+$bootstrapFailureBlock = $bootstrapFailureBlock.Substring(0, $bootstrapFailureBlock.IndexOf('Exit;'))
+if ($bootstrapFailureBlock.Contains('MaintenanceUacCancelled := False')) {
+    throw 'Installer bootstrap failure must preserve MaintenanceUacCancelled alongside PostInstallFailed.'
+}
 foreach ($path in $windowsDocs) {
     $docSource = Get-Content -LiteralPath $path -Raw
     if (-not $docSource.Contains('Windows')) {
@@ -243,8 +299,8 @@ try {
     Remove-Item -LiteralPath $receiptDir -Recurse -Force
 }
 
-# Compile both Inno entry points on the native Windows runner. The fixture
-# contains no runnable payload and no setup/uninstall program is executed.
+# Compile both Inno entry points on the native Windows runner, then exercise
+# Modify with simulated broker and registry calls in a separate fixture.
 if ($env:OS -eq 'Windows_NT') {
     $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $compiler) { $compiler = Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6\ISCC.exe' }
@@ -257,15 +313,128 @@ if ($env:OS -eq 'Windows_NT') {
         & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DOutputDir=$fixture" '/DSignedMaintenance=1' "/DCommandInclude=$commandInclude" (Join-Path $root 'packaging\windows\maintenance.iss')
         if ($LASTEXITCODE -ne 0) { throw 'Maintenance Inno compilation failed.' }
         foreach ($name in @('agentd.exe', 'mimi-agent-host.exe', 'mimi-claude-adapter.exe', 'alleycat-claude-bridge.exe',
-                'mimi-remote-tray.exe', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md')) {
+                'stop-desktop.ps1', 'mimi-tailcat-experiment.exe', 'THIRD_PARTY_NOTICES.md')) {
             Set-Content -LiteralPath (Join-Path $fixture $name) -Value 'fixture'
         }
+        New-Item -ItemType Directory -Path (Join-Path $fixture 'app') | Out-Null
+        Set-Content -LiteralPath (Join-Path $fixture 'app/MimiRemote.exe') -Value 'fixture'
         Copy-Item -LiteralPath $icon -Destination (Join-Path $fixture 'mimi-remote.ico')
         Copy-Item -LiteralPath $trayIconWhite -Destination (Join-Path $fixture 'mimi-remote-tray-white.ico')
         Copy-Item -LiteralPath $trayIconBlack -Destination (Join-Path $fixture 'mimi-remote-tray-black.ico')
         & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DSourceDir=$fixture" "/DOutputDir=$fixture" '/DMyOutputBaseFilename=fixture' $iss
         if ($LASTEXITCODE -ne 0) { throw 'Main Inno compilation failed.' }
+
+        # Keep the real wizard, preparation and apply handlers. The fixture runs
+        # the interactive code path with Inno driving the pages noninteractively.
+        $fixtureStubs = @'
+var
+  FixtureTaskRegistered: Boolean;
+
+function LanCase: String;
+begin
+  Result := ExpandConstant('{param:LANCASE|}');
+end;
+
+function ReadFixtureMarker(var Marker: Cardinal): Boolean;
+begin
+  Marker := 1;
+  Result := LanCase = 'manual-off';
+end;
+
+function CaptureFixtureOutput(const Filename, Params, WorkingDir: String; const ShowCmd: Integer;
+  const Wait: TExecWait; var Code: Integer; var Output: TExecOutput): Boolean;
+begin
+  Result := True;
+  Code := 0;
+  Output.Error := False;
+  if (Filename = AgentExecutable) and (Params = 'installer-maintenance read-lan-choice') then begin
+    Log('LAN fixture: read');
+    Output.StdOut := ['true'];
+    if LanCase = 'keep-off' then Output.StdOut[0] := 'false';
+    if LanCase = 'unknown' then Output.StdOut[0] := 'unknown';
+    if LanCase = 'read-failed' then Code := 1;
+    if LanCase = 'invalid-current' then begin
+      SetArrayLength(Output.StdOut, 0);
+      Code := 1;
+    end;
+  end else if Params = 'stop' then begin
+    Log('LAN fixture: stop');
+    if (LanCase = 'missing-task') and (not FixtureTaskRegistered) then Code := 1;
+  end else if Pos(' -HostPath ', Params) > 0 then begin
+    Log('LAN fixture: register');
+    FixtureTaskRegistered := True;
+  end
+  else if Params = 'installer-maintenance workspace-confirmed' then Log('LAN fixture: workspace')
+  else if Params = 'installer-maintenance disable-lan' then Log('LAN fixture: disable-lan')
+  else if Pos(' -Mode ValidateNetwork', Params) > 0 then Log('LAN fixture: network')
+  else if Pos(' -Mode Validate', Params) > 0 then Log('LAN fixture: firewall')
+  else if Pos('up --installer-bootstrap --lan-enabled=true ', Params) = 1 then Log('LAN fixture: bootstrap true')
+  else if Pos('up --installer-bootstrap --lan-enabled=false ', Params) = 1 then Log('LAN fixture: bootstrap false')
+  else begin
+    Log('LAN fixture: unexpected command');
+    Code := 1;
+  end;
+end;
+'@
+        $fixtureCommon = $common.Replace('ExecAndCaptureOutput(', 'CaptureFixtureOutput(').Replace('not WizardSilent', 'True')
+        $fixtureCommon = $fixtureCommon -replace "(?m)^  ExtractTemporaryFile\('[^']+'\);\r?\n", ''
+        $fixtureCommon = $fixtureCommon.Replace('RegQueryDWordValue(HKCU, ProductRegistryKey, FirewallMarkerName, Marker)', 'ReadFixtureMarker(Marker)')
+        $fixtureCommon = $fixtureCommon.Replace('RegWriteDWordValue(HKCU, ProductRegistryKey, FirewallMarkerName, 1)', "Log('LAN fixture: write rule marker')")
+        $fixtureCommon = $fixtureCommon.Replace('RegDeleteValue(HKCU, ProductRegistryKey, FirewallMarkerName)', "Log('LAN fixture: delete rule marker')")
+        $fixtureCommon = $fixtureCommon.Replace('RegDeleteValue(HKCU, ProductRegistryKey, PendingBootstrapName)', "Log('LAN fixture: delete bootstrap marker')")
+        if ($fixtureCommon -match '\b(?:Exec|ShellExec|ExecAndCaptureOutput|Reg\w+)\s*\(') {
+            throw 'LAN fixture must replace all direct process and registry calls.'
+        }
+        $fixtureInitialize = @'
+function InitializeSetup: Boolean;
+begin
+  MaintenanceMode := 'modify';
+  SourceDirectory := ExpandConstant('{src}');
+  PinnedAgentPath := SourceDirectory + '\fixture-agent.exe';
+  Result := True;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID <> wpSelectTasks then Exit;
+  if WizardIsTaskSelected('lanfirewall') then Log('LAN fixture: selected')
+  else Log('LAN fixture: unselected');
+  if LanCase = 'manual-off' then WizardSelectTasks('!lanfirewall');
+end;
+
+'@
+        $fixtureCode = $maintenance.Substring($maintenance.IndexOf('[Code]'))
+        $fixtureCode = $fixtureCode.Substring(0, $fixtureCode.IndexOf('function InitializeSetup: Boolean;')) +
+            $fixtureInitialize + $fixtureCode.Substring($fixtureCode.IndexOf('function ExistingLanChoiceEnabled: Boolean;'))
+        $fixtureCode = $fixtureCode.Replace('#include "installer-common.iss"', "$fixtureStubs`n$fixtureCommon")
+        $fixtureCode = $fixtureCode.Replace('not WizardSilent', 'True').Replace('not IsAdmin', 'True')
+        $fixtureHeader = $maintenance.Substring(0, $maintenance.IndexOf('[Files]')).Replace('AppId=MimiRemoteMaintenance', 'AppId=MimiRemoteLanTest')
+        $fixtureHeader = $fixtureHeader.Replace('OutputBaseFilename=Mimi-Remote-Maintenance', 'OutputBaseFilename=lan-choices')
+        $lanScript = Join-Path $fixture 'lan-choices.iss'
+        ($fixtureHeader + $fixtureCode) | Set-Content -LiteralPath $lanScript -Encoding utf8BOM
+        & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DOutputDir=$fixture" '/DSignedMaintenance=1' "/DCommandInclude=$commandInclude" $lanScript
+        if ($LASTEXITCODE -ne 0) { throw 'Modify LAN fixture compilation failed.' }
+
+        $expectedEvents = [ordered]@{
+            'keep-on' = 'read,selected,stop,register,workspace,network,firewall,bootstrap true,delete bootstrap marker'
+            'manual-off' = 'read,selected,stop,register,disable-lan,delete rule marker,bootstrap false,delete bootstrap marker'
+            'keep-off' = 'read,unselected,stop,register,bootstrap false,delete bootstrap marker'
+            'read-failed' = 'read,unselected'
+            'unknown' = 'read,unselected'
+            'missing-task' = 'read,selected,stop,register,stop,register,workspace,network,firewall,bootstrap true,delete bootstrap marker'
+            'invalid-current' = 'read,unselected'
+        }
+        foreach ($case in $expectedEvents.Keys) {
+            $caseLog = Join-Path $fixture "$case.log"
+            $run = Start-Process -FilePath (Join-Path $fixture 'lan-choices.exe') -ArgumentList @(
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LANCASE=$case", "/LOG=`"$caseLog`"") -PassThru -Wait
+            $log = Get-Content -LiteralPath $caseLog -Raw
+            $events = [regex]::Matches($log, 'LAN fixture: ([^\r\n]+)') | ForEach-Object { $_.Groups[1].Value }
+            $expectedExit = if ($case -in @('read-failed', 'unknown', 'invalid-current')) { 7 } else { 0 }
+            if ($run.ExitCode -ne $expectedExit -or ($events -join ',') -ne $expectedEvents[$case]) {
+                throw "Modify LAN case '$case' returned $($run.ExitCode) with events: $($events -join ',')"
+            }
+        }
     } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
-# Static-only acceptance: do not invoke Setup.exe or schtasks.exe, so no real user task or firewall rule is created.
-Write-Host 'Windows installer static/dry-run acceptance passed; no scheduled task or firewall rule was created.'
+Write-Host 'Windows installer acceptance passed; no scheduled task or firewall rule was created.'
