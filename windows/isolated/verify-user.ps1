@@ -4,5 +4,5 @@ if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONME
     $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or -not [Environment]::UserInteractive) { throw 'Dedicated disposable Windows runner required' }
 $who = [Security.Principal.WindowsIdentity]::GetCurrent()
 $me = [Security.Principal.WindowsPrincipal]::new($who)
-$flags = [PSCustomObject]@{ Account = $who.User.Value; UI = [Environment]::UserInteractive; Admin = $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-$flags | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'offline/desktop-ready.txt') -Encoding ascii
+$flags = [PSCustomObject]@{ Same = (($env:MIMI_QA_EXPECTED_USER -eq $who.User.Value) -and ($env:MIMI_QA_EXPECTED_SESSION -eq [Diagnostics.Process]::GetCurrentProcess().SessionId)); UI = [Environment]::UserInteractive; Admin = $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+$flags | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'desktop-probe/desktop-ready.txt') -Encoding ascii

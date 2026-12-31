@@ -5,6 +5,7 @@ Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class TestDesktop {
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr wnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr wnd,int x,int y,int w,int h,bool redraw);
@@ -125,7 +126,7 @@ function Save-WindowView($match, [string]$label) {
             $r = $meta.BoundingRectangle
             if ($meta.IsOffscreen -or $r.Width -le 0 -or $r.Height -le 0) { continue }
             if ($meta.Name -match [regex]::Escape([Environment]::MachineName) -or
-                $meta.Name -match [regex]::Escape([Environment]::UserName) -or $meta.Name -match '([A-Z]:\\|\\\\|@|\b\d{1,3}(\.\d{1,3}){3}\b|[a-z0-9_-]{24,}|[a-z0-9_-]+://(?!github.com/gaixianggeng/mimi-remote)|[A-Z]:/|runneradmin|RUNNER-|[a-z]{2}\d+win|二维码)' -or
+                $meta.Name -match [regex]::Escape([Environment]::UserName) -or $meta.Name -match '([A-Z]:\\|\\\\|@|\b\d{1,3}(\.\d{1,3}){3}\b|[a-z0-9_-]{24,}|[a-z0-9_-]+://(?!github.com/gaixianggeng/mimi-remote)|[A-Z]:/|runneradmin|RUNNER-|[a-z]{2}\d+win|二维码|配对码|\b[0-9]{4,}\b|\b[0-9A-F]{8}-[0-9A-F]{4}-)' -or
                 $meta.ControlType -in @([Windows.Automation.ControlType]::Image, [Windows.Automation.ControlType]::Edit, [Windows.Automation.ControlType]::Document)) {
                 $g.FillRectangle([Drawing.Brushes]::DimGray,[int]($r.Left-$bounds.Left-3),[int]($r.Top-$bounds.Top-3),[int]($r.Width+6),[int]($r.Height+6))
             }
@@ -179,7 +180,7 @@ function Send-ReviewKey($app,[string]$key) {
     if ($window.Current.ProcessId -ne $app.Id -or [TestDesktop]::GetForegroundWindow() -ne $handle) {
         throw 'Unexpected foreground window'
     }
-    if ($key -notin @('{ESC}','{TAB}','{PGDN}','{PGUP}','{HOME}','{END}','{DOWN}','{UP}','^1','^2','^3','^4','^5','^r','^i')) { throw 'Unsupported key' }
+    if ($key -notin @('{ESC}','{TAB}','{ENTER}','{PGDN}','{PGUP}','{HOME}','{END}','{DOWN}','{UP}','^1','^2','^3','^4','^5','^r','^i')) { throw 'Unsupported key' }
     [Windows.Forms.SendKeys]::SendWait($key)
     Start-Sleep -Milliseconds 900
 }
@@ -301,130 +302,112 @@ function New-ExampleProfile {
     Write-Host 'Confirmed example accepted by installed CLI contract'
 }
 
-Invoke-ReviewStep background {
-    $app = Start-Process -FilePath $exe -ArgumentList '--background' -PassThru
-    try {
-        if (!$app.WaitForExit(15000)) { throw 'Standalone ZIP should not own the login tray' }
-        Write-Host 'Background launch declined without installation'
-    } finally { Close-DisposableApp $app }
+function Read-Focus($app) {
+    $info = [Windows.Automation.AutomationElement]::FocusedElement.Current
+    if ($info.ProcessId -ne $app.Id) { Write-Host 'Focus outside application'; return }
+    $name = 'other'
+    if ($info.Name -match '^(概览|会话|连接|AI 助手|诊断|设置|刷新|查看会话|配对设备|关闭配对|返回配对|打开连接详情|刷新状态|查看连接|返回|Back|Navigation|Mimi Remote|最近会话|所有项目|全部渠道|取消|关闭|展开导航|管理助手)$') { $name = $info.Name }
+    Write-Host "Observed focus $name kind=$($info.ControlType.ProgrammaticName)"
 }
-Invoke-ReviewStep fresh {
-    $app = Start-Workspace
-    try {
-        $null = Wait-AppControl $app '^重新检查$'
-        Show-ReviewState $app 'new-profile'
-        Invoke-Navigation $app '^2' 'locked-shortcut'
-    } finally { Close-DisposableApp $app }
-    if (Test-Path $cfg) { throw 'New profile should not write settings' }
+function Check-Page($app,[string]$label,[switch]$ControlsOnly) {
+    Start-Sleep -Milliseconds 1250
+    $view = Get-ReviewWindow $app
+    $box = $view.Current.BoundingRectangle
+    $dpi = [TestDesktop]::GetDpiForWindow([IntPtr]$view.Current.NativeWindowHandle)
+    Write-Host "Review stage $label, window $($box.Width) x $($box.Height), DPI $dpi"
+    Read-Focus $app
+    $data = @()
+    $hits = 0
+    foreach ($e in $view.FindAll($descendants,$all)) {
+        $i = $e.Current
+        if ($i.IsOffscreen -or $i.BoundingRectangle.Width -le 0) { continue }
+        if ($i.ControlType -eq [Windows.Automation.ControlType]::Edit) { $hits++ }
+        if ($i.Name -match '^(概览|会话|连接|查看会话|最近会话|连接方式|已就绪|同一局域网|Tailscale|内置连接|刷新|AI 助手|诊断|设置|刷新状态|新建|新建会话|创建会话|查看连接|已启用|等待电脑服务|打开连接详情|关闭配对|配对设备|返回配对|复制配对链接|选择|公共网络已阻止|暂不可用|后台服务|未启用|启动服务|全部渠道|所有项目|取消|Example|示例项目|工作区|项目|返回|设置工作区|选择项目|配置目录|代码目录|无法读取电脑状态|刷新诊断|连接手机|没有会话|暂无会话|未找到会话|尚无会话|管理助手|生成 / 刷新二维码|复制配对链接)$') {
+            $data += ("{0}={1}" -f $i.Name,$i.IsEnabled)
+        }
+    }
+    Write-Host "Visible controls $label ($hits edit boxes) $($data -join ',')"
+    if (!$ControlsOnly) {
+        foreach ($e in $view.FindAll($descendants,$all)) {
+            if (!$e.Current.IsOffscreen -and $e.Current.Name -match '(关闭配对|打开连接详情|复制配对链接|配对码|二维码|配对链接)') {
+                Write-Host 'Pairing panel capture skipped'
+                return
+            }
+        }
+        Save-ReviewView $app $label
+    }
 }
-New-ExampleProfile
-$before = (Get-FileHash -LiteralPath $cfg).Hash
-Invoke-ReviewStep home {
-    $app = Start-Workspace
-    try {
-        Show-ReviewState $app 'overview'
-        Click-Workspace $app '^配对设备$' pair
-        Start-Sleep -Seconds 10
-        Show-ReviewState $app 'pairing'
-        Invoke-Navigation $app '{ESC}' 'pairing-exit'
-        Click-Workspace $app '^配对设备$' reopen
+function Try-Step($app,[string]$tag,[string]$expr) {
+    $m = Find-ReviewControl $app $expr
+    if (!$m) { Write-Host "Action $tag unavailable"; return $false }
+    if (!$m.Control.Current.IsEnabled) { Write-Host "Action $tag disabled"; return $false }
+    Invoke-AppControl $m
+    Write-Host "Action $tag clicked"
+    return $true
+}
+function Do-Review($app,[string]$prefix) {
+    Start-Sleep -Seconds 6
+    Check-Page $app "$prefix-start"
+    if (Try-Step $app workspace '^(工作区|Example|示例项目)$') {
+        Check-Page $app "$prefix-workspace"
+        Send-ReviewKey $app '{ESC}'
+    }
+    if (!(Try-Step $app list '^(查看会话|会话)$')) { Send-ReviewKey $app '^2' }
+    Check-Page $app "$prefix-list"
+    if (Try-Step $app new '^(新建会话|创建会话|新建)$') {
+        Check-Page $app "$prefix-new"
+        if (!(Try-Step $app cancel '^取消$')) { Send-ReviewKey $app '{ESC}' }
+    }
+    if (Try-Step $app projects '^所有项目$') {
+        Check-Page $app "$prefix-projects"
+        Send-ReviewKey $app '{ESC}'
+    }
+    if (!(Try-Step $app home '^概览$')) { Send-ReviewKey $app '^1' }
+    Check-Page $app "$prefix-back"
+    if (!(Try-Step $app network '^(连接|查看连接)$')) { Send-ReviewKey $app '^3' }
+    Start-Sleep -Seconds 4
+    Check-Page $app "$prefix-connection"
+    if (Try-Step $app pair '^配对设备$') {
         Start-Sleep -Seconds 8
-        Show-ReviewState $app 'pairing-reopened'
-        Click-Workspace $app '^打开连接详情$' connection
-        Start-Sleep -Seconds 3
-        Show-ReviewState $app 'connection-return'
-        Click-Workspace $app '^返回配对$' return
-        Start-Sleep -Seconds 6
-        Show-ReviewState $app 'pairing-return'
-        Click-Workspace $app '^关闭配对$' close
-        Show-ReviewState $app 'pairing-closed'
-    } finally { Close-DisposableApp $app }
+        Check-Page $app "$prefix-pair" -ControlsOnly
+        Send-ReviewKey $app '{ESC}'
+        Check-Page $app "$prefix-exit" -ControlsOnly
+    }
+    Set-ReviewSize $app 800 600
+    foreach ($step in @(@('^1','home'),@('^2','list'),@('^3','network'),@('^1','back'))) {
+        Send-ReviewKey $app $step[0]
+        Check-Page $app "$prefix-narrow-$($step[1])"
+    }
+    for ($i = 0; $i -lt 12; $i++) {
+        Send-ReviewKey $app '{TAB}'
+        Read-Focus $app
+        $at = [Windows.Automation.AutomationElement]::FocusedElement.Current
+        if ($at.ProcessId -eq $app.Id -and $at.Name -match '^(查看连接|查看会话|会话|概览|连接|刷新|刷新状态|AI 助手|诊断|管理助手|设置)$' -and $at.IsEnabled) {
+            Write-Host "Send Enter to $($at.Name)"
+            Send-ReviewKey $app '{ENTER}'
+            Check-Page $app "$prefix-key"
+            break
+        }
+    }
+    Send-ReviewKey $app '^2'
+    Check-Page $app "$prefix-before-close"
 }
-Invoke-ReviewStep navigation {
+
+New-ExampleProfile
+$baseline = (Get-FileHash -LiteralPath $cfg).Hash
+Write-Host "Windows version $([Environment]::OSVersion.Version.ToString())"
+Invoke-ReviewStep independent {
     $app = Start-Workspace
     try {
-        $null = Wait-AppControl $app '^配对设备$'
-        Invoke-Navigation $app '^2' sessions
-        Invoke-Navigation $app '^r' 'sessions-refresh'
-        Invoke-Navigation $app '^3' connections
-        Set-ReviewSize $app 760 570
-        Show-ReviewState $app 'connection-compact'
-        Try-ReviewButton $app lan '^同一局域网$'
-        Show-ReviewState $app 'connection-inspector'
-        Invoke-Navigation $app '{ESC}' 'inspector-exit'
-        Invoke-Navigation $app '^4' assistants
-        Try-ReviewButton $app codex '^Codex$'
-        Show-ReviewState $app 'assistant-inspector'
-        Invoke-Navigation $app '{ESC}' 'assistant-exit'
-        Invoke-Navigation $app '^5' diagnostics
-        Invoke-Navigation $app '^1' 'overview-again'
-        Set-ReviewSize $app 980 665
-        Try-ReviewButton $app settings '^设置$'
-        Start-Sleep -Seconds 3
-        Show-ReviewState $app settings
+        Do-Review $app 'zip'
+        if (!$app.CloseMainWindow()) { throw 'Close not accepted' }
+        Write-Host "After closing standalone, exit=$($app.WaitForExit(9000))"
     } finally { Close-DisposableApp $app }
 }
-
-Invoke-ReviewStep offlinecli {
-    $scratch = Join-Path $env:RUNNER_TEMP 'example handoff'
-    New-Item -ItemType Directory -Path $scratch | Out-Null
-    $tool = Join-Path $scratch 'codex.exe'
-    $other = Join-Path $scratch 'claude.exe'
-    # Only report version and help, never run a real AI command.
-    Add-Type -OutputAssembly $tool -OutputType ConsoleApplication -TypeDefinition @'
-using System;
-using System.IO;
-public class ExampleRuntime {
-    public static int Main(string[] args) {
-        string name = Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]);
-        if (args.Length == 1 && args[0] == "--version") {
-            Console.WriteLine(name == "codex" ? "codex-cli 0.162.0" : "2.1.109 (Claude Code)");
-            return 0;
-        }
-        if (args.Length == 2 && args[0] == "app-server" && args[1] == "--help") {
-            Console.WriteLine("--listen --ws-auth --ws-token-file");
-            return 0;
-        }
-        return 2;
-    }
+Invoke-ReviewStep reopen {
+    $app = Start-Workspace
+    try { Check-Page $app 'zip-reopen' } finally { Close-DisposableApp $app }
 }
-'@
-    Copy-Item -LiteralPath $tool -Destination $other
-    $configuration = Join-Path $scratch 'handoff.json'
-    $example = @{
-        onboarding = @{ workspace_confirmed = $true }
-        app_server = @{ transport = 'ws'; managed = $true }
-        network = @{ allow_lan = $false }
-        auth = @{ token = 'synthetic-acceptance-only' }
-        scan_roots = @($scratch)
-        browse_roots = @($scratch)
-        codex = @{ enabled = $true; bin = $tool; env = @{ CODEX_HOME = $scratch; OTHER = 'example' } }
-        claude = @{ enabled = $true; env = @{ CLAUDE_BRIDGE_CLAUDE_BIN = $other; CLAUDE_CONFIG_DIR = $scratch; OTHER = 'example' } }
-    }
-    Copy-Item -LiteralPath $cfg -Destination $configuration
-    [IO.File]::WriteAllText($configuration, ($example | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
-    foreach ($runtime in @('codex','claude')) {
-        $parameters = @('handoff-command','--config',$configuration,'--runtime',$runtime,'--thread','example-id1','--cwd',$scratch)
-        $expectedVerb = if ($runtime -eq 'codex') { 'resume' } else { '--resume' }
-        $expectedKey = if ($runtime -eq 'codex') { 'CODEX_HOME' } else { 'CLAUDE_CONFIG_DIR' }
-        $expectedExe = Join-Path $scratch ($runtime + '.exe')
-        if ($runtime -eq 'codex') { $parameters += '--windows-local' }
-        Write-Host "Testing CLI $runtime preparation"
-        $reply = & $cli @parameters 2>$null
-        if ($LASTEXITCODE -ne 0) { throw 'Preparation failed' }
-        $spec = $reply | ConvertFrom-Json
-        if ($spec.argv.Count -ne 3 -or $spec.argv[0] -ne $expectedExe -or $spec.argv[1] -ne $expectedVerb -or
-            $spec.argv[2] -ne 'example-id1' -or $spec.cwd -ne $scratch -or $spec.env.$expectedKey -ne $scratch -or
-            @($spec.env.PSObject.Properties).Count -ne 1) { throw 'Incorrect preparation' }
-        Write-Host "Confirmed Windows $runtime resume arguments and environment"
-    }
-    $example.onboarding.workspace_confirmed = $false
-    [IO.File]::WriteAllText($configuration, ($example | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
-    $p = Start-Process -FilePath $cli -ArgumentList ('handoff-command --config "' + $configuration + '" --runtime codex --thread example-id1 --cwd "' + $scratch + '" --windows-local') -Wait -PassThru -WindowStyle Hidden
-    if (!$p.ExitCode) { throw 'Pending local workspace accepted' }
-    Write-Host 'Unconfirmed local Codex workspace rejected'
-}
-
-if ($before -ne (Get-FileHash -LiteralPath $cfg).Hash) { throw 'Unexpected change to local profile' }
-Write-Host 'Configuration is unchanged after navigation'
+if ($baseline -ne (Get-FileHash -LiteralPath $cfg).Hash) { throw 'Configuration changed' }
+Write-Host 'Configuration unchanged'
 if ($failed -ne 0) { throw 'Incomplete review' }

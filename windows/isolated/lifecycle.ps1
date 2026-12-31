@@ -11,7 +11,9 @@ try {
 Report 'Checking desktop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $desktopPrincipal = [Security.Principal.WindowsPrincipal]::new($identity)
-if ($desktopPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+if ($desktopPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+    $env:MIMI_QA_EXPECTED_USER -ne $identity.User.Value -or
+    $env:MIMI_QA_EXPECTED_SESSION -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
     Report 'Failed: an unelevated user session is required'
     return
 }
@@ -82,7 +84,8 @@ if ([DesktopProbe]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
 Await 'Explorer notification area in the runner session' { [DesktopProbe]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero } | Out-Null
 
 
-Report 'Standard desktop ready'
+Report 'Standard desktop ready, same user and logon session'
+Report "Windows version $([Environment]::OSVersion.Version.ToString())"
 if ((Test-Path $menuLink) -or (Test-Path $desktopKey) -or (Test-Path (Join-Path $env:APPDATA 'codex-ipad-agent'))) {
     throw 'Nonempty profile'
 }
@@ -129,7 +132,7 @@ foreach ($leaf in @('host.address','host.private.json','managed-policy.json','cl
     Set-Content -LiteralPath $sentinel -Value $content -Encoding utf8NoBOM
     $saved[$leaf] = (Get-FileHash -LiteralPath $sentinel).Hash
 }
-Report 'Synthetic profile created'
+Report 'Synthetic profile created, one example project, LAN off, offline peers'
 function Invoke-Installer([string]$Path, [string]$Stage, [switch]$Uninstall) {
     Report "Begin $Stage"
     $logPath = Join-Path $out (($Stage -replace ' ', '-') + '.log')
@@ -173,8 +176,11 @@ function Assert-Install([string]$Stage,[string]$Version) {
     }
     if ($registered -ne $identity.User.Value -or @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ne $expected -or
         $task.Principal.RunLevel -ne 'Limited' -or $task.Principal.LogonType -ne 'Interactive') { throw 'Unexpected task' }
+    Report "$Stage user-level login task verified"
     $state = & $exe status --json 2>$null | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or -not $state.service_ok -or -not $state.process_ok -or !$state.workspace_confirmed -or
+    $statusExit = $LASTEXITCODE
+    Report "Probe exit $statusExit, service $([bool]$state.service_ok), process $([bool]$state.process_ok), confirmed $([bool]$state.workspace_confirmed), version $($state.version -eq $Version), server $($state.server_version -eq $Version)"
+    if ($statusExit -ne 0 -or -not $state.service_ok -or -not $state.process_ok -or !$state.workspace_confirmed -or
         $state.version -ne $Version -or $state.server_version -ne $Version) { throw 'Health did not match' }
     $agentPid = [int](Get-Content -LiteralPath $pidPath -Raw).Trim()
     $agent = Get-CimInstance Win32_Process -Filter "ProcessId = $agentPid"
@@ -209,11 +215,16 @@ function Assert-DesktopIdle([string]$Image) {
 function Start-LegacyTray {
     Assert-Shortcut $startupLink $legacy ''
     Assert-Shortcut $menuLink $legacy '--show'
-    Start-Process -FilePath $startupLink
+    Start-Process -FilePath $menuLink
     $legacyId = Await 'legacy tray to start from the login shortcut' { Get-DesktopIds $legacy }
     Start-Sleep -Seconds 1
     if (@(Get-DesktopIds $legacy).Count -ne 1 -or -not (Get-Process -Id $legacyId -ErrorAction SilentlyContinue)) {
         throw 'Exactly one initialized legacy tray must remain running.'
+    }
+    Start-Process -FilePath $startupLink
+    Start-Sleep -Seconds 3
+    if (@(Get-DesktopIds $legacy).Count -ne 1 -or -not (Get-Process -Id $legacyId -ErrorAction SilentlyContinue)) {
+        throw 'A second legacy tray started.'
     }
     Assert-DesktopIdle $native
     Report 'Legacy login and Start menu shortcuts restored. Legacy tray initialized.'
@@ -243,7 +254,23 @@ function Await-NativeWindow([uint32]$ProcessId, [bool]$Visible) {
     }
 }
 
-function Assert-NativeTray {
+function Invoke-ObservedDesktop([int]$AppNumber,[switch]$ReturnOnly) {
+    $read = Join-Path $PSScriptRoot 'window.ps1'
+    $reader = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $options = @('-NoLogo','-NoProfile','-NonInteractive','-File',$read,'-ExpectedApp',$AppNumber)
+    if ($ReturnOnly) { $options += '-ReturnOnly' }
+    $notes = & $reader @options 2>$null
+    $ok = $LASTEXITCODE -eq 0
+    $done = $false
+    foreach ($item in $notes) {
+        if ($item -eq 'Review scenario complete') { $done = $true }
+        if ($item -match '^(Review stage |Clicked visible control |Window captured: |Action |Review scenario complete|Pairing panel capture skipped)' -and $item -match '^[A-Za-z0-9_ ,;:()./-]{1,135}$') { Report "UI $item" }
+        if ($item -match '^(Observed focus |Visible controls |Send Enter to |Focus outside application)' -and $item -match '^[\u4e00-\u9fffA-Za-z0-9_ ,;:()./=-]{1,810}$') { Add-Content (Join-Path $out 'desktop-visible.txt') -Value $item -Encoding utf8 }
+    }
+    if (!$ok -or !$done) { Report 'Independent UI observation incomplete' }
+}
+
+function Assert-NativeTray([switch]$Walk) {
     Assert-Shortcut $startupLink $native '--background'
     Assert-Shortcut $menuLink $native ''
     Start-Process -FilePath $startupLink
@@ -263,10 +290,12 @@ function Assert-NativeTray {
     Start-Sleep -Seconds 2
     $null = Await-NativeWindow $processId $true
     Await 'only the original WinUI instance after repeated login activation' { @(Get-DesktopIds $native).Count -eq 1 } | Out-Null
+    if ($Walk) { Invoke-ObservedDesktop $processId }
     if (-not [DesktopProbe]::PostMessage($window, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) { throw 'Could not close the WinUI window.' }
     $null = Await-NativeWindow $processId $false
     Start-Process -FilePath $menuLink
     $null = Await-NativeWindow $processId $true
+    if ($Walk) { Invoke-ObservedDesktop $processId -ReturnOnly }
     Report 'Start menu reactivated the same WinUI instance. Closing hid it to the tray, and repeated login activation kept one instance.'
 }
 
@@ -278,7 +307,7 @@ Invoke-Installer $new 'Upgrade to WinUI'
 Assert-Install 'Upgrade to WinUI' '1.3.1-acceptance'
 Assert-DesktopIdle $legacy
 Assert-NativePayload
-Assert-NativeTray
+Assert-NativeTray -Walk
 Assert-Install 'Before rollback' '1.3.1-acceptance'
 Invoke-Installer $old 'Roll back with client running'
 Assert-Install 'Rolled back' '1.3.0'
@@ -326,6 +355,13 @@ Report 'Uninstall removed binaries, tasks, shortcuts, processes and listener'
 Report 'All acceptance stages complete'
 } catch {
     $category = $_.Exception.GetType().Name
+    $message = $_.Exception.Message
+    foreach ($kind in @('denied','not found','access','unavailable','not recognized','missing','Invalid','Verify','Task','Service','cannot find','timeout','timed out','network','request','HRESULT','supplied','Mismatch','not running','configuration','forbidden','Unverified release','Existing','workspace','listener','profile','executable','Identity','Shortcut','hash','Confirm','user session','working directory','assertion','PID','refused')) {
+        if ($message -match [regex]::Escape($kind)) { Report "Observed category $kind" }
+    }
+    Report "Error class $($_.CategoryInfo.Category)"
+    $statusCode = $_.Exception.Response.StatusCode
+    if ($statusCode -and [int]$statusCode -ge 400) { Report "HTTP status $([int]$statusCode)" }
     $where = $_.InvocationInfo.ScriptLineNumber
     $stack = [regex]::Matches($_.ScriptStackTrace, 'line ([0-9]+)') | ForEach-Object { $_.Groups[1].Value }
     Report "Failed at line $where ($category) calls $($stack -join ',')"

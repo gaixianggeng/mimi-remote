@@ -6,15 +6,15 @@ $output = Join-Path $env:RUNNER_TEMP 'offline'
 $messages = Join-Path $output 'lifecycle-observations.txt'
 if (Test-Path -LiteralPath $messages) { throw 'Expected a new acceptance run' }
 $testing = Join-Path $PSScriptRoot 'lifecycle.ps1'
+# Compare the current test desktop identity in memory, without printing it.
+$env:MIMI_QA_EXPECTED_USER = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$env:MIMI_QA_EXPECTED_SESSION = [Diagnostics.Process]::GetCurrentProcess().SessionId
 $desktop = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if ($desktop.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     # Inno Setup requires the current desktop user's standard context. No new accounts or policy changes.
     Write-Host 'Starting in Basic User mode for this run only'
     $runas = Join-Path $env:SystemRoot 'System32\runas.exe'
-    $levels = (& $runas '/showtrustlevels' 2>&1 | Out-String)
-    $supported = $levels -match '(?i)0x0*20000\b'
-    Write-Host "Basic User listed by the system: $supported"
-    if (!$supported -or $testing -match '[\s"]') { throw 'Standard desktop not supported on this runner' }
+    if ($testing -match '[\s"]') { throw 'Unsupported script path' }
     # The trustlevel form of runas takes one complete command line and no user switch.
     $command = 'pwsh.exe -NoLogo -NoProfile -NonInteractive -File ' + $testing
     $notice = (& $runas '/trustlevel:0x20000' $command 2>&1 | Out-String)
@@ -37,7 +37,15 @@ while (([DateTime]::UtcNow - $start).TotalMinutes -lt 19) {
             $line = $reports[$seen]
             if ($line -notmatch '^[A-Za-z0-9_ ,;:()./-]{1,164}$') { throw 'Non-public observation excluded' }
             Write-Host "Lifecycle $line"
-            if ($line -eq 'All acceptance stages complete') { return }
+            if ($line -eq 'All acceptance stages complete' -or $line.StartsWith('Failed')) {
+                $desktopFile = Join-Path $output 'desktop-visible.txt'
+                if (Test-Path $desktopFile) {
+                    foreach ($metric in (Get-Content -LiteralPath $desktopFile -Encoding utf8)) {
+                        if ($metric -match '^(Observed focus |Visible controls |Send Enter to |Focus outside application)' -and $metric -match '^[\u4e00-\u9fffA-Za-z0-9_ ,;:()./=-]{1,810}$') { Write-Host $metric }
+                    }
+                }
+                if ($line -eq 'All acceptance stages complete') { return }
+            }
             if ($line.StartsWith('Failed')) { throw 'Incomplete lifecycle validation' }
         }
     } elseif (([DateTime]::UtcNow - $start).TotalSeconds -gt 55) { throw 'Non-elevated session unavailable on this runner' }
