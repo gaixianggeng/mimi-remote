@@ -34,10 +34,10 @@ func dotRoundTrip(t *testing.T, exchange func(string) string) {
 
 func dotConversation(t *testing.T, samples []dotSample, exchange func(string) string) {
 	t.Helper()
-	dotConversationWithCheck(t, samples, exchange, nil)
+	dotConversationWithCheck(t, samples, exchange, nil, nil)
 }
 
-func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(string) string, assess func(int, string) bool) {
+func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(string) string, assess func(int, string) bool, beforeSend func(int)) {
 	t.Helper()
 	up := newBrokerUpstream(t)
 	handler, dir := appServerGatewayRouterFixture(t, up.url)
@@ -102,6 +102,9 @@ func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(s
 	}
 	for index, sample := range samples {
 		n := index + 1
+		if beforeSend != nil {
+			beforeSend(n)
+		}
 		turn := fmt.Sprintf("turn-%d", n)
 		item := fmt.Sprintf("answer-%d", n)
 		send(fmt.Sprintf(`{"id":%d,"method":"turn/start","params":{"threadId":"thread-1","cwd":%q,
@@ -200,11 +203,18 @@ func TestDotEventsProbe(t *testing.T) {
 		lab.stopped = make(chan struct{})
 	}
 	var assess func(int, string) bool
+	var beforeSend func(int)
 	if *dotInbox != "" {
 		if *dotDialog || *dotTitleLabel != "" {
 			t.Fatal("choose only one scenario")
 		}
 		samples, assess = dotInboxTest(t, *dotInbox)
+		// Do not include operator time in the third WebSocket round trip.
+		beforeSend = func(n int) {
+			if n == 3 {
+				dotWaitForChange(t)
+			}
+		}
 		lab.natural = true
 		lab.dialog = true
 		lab.stopped = make(chan struct{})
@@ -238,9 +248,6 @@ func TestDotEventsProbe(t *testing.T) {
 	round := 0
 	dotConversationWithCheck(t, samples, func(text string) string {
 		round++
-		if lab.natural && round == 3 {
-			dotWaitForChange(t)
-		}
 		status := lab.publish(text)
 		fmt.Println("one webhook HTTP status", status)
 		if status < 200 || status >= 300 {
@@ -263,7 +270,7 @@ func TestDotEventsProbe(t *testing.T) {
 			t.Fatal("no tool reply")
 		}
 		return ""
-	}, assess)
+	}, assess, beforeSend)
 	if lab.stopped != nil {
 		select {
 		case <-lab.stopped:
