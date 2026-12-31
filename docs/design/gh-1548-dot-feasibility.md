@@ -1,18 +1,19 @@
 # 在 Mimi 中私聊自己的 Dot
 
-[Issue #1548](https://github.com/gaixianggeng/mimi-remote/issues/1548) · 2026-12-31 · 可行性验证
+[Issue #1548](https://github.com/gaixianggeng/mimi-remote/issues/1548) · 2026-12-31（UTC） · 可行性验证
 
 ## 结论
 
-通过官方 Codex 终端进入已有的 Dot 私聊后，实测能够连续追问、选择已连接的电脑、委派独立的本地 Codex 任务并在原私聊主动收到结果。Mimi 当前使用的 App Server 没有对应的收发方法。建议先做一个仅本人可用的事件订阅实验，在真实 Dot 上验证写回和新任务权限，再决定是否做客户端。
+通过 MCP Events，Mimi 可以触发 Dot 在已选中的 Mac 上委派独立 Codex 任务，并在原会话主动收到结果。成功样本耗时约 100 秒。这个结论限于预授权的一次性只读任务，使用真实 Mimi 网关、隔离的测试上游和真实 Dot。建议先做本人可用的异步任务入口。普通聊天、自由追问和新增操作授权需要单独验收。Mimi 当前使用的 App Server 仍没有直接收发 Dot 私聊的方法。
 
 | 路径 | 验证结果 | 能证明的范围 |
 | --- | --- | --- |
 | 官方终端 `/dot` | 收到合成问题的正确回复，约 9.7 秒。下一次请求没有复述代号，Dot 正确引用了它。重开私聊仍能看到结果。 | 本次普通回复未弹审批。单个计时样本不代表稳定延迟。首次发送尝试中断，重开未见首条，后续回复也走了缺失前文时的约定分支。 |
 | Dot 委派本地 Codex | 明确授权选中目标电脑后，本机新建一个独立线程，完成只读计算，Dot 在原私聊主动回传了相同的答案。 | 从发出请求到回传约 44.6 秒，其中本地回合约 3.5 秒。仅验证了官方私聊入口。 |
-| 账号前提 | 已核对目标登录，网页端 Plugins 的添加菜单显示 `Add custom MCP server`。 | 只确认入口可见，未创建隧道、安装插件或更改账号权限。 |
+| Mimi → Dot → 本地 Codex → Mimi | 真实云端事件唤起 Dot，读取消息后新建了一个独立本地任务。回复通过 `reply` 回到原 WebSocket 的原会话和原回合。 | 在订阅时限定任务范围，此次无需额外审批。没有验证 iOS 界面、任意指令、掉线恢复或延迟分布。 |
+| 账号前提 | 核对目标个人账号和工作区后，用私人插件和专用隧道完成了事件发现、订阅、签名验证和真实投递。 | 测试服务只监听私有 Unix socket，仅服务于一条合成消息。未接入日常 agentd。 |
 | App Server 调用本地 MCP 工具 | 在隔离的临时线程里读取一条合成消息并回写。相同写入重试成功，冲突、指定其他会话及未知消息均被拒绝。 | 由测试程序直接调用工具，未请求模型，也未连到 Dot。Mimi 网关没有新增通用工具调用权限。 |
-| MCP Events 本机回环 | 完成挑战应答、签名投递、重复订阅与投递、反序处理、回复去重、回环过滤、撤订及过期后重订隔离。 | 接收方是测试程序。未验证云端订阅、推理、审批、合并策略、重启恢复或公网部署。 |
+| MCP Events 本机回环 | 完成挑战应答、签名投递、重复订阅与投递、反序处理、回复去重、回环过滤、撤订及过期后重订隔离。 | 接收方是测试程序。云端联调单独记录。 |
 
 ## 从指定电脑到收到任务结果
 
@@ -46,8 +47,43 @@ python3 -I -B scripts/test-dot-codex.py
 
 在 0.171.0 和 [0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0) 用 `codex app-server generate-json-schema --experimental --out <临时目录>` 检查 `ClientRequest` 和 `ServerNotification`。0.180.0 的 197 个请求和 88 个通知没有 Dot 收发方法。终端的 [tui_dots](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/features/src/lib.rs#L2842-L2848) 默认关闭、仍在开发，[只允许本地会话](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/app/dots/mod.rs#L173-L192)。对照实验仅在当次进程使用 `codex --no-daemon --enable tui_dots` 后输入 `/dot`。打开真实私聊可能标记已读，发送会留下消息。不要把终端文本抓取或内部服务地址作为产品接口。
 
+## 通过 Mimi 网关验证 MCP Events
+
+这次在隔离的 Mimi 测试会话发送了一条合成算术消息。使用真实 Router 和 WebSocket 网关，在测试上游将消息转换成事件。测试没有连接日常 agentd 或修改个人会话。工具只允许按消息引用读取这一条合成消息，或将一条格式受限的答复写回原会话和原回合。目的会话由测试上游绑定。
+
+本地对照实验使用 [OpenAI tunnel-client 0.0.23](https://github.com/openai/tunnel-client/releases/tag/v0.0.23) 的 `dev proxy`，订阅端由独立测试客户端模拟。通过了事件及工具发现、订阅、签名挑战和消息投递。回调返回 HTTP 202 时尚无回复。随后模拟客户端读取消息，尝试错误引用和更换收件会话均被拒绝。有效的 `reply` 在原 WebSocket 上触发了匹配的 `item/completed` 和 `turn/completed`。另用 Unix socket 验证了私人测试模式的发现和非 HTTPS 回调拒绝。以上没有经过云端 Dot，也没有触发 Codex 计算。
+
+离线复现时，以下测试使用进程内模拟订阅端，无需登录。
+
+```sh
+go test ./internal/httpapi -count=1 -run '^TestDot(GatewayRoundTrip|ProbeSeparatesPrivateAndLoopbackCallbacks)$' -v
+```
+
+手动联调入口为 `TestDotEventsProbe`，普通测试默认跳过。仅在隔离的临时 HOME 下运行已编译的测试二进制。使用 `-dot-loopback` 指定测试客户端的回调端口，或者指定 `-dot-private` 只开放临时私有 Unix socket。两种方式互斥。私人模式仅面向单用户专用的 Secure MCP Tunnel，禁止挂载到共享或公网服务。默认只直连经过地址检查的 OpenAI HTTPS 回调，禁止重定向。若本机使用代理的模拟地址，测试可显式用 `-dot-https-proxy-port` 指定可信的本机 CONNECT 代理端口。这个选项将地址解析交给代理，保留域名限制和 TLS 认证，仅限隔离测试。生产实现应按官方要求在连接时校验并绑定目标公网地址。首个有效订阅触发一次合成消息。进程退出即停止服务。未实现多用户授权、持久化和续订。
+
+## 私人插件联调
+
+在同一账号下创建专用的 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)，用权限受限的短期运行密钥启动官方客户端，并连接[私人插件](https://developers.openai.com/api/docs/guides/custom-mcp-server)。测试服务只暴露事件以及 `read_message` 和 `reply` 两个工具。事件只带消息引用。用户在 Dot 私聊预先限定只允许一次只读心算，具体算式与新任务标题只从 Mimi 的消息正文读取。
+
+首次回调挑战未通过。当地网络对 OpenAI 域名返回保留地址，测试改走已有的本机代理后签名验证通过。首次有效投递返回 HTTP 200。Dot 确认收到了事件，但插件拒绝读取，随后收到撤订请求。第一次没有记录细分拒绝原因，不能判断究竟是参数不匹配还是订阅状态问题。本地没有对应的新任务。重试前确认原订阅已结束，改用较短的随机消息引用，要求从事件的 `data.message_id` 原样取值，回写后或确定失败后再撤订。
+
+### 成功样本
+
+以下为 2026-12-31 的 UTC 时间，按秒记录，区分收件、执行和回传。
+
+| 时间 | 实测证据 |
+| --- | --- |
+| 16:23:59 | 签名挑战验证通过。 |
+| 16:24:01 | Mimi 的 WebSocket 上游收到测试回合。向订阅投递 `message.created`，HTTP 状态为 200。 |
+| 16:25:06 | 插件确认 `read_message` 的消息引用匹配，返回原文。 |
+| 16:25:32 | 本机 App Server 出现一个指定标题的新线程，内容与测试算式相符。仅一个回合，耗时 3,181 毫秒，已完成，输出 `CHECK-1591`。未见命令执行、文件变更、搜索或工具调用。 |
+| 16:25:41 | 插件接受 `reply`。原 WebSocket 收到 `item/completed` 和 `turn/completed`，核对原会话、回合和答案通过。 |
+| 16:25:45 | 私人隧道的测试服务收到撤订请求。Dot 确认停止监听。 |
+
+从发送到回传约 100 秒，其中约 65 秒在等首次读取。期间没有追问、手动转发或额外审批。复核时仍只有一个匹配的新线程。测试完成后已停止本机隧道客户端和探针。此次测试为排查两次失败，在同一私有入口更换过探针。成功探针在回写完成后退出，撤订请求由该入口的原监听进程收到。正式实现需保持服务可用直至撤订或到期，并在同一订阅记录上验证撤订。
+
 ## 下一步验证顺序
 
-- 下一步确认目标账号可以创建并启用[个人插件](https://developers.openai.com/plugins/quickstart)，且 Dot 能看见自定义事件。私人测试可用 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) 连接独立的最小 MCP 服务。隧道需要 Platform 权限和工作区关联，保留 agentd 私网边界。外部分发需另核对插件发布要求。
-- 使用独立认证，按真实订阅期限保存状态。云端回调需要 HTTPS、连接时校验目的地址及禁止重定向。先预授权一个固定回执，从空闲状态触发一次，分别记录订阅、收件、写回、实际可见时间及[审批次数](https://developers.openai.com/api/docs/guides/custom-mcp-server)。测试撤销后旧引用立即失效。
-- 用第一条消息独有的临时代号追问，然后另发一项超出预设回执的无副作用新任务。若只能执行预设操作，将能力限定为通知或预授权流程。完整私聊仍需要官方支持的主人消息入口。
+- 首先让原会话显示“等待 Dot 读取”“已读取”和最终答复。只有拿到可验证的任务状态时才显示“执行中”。用多轮重复实测记录延迟、重复事件和[审批次数](https://developers.openai.com/api/docs/guides/custom-mcp-server)，确认是否适合即时对话。
+- 接入持久存储前先实现按账号认证、订阅续订和撤销。测试断连重连、重复投递、跨会话拒绝，以及撤订后旧引用立即失效。
+- 在单独授权的实验里，用临时代号追问，再测预设范围外的新任务如何确认。若只能执行预设操作，将能力限定为通知或预授权流程。
