@@ -89,6 +89,7 @@ type Config struct {
 	Codex         CodexConfig      `json:"codex"`
 	Claude        ClaudeConfig     `json:"claude"`
 	Agy           AgyConfig        `json:"agy"`
+	Pi            PiConfig         `json:"pi"`
 	DeepSeek      DeepSeekConfig   `json:"deepseek"`
 	Push          PushConfig       `json:"push"`
 	Tailcat       TailcatConfig    `json:"tailcat"`
@@ -166,6 +167,13 @@ type AgyConfig struct {
 	Args                  []string          `json:"args,omitempty"`
 	Env                   map[string]string `json:"env,omitempty"`
 	MaxConcurrentSessions int               `json:"max_concurrent_sessions"`
+}
+
+// Pi is opt-in. Pi itself owns the provider settings, credentials and sessions.
+type PiConfig struct {
+	Enabled    bool   `json:"enabled"`
+	AdapterBin string `json:"adapter_bin,omitempty"`
+	Bin        string `json:"bin,omitempty"`
 }
 
 // DeepSeekConfig 配置 DeepSeek Harness 服务接入。默认关闭。
@@ -249,9 +257,8 @@ type AppServerConfig struct {
 	// 启动时的自动迁移只改写历史默认值，不得覆盖被固定的选择。
 	PinTransport bool `json:"pin_transport,omitempty"`
 	// ApprovalBroker 让具名 gateway 会话的上游连接在移动端退到后台后有界存活，
-	// 使 agentd 仍能接住待审批请求。默认关闭：它改变了 gateway 的连接生命周期，
-	// 需要先在真机上验证后台/锁屏路径再放开。
-	ApprovalBroker bool `json:"approval_broker,omitempty"`
+	// 缺省时根据推送登记自动托管。显式关闭必须在配置重写后仍保留。
+	ApprovalBroker *bool `json:"approval_broker,omitempty"`
 	// SharedCodexHome 只隔离 Mac App 前门的后端历史；公共 SSH socket 仍使用原 CODEX_HOME。
 	// 默认留空，启用前必须完成独立登录与显式冷切换。
 	SharedCodexHome string `json:"shared_codex_home,omitempty"`

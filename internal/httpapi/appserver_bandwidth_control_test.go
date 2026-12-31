@@ -685,6 +685,30 @@ func TestAppServerHistoryMediaHandlerStillDownsamplesLargeJPEG(t *testing.T) {
 	}
 }
 
+func BenchmarkHistoryOutputReadPopulatedCache(b *testing.B) {
+	router := &Router{historyOutput: newAppServerHistoryOutputStore()}
+	data := bytes.Repeat([]byte("a"), 8<<10)
+	var id string
+	for i := 0; i < 1024; i++ {
+		data[0], data[1] = byte(i), byte(i>>8)
+		var ok bool
+		id, ok = router.historyOutput.put("text/plain", data)
+		if !ok {
+			b.Fatal("could not seed history output")
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/app-server/history-output/"+id, nil)
+	want := base64.StdEncoding.EncodeToString(data)
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		router.appServerHistoryOutputHandler(rec, req)
+		if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(want)) {
+			b.Fatal("missing history output")
+		}
+	}
+}
+
 func BenchmarkAppServerHistoryMediaHandlerSmallJPEG(b *testing.B) {
 	for _, fixture := range []struct {
 		name          string

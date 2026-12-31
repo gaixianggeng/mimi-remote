@@ -1,6 +1,14 @@
 {
-  "originHash" : "197ee47c844470a7d907f3affd0bc6b64196e4c47a07ee763535dc5d7d141b33",
+  "originHash" : "4c3e7f8bef75d33ab4922b0d478c2a0bc0d270f6bd3d11ceebe8eb606071ffef",
   "pins" : [
+    {
+      "identity" : "a2ui",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/a2ui-project/a2ui",
+      "state" : {
+        "revision" : "bce719f454de76b5d2c9108f2eb76b180088e9ce"
+      }
+    },
     {
       "identity" : "swift-cmark",
       "kind" : "remoteSourceControl",
@@ -11,12 +19,30 @@
       }
     },
     {
+      "identity" : "swift-collections",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-collections.git",
+      "state" : {
+        "revision" : "c423e344e9d88520855da70b8e51c38624895e8b",
+        "version" : "1.7.8"
+      }
+    },
+    {
       "identity" : "swift-custom-dump",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/pointfreeco/swift-custom-dump",
       "state" : {
         "revision" : "b9b59eb58c946236d6f16305c576ad194c36444e",
         "version" : "1.6.0"
+      }
+    },
+    {
+      "identity" : "swift-json-schema",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/ajevans99/swift-json-schema",
+      "state" : {
+        "revision" : "c0a9375ea9cd3fd47d875c98ed7f027ea61c03cb",
+        "version" : "0.13.2"
       }
     },
     {

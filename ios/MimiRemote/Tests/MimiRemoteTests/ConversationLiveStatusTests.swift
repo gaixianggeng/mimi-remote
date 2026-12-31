@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -180,6 +182,110 @@ final class ConversationLiveStatusTests: XCTestCase {
         let observing = try XCTUnwrap(makeStatus(messages: [], readiness: .observing))
         XCTAssertFalse(observing.isWarning(at: now))
         XCTAssertFalse(observing.animates)
+    }
+
+    /// 久置后台或长时间未打开后重开：绝不拿旧缓存时间戳累加出 `1h 14m · 思考中…`（#1687）。
+    func testResumingTurnShowsHonestFeedbackWhenCacheIsStaleOrMissingActivity() throws {
+        let turnStart = Date(timeIntervalSince1970: 1_000)
+        let staleActivity = turnStart.addingTimeInterval(20)
+        let reopenedAt = turnStart.addingTimeInterval(74 * 60)
+
+        for (feedback, expectedTitle) in [
+            (ConversationLiveStatus.ResumingFeedback.connecting, L10n.text("ui.connecting")),
+            (.syncing, L10n.text("ui.live_status_syncing_progress")),
+        ] {
+            let status = try XCTUnwrap(ConversationLiveStatus.make(
+                session: session(),
+                messages: [message(role: .user, content: "继续", turnID: "turn-1", createdAt: turnStart)],
+                foregroundActivity: nil,
+                runtimeActivity: RuntimeActivitySnapshot(turnStartedAt: turnStart, lastActivityAt: staleActivity),
+                tokenCounter: nil,
+                readiness: .resumingTurn,
+                resumingSince: reopenedAt,
+                resumingFeedback: feedback
+            ))
+            XCTAssertEqual(status.text(at: reopenedAt), expectedTitle)
+            XCTAssertFalse(status.text(at: reopenedAt).contains("1h 14m"))
+            XCTAssertFalse(status.isWarning(at: reopenedAt))
+            XCTAssertTrue(status.animates)
+        }
+
+        // 冷启动/无近期活动时间戳时同样首帧即提示同步，不冒充正在思考。
+        let coldStatus = try XCTUnwrap(ConversationLiveStatus.make(
+            session: session(),
+            messages: [message(role: .user, content: "继续", turnID: "turn-1", createdAt: turnStart)],
+            foregroundActivity: nil,
+            runtimeActivity: nil,
+            tokenCounter: nil,
+            readiness: .resumingTurn,
+            resumingSince: reopenedAt,
+            resumingFeedback: .syncing
+        ))
+        XCTAssertEqual(coldStatus.text(at: reopenedAt), L10n.text("ui.live_status_syncing_progress"))
+    }
+
+    /// 短暂离开且缓存新鲜时在防闪宽限期内保留 #1423 平滑衔接，超出宽限期自动切为明确等待文案。
+    func testResumingTurnKeepsProgressBrieflyForFreshCacheThenSwitchesAfterGrace() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let lastEvent = start.addingTimeInterval(10)
+        let reopenedAt = start.addingTimeInterval(15)
+        let status = try XCTUnwrap(ConversationLiveStatus.make(
+            session: session(),
+            messages: [message(role: .user, content: "开始", turnID: "turn-1", createdAt: start)],
+            foregroundActivity: nil,
+            runtimeActivity: RuntimeActivitySnapshot(turnStartedAt: start, lastActivityAt: lastEvent),
+            tokenCounter: nil,
+            readiness: .resumingTurn,
+            resumingSince: reopenedAt,
+            resumingFeedback: .syncing
+        ))
+        XCTAssertEqual(
+            status.text(at: reopenedAt.addingTimeInterval(0.5)),
+            "15s · \(L10n.text("ui.live_status_thinking"))"
+        )
+        XCTAssertEqual(
+            status.text(at: reopenedAt.addingTimeInterval(ConversationLiveStatus.resumingGraceInterval)),
+            L10n.text("ui.live_status_syncing_progress")
+        )
+    }
+
+    /// 真实 SwiftUI 布局与双语文案测量：小屏 iPhone（320pt）深浅色下「正在同步最新进展…」与英文版均单行完整显示不截断。
+    @MainActor
+    func testResumingFeedbackRowFitsSingleLineInCompactLayout() throws {
+        let layout = ConversationLayout(containerWidth: 320, horizontalSizeClass: .compact)
+        let themeStore = ThemeStore()
+        let font = UIFont.systemFont(ofSize: 14, weight: .medium)
+        for sample in ["正在同步最新进展…", "Syncing latest progress…", "正在连接…", "Connecting…"] {
+            let textWidth = ceil((sample as NSString).size(withAttributes: [.font: font]).width)
+            // 16pt 圆点 + 8pt 间距 + 文字应远小于 320pt 紧凑画布的气泡最大宽度。
+            XCTAssertLessThan(textWidth + 24, layout.assistantBubbleMaxWidth, "小屏下文案不应截断：\(sample)")
+        }
+
+        let start = Date(timeIntervalSince1970: 1_000)
+        let reopenedAt = start.addingTimeInterval(74 * 60)
+        for scheme in [ColorScheme.dark, .light] {
+            for feedback in [ConversationLiveStatus.ResumingFeedback.connecting, .syncing] {
+                let status = try XCTUnwrap(ConversationLiveStatus.make(
+                    session: session(),
+                    messages: [],
+                    foregroundActivity: nil,
+                    runtimeActivity: RuntimeActivitySnapshot(turnStartedAt: start, lastActivityAt: start),
+                    tokenCounter: nil,
+                    readiness: .resumingTurn,
+                    resumingSince: reopenedAt,
+                    resumingFeedback: feedback
+                ))
+                let view = ConversationLiveStatusRow(content: .live(status), layout: layout)
+                    .environmentObject(themeStore)
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.scenePhase, .inactive)
+                let host = UIHostingController(rootView: view)
+                let fitted = host.sizeThatFits(in: CGSize(width: 320, height: UIView.layoutFittingExpandedSize.height))
+                XCTAssertGreaterThanOrEqual(fitted.height, 32)
+                XCTAssertLessThanOrEqual(fitted.height, 44)
+                XCTAssertLessThanOrEqual(fitted.width, 320)
+            }
+        }
     }
 
     func testColdOpenPrefersEarlierUserMessageOfCurrentTurn() throws {

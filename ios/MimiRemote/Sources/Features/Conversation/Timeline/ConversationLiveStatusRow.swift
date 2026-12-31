@@ -122,6 +122,7 @@ struct ConversationLiveStatusGlyph: View {
                 Self.draw(in: &graphics, size: size, time: time, animates: runsClock, tint: tint)
             }
         }
+        .onAppear { isVisible = true }
         .onScrollVisibilityChange(threshold: 0.01) { isVisible = $0 }
         .onDisappear { isVisible = false }
         .accessibilityHidden(true)

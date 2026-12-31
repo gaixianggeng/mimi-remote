@@ -60,16 +60,22 @@ async function check(browser, width, lang, colorScheme) {
   await images();
   const nextLang = lang === "zh" ? "en" : "zh";
   const nextTheme = colorScheme === "dark" ? "light" : "dark";
-  assert.equal(await find("#preview img").getAttribute("src"), "/assets/demo/changes-" + nextLang + "-" + nextTheme + ".webp");
+  assert.equal(await find("#preview img").getAttribute("src"), "/assets/demo/changes-" + nextLang + "-" + nextTheme + ".webp?v=20261223d");
   assert.equal(new URL(p.url()).searchParams.get("lang"), nextLang);
+  const setupHintLink = find(".setup-hint a");
+  assert(await setupHintLink.isVisible());
+  const setupHintURL = new URL(await setupHintLink.getAttribute("href"), origin);
+  assert.equal(setupHintURL.pathname, "/start/");
+  assert.equal(setupHintURL.searchParams.get("lang"), nextLang);
   await click("[data-lang-toggle]");
+  assert.equal(new URL(await setupHintLink.getAttribute("href"), origin).searchParams.get("lang"), lang);
   await click("[data-theme-toggle]");
   await click("[data-preview=chat]");
   for (const scene of ["ask", "approve", "review", "progress"]) {
     await click(".next");
     await images();
     assert.equal(await find("[data-step][aria-pressed=true]").getAttribute("data-step"), scene);
-    assert.equal(await find(".detail-shot img").getAttribute("src"), "/assets/demo/" + scene + "-" + lang + "-" + colorScheme + ".webp");
+    assert.equal(await find(".detail-shot img").getAttribute("src"), "/assets/demo/" + scene + "-" + lang + "-" + colorScheme + ".webp?v=20261223d");
   }
   await click("[data-step=ask]");
   await click(".play");

@@ -18,7 +18,7 @@
     const preload = document.createElement("link");
     preload.as = "image";
     preload.rel = "preload";
-    preload.href = "/assets/demo/" + [scene, lang, root.dataset.theme].join("-") + ".webp";
+    preload.href = "/assets/demo/" + [scene, lang, root.dataset.theme].join("-") + ".webp?v=20261223d";
     document.head.append(preload);
   }
 })();

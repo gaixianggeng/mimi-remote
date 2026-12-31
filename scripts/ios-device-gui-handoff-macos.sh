@@ -145,7 +145,7 @@ fi
 
 "$PLUTIL_BIN" -insert Label -string "$label" "$plist_file" || exit 73
 "$PLUTIL_BIN" -insert ProcessType -string Interactive "$plist_file" || exit 73
-"$PLUTIL_BIN" -insert RunAtLoad -bool true "$plist_file" || exit 73
+"$PLUTIL_BIN" -insert RunAtLoad -bool false "$plist_file" || exit 73
 "$PLUTIL_BIN" -insert KeepAlive -bool false "$plist_file" || exit 73
 "$PLUTIL_BIN" -insert WorkingDirectory -string "$PWD" "$plist_file" || exit 73
 "$PLUTIL_BIN" -insert StandardOutPath -string "$log_file" "$plist_file" || exit 73
@@ -169,6 +169,13 @@ done
 # bootstrap 可能已经加载 job 后才被信号中断，因此提前允许 cleanup bootout。
 job_loaded=1
 if ! "$LAUNCHCTL_BIN" bootstrap "$gui_domain" "$plist_file"; then
+  printf '无法在 macOS GUI 会话注册编译任务。\n' >&2
+  exit 70
+fi
+
+# 按需启动模式下，launchd 会接受注册却推迟自动启动。禁用 RunAtLoad 后只启动一次，
+# 避免执行时间短的命令在注册和 kickstart 之间已退出而被再次执行。
+if ! "$LAUNCHCTL_BIN" kickstart "$service_target"; then
   printf '无法在 macOS GUI 会话启动编译任务。\n' >&2
   exit 70
 fi

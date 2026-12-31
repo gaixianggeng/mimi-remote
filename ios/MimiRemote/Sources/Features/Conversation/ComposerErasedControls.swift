@@ -27,25 +27,36 @@ extension ComposerView {
             presented.alert(
                 L10n.text("ui.sending_failed"),
                 isPresented: Binding(
-                    get: { deepSeekPermissionAlertLease.map(sessionStore.isSelectionLeaseCurrent) == true },
-                    set: { if !$0 { deepSeekPermissionAlertLease = nil } }
+                    get: { permissionAlert.map { sessionStore.isSelectionLeaseCurrent($0.lease) } == true },
+                    set: { if !$0 { permissionAlert = nil } }
                 )
             ) {
                 Button(L10n.text("ui.got_it"), role: .cancel) {}
             } message: {
-                Text(L10n.text("ui.deepseek_requires_full_access"))
+                Text(permissionAlert?.message ?? "")
             }
         )
     }
 
     @inline(never)
     func composerScopeObserversBox(_ content: AnyView) -> AnyView {
-        AnyView(composerScopeObservers(content))
+        // 技能目录跟随会话和工作区切换，在这里隔离请求值，避免增加 body 的栈占用。
+        let request = composerSkillRequest
+        let scoped = AnyView(content.task(id: request) {
+            guard let request else { return }
+            await refreshComposerSkillCatalog(request)
+        })
+        return AnyView(composerScopeObservers(scoped))
     }
 
     @inline(never)
     func composerDraftObserversBox(_ content: AnyView) -> AnyView {
-        AnyView(composerDraftObservers(content))
+        // Keep the synchronous quote preflight out of the draft observer's generic nesting budget.
+        let preflight = AnyView(content.onReceive(sessionStore.composerQuotePreflights) { request in
+            guard isPhoneDetailActive else { return }
+            captureDraftForQuote(request)
+        })
+        return AnyView(composerDraftObservers(preflight))
     }
 
     // MARK: 输入卡
@@ -104,26 +115,46 @@ extension ComposerView {
     }
 
     @inline(never)
-    func compactToolControlsBox(includesMicrophone: Bool = true) -> AnyView {
-        return AnyView(
+    func expandedPhoneToolbarBox() -> AnyView {
+        AnyView(expandedPhoneToolbar)
+    }
+
+    @inline(never)
+    func phoneEditorAccessoriesBox() -> AnyView {
+        AnyView(
+            HStack(spacing: 0) {
+                contextWindowControlBox()
+                optionsControlBox()
+            }
+            .fixedSize()
+        )
+    }
+
+    @inline(never)
+    func compactToolControlsBox() -> AnyView {
+        AnyView(
             HStack(spacing: 2) {
                 contextWindowControlBox()
-                CompactComposerToolControlsShell(
-                    optionsControl: optionsControlBox(),
-                    microphoneControl: includesMicrophone ? microphoneControlBox() : nil
-                )
+                optionsControlBox()
+                microphoneControlBox()
             }
         )
     }
 
     @inline(never)
-    func phoneTrailingActionBox() -> AnyView {
-        AnyView(phoneTrailingActionControl)
+    func narrowPermissionControlBox(iconOnly: Bool = false) -> AnyView {
+        guard showsInlineNarrowPermissionControl else { return AnyView(EmptyView()) }
+        return AnyView(makePermissionMenu(presentsAsSubmenu: false, iconOnly: iconOnly))
     }
 
     @inline(never)
-    func addContentControlBox() -> AnyView {
-        AnyView(addContentButton)
+    func phoneTrailingActionBox(standalone: Bool = false) -> AnyView {
+        AnyView(phoneTrailingActionControl(standalone: standalone))
+    }
+
+    @inline(never)
+    func addContentControlBox(standalone: Bool = false) -> AnyView {
+        AnyView(addContentButton(standalone: standalone))
     }
 
     @inline(never)
@@ -141,12 +172,18 @@ extension ComposerView {
 
     @inline(never)
     func optionsControlBox() -> AnyView {
-        AnyView(composerOptionsMenu)
+        guard showsComposerOptions else { return AnyView(EmptyView()) }
+        return AnyView(composerOptionsMenu)
     }
 
     @inline(never)
-    func microphoneControlBox() -> AnyView {
-        AnyView(voiceMicControl)
+    func microphoneControlBox(standalone: Bool = false) -> AnyView {
+        guard standalone else { return AnyView(voiceMicControl()) }
+        let tokens = themeStore.tokens(for: colorScheme)
+        return AnyView(
+            voiceMicControl(standaloneDiameter: collapsedPhoneCardHeight)
+                .modifier(composerCardSurfaceModifier(shape: Circle(), tokens: tokens))
+        )
     }
 
     @inline(never)

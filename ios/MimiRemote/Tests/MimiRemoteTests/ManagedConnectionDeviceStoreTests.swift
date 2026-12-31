@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -164,19 +165,73 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         XCTAssertEqual(request?.mobileTailcatPublicKey, "nodekey:mobile")
     }
 
+    func testChangingEntitlementClearsDevicesEvenWhenReplacementListFails() async {
+        let fixture = await makeFixture()
+        let oldDevices = [
+            ManagedConnectionDevice(id: "old-mac", deviceType: .mac, createdAt: now),
+            ManagedConnectionDevice(id: "old-phone", deviceType: .mobile, createdAt: now)
+        ]
+        await fixture.api.setDevices(oldDevices)
+        await fixture.store.refreshDevices()
+        XCTAssertEqual(fixture.store.macCount, 1)
+        XCTAssertEqual(fixture.store.mobileCount, 1)
+
+        await fixture.entitlementStore.refreshEntitlement()
+        await fixture.api.setListFailures([.invalidResponse])
+        await fixture.store.refreshDevices()
+        XCTAssertEqual(fixture.store.devices.count, 2)
+        XCTAssertNotNil(fixture.store.errorMessage)
+
+        await fixture.entitlementAPI.setGrant(replacementGrant)
+        await fixture.entitlementStore.refreshEntitlement()
+        XCTAssertNil(fixture.store.errorMessage)
+        XCTAssertTrue(fixture.store.devices.isEmpty)
+        await fixture.api.setListFailures([.invalidResponse])
+        await fixture.store.refreshDevices()
+        XCTAssertNotNil(fixture.store.errorMessage)
+        XCTAssertTrue(fixture.store.devices.isEmpty)
+        XCTAssertEqual(fixture.store.macCount, 0)
+        XCTAssertEqual(fixture.store.mobileCount, 0)
+    }
+
+    func testPreviousDeviceListCannotBlockOrOverwriteReplacementRefresh() async {
+        for lateFailure in [true, false] {
+            let fixture = await makeFixture()
+            await fixture.api.blockNextDeviceList()
+            let oldRequest = Task { await fixture.store.refreshDevices() }
+            await fixture.api.waitForBlockedDeviceList()
+
+            await fixture.entitlementAPI.setGrant(replacementGrant)
+            await fixture.entitlementStore.refreshEntitlement()
+            XCTAssertFalse(fixture.store.isRefreshing)
+            let newDevice = ManagedConnectionDevice(id: "new-phone", deviceType: .mobile, createdAt: now)
+            await fixture.api.setDevices([newDevice])
+            await fixture.store.refreshDevices()
+            XCTAssertEqual(fixture.store.devices, [newDevice])
+
+            await fixture.api.setDevices([])
+            if lateFailure { await fixture.api.setListFailures([.invalidResponse]) }
+            await fixture.api.releaseBlockedDeviceList()
+            await oldRequest.value
+            XCTAssertEqual(fixture.store.devices, [newDevice])
+            XCTAssertNil(fixture.store.errorMessage)
+            XCTAssertFalse(fixture.store.isRefreshing)
+        }
+    }
+
     func testChangingEntitlementDoesNotReuseOldPairingSession() async throws {
         let fixture = await makeFixture()
         _ = try await fixture.store.authorizeManagedPairing(
             macInstallationID: "20000000-0000-4000-8000-000000000001", macTailcatPublicKey: "nodekey:mac",
             pairingMacTailcatPublicKey: "nodekey:pair", mobileTailcatPublicKey: "nodekey:mobile"
         )
-        let newGrant = ManagedConnectionEntitlementGrant(
-            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.betaRedemption,
-                status: .active, expiresAt: now.addingTimeInterval(3600)),
-            token: "new-token-that-is-long-enough", tokenExpiresAt: now.addingTimeInterval(600)
-        )
-        await fixture.entitlementAPI.setRedemptionGrant(newGrant)
-        await fixture.entitlementStore.redeem(code: "MIMI-TEST-CODE")
+        let newGrant = replacementGrant
+        await fixture.entitlementAPI.setGrant(newGrant)
+        await fixture.storeKit.setEvidence(.init(
+            transactionID: 43, productID: ManagedConnectionProductID.monthly, signedTransaction: "fixture-second"
+        ))
+        await fixture.entitlementStore.refreshEntitlement()
+        XCTAssertEqual(fixture.entitlementStore.currentGrant?.entitlement.id, newGrant.entitlement.id)
         await fixture.api.failNextRegistrationWithCredentialConflict()
         _ = try await fixture.store.authorizeManagedPairing(
             macInstallationID: "20000000-0000-4000-8000-000000000001", macTailcatPublicKey: "nodekey:mac",
@@ -525,6 +580,23 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         await store.refreshDevices()
         await store.refreshDevices()
 
+        XCTAssertTrue(entitlementStore.hasActiveEntitlement)
+        XCTAssertFalse(entitlementStore.canPairNewDevice)
+        do {
+            _ = try await store.authorizeManagedPairing(
+                macInstallationID: "new-computer", macTailcatPublicKey: "nodekey:mac",
+                pairingMacTailcatPublicKey: "nodekey:pair", mobileTailcatPublicKey: "nodekey:mobile"
+            )
+            XCTFail("Legacy access cannot register a new device")
+        } catch ManagedConnectionDeviceStoreError.subscriptionRequired {
+        } catch {
+            XCTFail("Unexpected pairing failure")
+        }
+        let registrations = await api.registrationCount
+        let authorizations = await api.authorizationCount
+        XCTAssertEqual(registrations, 0)
+        XCTAssertEqual(authorizations, 0)
+
         let codes = await api.redemptionManagementCodes
         let storeKitSessions = await api.lastManagementEvidence
         XCTAssertEqual(codes, ["MIMI-CODE"], "管理凭证未过期时复用，不重复创建")
@@ -696,6 +768,67 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
         XCTAssertTrue(fixture.identity.rotatedDeviceIDs.isEmpty, "旧列表快照不得撤销并发新登记的设备")
     }
 
+    func testNativeMembershipAndSetupWithNoComputer() async throws {
+        let previous = AppLanguage.stored()
+        defer { AppLanguage.store(previous) }
+        AppLanguage.store(.simplifiedChinese)
+        let suite = "RelayMembership.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let tokens = theme.tokens(for: .light)
+        let storage = TokenStore(keychain: TestKeychainOperations())
+        let app = MimiRemote.AppStore(defaults: defaults, tokenStore: storage, prefersLocalConnection: false)
+        let controller = TailcatExperimentController(appStore: app, defaults: defaults, tokenStore: storage)
+        let session = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                   tailcatExperimentController: controller)
+        let fixture = await makeFixture()
+        await fixture.api.setDevices([
+            ManagedConnectionDevice(id: "laptop", deviceType: .mac, createdAt: now),
+            ManagedConnectionDevice(id: "phone", deviceType: .mobile, createdAt: now)
+        ])
+        await fixture.store.refreshDevices()
+        let access = try XCTUnwrap(fixture.entitlementStore.currentGrant?.entitlement)
+        XCTAssertEqual(fixture.store.macCount, 1)
+        XCTAssertEqual(fixture.store.mobileCount, 1)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for setup in [false, true] {
+            let page = NavigationStack {
+                ScrollView {
+                    MimiRelayMembershipView(
+                        entitlement: access, showSetup: .constant(setup), scan: {}, manage: {}, restore: {}, plans: {},
+                        openDetail: { _ in }, busy: false
+                    )
+                }
+                .background(tokens.background)
+                .navigationTitle(L10n.text("ui.managed_subscription_title"))
+                .navigationBarTitleDisplayMode(.inline)
+            }
+            .foregroundStyle(tokens.primaryText)
+            .tint(tokens.accent)
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .environmentObject(theme).environmentObject(app).environmentObject(controller)
+            .environmentObject(session).environmentObject(fixture.entitlementStore)
+            .environmentObject(fixture.store)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            window.overrideUserInterfaceStyle = .light
+            window.rootViewController = UIHostingController(rootView: page)
+            window.isHidden = false
+            defer { window.isHidden = true }
+            try await Task.sleep(for: .milliseconds(180))
+            window.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            XCTAssertNil(fixture.store.errorMessage)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = setup ? "RelaySetup" : "RelayAccount"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     private func makeFixture() async -> (
         store: ManagedConnectionDeviceStore,
         api: MIM260DeviceAPIFake,
@@ -731,6 +864,14 @@ final class ManagedConnectionDeviceStoreTests: XCTestCase {
             makeToken: { Self.token(byte: 4) }
         )
         return (store, api, identity, entitlementStore, storeKit, entitlementAPI)
+    }
+
+    private var replacementGrant: ManagedConnectionEntitlementGrant {
+        ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(id: "new-entitlement", productID: ManagedConnectionProductID.monthly,
+                status: .active, expiresAt: now.addingTimeInterval(3600)),
+            token: "new-token-that-is-long-enough", tokenExpiresAt: now.addingTimeInterval(600)
+        )
     }
 
     private var grant: ManagedConnectionEntitlementGrant {
@@ -785,7 +926,8 @@ private actor MIM260StoreKitFake: ManagedConnectionStoreKitClient {
     }
 
     func products() async throws -> [ManagedConnectionProduct] { [] }
-    func purchase(productID: String) async throws -> ManagedConnectionPurchaseOutcome { .cancelled }
+    func latestLapse() async -> ManagedConnectionLapse? { nil }
+    func purchase(productID: String, expected: ManagedConnectionProduct?) async throws -> ManagedConnectionPurchaseOutcome { .cancelled }
     func currentEntitlement(productID: String) async -> ManagedConnectionCurrentEntitlementOutcome {
         productID == evidence.productID ? .verified(evidence) : .none
     }
@@ -802,7 +944,11 @@ private actor MIM260StoreKitFake: ManagedConnectionStoreKitClient {
 }
 
 private actor MIM260EntitlementAPIFake: ManagedConnectionEntitlementAPIClient {
-    let grant: ManagedConnectionEntitlementGrant
+    private var grant: ManagedConnectionEntitlementGrant
+
+    func setGrant(_ grant: ManagedConnectionEntitlementGrant) {
+        self.grant = grant
+    }
 
     init(grant: ManagedConnectionEntitlementGrant) {
         self.grant = grant

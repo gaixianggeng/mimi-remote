@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import XCTest
 @testable import MimiRemote
 
@@ -122,6 +123,61 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
         _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
             $0.filter { $0.role == .assistant }.map(\.content) == ["ABC"]
         }
+    }
+
+    func testChunkedSnapshotReplaysOnlyEventsAfterManifestExactlyOnce() async throws {
+        let turnID = "chunk-reopen"
+        let (runtime, _, transport) = try await readActiveHistorySnapshot(turnID: turnID, prefix: "", provider: "codex")
+        let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: sessionID)
+        let count = await transport.sentMessages().count
+        let projects = try await runtime.ensureConfig().projects
+        let bytes = Data(#"""
+        {"data":[{"id":"\#(turnID)","status":"inProgress","itemsView":"full","items":[
+          {"id":"message-\#(turnID)","type":"agentMessage","text":"A"}]}],"nextCursor":null}
+        """#.utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let chunkID = String(repeating: "a", count: 22)
+        let read = Task {
+            try await runtime.messagesPageFromTurnPages(
+                sessionID: sessionID, before: nil, limit: 1, loadMode: .full, projects: projects,
+                canHydrateTurnItems: false, canRefreshThreadMetadata: false, recoveringInterruptedTurnID: nil
+            ) { [self] id in
+                XCTAssertEqual(id, chunkID)
+                await emitDelta(turnID, text: "B", into: runtime)
+                let metadata = AgentEventMetadata(
+                    seq: nil, sessionID: sessionID, turnID: turnID, itemID: "log", messageID: nil,
+                    clientMessageID: nil, revision: nil, createdAt: nil
+                )
+                await runtime.bufferEventDuringDeferredStateReplay(
+                    .logDelta(LogDelta(text: "log", stream: "stdout"), metadata), sessionID: sessionID
+                )
+                return FileReadResponse(
+                    path: "agentd-history-output://" + id, name: "part", contentType: "application/octet-stream",
+                    size: Int64(bytes.count), contentBase64: bytes.base64EncodedString()
+                )
+            }
+        }
+        let request = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: count)
+        await emitDelta(turnID, text: "A", into: runtime)
+        transportResponse(transport, id: request.id, result: #"""
+        {"mimiHistoryPage":{"ids":["\#(chunkID)"],"byteCount":\#(bytes.count),"sha256":"\#(digest)"}}
+        """#)
+        let page = try await read.value
+        XCTAssertEqual(page.messages.map(\.content), ["A"])
+        let boundary = try XCTUnwrap(page.replayBoundary)
+        await emitDelta(turnID, text: "C", into: runtime)
+        await runtime.completeDeferredStateReplay(
+            sessionID: sessionID, token: attachment.token, historyReplayBoundary: boundary
+        )
+        await runtime.finishAttachedEventStreams(sessionID: sessionID)
+        var text = ""
+        var logs = [String]()
+        for await event in attachment.events {
+            if case .assistantDelta(let delta, _) = event { text += delta.text }
+            if case .logDelta(let delta, _) = event { logs.append(delta.text) }
+        }
+        XCTAssertEqual(text, "BC")
+        XCTAssertEqual(logs, ["log"])
     }
 
     func testPreparedSubscriptionReplaysAllPendingTextIfHistoryFails() async throws {

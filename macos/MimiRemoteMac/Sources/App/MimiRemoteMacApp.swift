@@ -7,6 +7,9 @@ import SwiftUI
 enum MimiRemoteMacMain {
     @MainActor
     static func main() {
+        if CommandLine.arguments.dropFirst().contains(DesktopHandoffControl.flag) {
+            Darwin.exit(DesktopHandoffControl.run())
+        }
 #if DEBUG
         if let testHome = ProcessInfo.processInfo.environment["MIMI_TEST_SSH_CRASH_STAGING_HOME"],
            !testHome.isEmpty {
@@ -168,8 +171,8 @@ private struct MimiMenuBarMark: View {
             .interpolation(.high)
             .scaledToFit()
             // 只缩小可见字标，保留原标签占位，避免点击区域和菜单栏间距一起缩水。
-            .frame(width: 22, height: 16)
-            .frame(width: 25, height: 18)
+            .frame(width: 25, height: 15)
+            .frame(width: 28, height: 18)
     }
 }
 

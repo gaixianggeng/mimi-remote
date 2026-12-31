@@ -236,7 +236,7 @@ extension CodexAppServerSessionRuntime {
         switch event {
         case .approvalRequest(let request, let metadata):
             guard let sessionID = metadata.sessionID else { return nil }
-            return withUpdatedSession(sessionID) { session in
+            return withUpdatedSession(sessionID, emitting: preservingStatus ? .local : .snapshot) { session in
                 if !preservingStatus { session.status = SessionStatus.waitingForApproval.rawValue }
                 session.activeTurnID = metadata.turnID ?? session.activeTurnID
                 let parentID = session.parentThreadID
@@ -254,7 +254,7 @@ extension CodexAppServerSessionRuntime {
             }
         case .userInputRequest(let request, let metadata):
             guard let sessionID = metadata.sessionID else { return nil }
-            return withUpdatedSession(sessionID) { session in
+            return withUpdatedSession(sessionID, emitting: preservingStatus ? .local : .snapshot) { session in
                 if !preservingStatus { session.status = SessionStatus.waitingForInput.rawValue }
                 session.activeTurnID = metadata.turnID ?? session.activeTurnID
                 session.pendingUserInput = request
@@ -296,10 +296,12 @@ extension CodexAppServerSessionRuntime {
         guard runtimeProvider == "codex" else { return }
         switch item["type"]?.stringValue {
         case "subAgentActivity":
-            if let id = item["agentThreadId"]?.stringValue { recordSubagentOwner(child: id, parent: parent) }
+            if let id = CodexSubagentItemProjection.lifecycleChildID(from: item, parent: parent) {
+                recordSubagentOwner(child: id, parent: parent)
+            }
         case "collabAgentToolCall":
             guard ["spawnAgent", "spawn_agent"].contains(item["tool"]?.stringValue ?? ""),
-                  (item["senderThreadId"]?.stringValue ?? parent) == parent else { return }
+                  item["senderThreadId"] == nil || item["senderThreadId"]?.stringValue == parent else { return }
             for receiver in item["receiverThreadIds"]?.arrayValue ?? [] {
                 if let id = receiver.stringValue { recordSubagentOwner(child: id, parent: parent) }
             }
@@ -497,7 +499,7 @@ extension CodexAppServerSessionRuntime {
             || (isTerminal && currentID != nil && context?.activeTurnID == nil)
         guard !isTerminal || shouldPreserveStatus else { return false }
         let parentID = context?.session.parentThreadID
-        let updated = withUpdatedSession(sessionID) { session in
+        let updated = withUpdatedSession(sessionID, emitting: shouldPreserveStatus ? .local : .snapshot) { session in
             session.pendingApproval = nil
             if !shouldPreserveStatus {
                 session.status = session.pendingUserInput == nil
@@ -566,7 +568,7 @@ extension CodexAppServerSessionRuntime {
         let shouldPreserveStatus = preservingStatus
             || (isTerminal && currentID != nil && context?.activeTurnID == nil)
         guard !isTerminal || shouldPreserveStatus else { return false }
-        let updated = withUpdatedSession(sessionID) { session in
+        let updated = withUpdatedSession(sessionID, emitting: shouldPreserveStatus ? .local : .snapshot) { session in
             session.pendingUserInput = nil
             if !shouldPreserveStatus {
                 session.status = session.pendingApproval == nil

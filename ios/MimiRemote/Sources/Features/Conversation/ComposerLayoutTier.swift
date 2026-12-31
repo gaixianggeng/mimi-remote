@@ -64,6 +64,8 @@ extension ConversationLayout {
     static let narrowComposerModelTitleMinimumWidth: CGFloat = 340
     /// 窄档上下文圆环需要的最小宽度；更窄时收进「选项」。
     static let narrowComposerContextRingMinimumWidth: CGFloat = 350
+    /// iPhone 集成展开栏外露权限胶囊所需的最小宽度；更窄或 iPad 窄分屏（带独立语音键）收进「选项」。
+    static let narrowPhonePermissionButtonMinimumWidth: CGFloat = 350
 
     static func composerShowsModelTitle(tier: ComposerLayoutTier, availableWidth: CGFloat?) -> Bool {
         guard tier == .narrow else {
@@ -85,6 +87,21 @@ extension ConversationLayout {
             return true
         }
         return (availableWidth ?? 0) >= narrowComposerContextRingMinimumWidth
+    }
+
+    /// iPhone 集成输入栏将语音与发送合为单个主按钮，标准宽度下留出足够空间外露权限胶囊。
+    static func composerShowsInlineNarrowPermissionControl(
+        tier: ComposerLayoutTier,
+        usesIntegratedPhoneComposer: Bool,
+        availableWidth: CGFloat?,
+        allowsTurnSettingsEditing: Bool
+    ) -> Bool {
+        guard tier == .narrow,
+              usesIntegratedPhoneComposer,
+              allowsTurnSettingsEditing else {
+            return false
+        }
+        return (availableWidth ?? 0) >= narrowPhonePermissionButtonMinimumWidth
     }
 
     /// 中档工具栏除模型名以外的固定宽度（#841 评审）：卡片左右内边距 12×2、「+」44、
@@ -140,9 +157,13 @@ struct ExpandedComposerLayout: Layout {
         // 与 expandedComposerFields 的五个稳定分组一一对应。可选按钮收在各自的栈内。
         let collapse = subviews[1].sizeThatFits(.unspecified)
         let actions = subviews[4].sizeThatFits(.unspecified)
-        let leading = subviews[2].sizeThatFits(
-            ProposedViewSize(width: max(0, width - actions.width - gap), height: nil)
-        )
+        // 先取模型和相邻按钮的自然宽度。直接提议整行余量会让短模型撑满宽度上限，
+        // 推远排队按钮，还可能让本来放得下的权限入口换行。
+        let available = max(0, width - actions.width - gap)
+        let ideal = subviews[2].sizeThatFits(.unspecified)
+        let leading = ideal.width <= available
+            ? ideal
+            : subviews[2].sizeThatFits(ProposedViewSize(width: available, height: nil))
         let context = subviews[3].sizeThatFits(.unspecified)
         let separate = context.width > 0 && leading.width + context.width + actions.width + 4 * gap > width
         let firstRowWidth = max(0, width - collapse.width - (collapse.width > 0 ? gap : 0))

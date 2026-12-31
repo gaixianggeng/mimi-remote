@@ -5,6 +5,47 @@ import XCTest
 
 @MainActor
 final class ComposerClipboardImageTests: XCTestCase {
+    func testThumbnailIDsStayAlignedWhenEditingDuplicateImages() {
+        var composer = ComposerState()
+        let a = CodexAppServerUserInput.image(url: "data:image/png;base64,QUJD")
+        let b = CodexAppServerUserInput.localImage(path: "/tmp/fixture.png")
+        composer.attachments = [a, .skill(name: "demo", path: "demo"), a]
+        let ids = composer.attachmentIDs
+        composer.draft = "输入正文"
+        XCTAssertEqual(composer.attachmentIDs, ids)
+        XCTAssertEqual(ids, composer.attachments.map(\.id))
+        let snapshot = composer
+        composer.attachments[2] = b
+        composer.attachments.removeFirst()
+        XCTAssertEqual(composer.attachmentIDs, composer.attachments.map(\.id))
+        XCTAssertEqual(snapshot.attachmentIDs, ids)
+        composer.attachments.removeAll()
+        XCTAssertTrue(composer.attachmentIDs.isEmpty)
+    }
+
+    func testUserImageCaptionSourcesAndPathFallback() {
+        func images(_ inputs: [CodexAppServerUserInput], role: ConversationMessage.Role = .user)
+            -> ConversationMessageContent.UserImages? {
+            let message = ConversationMessage(
+                role: role, content: "正文 /tmp/fallback.png", turnPayload: .init(input: inputs)
+            )
+            return ConversationMessageContent(
+                message: message, layout: ConversationLayout(containerWidth: 500, horizontalSizeClass: .compact),
+                skills: [], retry: { _ in }, stop: {}, previewFile: { _ in throw CancellationError() }
+            ).userImages
+        }
+        let a = CodexAppServerUserInput.image(url: "data:image/png;base64,QUJD")
+        let b = CodexAppServerUserInput.localImage(path: "/tmp/second.png")
+        let image = images([a, .text(" caption "), b, a])
+        XCTAssertEqual(image?.text, "caption")
+        XCTAssertEqual(image?.sources, [a, b, a].compactMap(ConversationImageSource.input))
+        XCTAssertEqual(images([a])?.text, "")
+        XCTAssertNil(images([a], role: .assistant))
+        let fallback = images([.text("caption")])
+        XCTAssertEqual(fallback?.sources, [.localPath("/tmp/fallback.png")])
+        XCTAssertEqual(fallback?.text, "正文")
+    }
+
     // MARK: - 主动粘贴图片
 
     func testPasteUsesCurrentClipboardImageAsAttachment() throws {

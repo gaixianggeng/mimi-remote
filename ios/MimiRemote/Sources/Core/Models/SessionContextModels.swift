@@ -363,11 +363,64 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
 
     var displayName: String {
         if let nickname, !nickname.isEmpty {
-            return nickname
+            if nickname.hasPrefix("/root/") {
+                if let readable = Self.humanizedAgentPath(nickname) { return readable }
+            } else {
+                return nickname
+            }
         }
-        if let agentPath, !agentPath.isEmpty { return agentPath }
+        if let agentPath, !agentPath.isEmpty,
+           let readable = Self.humanizedAgentPath(agentPath) {
+            return readable
+        }
         if let role, !role.isEmpty { return role }
         return L10n.text("ui.sub_agent")
+    }
+
+    /// 把 Codex v2 的 `/root/darwin_ci_check` 等内部树路径转为可读短标题，
+    /// 保留原始 `agentPath` 字段不变供只读详情和协议层使用。
+    static func humanizedAgentPath(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "/root" || trimmed == "root" { return nil }
+        if trimmed.hasPrefix("/root/") {
+            trimmed.removeFirst("/root/".count)
+        }
+        let segments = trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        guard let leaf = segments.last, !leaf.isEmpty, leaf != "root" else { return nil }
+
+        // 已含空格或非纯标识符（例如中文名）时直接保留去前缀后的末段。
+        guard !leaf.contains(where: \.isWhitespace) else { return leaf }
+        let separators = CharacterSet(charactersIn: "_-")
+        let parts = leaf.components(separatedBy: separators).filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return leaf }
+
+        let acronyms: [String: String] = [
+            "ai": "AI", "api": "API", "ci": "CI", "cli": "CLI", "cpu": "CPU",
+            "css": "CSS", "db": "DB", "go": "Go", "gpu": "GPU", "html": "HTML",
+            "http": "HTTP", "id": "ID", "ios": "iOS", "ipad": "iPad", "js": "JS",
+            "json": "JSON", "mac": "Mac", "macos": "macOS", "mcp": "MCP",
+            "pr": "PR", "qa": "QA", "rpc": "RPC", "sdk": "SDK", "sql": "SQL",
+            "ssh": "SSH", "ts": "TS", "ui": "UI", "url": "URL", "ux": "UX"
+        ]
+        if parts.count == 1 {
+            let token = parts[0]
+            let lower = token.lowercased()
+            if let acronym = acronyms[lower] { return acronym }
+            guard token == lower, let first = token.first, first.isASCII, first.isLetter else {
+                return token
+            }
+            return first.uppercased() + token.dropFirst()
+        }
+
+        return parts.enumerated().map { index, token in
+            let lower = token.lowercased()
+            if let acronym = acronyms[lower] { return acronym }
+            if index == 0, let first = token.first, first.isASCII, first.isLetter {
+                return first.uppercased() + token.dropFirst()
+            }
+            return token
+        }.joined(separator: " ")
     }
 
     init(

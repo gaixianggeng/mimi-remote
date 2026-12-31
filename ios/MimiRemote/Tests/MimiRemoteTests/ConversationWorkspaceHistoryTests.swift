@@ -1243,6 +1243,8 @@ extension ConversationDataFlowTests {
         )
 
         store.selectedProjectID = project.id
+        // 隔离会话库后台索引的进度通知，这里只统计重复刷新项目时的发布。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
         await store.refreshAll(autoAttach: false)
         var publishCount = 0
         var cancellables: Set<AnyCancellable> = []

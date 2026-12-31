@@ -1,6 +1,3 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 24 24">
-  <g fill="none" stroke="#2e3436" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M3.5 18.5V5.5L9 12l5.5-6.5v13M20.5 11v7.5"/>
-  </g>
-  <circle cx="20.5" cy="5.5" r="1.75" fill="#2e3436"/>
+<g transform="translate(1 5.4) scale(0.028350515) translate(-116.885 -272.2)"><g fill="#2e3436"><g transform="translate(505 511) scale(1.025) matrix(1 0 -0.19 1 0 0)"><path d="M-311 157C-309 -95 -187 -177 -116 -177C-21 -177 -31 -33 -68 78C-139 276 -238 164 -167 19C-120 -80 3 -176 96 -176C198 -176 111 31 111 89" fill="none" stroke="#2e3436" stroke-width="64" stroke-linecap="round"/><path d="M143 89 C143 164 248 151 248 27 V-38 H328 V27 C328 232 79 257 79 89Z"/><circle cx="288" cy="-38" r="40"/><circle cx="288" cy="-178" r="50"/></g></g></g>
 </svg>

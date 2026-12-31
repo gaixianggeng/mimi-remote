@@ -157,13 +157,28 @@ func runTrayCommand(
 	stdoutLimit int,
 	stderrLimit int,
 ) (stdout []byte, stderr []byte, stdoutTruncated bool, err error) {
+	return runTrayCommandWithStart(cmd, cmd.Start, progress, generation, onProgress, stdoutLimit, stderrLimit)
+}
+
+func runTrayCommandWithStart(
+	cmd *exec.Cmd,
+	start func() error,
+	progress *onboardingProgressAccumulator,
+	generation uint64,
+	onProgress func(onboardingCheck),
+	stdoutLimit int,
+	stderrLimit int,
+) (stdout []byte, stderr []byte, stdoutTruncated bool, err error) {
 	out := &boundedTrayOutput{remaining: stdoutLimit}
 	errWriter := newTrayStderrProgressWriter(stderrLimit, progress, generation, onProgress)
 	// A child may exit with inherited writer handles still open in a descendant.
 	cmd.WaitDelay = time.Second
 	cmd.Stdout = out
 	cmd.Stderr = errWriter
-	err = cmd.Run()
+	err = start()
+	if err == nil {
+		err = cmd.Wait()
+	}
 	if err == nil {
 		errWriter.Flush()
 	}

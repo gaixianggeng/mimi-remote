@@ -200,8 +200,19 @@ func TestLinuxMenuSubmenuAndSymbolicStates(t *testing.T) {
 	if linuxTrayIconName(state) != "mimi-remote-attention-symbolic" {
 		t.Fatal("attention symbolic icon missing")
 	}
-	if pixels := linuxTrayPixmap(state); pixels[0].Data[0] != 0 {
+	pixels := linuxTrayPixmap(state)
+	if pixels[0].Data[0] != 0 {
 		t.Fatal("fallback icon has an opaque square")
+	}
+	visible := false
+	for offset := 0; offset < len(pixels[0].Data); offset += 4 {
+		if pixels[0].Data[offset] != 0 {
+			visible = true
+			break
+		}
+	}
+	if !visible {
+		t.Fatal("fallback icon has no visible mark")
 	}
 }
 

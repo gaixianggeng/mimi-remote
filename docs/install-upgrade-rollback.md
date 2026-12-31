@@ -69,11 +69,14 @@ $agentd = "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe"
 
 #### Windows 托盘与 App 的维护调用约定
 
-- 正式签名发行版的 UI 使用已验证发布者、已绑定到当前安装版本的 `agentd.exe`，按参数数组调用 `installer-maintenance modify`。使用普通桌面用户权限，等待退出后重新读取 `status --json` 的 `workspace_confirmed` 和 LAN 状态。已有授权的用户无需再选一次目录。
-- 桌面端从受信安装位置读取 `maintenance-identity.p7m`。这是带内容的 CMS SignedData，UTF-8 JSON 的 schema 为 `mimi.windows.maintenance/v1`。用发布渠道预置信任的代码签名发布者验证唯一签名人和证书链，再核对预期安装版本 `version`、固定角色名 `broker=agentd.exe` 与 `maintenance=Mimi-Remote-Maintenance.exe`。`broker_sha256` 和 `maintenance_sha256` 均指完整签名文件。启动代理前，用同一打开文件校验 Authenticode 和摘要，固定路径各级目录与映像直至启动完成。旧签名收据、可写元数据及任意系统信任的其他发布者均不能替代这些校验。
+- 正式签名发行版的 UI（托盘 `mimi-remote-tray.exe` 与随同正式发布的签名 WinUI 客户端 `Mimi-Remote-Client-<version>-win-x64.zip`）均在编译期嵌入同版本的发布者证书 SHA-256 指纹（托盘通过 `-X main.releasePublisherSHA256=...`，WinUI 通过 `AssemblyMetadata("MimiReleasePublisherSha256", ...)`），并要求正式发行版本号一致；不从磁盘自身路径回退读取发布者签名。验证 `agentd.exe` 身份后，按参数数组调用 `installer-maintenance modify`（普通桌面用户权限），并在退出后继续通过同一个已验证且保持句柄固定的 `agentd.exe` 回读 `status --json --runtime --network-policy`（WinUI 同步回读对应 stage 的 `preflight`，LAN 维护成功且就绪时在同一固定会话内通过已验证代理签发 `pair --network lan --qr-only --json`，并在向导抢占窗口焦点期间暂存已验证票据直至回到同一页面与传输方式时展示，页面导航离开、切换传输或过期即作废）确认 `workspace_confirmed` 与 LAN 状态。任何身份校验失败（含 Modify 非零退出报告身份不匹配或回读阶段触发的身份拒绝）均视为终态：立即清除已验证标记、不继续执行状态/预检回读，并在托盘（`agentController`）与 WinUI（`ClientContext` / `AgentClient`）各维护唯一权威维护拒绝锁存器，在进程启动点直接拦截所有后续常规刷新、排队命令与动作，直至完成一次新的已验证维护运行或重启应用；WinUI 同时抑制维护向导返回焦点触发的常规页面激活预检，确保图像被拒绝或缺失已验证预检时不会跨焦点往返调用常规 `AgentClient`。
+- 桌面端从活跃安装位置读取 `maintenance-identity.p7m`（托盘固定使用自身同目录；WinUI 按与常规 `AgentClient` 相同的来源发现当前安装目录，支持自定义安装目标并拒绝 UNC 路径，但将其严格视为未受信候选目录，不读取或执行卸载/修改命令行）。`maintenance-identity.p7m` 是带内容的 CMS SignedData，UTF-8 JSON 的 schema 为 `mimi.windows.maintenance/v1`。用发布渠道预置信任的代码签名发布者验证唯一签名人和证书链，再核对预期安装版本 `version`、固定角色名 `broker=agentd.exe` 与 `maintenance=Mimi-Remote-Maintenance.exe`。`broker_sha256` 和 `maintenance_sha256` 均指完整签名文件。启动代理前，用同一打开文件校验 Authenticode（WinTrust 强制 `WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000`）和摘要，固定路径各级目录与映像直至维护与状态回读全部完成。旧签名收据、可写元数据及任意系统信任的其他发布者均不能替代这些校验。
+- 进程映像绑定与残余风险：Windows 用户态 Win32 没有按文件句柄直接 `fexecve` 的原语。托盘、WinUI 客户端与 `agentd` 在非提权拉起维护代理或维护向导时，采用 `FILE_SHARE_READ` 目录与映像句柄固定、`\\?\Volume{GUID}` 卷路径、`CreateProcessW(CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT)`（显式句柄继承白名单），并在 `ResumeThread` 前核对 `QueryFullProcessImageNameW(PROCESS_NAME_NATIVE)` 与已验证句柄的 `GetFinalPathNameByHandleW(VOLUME_NAME_NT)` 一致（含 8.3 短路径规范化后指向同一非重解析文件标识）、且重新打开的映像具有相同的 `VolumeSerialNumber` 与 `FileIndex`；任一不匹配即 `TerminateProcess` 失败关闭，不让目标代码运行。`Mimi-Remote-Maintenance.exe` 在 `modify` 模式下同样从 `{srcexe}` 句柄保留 `\\?\Volume{GUID}` 卷路径（`VOLUME_NAME_GUID`），在启动前以 `FILE_SHARE_READ`（`fmShareDenyWrite`）固定同目录 `agentd.exe`、拒绝重解析点并校验其卷 GUID 最终路径一致，随后 `stop`、`installer-maintenance` 与 `up --installer-bootstrap` 全部仅通过该已固定句柄对应的 `\\?\Volume{GUID}` 路径启动（盘符路径仅保留给 Windows 防火墙与计划任务 API 所需）；因 Inno Setup 6 Pascal Script 在维持无控制台输出捕获契约（`ExecAndCaptureOutput`）下不具备安全的原生结构体指针封送以执行 `CREATE_SUSPENDED` 挂起前核验，向导内部子进程依赖 UI/代理与向导自身全程持有的 `FILE_SHARE_READ` 目录与映像句柄固定，不重新解析盘符。经卷 GUID 启动的 `agentd` 在防火墙策略查询时从已验证文件句柄派生规范盘符路径（`GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`），在受管服务对端归属校验时比较文件标识（`VolumeSerialNumber` + `FileIndex`）与非重解析句柄的规范内核原生路径，避免卷 GUID、盘符与 8.3 短路径字面不一致，同时拒绝不同文件标识的副本。残余风险：已获得本机管理员权限、`SeDebugPrivilege` 或内核过滤驱动能力的攻击者可跨用户态边界篡改进程，超出普通桌面用户隔离模型；该进程绑定逻辑在 `windows-latest` CI 上由 Go 与 .NET 原生测试实测校验。
+- 生命周期固定与 UAC 边界：短时只读回读（`status`、`preflight`、`pair`）绑定到 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 并通过 `QueryInformationJobObject(JobObjectBasicAccountingInformation)` 确认 `ActiveProcesses == 0`（取消或超时后在有界时间内等待全部子进程树退出并只排空一次输出管道）。交互式 `installer-maintenance modify` 同样绑定 Job Object 与 I/O 完成端口并在释放目录/映像固定句柄前通过 `ActiveProcesses == 0` 确认全部向导子进程退出，但不设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、也不在 WinUI 关闭或托盘等待期间强杀正在应用变更的 Inno 进程，避免在停止服务后、重启服务前中断向导，或使提权防火墙规则与注册表标记失步；WinUI 在维护运行期间也会阻止直接退出窗口。UAC 审批通过后由系统 AppInfo 启动的短时提权子进程（`enable-lan` / `disable-lan`）位于非提权 Job Object 之外，其在 `configure-firewall.ps1` 中独立验证 `maintenance-identity.p7m` 的 CMS 密码学签名（`SignedCms.CheckSignature($true)`）、把唯一签名人叶证书的 SHA-256 精确固定为编译进签名维护映像的发布者指纹（不构建系统证书链）、核对收据 schema/版本/角色并拒绝重解析点，并在规则核验完成前自行校验并持有 `agentd.exe` 与 `Mimi-Remote-Maintenance.exe` 的 `FileShare.Read` 句柄锁。
 - 安装器构建先签名独立的 `Mimi-Remote-Maintenance.exe`，再把完整文件的 SHA-256 编入同版签名 agentd。代理只从自身安装目录打开这个固定文件，核对摘要并在同一文件句柄上通过 Windows Authenticode 验证。校验到维护结束期间固定目录和映像，拒绝重解析点。卸载程序、注册表命令、下载目录和 PATH 均不参与选择。调用方须先验证代理本身的可信身份。
-- Modify 的目录确认和核心服务操作以普通用户运行。仅修改防火墙时，代理再次验证同一维护映像，并向 UAC 提交固定动作。提升权限的程序从实际安装目录读取签名收据，核对发布者、版本和两个固定映像的摘要后，只为该目录的 agentd 管理 Private/LocalSubnet 规则。标准用户可在 UAC 中使用管理员凭据。
-- 无签名构建、维护程序缺失、身份校验失败或旧桌面端缺少可信代理入口时，显示下载正式安装包的指引。UI 不执行安装路径、注册表或诊断信息中的命令。恢复入口为[桌面端正式下载](https://github.com/gaixianggeng/mimi-remote/releases/latest)。
+- Modify 的目录确认和核心服务操作以普通用户运行。仅修改防火墙时，代理再次验证同一维护映像，并向 UAC 提交固定动作；若用户取消 UAC，Inno（即使后续服务引导亦失败仍保留取消标记）与代理会向上传递独立退出码 `1223`，调用方在任何已启动向导退出后（含取消场景）仍通过已固定代理回读最新状态以保留部分已生效改动（例如已确认的代码目录），但仅当新鲜 `--network-policy` 检查（与 Windows 冷启动策略预算一致，允许 30 秒，外层调用预留 45 秒）明确返回 `policy_checked=true`、`policy_ok=true`、`firewall_valid=true`、无检查错误且额外不安全规则数为 `0` 时，才报告专用网络 LAN 修复成功。默认安装且处于专用网络但尚未创建规则（`lan_disabled`）时，WinUI 配对页与向导页首次启用同一局域网也会经由受信 Modify 完成；托盘在目录已确认后也提供独立的专用局域网开启/修复入口，复用同一受信维护链路与 LAN 回读校验。
+- 无签名构建、启动时缺少 `agentd.exe`（含 WinUI `Unconfigured` 门禁状态）、维护程序缺失、身份校验失败或旧桌面端缺少可信代理入口时，托盘与 WinUI 均提供不依赖代理的本地恢复入口与官方下载指引，不执行安装路径、注册表或诊断信息中的命令。恢复入口为[桌面端正式下载](https://github.com/gaixianggeng/mimi-remote/releases/latest)。
+- 已知限制与后续跟踪（Baseline 启动、常规刷新与计划任务宿主注册，跟踪于 #1160）：当前主干（`main`）既有的常规启动与页面刷新行为仍会直接调用未做维护收据校验的 `agentd.exe`——包括 WinUI 启动预检及常规页面刷新（`ClientContext` 通过 `AgentClient.FindExecutable()` 从当前用户卸载注册表 `InstallLocation`、默认安装目录或应用目录解析 `agentd.exe`），以及托盘启动 `bootstrap()` 与维护未触发身份拒绝前的常规定时状态刷新（`agentController` 启动同目录 `agentd.exe`）；同样属于主干基线（`2c6342f`）的还包括安装器与维护向导共用的计划任务登记（`packaging/windows/installer-common.iss` 调用 `register-service.ps1` 注册并由任务计划启动 `mimi-agent-host.exe`），该无窗口宿主二进制尚未纳入 `maintenance-identity.p7m`（`mimi.windows.maintenance/v1`）签名收据与计划任务启动期身份强制校验。上述先于本 PR 存在的基线行为统一由 #1160 跟踪收口，不在本次“受信安装维护入口”改动中重写；本轮已保证所有维护调用、维护后状态/预检/配对回读均严格经由固定验证代理执行，并在维护身份拒绝后锁存独立状态以阻止所有后续可执行动作与托盘定时刷新。
 
 ### macOS 首次安装（推荐）
 
@@ -303,6 +306,10 @@ agentd start
 
 Linux 桌面安装同时提供顶栏托盘、自启动入口和本机管理面板，使用方法与 GNOME/KDE/Waybar 支持边界见 [Linux 桌面托盘](linux-tray.md)。
 
+### Linux 可选的 Antigravity 适配器
+
+Linux Release 包不包含可选的 `mimi-agy-adapter`，普通安装和其他助手不受影响。已安装并登录 `agy` 的用户可按[Antigravity 适配器 Linux 说明](../bridges/agy-acp/README.md#linux)，用与主机版本一致的源码和固定 Bun 版本安装到当前用户的 `~/.local/bin`（无需 `sudo`），再显式启用通道、重启服务并在手机端选择 Antigravity。安装器不会覆盖已有文件、读取凭据或修改主机配置；停用与回滚步骤见同一文档。
+
 Linux Release 包同时包含 agentd、同版本的 Tailcat 辅助程序、托盘、user-systemd 模板和安装脚本，不使用 Homebrew。下面示例明确指定版本，校验 `checksums.txt` 后再安装，避免“latest”在无人确认时升级：
 
 ```bash
@@ -411,17 +418,9 @@ rm -rf -- "$HOME/.config/mimi-remote"
 
 正式 tag 依赖 GitHub、Homebrew Tap 和 Apple Developer 三组外部资源：canonical 主仓库必须是 PUBLIC 的 `gaixianggeng/mimi-remote`，`gaixianggeng/homebrew-tap` 也必须是 PUBLIC，并且主仓库 Secret `TAP_DEPLOY_KEY` 对应的公钥必须作为可写 Deploy Key 安装在 Tap。仓库删除与改名是独立于代码合并的短维护窗口人工操作，具体顺序见[中文仓库改名 runbook](operations/github-repository-rename-runbook.zh-CN.md)。Deploy Key 只授权这一个仓库，避免把维护者账号的广域 PAT 放进公开仓库 Actions。
 
-正式发布只接受官方仓库的 `vX.Y.Z` tag，而且 tag 指向的 commit 必须已经进入当前 `origin/main`。为避免非 main tag 携带并执行它自己的高权限 workflow，单纯 push tag 不再触发正式发布；维护者通过 `repository_dispatch:release` 传入 tag，GitHub 固定从默认分支加载 workflow。workflow 会先 checkout 受信的 main SHA 并运行不读取任何 Secret 的 `source-trust` job，确认 checker 自身、workflow SHA 和当前 `origin/main` 一致，再用 `git merge-base --is-ancestor` 验证目标 tag 来源；后续 macOS 发布和 Windows 安装器兼容性验证都依赖该结果并绑定只允许 `main` 的 `production-release` Environment。仓库 ruleset 另外禁止删除或改写 `v*` tag；部分失败只允许在同一个 tag、同一个 commit 上重跑。
+正式发布只接受官方仓库的 `vX.Y.Z` tag，而且 tag 指向的 commit 必须已经进入当前 `origin/main`。为避免非 main tag 携带并执行它自己的高权限 workflow，单纯 push tag 不再触发正式发布；维护者通过 `repository_dispatch:release` 传入 tag、草稿 ID 与 Studio 签名回执，GitHub 固定从默认分支加载 workflow。workflow 会先 checkout 受信的 main SHA 并运行不读取任何 Secret 的 `source-trust` job，确认 checker 自身、workflow SHA 和当前 `origin/main` 一致，再用 `git merge-base --is-ancestor` 验证目标 tag 来源；后续草稿验证和 Windows 安装器兼容性验证都依赖该结果并绑定只允许 `main` 的 `production-release` Environment。仓库 ruleset 另外禁止删除或改写 `v*` tag；部分失败只允许在同一个 tag、同一个 commit 上重跑。
 
-macOS 产物还必须配置以下 GitHub Actions Secrets：
-
-| Secret | 内容 | 权限边界 |
-| --- | --- | --- |
-| `MACOS_SIGN_P12` | `Developer ID Application` 证书与私钥导出的 PKCS#12，再整体 base64 | 用于签名 agentd Darwin 二进制、Mac App 和 DMG |
-| `MACOS_SIGN_PASSWORD` | PKCS#12 导出密码 | 不写文件、不输出日志 |
-| `MACOS_NOTARY_KEY` | App Store Connect API `.p8` 私钥的 base64 | 只用于 Apple notarization |
-| `MACOS_NOTARY_KEY_ID` | 10 位 API Key ID | 与 `.p8` 配套 |
-| `MACOS_NOTARY_ISSUER_ID` | App Store Connect Issuer UUID | 与 `.p8` 配套 |
+macOS 签名与公证配置保留在 Mac Studio。按 [Studio 正式发布流程](operations/studio-release.md)构建、签署回执，再从维护者工作站上传草稿。GitHub Release 不再依赖托管 Mac 或 Apple 签名 Secrets。
 
 Windows 安装器可选配置以下 Authenticode Secrets：
 
@@ -432,11 +431,11 @@ Windows 安装器可选配置以下 Authenticode Secrets：
 
 Windows verify job 构建后台程序和自包含 WinUI 客户端，编译 Inno Setup，并校验 SHA-256、载荷清单和签名模式。安装包、Tailcat 辅助程序和 WinUI 客户端的版本必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、摘要和元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。
 
-Release 的 verify job 会在构建前解码到临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。正式 job 会先生成并公证 universal Mac DMG，再由 GoReleaser 构建 Darwin 二进制、完成 Developer ID 签名及 Apple 公证、生成归档、摘要和 Formula。Linux 实包检查通过后，发布任务把归档与已经通过 Gatekeeper 校验的 DMG 上传到同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
+Studio 会在构建前解码到内存盘上的临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。Studio 会先生成并公证 universal Mac DMG，再由 GoReleaser 构建 Darwin 二进制、完成 Developer ID 签名及 Apple 公证、生成归档、摘要和 Formula。Linux 实包检查通过后，发布任务核对签名回执及草稿附件并公开同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
 
 公开附件前，产物门禁会从两个 Darwin 归档重新解包 `agentd`，执行 `codesign --verify --strict`，并要求存在 `Developer ID Application` Authority、TeamIdentifier、identifier + certificate anchor 形式的稳定 designated requirement，同时拒绝 cdhash-only 身份。Mac DMG 会另外验证 `arm64/x86_64` 双架构、内嵌 `agentd`、LaunchAgent、Applications 拖放入口、Developer ID、notarization ticket 和 Gatekeeper 结果。任一步失败都会让 tag workflow 失败，不能把未签名或未公证产物视为成功 Release。
 
-Release workflow 会在 GoReleaser 前读取 GitHub API JSON，检查两个仓库的 `visibility=public` / `private=false`，再使用 Deploy Key 对 Tap `main` 执行 dry-run push 验证写权限，不在日志中回显私钥或 API JSON 原文。如果只需在本地验证 JSON 分支而不连接 GitHub，执行：
+Release workflow 会在公开草稿前读取 GitHub API JSON，检查两个仓库的 `visibility=public` / `private=false`，再使用 Deploy Key 对 Tap `main` 执行 dry-run push 验证写权限，不在日志中回显私钥或 API JSON 原文。如果只需在本地验证 JSON 分支而不连接 GitHub，执行：
 
 ```bash
 bash ./scripts/check-release-prerequisites.sh --self-test

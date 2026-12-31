@@ -53,22 +53,35 @@ enum NotificationContentRewriter {
         notification: LockScreenApprovalNotification,
         entry: NotificationTitleCache.Entry?,
         showsHostName: Bool = false,
+        sourceName: String? = nil,
         localize: (String) -> String
     ) -> Bool {
         switch notification.event {
         case .completed, .interrupted, .failed:
             guard let key = bodyLocalizationKey(for: notification) else { return false }
+            // 旧 Provider 只用 session_tag 分组。扩展可用现有匿名字段补齐来源，
+            // 让同名、同线程号的两台电脑在通知中心保持独立。
+            content.threadIdentifier = [notification.profileID, notification.runtime.rawValue,
+                                        notification.sessionTag].joined(separator: ".")
             let result = localize(key)
             if notification.event != .failed { content.sound = nil }
             content.interruptionLevel = .active
             guard result != key, !result.isEmpty else { return true }
-            var details: [String] = []
-            if let entry, !entry.title.isEmpty { details.append(entry.title) }
-            details.append(runtimeDisplayName(notification.runtime))
-            if showsHostName, let entry, !entry.hostName.isEmpty { details.append(entry.hostName) }
+            let runtime = runtimeDisplayName(notification.runtime)
+            let host = sourceName ?? entry?.hostName ?? ""
+            let title = entry?.title ?? ""
             content.title = result
             content.subtitle = ""
-            content.body = details.joined(separator: " · ")
+            if title.isEmpty, host.isEmpty {
+                let fallbackKey = "push.message.body.no_title_or_source"
+                let format = localize(fallbackKey)
+                if format != fallbackKey, !format.isEmpty {
+                    content.body = String(format: format, runtime)
+                }
+                return true
+            }
+            let details = [title, runtime, showsHostName || title.isEmpty ? host : ""]
+            content.body = details.filter { !$0.isEmpty }.joined(separator: " · ")
             return true
         case .pending, .holderWaiting, .resolved:
             break

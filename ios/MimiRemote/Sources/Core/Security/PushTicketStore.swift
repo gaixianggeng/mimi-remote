@@ -9,11 +9,16 @@ import Security
 /// 首次解锁后可读、且不参与备份迁移到别的设备。
 struct PushTicketStore {
     private let service = "com.gaixianggeng.mimiremote"
-    private let account = "push-ticket"
+    private let account: String
     private let keychain: any KeychainOperating
 
-    init(keychain: any KeychainOperating = SystemKeychainOperations()) {
+    init(keychain: any KeychainOperating = SystemKeychainOperations(), account: String = "push-ticket") {
         self.keychain = keychain
+        self.account = account
+    }
+
+    func source(_ profile: String, installation: String) -> Self {
+        Self(keychain: keychain, account: "push-source-v2.\(installation).\(profile)")
     }
 
     func load() -> String? {

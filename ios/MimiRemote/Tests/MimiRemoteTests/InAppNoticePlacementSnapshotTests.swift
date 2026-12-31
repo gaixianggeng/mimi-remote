@@ -4,20 +4,53 @@ import UIKit
 import XCTest
 @testable import MimiRemote
 
-/// #738：一次性提示落在导航栏和会话页状态卡片下方。
+/// #738：一次性提示避开系统导航栏和状态卡片，也要避开单独出现的会话悬浮顶栏。
 ///
 /// 位置来自真实 UINavigationBar 的下沿和页面登记的常驻区域，所以必须放进窗口里渲染；
 /// 离屏 SwiftUI 快照没有导航栏，也等不到几何回调。
 @MainActor
 final class InAppNoticePlacementSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testToastClearsNavigationBarAndStatusCardOnIPhoneDark() async throws {
+        let image = try await renderToast(floatingHeader: false)
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testToastClearsFloatingHeaderWithoutStatusCardOnIPhoneDark() async throws {
+        let image = try await renderToast(floatingHeader: true)
+        assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    private func renderToast(floatingHeader: Bool) async throws -> UIImage {
         let size = CGSize(width: 390, height: 420)
-        let image = try await renderInWindow(size: size) {
-            NavigationStack(path: .constant([1])) {
-                Color.clear
-                    .navigationDestination(for: Int.self) { _ in
-                        self.conversationLikePage
+        let snapshot = try await renderDarkFeedback(
+            size: size,
+            upperID: floatingHeader ? "sessionDetail.floatingCapsuleHeader" : "conversation.errorBanner",
+            lowerID: "inAppToast"
+        ) { theme in
+            Group {
+                if floatingHeader {
+                    let store = SessionStore(
+                        appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+                    )
+                    // 由生产顶栏自己登记保护区域，不让错误卡或系统导航栏兜底。
+                    self.conversationLikePage(showsStatusCard: false)
+                        .snapshotConversationDetail(
+                            size: size, store: store, theme: theme, keyboardVisible: false, scheme: .dark
+                        )
+                } else {
+                    NavigationStack(path: .constant([1])) {
+                        Color.clear.navigationDestination(for: Int.self) { _ in
+                            self.conversationLikePage(showsStatusCard: true)
+                                .navigationTitle(L10n.text("ui.session"))
+                                .navigationBarTitleDisplayMode(.inline)
+                                .toolbar {
+                                    ToolbarItem(placement: .topBarTrailing) {
+                                        Button {} label: { Image(systemName: "ellipsis") }
+                                    }
+                                }
+                        }
                     }
+                }
             }
             .inAppToast(
                 InAppToast(feedback: OperationFeedback(kind: .info, message: L10n.text("ui.goal_updated"))) { _ in },
@@ -25,22 +58,30 @@ final class InAppNoticePlacementSnapshotTests: SimplifiedChineseSnapshotTestCase
             )
             .inAppNoticePlacementScope()
         }
-        assertSnapshot(of: image, as: .image(precision: 0.98))
+        if floatingHeader {
+            XCTAssertNil(snapshot.navigationBottom, "悬浮顶栏场景应隐藏系统导航栏")
+        } else {
+            let navigationBottom = try XCTUnwrap(snapshot.navigationBottom, "应显示贴顶的系统导航栏")
+            XCTAssertLessThanOrEqual(navigationBottom, snapshot.upper.minY)
+        }
+        XCTAssertGreaterThanOrEqual(snapshot.lower.minY, snapshot.upper.maxY, "提示不能遮挡顶栏或状态卡片")
+        return snapshot.image
     }
 
-    private var conversationLikePage: some View {
+    private func conversationLikePage(showsStatusCard: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 代表会话页顶部状态条：卡片里有用户要点的按钮。
-            ErrorPresentationBanner(
-                presentation: UserFacingError(rawMessage: L10n.text("ui.approval_failed_websocket_not_connected")),
-                isReconnecting: false,
-                onReconnect: {},
-                onDismiss: {}
-            )
-            .inAppNoticeProtectedRegion()
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+            if showsStatusCard {
+                ErrorPresentationBanner(
+                    presentation: UserFacingError(rawMessage: L10n.text("ui.approval_failed_websocket_not_connected")),
+                    isReconnecting: false,
+                    onReconnect: {},
+                    onDismiss: {}
+                )
+                .inAppNoticeProtectedRegion()
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+            }
             ForEach(0..<6, id: \.self) { index in
                 Text(L10n.format("ui.session_renamed_to_value", "\(index)"))
                     .padding(.horizontal, 16)
@@ -48,20 +89,19 @@ final class InAppNoticePlacementSnapshotTests: SimplifiedChineseSnapshotTestCase
             }
             Spacer(minLength: 0)
         }
-        .navigationTitle(L10n.text("ui.session"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {} label: { Image(systemName: "ellipsis") }
-            }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private func renderInWindow<Content: View>(
+extension SimplifiedChineseSnapshotTestCase {
+    /// 同一个窗口测量上下两个控件并截图，不为几何断言重新挂载 SwiftUI。
+    func renderDarkFeedback<Content: View>(
         size: CGSize,
-        @ViewBuilder content: () -> Content
-    ) async throws -> UIImage {
-        let suiteName = "InAppNoticePlacementSnapshotTests.Theme.\(UUID().uuidString)"
+        upperID: String,
+        lowerID: String,
+        @ViewBuilder content: (ThemeStore) -> Content
+    ) async throws -> (image: UIImage, upper: CGRect, lower: CGRect, navigationBottom: CGFloat?) {
+        let suiteName = "FeedbackSnapshotTests.Theme.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
@@ -69,33 +109,15 @@ final class InAppNoticePlacementSnapshotTests: SimplifiedChineseSnapshotTestCase
         themeStore.mode = .dark
         let tokens = themeStore.tokens(for: .dark)
 
-        let host = UIHostingController(
-            rootView: content()
-                .environmentObject(themeStore)
-                .environment(\.colorScheme, .dark)
-                .environment(\.horizontalSizeClass, .compact)
-                .background(tokens.background)
+        let view = content(themeStore)
+            .environmentObject(themeStore)
+            .environment(\.colorScheme, .dark)
+            .environment(\.horizontalSizeClass, .compact)
+            .background(tokens.background)
+        let snapshot = try await renderVisibleSnapshot(
+            of: view, size: size, scheme: .dark, sizeClass: .compact, visible: [upperID, lowerID],
+            ready: { _, frames in frames[0].maxY <= frames[1].minY }
         )
-        host.overrideUserInterfaceStyle = .dark
-        host.safeAreaRegions = []
-        let windowScene = try XCTUnwrap(
-            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        )
-        let window = UIWindow(windowScene: windowScene)
-        window.frame = CGRect(origin: .zero, size: size)
-        window.overrideUserInterfaceStyle = .dark
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-
-        host.view.frame = window.bounds
-        // 等导航栏布局、卡片登记几何、提示重新测量这几轮更新落定。
-        for _ in 0..<30 {
-            host.view.layoutIfNeeded()
-            try await Task.sleep(nanoseconds: 16_000_000)
-        }
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
-        }
+        return (snapshot.image, snapshot.frames[0], snapshot.frames[1], snapshot.navigationBottom)
     }
 }

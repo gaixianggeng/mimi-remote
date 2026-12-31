@@ -343,6 +343,11 @@ func mergeGatewayAllowedThreadWithVersion(
 	}
 
 	existing = normalizeAllowedThreadRestrictionBits(existing)
+	if incoming.pushSeededOnly && hasLiveExisting {
+		// 旧通知的目录不是新证据。否则反复定位能把已移动或目录缺失的线程重新指回旧快照。
+		incoming.cwd, incoming.scopeID = existing.cwd, existing.scopeID
+		incoming.cwdMissing = existing.cwdMissing
+	}
 	pathRestored := existing.cwdMissing && !incoming.cwdMissing
 	incoming.readOnlySubagent = incoming.readOnlySubagent || existing.readOnlySubagent
 	incoming.readOnlyBrowseScope = incoming.readOnlyBrowseScope || existing.readOnlyBrowseScope

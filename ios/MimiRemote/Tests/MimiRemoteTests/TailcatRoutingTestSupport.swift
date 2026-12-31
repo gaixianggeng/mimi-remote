@@ -54,7 +54,37 @@ enum TailcatRuntimeStubError: LocalizedError, Equatable {
     case closeFailed
 }
 
+/// 生产运行时的 activatePrepared 在独立 actor 上同步执行。仅阻塞该 actor，主线程仍可模拟前台恢复。
+final class PairingActivationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var blocked = false
+
+    var isBlocking: Bool { lock.withLock { blocked } }
+
+    func wait() throws {
+        lock.withLock { blocked = true }
+        defer { lock.withLock { blocked = false } }
+        guard semaphore.wait(timeout: .now() + 10) == .success else {
+            throw TailcatRuntimeStubError.timedOut
+        }
+    }
+
+    func release() {
+        semaphore.signal()
+    }
+}
+
 actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
+    private var activationGate: PairingActivationGate?
+    private var losePreparedOnActivation = false
+    private(set) var startedAddresses: [String] = []
+
+    func interceptNextActivation(gate: PairingActivationGate? = nil, losingPrepared: Bool = false) {
+        activationGate = gate
+        losePreparedOnActivation = losingPrepared
+    }
+
     private var startResults: [Result<String, TailcatRuntimeStubError>]
     private var starts = 0
     private let blockedStartCall: Int?
@@ -65,6 +95,7 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     private var preparedEndpoint: String?
     private var preparedPreviousAddress: String?
     private var healthy = true
+    private var discoPingTimeoutLog: [Int] = []
     private var activeEngineCount = 0
     private var maximumActiveEngineCount = 0
     private var blocksCurrentEndpoint = false
@@ -87,6 +118,7 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 
     func start(address: String, privateKey: String) async throws -> String {
+        startedAddresses.append(address)
         closeActiveEngine()
         let endpoint = try await nextEndpoint()
         installActiveEngine(endpoint: endpoint, address: address)
@@ -134,6 +166,15 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 
     func activatePrepared(endpoint: String) throws {
+        let gate = activationGate
+        activationGate = nil
+        try gate?.wait()
+        if losePreparedOnActivation {
+            losePreparedOnActivation = false
+            closeActiveEngine()
+            preparedEndpoint = nil
+            preparedPreviousAddress = nil
+        }
         guard preparedEndpoint == endpoint, activeEndpoint == endpoint else {
             throw TailcatRuntimeStubError.startFailed
         }
@@ -166,8 +207,17 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
     }
 
     func discoPing() throws -> TailcatDiscoPingPayload {
+        try discoPing(timeoutSeconds: TailcatExperimentRuntime.defaultDiscoPingTimeoutSeconds)
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> TailcatDiscoPingPayload {
+        discoPingTimeoutLog.append(timeoutSeconds)
         guard healthy else { throw TailcatRuntimeStubError.unhealthy }
         return TailcatDiscoPingPayload(path: "direct", latencyMillis: 1, derpRegionCode: nil)
+    }
+
+    func recordedDiscoPingTimeouts() -> [Int] {
+        discoPingTimeoutLog
     }
 
     func stop() async throws {
@@ -310,6 +360,65 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
         activeAddress = nil
         activeEngineCount -= 1
     }
+}
+
+actor TailcatDiscoSpyRuntime: TailcatExperimentRuntimeProtocol {
+    private var endpoint: String?
+    private let configuredEndpoint: String
+    private var pingCount = 0
+
+    init(endpoint: String) {
+        self.configuredEndpoint = endpoint
+    }
+
+    func start(address: String, privateKey: String) async throws -> String {
+        endpoint = configuredEndpoint
+        return configuredEndpoint
+    }
+
+    func prepare(address: String, privateKey: String) async throws -> String {
+        endpoint = configuredEndpoint
+        return configuredEndpoint
+    }
+
+    func activatePrepared(endpoint: String) throws {}
+    func discardPrepared(endpoint: String) async throws -> String? { nil }
+    func hasPrepared(endpoint: String) async -> Bool { false }
+    func currentEndpoint() async -> String? { endpoint }
+
+    func discoPing() throws -> TailcatDiscoPingPayload {
+        pingCount += 1
+        return TailcatDiscoPingPayload(path: "direct", latencyMillis: 12, derpRegionCode: nil)
+    }
+
+    func stop() async throws { endpoint = nil }
+    func stop(ifCurrentEndpoint endpoint: String) throws {
+        if self.endpoint == endpoint { self.endpoint = nil }
+    }
+
+    func discoPingCount() -> Int { pingCount }
+    func resetCounters() { pingCount = 0 }
+}
+
+final class RecordingTailcatProxy: TailcatProxyProtocol, @unchecked Sendable {
+    let localEndpoint: String
+    private let lock = NSLock()
+    private var timeouts: [Int] = []
+
+    init(localEndpoint: String) {
+        self.localEndpoint = localEndpoint
+    }
+
+    var recordedDiscoPingTimeouts: [Int] {
+        lock.withLock { timeouts }
+    }
+
+    func discoPing(timeoutSeconds: Int) throws -> String {
+        lock.withLock { timeouts.append(timeoutSeconds) }
+        return #"{"path":"direct","latency_millis":17}"#
+    }
+
+    func close() throws {}
 }
 
 final class TailcatProxyFactoryRecorder: @unchecked Sendable {

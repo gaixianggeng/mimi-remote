@@ -85,17 +85,10 @@ func (b *codexGatewayBroker) finishQueuedAttemptLocked(attempt *brokerQueuedAtte
 	}
 }
 
-type brokerQueueReplyFieldPresent bool
-
-func (present *brokerQueueReplyFieldPresent) UnmarshalJSON([]byte) error {
-	*present = true
-	return nil
-}
-
-// observeQueuedResponse 在网关释放请求 ID 或丢弃迟到响应前处理回执。
+// 在网关释放请求 ID 或丢弃迟到响应前处理回执。result 为 null 也算存在，
 // 仅格式完整且不带 result 的 RPC 错误用于判定提交被拒绝。
-func (b *codexGatewayBroker) observeQueuedResponse(messageType int, payload []byte) bool {
-	if messageType != websocket.TextMessage {
+func (b *codexGatewayBroker) observeQueuedReply(messageType int, frame *appServerGatewayFrame) bool {
+	if messageType != websocket.TextMessage || frame == nil || frame.ID == nil || strings.TrimSpace(frame.Method) != "" {
 		return false
 	}
 	b.mu.Lock()
@@ -104,17 +97,8 @@ func (b *codexGatewayBroker) observeQueuedResponse(messageType int, payload []by
 	if !hasAttempts {
 		return false
 	}
-	var frame struct {
-		ID     *json.RawMessage             `json:"id"`
-		Method string                       `json:"method"`
-		Result brokerQueueReplyFieldPresent `json:"result"`
-		Error  json.RawMessage              `json:"error"`
-	}
-	if json.Unmarshal(payload, &frame) != nil || frame.ID == nil || strings.TrimSpace(frame.Method) != "" {
-		return false
-	}
 	requestID := gatewayRequestIDKey(frame.ID)
-	rejected := !bool(frame.Result) && isValidJSONRPCErrorObject(frame.Error)
+	rejected := len(frame.Result) == 0 && isValidJSONRPCErrorObject(frame.Error)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	attempt := b.queuedAttempts[requestID]

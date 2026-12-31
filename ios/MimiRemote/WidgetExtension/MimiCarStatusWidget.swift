@@ -74,11 +74,8 @@ private struct MimiCarStatusWidgetView: View {
     }
 
     private var identityRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text("MIMI")
-                .font(.caption2.weight(.bold))
-                .tracking(0.8)
-                .foregroundStyle(Color(red: 0.45, green: 0.24, blue: 0.88))
+        HStack(alignment: .center, spacing: 6) {
+            MimiLoopMark(width: 25)
                 .widgetAccentable()
 
             Spacer(minLength: 4)

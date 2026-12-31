@@ -38,9 +38,12 @@ struct ImageAnnotationEditor: View {
             .background(Color.black.opacity(colorScheme == .dark ? 1 : 0.92))
             .navigationTitle(L10n.text("ui.annotate_image"))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(tokens.surface, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.text("ui.cancel")) { onCancel() }
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10n.text("ui.done")) { onDone(renderedImage()) }

@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,12 +41,14 @@ type LocateRecord struct {
 	ReadOnly  bool   `json:"read_only,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
 	// TurnID 只用于读取 #706 前已经落盘的记录。
-	TurnID       string    `json:"turn_id,omitempty"`
-	Event        string    `json:"event,omitempty"`
-	ApprovalKind string    `json:"approval_kind,omitempty"`
-	DeviceIDs    []string  `json:"device_ids"`
-	CreatedAt    time.Time `json:"created_at"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	TurnID        string            `json:"turn_id,omitempty"`
+	Event         string            `json:"event,omitempty"`
+	ApprovalKind  string            `json:"approval_kind,omitempty"`
+	DeviceIDs     []string          `json:"device_ids"`
+	Subscriptions map[string]string `json:"subscriptions,omitempty"`
+	Protected     bool              `json:"-"` // 当前请求属于 v2，调用方还须按现有作用域重新验权。
+	CreatedAt     time.Time         `json:"created_at"`
+	ExpiresAt     time.Time         `json:"expires_at"`
 }
 
 func (r LocateRecord) allowsDevice(deviceID string) bool {
@@ -74,13 +78,15 @@ type RouteStore struct {
 	// 内存更新（Insert）与落盘（Flush）分离：入站网关帧和审批 broker 只做内存插入，
 	// 磁盘写入由投递 goroutine 调用 Flush 完成，不可控的磁盘耗时不会进入网关关键路径。
 	// writeMu 串行化落盘并保证快照按生成顺序写入；mu 只保护内存记录与待写快照。
-	writeMu    sync.Mutex
-	writtenSeq uint64
-	failures   int
-	mu         sync.Mutex
-	records    map[string]LocateRecord
-	dirty      []byte
-	dirtySeq   uint64
+	writeMu       sync.Mutex
+	writtenSeq    uint64
+	failures      int
+	mu            sync.Mutex
+	records       map[string]LocateRecord
+	dirty         []byte
+	dirtySeq      uint64
+	evictions     atomic.Uint64
+	writeFailures atomic.Uint64
 }
 
 // NewRouteStore 永不失败：文件损坏或不可读时记录一次日志后按空记录继续。
@@ -98,13 +104,13 @@ func (s *RouteStore) load(now time.Time) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("push bridge 通知定位记录不可读，按空记录继续 err=%v", err)
+			log.Printf("push bridge 通知定位记录不可读，按空记录继续")
 		}
 		return
 	}
 	var records []LocateRecord
 	if err := json.Unmarshal(raw, &records); err != nil {
-		log.Printf("push bridge 通知定位记录损坏，按空记录继续 err=%v", err)
+		log.Printf("push bridge 通知定位记录损坏，按空记录继续")
 		return
 	}
 	for _, record := range records {
@@ -141,6 +147,7 @@ func (s *RouteStore) Insert(now time.Time, record LocateRecord) bool {
 		s.evictOldestLocked()
 	}
 	record.DeviceIDs = append([]string(nil), record.DeviceIDs...)
+	record.Subscriptions = maps.Clone(record.Subscriptions)
 	s.records[record.ID] = record
 	encoded, err := s.snapshotLocked()
 	if err == nil && encoded != nil {
@@ -150,7 +157,8 @@ func (s *RouteStore) Insert(now time.Time, record LocateRecord) bool {
 	}
 	s.mu.Unlock()
 	if err != nil {
-		log.Printf("push bridge 通知定位记录无法编码 err=%v", err)
+		s.writeFailures.Add(1)
+		log.Printf("push bridge 通知定位记录无法编码")
 	}
 	return true
 }
@@ -190,6 +198,7 @@ func (s *RouteStore) Get(id string) (LocateRecord, bool) {
 		return LocateRecord{}, false
 	}
 	record.DeviceIDs = append([]string(nil), record.DeviceIDs...)
+	record.Subscriptions = maps.Clone(record.Subscriptions)
 	return record, true
 }
 
@@ -222,6 +231,7 @@ func (s *RouteStore) evictOldestLocked() {
 	}
 	if oldestID != "" {
 		delete(s.records, oldestID)
+		s.evictions.Add(1)
 	}
 }
 
@@ -261,8 +271,9 @@ func (s *RouteStore) write(encoded []byte) bool {
 		return true
 	}
 	s.failures++
+	s.writeFailures.Add(1)
 	if s.failures <= routeWriteLogCap {
-		log.Printf("push bridge 通知定位记录写入失败 err=%v", err)
+		log.Printf("push bridge 通知定位记录写入失败")
 	}
 	if s.failures == routeWriteLogCap {
 		log.Printf("push bridge 通知定位记录连续写入失败，后续同类错误不再记录")

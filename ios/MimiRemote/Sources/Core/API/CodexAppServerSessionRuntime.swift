@@ -90,6 +90,14 @@ enum CodexAppServerSessionRuntimeError: LocalizedError {
     }
 }
 
+/// Pi 的回执按 thread + clientUserMessageId 查找。首轮发送失败也不能丢掉已创建的线程。
+struct PiInitialTurnFailure: LocalizedError {
+    let response: CreateSessionResponse
+    let underlying: Error
+
+    var errorDescription: String? { underlying.localizedDescription }
+}
+
 struct CodexAppServerScanCursor: Hashable {
     let cwd: String?
     let cursor: String?
@@ -103,7 +111,7 @@ struct CodexAppServerSessionContext {
 
 struct CodexAppServerPreparedConnection {
     let connection: CodexAppServerConnection
-    let notifications: AsyncStream<CodexAppServerNotification>
+    let notifications: AsyncStream<CodexAppServerNotificationDelivery>
     let serverRequests: AsyncStream<CodexAppServerServerRequest>
 }
 
@@ -112,6 +120,8 @@ struct CodexAppServerConnectionAttempt {
     let connection: CodexAppServerConnection
     let task: Task<CodexAppServerPreparedConnection, Error>
     var waiterIDs: Set<UUID>
+    var readWaiters: Set<UUID> = []
+    var replayingBacklog = false
 }
 
 struct CodexAppServerResolvedServerRequests {
@@ -134,7 +144,7 @@ struct CodexMimiTaskExpectedDelivery {
 struct CodexAppServerThreadResumeTask {
     let connection: CodexAppServerConnection
     let token: UUID
-    let task: Task<Void, Error>
+    let task: Task<CodexAppServerJSONValue?, Error>
 }
 
 struct CodexAppServerThreadSubscriptionLease: Equatable {
@@ -189,7 +199,9 @@ enum CodexAppServerTurnSubmissionOutcome: Equatable {
 
 struct CodexAppServerPendingTurnStartObservation {
     let attemptID: UUID
-    var terminalTurnIDs: Set<TurnID> = []
+    let clientMessageID: ClientMessageID?
+    var piStartedTurnID: TurnID?
+    var terminalStatusByTurnID: [TurnID: String] = [:]
     var sawUnidentifiedTerminal = false
     var threadClosed = false
 }
@@ -205,9 +217,16 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 }
 
 actor CodexAppServerSessionRuntime {
+    let htmlReader: CodexHTMLReader
+    let a2uiReader: A2UIArtifactReader
     let endpoint: String
     let token: String
     let runtimeProvider: String
+    var hostAllowsA2UIArtifact: Bool
+    // 按握手能声明的能力判断是否需要重连。其他通道启用 A2UI 时，Pi 仍复用原连接。
+    var allowsA2UIArtifact: Bool {
+        hostAllowsA2UIArtifact && CodexHTMLCatalog.a2uiRuntimeProviders.contains(runtimeProvider)
+    }
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
@@ -216,7 +235,16 @@ actor CodexAppServerSessionRuntime {
     /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
     private(set) var configInvalidationSequence: UInt64 = 0
     private(set) var isRetired = false
-    var connection: CodexAppServerConnection?
+    // MainActor 在同步落库暂存页时也要识别已退役的连接，不能等待 actor 后再写旧页。
+    private nonisolated let receiptConnectionID = OSAllocatedUnfairLock(initialState: Optional<UUID>.none)
+    var connection: CodexAppServerConnection? {
+        didSet {
+            let current = isRetired ? nil : connection?.stateID
+            receiptConnectionID.withLock { $0 = current }
+        }
+    }
+    let isAgyReader: Bool
+    var agyReads = AgyReplayReads()
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
     var notificationPumpTask: Task<Void, Never>?
@@ -231,9 +259,17 @@ actor CodexAppServerSessionRuntime {
     var threadReauthorizationTasks: [String: Task<Set<SessionID>, Never>] = [:]
     /// bundle 注入的「会话归哪个 Runtime」查询；为空或查不到时按原逻辑重新授权（#784）。
     var threadRuntimeOwnerLookup: (@Sendable (SessionID) -> String?)?
+    /// bundle 注入的「会话已知工作目录」查询；跨回后台 bundle 重建后避免重授权退化为全局扫描（#1687）。
+    var threadCWDLookup: (@Sendable (SessionID) -> String?)?
     // app-server 只向「在当前 gateway 连接上 resume/start 过」的 thread 推送 turn 事件；记录本连接已
     // 经绑定的 thread，断线重连后这个集合随新连接清空，确保再次发送时会先补一次 thread/resume。
     var threadsResumedOnConnection: Set<SessionID> = []
+    var idleWriterReleases: [SessionID: Task<Void, Error>] = [:]
+    var pendingIdleUnsubscribes: Set<SessionID> = []
+    // 已让权线程的观察水位独立于列表元数据。thread/list 更新 updatedAt 不代表消息已补齐。
+    var idleWriterObservedAt: [SessionID: Date] = [:]
+    var desktopQueueAuthorizedThreads: Set<SessionID> = []
+    var writerOperationCounts: [SessionID: Int] = [:]
     // thread/resume 等待响应时 actor 会继续处理 settings/updated。每次权威模式更新都换代，
     // 防止迟到的恢复快照覆盖恢复期间已经到达的新共享模式。
     var collaborationModeGenerationBySessionID: [SessionID: UInt64] = [:]
@@ -265,8 +301,15 @@ actor CodexAppServerSessionRuntime {
     var completedDeferredStateReplaySessionIDs: Set<SessionID> = []
     // 列表级实时更新（#683）：没有邮箱的会话收到权威快照（状态、持有方、标题）时交给它，
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
+    var receiptObserver: (@Sendable (SessionID, CodexReadReceipt) -> Void)?
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
+    var piHistoryObserver: (@Sendable (PiHistoryChange) -> Void)?
     var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
+    var a2uiArtifactObserver: (@Sendable (A2UIArtifactEvent) -> Void)?
+    var a2uiClock: @Sendable () -> Date = Date.init
+    var pendingA2UICapabilityRecycle = false
+    var beforeConnectCapabilitySync: (@Sendable () async -> Void)?
+    var unexpectedDisconnectObserver: (@Sendable () -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -351,7 +394,10 @@ actor CodexAppServerSessionRuntime {
         endpoint: String,
         token: String,
         runtimeProvider: String = "codex",
+        allowsA2UIArtifact: Bool = false,
         transportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
+        htmlReader: CodexHTMLReader = CodexHTMLReader(),
+        a2uiReader: A2UIArtifactReader = A2UIArtifactReader(),
         requestTimeout: TimeInterval = 20,
         longRunningRequestTimeout: TimeInterval = 60,
         gatewayDefaults: UserDefaults = .standard,
@@ -360,29 +406,40 @@ actor CodexAppServerSessionRuntime {
         deprecationDiagnosticSink: @escaping (CodexAppServerDeprecationDiagnostic) -> Void = {
             CodexAppServerProtocolDiagnostics.recordDeprecation($0)
         },
+        isAgyReader: Bool = false,
         initialConfig: CodexAppServerConfigResponse? = nil,
-        configProvider: (() async throws -> CodexAppServerConfigResponse)? = nil
+        configProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
+        threadRuntimeOwnerLookup: (@Sendable (SessionID) -> String?)? = nil,
+        threadCWDLookup: (@Sendable (SessionID) -> String?)? = nil
     ) {
         let normalizedEndpoint = AgentAPIClient.normalizedEndpoint(endpoint)
         self.endpoint = normalizedEndpoint
         self.token = token
         self.runtimeProvider = Self.normalizedRuntimeProvider(runtimeProvider)
+        self.hostAllowsA2UIArtifact = allowsA2UIArtifact
         self.transportFactory = transportFactory
+        self.htmlReader = htmlReader
+        self.a2uiReader = a2uiReader
         self.requestTimeout = requestTimeout
         self.longRunningRequestTimeout = longRunningRequestTimeout
         self.turnInterruptRecoveryDelaysNanoseconds = turnInterruptRecoveryDelaysNanoseconds
         self.turnStartedSignalTimeoutNanoseconds = turnStartedSignalTimeoutNanoseconds
         self.gatewayDefaults = gatewayDefaults
+        self.isAgyReader = isAgyReader && Self.normalizedRuntimeProvider(runtimeProvider) == "agy"
         self.deprecationDiagnosticSink = deprecationDiagnosticSink
         self.config = initialConfig
         self.configProvider = configProvider ?? {
             try await AgentAPIClient(endpoint: normalizedEndpoint, token: token).appServerConfig()
         }
+        self.threadRuntimeOwnerLookup = threadRuntimeOwnerLookup
+        self.threadCWDLookup = threadCWDLookup
     }
 
     deinit {
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         connectionAttempt?.task.cancel()
+        agyReads.idleRelease?.cancel()
+        if let reader = agyReads.reader { Task { await reader.shutdownForHostSwitch() } }
         notificationPumpTask?.cancel()
         serverRequestPumpTask?.cancel()
         rateLimitRefreshTask?.cancel()
@@ -473,6 +530,10 @@ actor CodexAppServerSessionRuntime {
         await probe.disconnect()
     }
 
+    nonisolated func isCurrentReceiptConnection(_ id: UUID) -> Bool {
+        receiptConnectionID.withLock { $0 == id }
+    }
+
     /// 候选主机只初始化共享 gateway，不 resume thread、不拉取任何业务数据。
     /// 提交后 SessionStore 会直接复用这条连接，避免 bootstrap 再次 initialize。
     /// `handshakeTimeout` 只约束这次握手；提交后的请求仍用 Runtime 的常规超时（#801）。
@@ -491,10 +552,12 @@ actor CodexAppServerSessionRuntime {
     func shutdownForHostSwitch() async {
         guard !isRetired else { return }
         isRetired = true
+        receiptConnectionID.withLock { $0 = nil }
         invalidateConfigSnapshot()
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
         await cancelConnectionAttempt()
+        await closeAgyReader()
         rateLimitRefreshTask?.cancel()
         rateLimitRefreshTask = nil
         accountTokenUsageRefreshTask?.cancel()
@@ -720,10 +783,14 @@ actor CodexAppServerSessionRuntime {
         if runtimeProvider == "agy",
            case .samePageRetry = disposition,
            let retryToken = page.nextCursor, !retryToken.isEmpty,
-           let searchConnection, connection === searchConnection {
+           let searchConnection, currentReadConnection(searchConnection) {
             try Task.checkCancellation()
             do {
                 // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
+                // 首次搜索返回后已交还读连接。同页重试也要持有它，避免慢响应被空闲计时器中断。
+                var borrowedReader = false
+                if agyReads.connection === searchConnection { agyReads.begin(borrowed: &borrowedReader) }
+                defer { if borrowedReader { finishAgyRead() } }
                 let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
                     runtime: runtimeProvider,
                     mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
@@ -810,6 +877,10 @@ actor CodexAppServerSessionRuntime {
     func readFile(path: String) async throws -> FileReadResponse {
         // 文件预览只通过 agentd 控制面读取授权边界内的普通文件，iPad 端不直接访问本机文件系统。
         try await AgentAPIClient(endpoint: endpoint, token: token).readFile(path: path)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await AgentAPIClient(endpoint: endpoint, token: token).readFile(path: path, maxBytes: maxBytes)
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
@@ -903,13 +974,13 @@ actor CodexAppServerSessionRuntime {
         guard let thread = threadObject(from: result) else {
             throw CodexAppServerSessionRuntimeError.sessionNotFound(id)
         }
-        _ = await refreshRateLimitIfAvailable(force: true)
         let session = try agentSession(from: thread, projects: try await projects(), fallbackProject: nil)
         contextsBySessionID[id] = CodexAppServerSessionContext(
             session: session,
             cwd: session.dir,
             activeTurnID: session.activeTurnID
         )
+        scheduleRateLimitRefreshIfAvailable()
         return SessionResponse(session: session, recentOutput: nil, lastSeq: session.lastSeq)
     }
 
@@ -941,7 +1012,7 @@ actor CodexAppServerSessionRuntime {
         try await requireThreadGoalSupport()
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
         let normalizedObjective = objective?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = try await sendRecoveringFromStaleInitialization(builder.threadGoalSet(
+        let result = try await sendThreadOperation(builder.threadGoalSet(
             threadID: threadID,
             objective: normalizedObjective?.isEmpty == false ? normalizedObjective : nil,
             status: status,
@@ -958,7 +1029,7 @@ actor CodexAppServerSessionRuntime {
     func clearThreadGoal(threadID: SessionID) async throws {
         try await requireThreadGoalSupport()
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(builder.threadGoalClear(threadID: threadID))
+        _ = try await sendThreadOperation(builder.threadGoalClear(threadID: threadID))
         clearThreadGoalLocal(threadID: threadID)
         emit(.goalCleared(metadata(threadID: threadID, turnID: nil)))
     }
@@ -1011,6 +1082,14 @@ actor CodexAppServerSessionRuntime {
         // 不因旧 config 的方法清单不完整而关闭这条链路。
         let supportsThreadResume = true
         let usesThreadResume = !resumeID.isEmpty && supportsThreadResume
+        let usesIdleWriter = usesThreadResume && supportsIdleRelease(config)
+        if usesIdleWriter { writerOperationCounts[resumeID, default: 0] += 1 }
+        defer {
+            if usesIdleWriter { finishWriterOperation(resumeID) }
+        }
+        if usesIdleWriter {
+            try await waitForIdleWriterRelease(resumeID)
+        }
         let collaborationModeGeneration = usesThreadResume
             ? collaborationModeGenerationBySessionID[resumeID, default: 0]
             : nil
@@ -1046,7 +1125,9 @@ actor CodexAppServerSessionRuntime {
 
         let result: CodexAppServerJSONValue?
         do {
-            result = try await sendRecoveringFromStaleInitialization(spec, timeout: longRunningRequestTimeout)
+            result = try await sendRecoveringFromStaleInitialization(
+                configuringIdleRelease(spec, config: config), timeout: longRunningRequestTimeout
+            )
         } catch {
             guard usesThreadResume, shouldFallbackFromInitialTurnsPage(error) else {
                 throw error
@@ -1065,7 +1146,9 @@ actor CodexAppServerSessionRuntime {
                     options: threadOptions,
                     includeInitialTurnsPage: false
                 )
-            result = try await sendRecoveringFromStaleInitialization(fallback, timeout: longRunningRequestTimeout)
+            result = try await sendRecoveringFromStaleInitialization(
+                configuringIdleRelease(fallback, config: config), timeout: longRunningRequestTimeout
+            )
         }
         guard let thread = threadObject(from: result) else {
             throw AgentAPIError.invalidResponse
@@ -1073,11 +1156,14 @@ actor CodexAppServerSessionRuntime {
         let proposalInitialTurnStarted = payload.mimiTaskProposal != nil
             && result?.objectValue?["mimiTaskProposal"]?
                 .objectValue?["initialTurnStarted"]?.boolValue == true
+        // Pi 首发失败时也会把线程交给 Store。仅凭 thread/start 不能认定回合已开始，
+        // 否则重试会进入运行中队列，永远等不到不存在的 turn/completed。
+        let isNewPiThread = runtimeProvider == "pi" && resumeID.isEmpty && payload.clientMessageID != nil
         var session = try agentSession(
             from: thread,
             projects: projects,
             fallbackProject: project,
-            forceRunning: !proposalInitialTurnStarted
+            forceRunning: !proposalInitialTurnStarted && !isNewPiThread
         )
         emitActivePermissionProfile(from: result, threadID: session.id)
         let cwd = session.dir
@@ -1094,6 +1180,8 @@ actor CodexAppServerSessionRuntime {
         if !turnPayload.isEmpty {
             // thread/start 后立刻 turn/start 仍沿用当前连接；但空会话没有立即 turn，
             // 后续监听/发送前必须补 thread/resume，否则真实 app-server 可能不回推事件。
+            pendingIdleUnsubscribes.remove(session.id)
+            idleWriterObservedAt.removeValue(forKey: session.id)
             threadsResumedOnConnection.insert(session.id)
         }
 
@@ -1118,42 +1206,54 @@ actor CodexAppServerSessionRuntime {
             }
         }
 
+        var initialTurnError: Error?
         if !turnPayload.isEmpty, !usesSharedServerQueue, !proposalInitialTurnStarted {
-            _ = try await submitInitialTurnOutcome(
-                sessionID: session.id,
-                payload: turnPayload,
-                clientMessageID: payload.clientMessageID,
-                restingStatus: sessionStatus(from: thread["status"], forceRunning: false)
-            )
+            do {
+                _ = try await submitInitialTurnOutcome(
+                    sessionID: session.id,
+                    payload: turnPayload,
+                    clientMessageID: payload.clientMessageID,
+                    restingStatus: sessionStatus(from: thread["status"], forceRunning: false)
+                )
+            } catch where isNewPiThread {
+                initialTurnError = error
+            }
             // 通知可能在 turn/start ACK 前已经把会话推进到 terminal/closed/下一轮。
             // 直接采用 Runtime 的最新投影，不能用 ACK 再无条件覆盖。
             session = contextsBySessionID[session.id]?.session ?? session
         }
 
-        return CreateSessionResponse(
+        let response = CreateSessionResponse(
             session: session,
             wsURL: try Self.gatewayURL(endpoint: endpoint, sessionID: session.id, runtimeProvider: runtimeProvider).absoluteString,
             requiresQueuedInitialInput: usesSharedServerQueue && !turnPayload.isEmpty && !proposalInitialTurnStarted,
             initialInputAlreadyStarted: proposalInitialTurnStarted ? true : nil
         )
+        if let initialTurnError {
+            throw PiInitialTurnFailure(response: response, underlying: initialTurnError)
+        }
+        return response
     }
 
     func stopSession(id: SessionID) async throws {
         guard let activeTurnID = contextsBySessionID[id]?.activeTurnID else {
-            _ = withUpdatedSession(id) { item in
+            _ = withUpdatedSession(id, emitting: .local) { item in
                 item.status = "closed"
             }
             return
         }
         let spec = CodexAppServerRequestBuilder(allowlistedProjects: try await projects()).turnInterrupt(threadID: id, turnID: activeTurnID)
         _ = try await sendTurnInterruptAwaitingTurnStart(spec, sessionID: id, turnID: activeTurnID)
-        _ = withUpdatedSession(id) { item in
+        _ = withUpdatedSession(id, emitting: .snapshot) { item in
             item.status = "closed"
             item.activeTurnID = nil
         }
     }
 
     func setSessionArchived(id: SessionID, archived: Bool) async throws {
+        if archived, idleWriterReleases[id] != nil {
+            try await waitForIdleWriterRelease(id)
+        }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
         let spec = archived
             ? builder.threadArchive(threadID: id)
@@ -1165,6 +1265,9 @@ actor CodexAppServerSessionRuntime {
             contextsBySessionID.removeValue(forKey: id)
             collaborationModeGenerationBySessionID.removeValue(forKey: id)
             pendingTurnStartObservationsBySessionID.removeValue(forKey: id)
+            pendingIdleUnsubscribes.remove(id)
+            idleWriterObservedAt.removeValue(forKey: id)
+            desktopQueueAuthorizedThreads.remove(id)
             threadSubscriptionLeaseBySessionID.removeValue(forKey: id)
             cancelThreadUnsubscribeRetryTask(sessionID: id)
             cancelThreadResumeTask(sessionID: id)
@@ -1175,7 +1278,7 @@ actor CodexAppServerSessionRuntime {
 
     func setThreadName(threadID: SessionID, name: String) async throws {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(
+        _ = try await sendThreadOperation(
             try builder.threadSetName(threadID: threadID, name: name)
         )
         // thread/name/updated 会实时更新 Runtime 的 Session 投影；调用方仍可在弱网或
@@ -1184,7 +1287,7 @@ actor CodexAppServerSessionRuntime {
 
     func compactThread(threadID: SessionID) async throws {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        _ = try await sendRecoveringFromStaleInitialization(builder.threadCompactStart(threadID: threadID))
+        _ = try await sendThreadOperation(builder.threadCompactStart(threadID: threadID))
     }
 
     /// 必须由主机声明只接管空闲会话；旧主机的方法同名，但可能中断正在执行的任务。
@@ -1211,7 +1314,7 @@ actor CodexAppServerSessionRuntime {
             if let failure = CodexAppServerThreadTakeoverResult.failure(from: error),
                failure.reason == "holder_busy" || failure.reason == "holder_state_unknown" {
                 // 拒绝结果也是权威持有态；只改 Store 会被额度重放中的旧 idle 覆盖。
-                _ = withUpdatedSession(sessionID) { session in
+                _ = withUpdatedSession(sessionID, emitting: .local) { session in
                     let owner = session.claudeOwner ?? context.session.claudeOwner
                     session.canAcceptDirectInput = false
                     session.claudeOwner = ClaudeSessionOwner(
@@ -1225,7 +1328,7 @@ actor CodexAppServerSessionRuntime {
         }
         let takeover = CodexAppServerThreadTakeoverResult(result: result)
         // 已在线的页面可能跳过重连，切走的页面也不会立即 resume；先同步缓存及事件。
-        _ = withUpdatedSession(sessionID) { session in
+        _ = withUpdatedSession(sessionID, emitting: .local) { session in
             session.canAcceptDirectInput = takeover.canAcceptDirectInput ?? true
             session.claudeOwner = nil
         }
@@ -1241,10 +1344,12 @@ actor CodexAppServerSessionRuntime {
         usingExistingConnectionOnly: Bool = false
     ) async throws -> CodexAppServerThreadUnsubscribeStatus? {
         let hadResumeBinding = threadsResumedOnConnection.contains(threadID)
+            || pendingIdleUnsubscribes.contains(threadID)
             || threadResumeTasksBySessionID[threadID] != nil
             || threadUnsubscribeRetryTasksBySessionID[threadID] != nil
         let existingConnection = connection
         let lease = replaceThreadSubscriptionLease(sessionID: threadID, wantsEvents: false)
+        idleWriterObservedAt.removeValue(forKey: threadID)
         // 页面离开只撤销观察意图，不能取消已经提交的发送。发送可能仍在等待权限更新、
         // thread/resume、turn/start、turn/steer 或共享队列 ACK；结束后按 false lease 补做退订。
         guard !hasTurnSubmissionInFlight(sessionID: threadID) else {
@@ -1254,6 +1359,7 @@ actor CodexAppServerSessionRuntime {
         // 在 RPC 发出前先清本地标记。若用户随即重新打开，新的 connectForEvents 必须真的
         // 发送 thread/resume，而不能被旧的“已 resume”缓存短路。
         threadsResumedOnConnection.remove(threadID)
+        pendingIdleUnsubscribes.remove(threadID)
         guard hadResumeBinding else {
             // 独立模式查看空闲历史时从未订阅上游。不要发送多余 unsubscribe，
             // 也不要让一次纯文件读取触发额外的写入路径。
@@ -1323,7 +1429,7 @@ actor CodexAppServerSessionRuntime {
         delivery: CodexAppServerReviewDelivery? = nil
     ) async throws -> CodexAppServerReviewStartResult {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: try await projects())
-        let result = try await sendRecoveringFromStaleInitialization(
+        let result = try await sendThreadOperation(
             try builder.reviewStart(threadID: threadID, target: target, delivery: delivery)
         )
         guard let object = result?.objectValue,
@@ -1332,7 +1438,7 @@ actor CodexAppServerSessionRuntime {
         }
         let turnID = object["turn"]?.objectValue?["id"]?.stringValue
         if reviewThreadID == threadID {
-            _ = withUpdatedSession(threadID) { session in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { session in
                 session.status = "running"
                 session.activeTurnID = turnID
             }
@@ -1465,7 +1571,8 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         canHydrateTurnItems: Bool,
         canRefreshThreadMetadata: Bool? = nil,
-        recoveringInterruptedTurnID: TurnID?
+        recoveringInterruptedTurnID: TurnID?,
+        readChunk: ((String) async throws -> FileReadResponse)? = nil
     ) async throws -> HistoryMessagesPage {
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
         let cursor = Self.decodeThreadTurnsCursor(before)
@@ -1486,8 +1593,9 @@ actor CodexAppServerSessionRuntime {
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
         let result: CodexAppServerJSONValue?
+        let boundary: HistoryReplayBoundary?
         do {
-            result = try await sendRecoveringFromStaleInitialization(
+            (result, boundary) = try await sendHistoryPage(
                 builder.threadTurnsList(
                     threadID: sessionID,
                     cursor: cursor,
@@ -1495,7 +1603,9 @@ actor CodexAppServerSessionRuntime {
                     sortDirection: "desc",
                     itemsView: "summary"
                 ),
-                timeout: longRunningRequestTimeout
+                timeout: longRunningRequestTimeout,
+                firstPageSessionID: cursor == nil ? sessionID : nil,
+                readChunk: readChunk
             )
         } catch {
             // CLI 0.167 在首条用户消息之前尚未落盘。这个明确的空历史结果不能阻塞首轮发送；
@@ -1507,6 +1617,7 @@ actor CodexAppServerSessionRuntime {
                 throw error
             }
             result = .object(["data": .array([]), "nextCursor": .null])
+            boundary = makeHistoryReplayBoundary(sessionID: sessionID)
         }
         guard let object = result?.objectValue else {
             throw AgentAPIError.invalidResponse
@@ -1636,7 +1747,6 @@ actor CodexAppServerSessionRuntime {
             ),
             authoritativeCompletedTurnItems: [:],
             itemContinuations: itemContinuations,
-            latestForkableTurnID: Self.latestForkableTurnID(fromTurns: chronologicalTurns),
             turnStates: chronologicalTurns.compactMap { turn in
                 guard let id = turn["id"]?.stringValue else { return nil }
                 let completedAt = firstDate(in: turn, keys: ["completedAt", "completed_at"])
@@ -1650,14 +1760,17 @@ actor CodexAppServerSessionRuntime {
                 )
             }
         )
-        if cursor == nil {
-            page.replayBoundary = HistoryReplayBoundary(
-                runtimeID: historyReplayRuntimeID,
-                sessionID: sessionID,
-                generation: advanceBufferedEventGeneration(sessionID: sessionID)
-            )
-        }
+        page.replayBoundary = boundary
+        if runtimeProvider == "pi" { page.piBranchID = object["piBranchId"]?.stringValue }
         return page
+    }
+
+    func makeHistoryReplayBoundary(sessionID: SessionID) -> HistoryReplayBoundary {
+        HistoryReplayBoundary(
+            runtimeID: historyReplayRuntimeID,
+            sessionID: sessionID,
+            generation: advanceBufferedEventGeneration(sessionID: sessionID)
+        )
     }
 
     func historyTurnItemsPage(
@@ -1669,7 +1782,7 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable("thread/items/list")
         }
         let builder = CodexAppServerRequestBuilder(allowlistedProjects: config.projects)
-        let result = try await sendRecoveringFromStaleInitialization(
+        let (result, _) = try await sendHistoryPage(
             builder.threadItemsList(
                 threadID: sessionID,
                 turnID: continuation.turnID,
@@ -1864,6 +1977,9 @@ actor CodexAppServerSessionRuntime {
                 cwd: session.dir,
                 activeTurnID: session.activeTurnID
             )
+            if runtimeProvider == "codex", session.allowsDirectInput, !session.isSubagentThread {
+                desktopQueueAuthorizedThreads.insert(sessionID)
+            }
             // 打开详情时把最新 thread/read 的运行态、外部持有方与路径缺失状态同步回列表与详情投影（C11/C14）。
             emit(.session(session))
         }
@@ -2206,24 +2322,6 @@ actor CodexAppServerSessionRuntime {
         return result
     }
 
-    static func latestForkableTurnID(
-        fromTurns turns: [[String: CodexAppServerJSONValue]]
-    ) -> TurnID? {
-        let terminalStatuses: Set<String> = ["completed", "interrupted", "failed"]
-        return turns.reversed().lazy.compactMap { turn -> TurnID? in
-            let rawStatus = turn["status"]?.stringValue
-                ?? turn["status"]?.objectValue?["type"]?.stringValue
-                ?? turn["status"]?.objectValue?["status"]?.stringValue
-            guard let status = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  terminalStatuses.contains(status),
-                  let turnID = turn["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !turnID.isEmpty else {
-                return nil
-            }
-            return turnID
-        }.first
-    }
-
     /// itemsView=full（或 hasFullItems=true）表示该 Turn 的 items 已随本页完整返回，
     /// 不需要再逐页补齐。字段缺失时按"需要补齐"处理，保持既有 Codex 行为不变。
     static func historyTurnNeedsItemHydration(_ turn: [String: CodexAppServerJSONValue]) -> Bool {
@@ -2437,6 +2535,7 @@ actor CodexAppServerSessionRuntime {
              .collaborationModeUpdated,
              .goalUpdated,
              .goalCleared,
+             .piBranchChanged,
              .turnStarted,
              .approvalRequest,
              .approvalResolved,
@@ -2820,7 +2919,7 @@ actor CodexAppServerSessionRuntime {
                         activeTurnID: activeTurnID
                     )
                 }
-                let attemptID = beginPendingTurnStartObservation(sessionID: sessionID)
+                let attemptID = beginPendingTurnStartObservation(sessionID: sessionID, clientMessageID: clientMessageID)
                 activeAttemptID = attemptID
                 // turn/start 不能在同一个 helper 里裸重发：旧 frame 可能已经与 executing
                 // handoff 重叠，下一次必须先重新 thread/resume，再创建新的 turn/start observation。
@@ -2837,10 +2936,17 @@ actor CodexAppServerSessionRuntime {
                 break
             } catch {
                 if let activeAttemptID {
-                    _ = takePendingTurnStartObservation(
+                    responseObservation = takePendingTurnStartObservation(
                         sessionID: sessionID,
                         attemptID: activeAttemptID
                     )
+                    // Pi 先推送 started，再回 ACK。只在本次消息有精确回执时沿用正常的终态对账。
+                    if responseObservation?.piStartedTurnID != nil,
+                       case .uncertain = CodexAppServerSessionWebSocketClient.turnSendOutcome(for: error) {
+                        await retireCurrentConnectionAfterRecoverableError(connection, error: error)
+                        result = nil
+                        break
+                    }
                 }
                 if !didRetryAfterStaleInitialization,
                    await recoverConnectionAfterStaleInitialization(connection, error: error) {
@@ -2848,7 +2954,7 @@ actor CodexAppServerSessionRuntime {
                     continue
                 }
                 if let activeTurnID = Self.activeTurnIDFromConflict(error) {
-                    let session = withUpdatedSession(sessionID) { item in
+                    let session = withUpdatedSession(sessionID, emitting: .snapshot) { item in
                         item.status = "running"
                         item.activeTurnID = activeTurnID
                     } ?? context.session
@@ -2863,7 +2969,7 @@ actor CodexAppServerSessionRuntime {
             }
         }
         let responseTurn = result?["turn"]?.objectValue
-        let turnID = responseTurn?["id"]?.stringValue
+        let turnID = responseTurn?["id"]?.stringValue ?? responseObservation?.piStartedTurnID
         if let turnID {
             turnsStartedByThisRuntime.insert(turnID)
         }
@@ -2880,18 +2986,36 @@ actor CodexAppServerSessionRuntime {
             // ACK 等待期间已经出现更新 turn；旧 ACK 只完成原消息的发送对账。
             return .superseded(turnID: turnID, activeTurnID: currentActiveTurnID)
         }
+        if runtimeProvider != "codex",
+           !payload.options.preservesThreadPermissionSettings {
+            var effectiveOptions = payload.options
+            if effectiveOptions.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                effectiveOptions.runtimeProvider = runtimeProvider
+            }
+            if let appliedProfile = CodexAppServerActivePermissionProfile.resolved(
+                from: effectiveOptions.sanitizedForRuntimePolicy(),
+                runtimeProvider: runtimeProvider
+            ) {
+                // 非 Codex 适配器（如 Antigravity / Claude）的 turn/start 不会推送 thread/settings/updated；
+                // 显式权限在回合确认接收后即已在服务端落盘生效，同步更新当前会话权限回显。
+                emit(.permissionProfileUpdated(
+                    appliedProfile,
+                    metadata(threadID: sessionID, turnID: turnID)
+                ))
+            }
+        }
         let terminalFromNotification = responseObservation.map {
             turnStartObservationMatchesTerminal($0, turnID: turnID)
         } ?? false
         let terminalFromResponse = responseTurnIsTerminal(responseTurn)
         if terminalFromNotification || terminalFromResponse {
             if currentActiveTurnID == nil || currentActiveTurnID == turnID {
-                _ = withUpdatedSession(sessionID) { item in
+                _ = withUpdatedSession(sessionID, emitting: .local) { item in
                     item.activeTurnID = nil
                 }
             }
             let knownTerminalWasAlreadyProjected = turnID.map {
-                responseObservation?.terminalTurnIDs.contains($0) == true
+                responseObservation?.terminalStatusByTurnID[$0] != nil
             } ?? false
             if !knownTerminalWasAlreadyProjected {
                 let lifecycle = responseTurn.map {
@@ -2912,7 +3036,7 @@ actor CodexAppServerSessionRuntime {
             }
             return .terminal(turnID: turnID)
         }
-        _ = withUpdatedSession(sessionID) { item in
+        _ = withUpdatedSession(sessionID, emitting: .snapshot) { item in
             item.status = "running"
             item.activeTurnID = turnID
         }
@@ -2925,10 +3049,10 @@ actor CodexAppServerSessionRuntime {
         return .active(turnID: turnID)
     }
 
-    func beginPendingTurnStartObservation(sessionID: SessionID) -> UUID {
+    func beginPendingTurnStartObservation(sessionID: SessionID, clientMessageID: ClientMessageID? = nil) -> UUID {
         let attemptID = UUID()
         pendingTurnStartObservationsBySessionID[sessionID] = CodexAppServerPendingTurnStartObservation(
-            attemptID: attemptID
+            attemptID: attemptID, clientMessageID: clientMessageID
         )
         return attemptID
     }
@@ -3020,6 +3144,7 @@ actor CodexAppServerSessionRuntime {
     func hasTurnSubmissionInFlight(sessionID: SessionID) -> Bool {
         turnStartTasksBySessionID[sessionID] != nil
             || sessionsStartingTurn.contains(sessionID)
+            || writerOperationCounts[sessionID] != nil
             || turnSteerSubmissionCountsBySessionID[sessionID] != nil
             || serverQueueSubmissionSessionIDs.contains(sessionID)
     }
@@ -3087,24 +3212,31 @@ actor CodexAppServerSessionRuntime {
     // 直连发送路径下，thread 可能只在 thread/list 或 thread/start 里出现过，但没有在当前 gateway
     // 连接上执行过 thread/resume。真实 app-server 只有 resume 后才稳定建立 live listener；
     // 否则 turn/start 虽然被接受，iPad 也可能收不到 turn/started、delta 和 completed，界面就会一直等待。
+    /// A fresh resume returns its initial turns page to callers that need an
+    /// authoritative boundary. An already-bound connection has no new receipt.
+    @discardableResult
     func ensureThreadResumedOnConnection(
         sessionID: SessionID,
         cwd: String,
         builder: CodexAppServerRequestBuilder,
         connection: CodexAppServerConnection
-    ) async throws {
+    ) async throws -> CodexAppServerJSONValue? {
+        if idleWriterReleases[sessionID] != nil {
+            try await waitForIdleWriterRelease(sessionID)
+            guard self.connection === connection else { throw CancellationError() }
+        }
         guard !threadsResumedOnConnection.contains(sessionID) else {
-            return
+            return nil
         }
         if let existing = threadResumeTasksBySessionID[sessionID] {
             if existing.connection === connection {
-                try await existing.task.value
+                let receipt = try await existing.task.value
                 clearThreadResumeTask(
                     sessionID: sessionID,
                     connection: connection,
                     token: existing.token
                 )
-                return
+                return receipt
             }
             // 理论上连接替换路径会统一清理；这里再做代次防线，避免旧任务迟到后把新连接误标为已 resume。
             existing.task.cancel()
@@ -3126,8 +3258,9 @@ actor CodexAppServerSessionRuntime {
             task: task
         )
         do {
-            try await task.value
+            let receipt = try await task.value
             clearThreadResumeTask(sessionID: sessionID, connection: connection, token: token)
+            return receipt
         } catch {
             clearThreadResumeTask(sessionID: sessionID, connection: connection, token: token)
             throw error
@@ -3139,7 +3272,7 @@ actor CodexAppServerSessionRuntime {
         cwd: String,
         builder: CodexAppServerRequestBuilder,
         connection: CodexAppServerConnection
-    ) async throws {
+    ) async throws -> CodexAppServerJSONValue? {
         let usesSharedServerQueue = try await turnDeliveryMode() == .sharedServerQueue
         let collaborationModeGeneration = collaborationModeGenerationBySessionID[sessionID, default: 0]
         let config = try await ensureConfig()
@@ -3163,7 +3296,9 @@ actor CodexAppServerSessionRuntime {
                     cwd: cwd,
                     options: scopedPassiveResumeOptions
                 )
-            result = try await connection.send(request, timeout: longRunningRequestTimeout)
+            result = try await connection.send(
+                configuringIdleRelease(request, config: config), timeout: longRunningRequestTimeout
+            )
         } catch {
             if shouldFallbackFromInitialTurnsPage(error) {
                 let request = usesSharedServerQueue
@@ -3178,18 +3313,25 @@ actor CodexAppServerSessionRuntime {
                         options: scopedPassiveResumeOptions,
                         includeInitialTurnsPage: false
                     )
-                result = try await connection.send(request, timeout: longRunningRequestTimeout)
+                result = try await connection.send(
+                    configuringIdleRelease(request, config: config), timeout: longRunningRequestTimeout
+                )
             } else if isNoRolloutFoundError(error) {
                 // 刚 thread/start、还没跑过任何 turn 的新线程在上游没有 rollout 文件，thread/resume 会返回
                 // -32600 "no rollout found"。这类线程已经在本连接上被 thread/start 绑定，resume 只是冗余；
                 // 标记为已 resume 并放行，等首个 turn/start 落盘 rollout 后事件自然回流。否则空会话开屏即
                 // 因 connectForEvents 抛错进入“WebSocket 断开，正在自动重连”的死循环。
                 try Task.checkCancellation()
+                idleWriterObservedAt.removeValue(forKey: sessionID)
                 threadsResumedOnConnection.insert(sessionID)
-                return
+                return nil
             } else {
                 throw error
             }
+        }
+        if runtimeProvider == "agy" {
+            try checkConnectionLifetime()
+            guard self.connection === connection else { throw CancellationError() }
         }
         if let thread = threadObject(from: result),
            let session = try? agentSession(
@@ -3217,7 +3359,10 @@ actor CodexAppServerSessionRuntime {
             }
         }
         try Task.checkCancellation()
+        pendingIdleUnsubscribes.remove(sessionID)
+        idleWriterObservedAt.removeValue(forKey: sessionID)
         threadsResumedOnConnection.insert(sessionID)
+        return result
     }
 
     func emitActivePermissionProfile(from result: CodexAppServerJSONValue?, threadID: SessionID) {
@@ -3225,16 +3370,16 @@ actor CodexAppServerSessionRuntime {
             return
         }
         let source: [String: CodexAppServerJSONValue]
-        if object.keys.contains("activePermissionProfile") {
+        if CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: object) {
             source = object
         } else if let thread = object["thread"]?.objectValue,
-                  thread.keys.contains("activePermissionProfile") {
+                  CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: thread) {
             source = thread
         } else {
             return
         }
         emit(.permissionProfileUpdated(
-            CodexAppServerActivePermissionProfile(value: source["activePermissionProfile"]),
+            CodexAppServerActivePermissionProfile.resolved(from: source),
             metadata(threadID: threadID, turnID: nil)
         ))
     }
@@ -3512,10 +3657,11 @@ actor CodexAppServerSessionRuntime {
     enum GatewayConnectionPurpose {
         case resident
         case probe
+        case agyRead
 
         var sessionNameSuffix: String {
             switch self {
-            case .resident:
+            case .resident, .agyRead:
                 return ""
             case .probe:
                 return "-probe"
@@ -3546,6 +3692,12 @@ actor CodexAppServerSessionRuntime {
         components.path = "/api/app-server/ws"
         var queryItems = [URLQueryItem(name: "thread_id", value: sessionID)]
         let runtime = normalizedRuntimeProvider(runtimeProvider)
+        if purpose == .agyRead && runtime == "agy" {
+            // 旧版网关在 session 缺失时会回退到 thread_id。匿名读连接不能带任一标识。
+            components.queryItems = [URLQueryItem(name: "runtime", value: runtime)]
+            guard let url = components.url else { throw AgentAPIError.invalidEndpoint }
+            return url
+        }
         if runtime != "codex" {
             queryItems.append(URLQueryItem(name: "runtime", value: runtime))
         }
@@ -3559,7 +3711,7 @@ actor CodexAppServerSessionRuntime {
         }
         // Go 写 WebSocket 成功不等于 App 已经投影完该帧。由客户端带回最后
         // 处理完成的 turn 边界，bridge 才能从真正安全的 cursor 继续回放。
-        if runtime == "claude", let gatewaySession, let lastSeen = gatewayLastSeenSequence(
+        if Self.supportsGatewayReplayCursor(runtime), let gatewaySession, let lastSeen = gatewayLastSeenSequence(
             endpoint: validatedEndpoint,
             gatewaySession: gatewaySession,
             runtimeProvider: runtime,
@@ -3713,7 +3865,9 @@ actor CodexAppServerSessionRuntime {
         // 每次真正发出前交出所用连接；绑定连接的请求（全局列表 cursor，#792）在这里拒绝换连接重放。
         beforeSend: (CodexAppServerConnection) throws -> Void = { _ in }
     ) async throws -> CodexAppServerJSONValue? {
-        let firstConnection = try await ensureConnection()
+        var borrowedReader = false
+        defer { if borrowedReader { finishAgyRead() } }
+        let firstConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
         try beforeSend(firstConnection)
         do {
             if request.method == "thread/list" {
@@ -3730,7 +3884,13 @@ actor CodexAppServerSessionRuntime {
             if let threadID = Self.unauthorizedThreadID(in: request, error: error),
                await reauthorizeThread(threadID, on: firstConnection) {
                 // 授权在翻列表所用的当前连接上生效，重试也走当前连接；仍失败按常规错误处理（#718）。
-                let current = try await ensureConnection()
+                let current: CodexAppServerConnection
+                if runtimeProvider == "agy" {
+                    guard currentReadConnection(firstConnection) else { throw error }
+                    current = firstConnection
+                } else {
+                    current = try await ensureConnection()
+                }
                 try beforeSend(current)
                 do {
                     let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
@@ -3747,7 +3907,7 @@ actor CodexAppServerSessionRuntime {
                 }
             }
             if await recoverConnectionAfterStaleInitialization(firstConnection, error: error) {
-                let secondConnection = try await ensureConnection()
+                let secondConnection = try await connectionForRequest(request, borrowedReader: &borrowedReader)
                 try beforeSend(secondConnection)
                 do {
                     let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
@@ -3798,6 +3958,9 @@ actor CodexAppServerSessionRuntime {
         connection = nil
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
         for sessionID in affected.approvalSessionIDs {
             emitApprovalResolved(sessionID: sessionID)
@@ -3807,7 +3970,9 @@ actor CodexAppServerSessionRuntime {
         }
         // 主动淘汰不可用连接时也要结束上层订阅；否则被取消的 notification pump 不会再走
         // 异常结束 handler，SessionStore 仍可能把这条已失效连接看成 connected。
+        pendingA2UICapabilityRecycle = false
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
         await stale.disconnect()
     }
 
@@ -4029,6 +4194,36 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
+        if notification.method == "_mimi/pi/modelChanged" {
+            if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
+                _ = withUpdatedSession(id, emitting: .local) {
+                    $0.piModel = PiSessionModel(notification.params?["piModel"])
+                }
+            }
+            return
+        }
+        if notification.method == "_mimi/pi/threadListChanged" {
+            if runtimeProvider == "pi", let cwd = notification.params?["cwd"]?.stringValue {
+                piHistoryObserver?(.list(cwd: cwd))
+            }
+            return
+        }
+        if notification.method == "_mimi/pi/branchChanged" {
+            if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
+                bufferedEventsBySessionID.removeValue(forKey: id)
+                // 活跃页面必须按和正文相同的顺序消费切树，防止已在途的旧回复覆盖新分支。
+                if eventMailboxesBySessionID[id]?.isEmpty == false {
+                    emit(.piBranchChanged(id))
+                } else {
+                    piHistoryObserver?(.branch(sessionID: id))
+                }
+            }
+            return
+        }
+        if notification.method == "thread/readState/changed" {
+            receiveReadReceipt(notification.params)
+            return
+        }
         if notification.method == "_mimi/turn/promptSuggestion" || notification.method == "thread/claudeProgress/updated" {
             // Mimi 的 Claude 扩展，不作为 Codex 原生能力，也不改变已完成回合的活动状态。
             if runtimeProvider == "claude", let event = projector.project(notification) { emit(event) }
@@ -4039,7 +4234,7 @@ actor CodexAppServerSessionRuntime {
             return
         }
         if notification.method == "_mimi/claudeReplayCursor/reset",
-           runtimeProvider == "claude",
+           Self.supportsGatewayReplayCursor(runtimeProvider),
            let rawSequence = notification.params?.objectValue?["sequence"]?.intValue,
            rawSequence >= 0 {
             replayCursorEpoch &+= 1
@@ -4197,7 +4392,7 @@ actor CodexAppServerSessionRuntime {
     /// 由 MainActor 在 Conversation/Session 投影全部落地后调用。单调提交避免并行订阅
     /// 的迟到完成事件把 cursor 倒退；scope 隔离不同 Mac、安装会话与 runtime。
     func acknowledgeAppliedReplayBoundary(_ sequence: UInt64, epoch: UInt64?) {
-        guard runtimeProvider == "claude",
+        guard !isRetired, Self.supportsGatewayReplayCursor(runtimeProvider),
               epoch == replayCursorEpoch else {
             return
         }

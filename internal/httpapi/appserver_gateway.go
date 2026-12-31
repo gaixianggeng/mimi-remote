@@ -161,10 +161,12 @@ var appServerAllowedMethods = map[string]struct{}{
 	"thread/resume":           {},
 	"thread/fork":             {},
 	"thread/read":             {},
+	"thread/readState/update": {},
 	"thread/turns/list":       {},
 	"thread/items/list":       {},
 	"thread/queue/add":        {},
 	"thread/queue/list":       {},
+	"thread/queue/start":      {},
 	"thread/settings/update":  {},
 	"thread/name/set":         {},
 	"thread/compact/start":    {},
@@ -220,6 +222,7 @@ var appServerClaudeAllowedMethods = map[string]struct{}{
 	"turn/interrupt":          {},
 	"model/list":              {},
 	"account/rateLimits/read": {},
+	"skills/list":             {},
 	// Claude 专用（SDK 适配器）：输入框 `/` 菜单的命令目录，只读。cwd 同样必须来自授权工作区；
 	// 旧 Rust bridge 没有这个方法，channel 只在适配器声明时开放。
 	"slashCommand/list": {},
@@ -278,6 +281,9 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	AppServerOnlyReads          bool `json:"app_server_only_reads_v1,omitempty"`
+	DesktopHandoff              bool `json:"desktop_handoff_v1,omitempty"`
+	ReleaseWriterWhenIdle       bool `json:"release_writer_when_idle,omitempty"`
 	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
 	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
@@ -349,6 +355,8 @@ type appServerGatewayPolicy struct {
 	// activeServerTurns 让 Claude 观察者在客户端断开时继承真实运行态，避免把仍在
 	// 执行、尚未产生审批的 turn 误判为空闲并提前关闭 bridge 读端。
 	activeServerTurns                 map[string]struct{}
+	turnOutcomes                      map[string]string
+	turnOutcomeOrder                  []string
 	pendingHistory                    map[string]appServerGatewayPendingHistoryRequest
 	historyBudgets                    map[string]appServerGatewayHistoryBudget
 	historyContinuations              map[string]time.Time
@@ -365,6 +373,9 @@ type appServerGatewayPolicy struct {
 }
 
 type appServerGatewayPendingThreadRequest struct {
+	statusProbe            bool
+	readStateIDs           map[string]struct{}
+	appServerOnly          bool
 	pendingSeq             uint64
 	clientSinkGen          uint64
 	method                 string
@@ -377,6 +388,7 @@ type appServerGatewayPendingThreadRequest struct {
 	agySearch              *agyGlobalListSearch
 	threadID               string
 	itemsTurnID            string
+	historyPageChunks      bool
 	requireReadValidation  bool
 	expectedReadScopeID    string
 	expectedReadCWDMissing bool
@@ -389,8 +401,10 @@ type appServerGatewayPendingThreadRequest struct {
 }
 
 type appServerGatewayPendingClientRequest struct {
-	method    string
-	createdAt time.Time
+	notificationThread string
+	notificationClient string
+	method             string
+	createdAt          time.Time
 	// expired 与 pendingThreads 同义：客户端已放弃，但上游仍可能回这个 id，
 	// 登记保留，id 不可复用，迟到的成功响应丢弃。
 	expired bool
@@ -409,6 +423,8 @@ type appServerGatewayPendingServerRequest struct {
 }
 
 type appServerGatewayPendingHistoryRequest struct {
+	artifactSinkGen   uint64
+	forkHTML          htmlForkPageProof
 	method            string
 	threadID          string
 	cwd               string
@@ -440,6 +456,7 @@ type appServerGatewayHistoryBudget struct {
 }
 
 type appServerGatewayValidatedParams struct {
+	releaseWriterWhenIdle      bool
 	cwd                        string
 	hasCWD                     bool
 	cwdScope                   gatewayScope
@@ -534,7 +551,7 @@ func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request
 		response.ConfigScope = appServerRuntimeCodexID
 		response.Channels = []appServerChannel{r.codexAppServerChannel(req, true)}
 	} else {
-		r.refreshClaudeBridgeProbeIfStale()
+		r.refreshClaudeBridgeProbeForConfig()
 		response.Channels = r.appServerChannels(req)
 	}
 	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(response.Projects), response.Runtime.Transport, response.Runtime.GatewayAvailable)
@@ -601,6 +618,9 @@ func (r *Router) appServerGatewayURLForRuntime(req *http.Request, runtimeID stri
 
 func (r *Router) codexAppServerChannel(req *http.Request, gatewayAvailable bool) appServerChannel {
 	codexSpec, _ := appServerRuntimeSpecFor(appServerRuntimeCodexID)
+	codexSpec.Capabilities.ReleaseWriterWhenIdle = r.supportsCodexIdleRelease()
+	codexSpec.Capabilities.AppServerOnlyReads = gatewayAvailable
+	codexSpec.Capabilities.DesktopHandoff = gatewayAvailable && r.supportsDesktopHandoff()
 	return appServerChannel{
 		ID:               codexSpec.ID,
 		RuntimeID:        codexSpec.ID,
@@ -646,6 +666,9 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 		}
 		if !probe.supportsMethod("slashCommand/list", func(string) bool { return false }) {
 			claudeMethods = removeAppServerMethod(claudeMethods, "slashCommand/list")
+		}
+		if !probe.supportsClaudeSkillsList() {
+			claudeMethods = removeAppServerMethod(claudeMethods, "skills/list")
 		}
 		claudeTakeoverAvailable := probe.supportsMethod("thread/takeover", claudebridge.SupportsThreadTakeover)
 		if !claudeTakeoverAvailable {
@@ -695,6 +718,9 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 	}
 	if r.cfg.Agy.Enabled {
 		channels = append(channels, r.agyChannelConfig(req))
+	}
+	if r.cfg.Pi.Enabled {
+		channels = append(channels, r.piChannelConfig(req))
 	}
 	if r.cfg.DeepSeek.Enabled {
 		// Harness 原生通道不是 app-server runtime，不登记进 appServerRuntimeSpecs，
@@ -785,6 +811,8 @@ func (r *Router) appServerGatewayWS(w http.ResponseWriter, req *http.Request) {
 		r.appServerClaudeGatewayWS(w, req)
 	case appServerRuntimeAgyID:
 		r.appServerAgyGatewayWS(w, req)
+	case appServerRuntimePiID:
+		r.appServerPiGatewayWS(w, req)
 	default:
 		writeError(w, http.StatusBadRequest, "未知 app-server runtime："+runtimeID)
 	}
@@ -827,6 +855,7 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 	if !gateway.attachClient(client) {
 		return
 	}
+	defer r.bindHTMLClient(client, req)()
 
 	// 具名会话可能已经有存活的 broker。命中时完全跳过拨号：复用同一条上游连接，
 	// 离线期间登记的审批请求 id 才继续有效，重连后可以直接重放。

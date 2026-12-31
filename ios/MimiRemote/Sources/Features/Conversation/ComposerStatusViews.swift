@@ -116,6 +116,26 @@ struct QueuedTurnEditorSheet: View {
     }
 }
 
+struct QueuedTurnSteerButton: View {
+    let onSteer: () -> Void
+
+    var body: some View {
+        Button(action: onSteer) {
+            ViewThatFits(in: .horizontal) {
+                Label(L10n.text("ui.desktop_steer"), systemImage: "arrow.turn.down.right")
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "arrow.turn.down.right")
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(L10n.text("ui.direct_current_reply_now"))
+        .accessibilityIdentifier("queuedTurn.steer")
+    }
+}
+
 struct QueuedTurnManagerSheet: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -153,17 +173,14 @@ struct QueuedTurnManagerSheet: View {
                                             .foregroundStyle(turn.displayTint(tokens: tokens))
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    if showsGuideCurrentTurn && canGuideCurrentTurn && turns.permitsManualSteer(turn) {
+                                        QueuedTurnSteerButton { onGuideNow(turn) }
+                                    }
                                     Menu {
                                         Button(L10n.text("ui.edit"), systemImage: "pencil") {
                                             editingTurn = QueuedTurnEditorDraft(turn: turn)
                                         }
                                         .disabled(turn.dispatchState == .dispatching)
-                                        if showsGuideCurrentTurn && turn.intent.canGuideCurrentTurn {
-                                            Button(L10n.text("ui.direct_current_reply_now"), systemImage: "text.bubble") {
-                                                onGuideNow(turn)
-                                            }
-                                            .disabled(!canGuideCurrentTurn || turn.dispatchState != .waiting)
-                                        }
                                         if turn.dispatchState == .needsConfirmation {
                                             Button(L10n.text("ui.confirm_and_try_again"), systemImage: "arrow.clockwise") {
                                                 onRetry(turn)
@@ -431,6 +448,8 @@ struct ComposerStatusTray: View {
     let goalErrorMessage: String?
     let isRefreshDisabled: Bool
     let allowsTakeOver: Bool
+    var takingOver = false
+    var takeOverDisabled = false
     let onTakeOver: () -> Void
     /// 接管 Claude 会话会结束 Mac 上的进程，调用方负责二次确认。
     var onTakeOverHeldSession: () -> Void = {}
@@ -518,40 +537,73 @@ struct ComposerStatusTray: View {
     @ViewBuilder
     private func phoneHeader(tokens: ThemeTokens) -> some View {
         let title = phoneSummaryTitle
-        if hasExpandableDetail {
-            Button(action: onToggleGoalExpanded) {
-                phoneSummaryLabel(title, tokens: tokens)
-                    .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .accessibilityLabel(title)
-            .accessibilityValue(usage?.primaryText ?? "")
-            .accessibilityHint(showsExpandedLayout ? L10n.text("ui.collapse_state") : L10n.text("ui.expanded_state"))
-            .accessibilityIdentifier("composer.statusSummary")
-        } else if !title.isEmpty {
-            phoneSummaryLabel(title, tokens: tokens)
-                .accessibilityElement(children: .combine)
-                .accessibilityHint(sessionControlNotice ?? "")
-        }
-
         if showsExpandedLayout {
-            // 键盘上方空间紧张时只滚动详情，收起按钮、编辑器和操作栏保持可见。
-            PhoneStatusDetailLayout(heightLimit: phoneDetailHeightLimit) {
-                ViewThatFits(in: .vertical) {
-                    phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
-                    ScrollView {
-                        phoneDetails(tokens: tokens)
+            // 展开后直接以详情取代简述行，避免「已用 88%」等简述与展开文案重复展示；
+            // 收起按钮固定在右上角，详情超限时仅左侧内容滚动，收起入口始终可见。
+            HStack(alignment: .top, spacing: 0) {
+                PhoneStatusDetailLayout(heightLimit: phoneDetailHeightLimit) {
+                    ViewThatFits(in: .vertical) {
+                        phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
+                        ScrollView {
+                            phoneDetails(tokens: tokens)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                phoneCollapseButton(title: title, tokens: tokens)
             }
         } else {
+            if hasExpandableDetail {
+                HStack(spacing: 6) {
+                    Button(action: onToggleGoalExpanded) {
+                        phoneSummaryLabel(title, tokens: tokens)
+                            .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityLabel(title)
+                    .accessibilityValue(usage?.primaryText ?? "")
+                    .accessibilityHint(L10n.text("ui.expanded_state"))
+                    .accessibilityIdentifier("composer.statusSummary")
+                    if allowsTakeOver, ownershipNotice == nil, missingDirectoryNotice == nil,
+                       let sessionControlNotice {
+                        takeOverButton(sessionControlNotice, tokens: tokens)
+                    }
+                }
+            } else if !title.isEmpty {
+                phoneSummaryLabel(title, tokens: tokens)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityHint(sessionControlNotice ?? "")
+            }
+
             if let missingDirectoryNotice {
                 missingDirectoryBanner(missingDirectoryNotice, tokens: tokens)
             }
             goalErrorLabel(tokens: tokens)
         }
+    }
+
+    private func phoneCollapseButton(title: String, tokens: ThemeTokens) -> some View {
+        Button(action: onToggleGoalExpanded) {
+            Image(systemName: "chevron.down")
+                .font(themeStore.uiFont(size: 12, weight: .medium))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .rotationEffect(.degrees(180))
+                .padding(.trailing, 10)
+                .frame(
+                    width: ConversationMetrics.hitTarget,
+                    height: ConversationMetrics.hitTarget,
+                    alignment: .trailing
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .accessibilityLabel(title.isEmpty ? L10n.text("ui.collapse_state") : title)
+        .accessibilityValue(usage?.primaryText ?? "")
+        .accessibilityHint(L10n.text("ui.collapse_state"))
+        .accessibilityIdentifier("composer.statusSummary")
     }
 
     @ViewBuilder
@@ -639,11 +691,25 @@ struct ComposerStatusTray: View {
             } else {
                 ViewThatFits(in: .horizontal) {
                     collapsedChipRow(tokens: tokens).fixedSize(horizontal: true, vertical: false)
+                    if sessionControlNotice != nil && allowsTakeOver {
+                        collapsedChipRow(tokens: tokens, compact: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(phoneSummaryTitle)
+                            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                            .foregroundStyle(tokens.conversationSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ScrollView(.horizontal, showsIndicators: false) {
                         collapsedChipRow(tokens: tokens)
                     }
                 }
                 .layoutPriority(1)
+                if allowsTakeOver, ownershipNotice == nil, missingDirectoryNotice == nil,
+                   let sessionControlNotice {
+                    takeOverButton(sessionControlNotice, tokens: tokens)
+                        .fixedSize()
+                        .layoutPriority(2)
+                }
             }
         }
         // 内嵌时与编辑器文字共享左边缘；独立托盘继续保留原有卡片内距。
@@ -665,7 +731,7 @@ struct ComposerStatusTray: View {
             } else if let ownershipNotice {
                 collapsedChip(title: ownershipNotice.title, systemImage: "desktopcomputer", tint: tokens.secondaryText, tokens: tokens)
             } else if sessionControlNotice != nil {
-                let title = allowsTakeOver ? L10n.text("ui.observe") : L10n.text("ui.read_only")
+                let title = allowsTakeOver ? L10n.text("ui.just_observe") : L10n.text("ui.read_only")
                 collapsedChip(title: title, systemImage: "eye", tint: tokens.conversationSecondaryText, tokens: tokens)
             }
             if quotaNotice != nil {
@@ -875,6 +941,21 @@ struct ComposerStatusTray: View {
         .accessibilityIdentifier("composer.missingDirectoryNotice")
     }
 
+    private func takeOverButton(_ notice: String, tokens: ThemeTokens) -> some View {
+        Button(action: onTakeOver) {
+            Text(takingOver ? L10n.text("ui.control_connecting") : L10n.text("ui.take_over"))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(takingOver || takeOverDisabled)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+        .foregroundStyle(tokens.accent)
+        .accessibilityHint(notice)
+        .accessibilityIdentifier("composer.takeOver")
+    }
+
     private func observingSegment(_ notice: String, tokens: ThemeTokens) -> some View {
         traySegment(tokens: tokens) {
             HStack(spacing: 7) {
@@ -885,16 +966,7 @@ struct ComposerStatusTray: View {
                     .lineLimit(1)
                     .accessibilityHint(notice)
                 if allowsTakeOver {
-                    Button(action: onTakeOver) {
-                        Text(L10n.text("ui.take_over"))
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .accessibilityHint(notice)
+                    takeOverButton(notice, tokens: tokens)
                 }
             }
         }
@@ -1475,13 +1547,19 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
 }
 
 extension ComposerView {
-    /// 空草稿也要看得见只读原因、接管入口和需要处理的警告。
+    /// 空草稿仅在需要用户立即处理的目录缺失、接管入口、电脑端等待确认或目标异常时撑开单行输入卡；
+    /// 单纯正在电脑端运行（无接管/等待/报错）和非阻断额度接近上限提示保持单行，展开输入后仍可在状态托盘查看。
     var phoneComposerNeedsAttention: Bool {
-        sessionStore.selectedSessionControlNotice != nil ||
-            sessionStore.selectedOwnershipNotice != nil ||
-            selectedComposerUsageNotice != nil ||
-            selectedVisibleThreadGoal?.status.sessionStatusTone == .warning ||
-            sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let ownershipNotice = sessionStore.selectedOwnershipNotice
+        // 与状态托盘一致：明确的电脑持有提示替代通用只读原因，但不能盖住目录缺失。
+        let showsControlNotice = sessionStore.selectedSession?.cwdMissing == true
+            || (ownershipNotice == nil && sessionStore.selectedSessionControlNotice != nil)
+        return PhoneComposerPresentation.needsAttention(
+            hasSessionControlNotice: showsControlNotice,
+            hasOwnershipNotice: PhoneComposerPresentation.ownershipNoticeRequiresAttention(ownershipNotice),
+            hasWarningGoal: selectedVisibleThreadGoal?.status.sessionStatusTone == .warning,
+            hasGoalError: sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        )
     }
 
     /// 语音准备、录音和转写期间，用状态色替换常态玻璃描边。
@@ -1500,7 +1578,65 @@ extension ComposerView {
     }
 
     @ViewBuilder
+    private var runningControlActions: some View {
+        HStack(spacing: 8) {
+            if foldsRunningFollowUpDeliveryIntoOptions {
+                Menu {
+                    followUpDeliveryMenuItems
+                } label: {
+                    Label(
+                        guidedFollowUpEnabled && canUseGuidedFollowUp
+                            ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send"),
+                        systemImage: "chevron.down"
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("composer.deliveryChoice")
+            }
+            Button { sessionStore.interruptSelectedTurn() } label: {
+                Label(L10n.text("ui.control_stop"), systemImage: "stop.fill")
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!canInterruptSelectedSession)
+            .accessibilityIdentifier("composer.stopCurrentReply")
+        }
+    }
+
+    @ViewBuilder
     var composerStatusTray: some View {
+        if showsTurnStopButton,
+           let session = sessionStore.selectedSession, sessionStore.supportsCodexThreadManagement(session) {
+            let statusLabel = Label(
+                canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
+                systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
+            )
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityIdentifier("composer.controllable")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    statusLabel.fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    if primaryComposerAction != .stopCurrentReply {
+                        runningControlActions.fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    statusLabel
+                    if primaryComposerAction != .stopCurrentReply {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            runningControlActions
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, usesIntegratedPhoneComposer ? PhoneComposerPresentation.expandedTextInset : 10)
+            .padding(.top, usesIntegratedPhoneComposer && primaryComposerAction == .stopCurrentReply ? 8 : 0)
+            .font(.footnote.weight(.semibold))
+        }
         let sessionID = sessionStore.selectedSessionID
         let hostScope = sessionStore.appStore.activeHostScope
         let visibleGoal = selectedVisibleThreadGoal
@@ -1536,6 +1672,8 @@ extension ComposerView {
                 goalErrorMessage: sessionStore.threadGoalErrorMessage,
                 isRefreshDisabled: sessionStore.isRefreshingSelectedSession || sessionStore.isLoading,
                 allowsTakeOver: sessionStore.selectedSessionAllowsTakeOver,
+                takingOver: sessionStore.selectedSession.map(sessionStore.isConnectingForCodexTakeover) == true,
+                takeOverDisabled: sessionStore.isHostDisconnectedForSending,
                 onTakeOver: {
                     sessionStore.takeOverSelectedSession()
                 },
@@ -1572,13 +1710,6 @@ extension ComposerView {
                 }
             )
             .environmentObject(themeStore)
-            // 只在出现持有态时探测一次主机是否支持 thread/takeover，老主机不出现接管按钮。
-            .task(id: ownershipNotice?.sessionID) {
-                guard let sessionID = ownershipNotice?.sessionID else {
-                    return
-                }
-                await sessionStore.refreshClaudeTakeoverSupportIfNeeded(sessionID: sessionID)
-            }
             // 接管会结束 Mac 上的一个进程，必须二次确认；失败后按钮保留可重试。
             .confirmationDialog(
                 L10n.text("ui.take_over_claude_session_confirm_title"),

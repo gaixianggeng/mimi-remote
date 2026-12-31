@@ -56,6 +56,7 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
     func testPresentationMatrixAcrossCategoriesAndForegroundStates() {
         let messageTarget = ForegroundSessionNotice.Target.message(
             profileTag: LockScreenApprovalRouting.profileTag(installationID: installationID),
+            runtime: "codex",
             sessionTag: LockScreenApprovalRouting.messageSessionTag(threadID: route.sessionID)
         )
         var samples: [Sample] = []
@@ -213,6 +214,24 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
         ) else {
             return XCTFail("其他 Mac 的同名会话可见时，仍应给出轻提示")
         }
+    }
+
+    func testVisibleResumeIDMatchesOnlyTheSameRuntimeAndSource() {
+        let adapter = SessionNotificationResponseAdapter()
+        let scene = UUID()
+        let local = SessionNotificationRoute.current(
+            profileID: route.profileID, projectID: route.projectID, sessionID: "local-id", runtimeProvider: "anthropic"
+        )
+        adapter.setInAppNoticeHostAvailable(true, for: scene)
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: installationID, resumeID: route.sessionID)
+        let claude = remotePayload(event: "turn.completed", runtime: "claude")
+        let codex = remotePayload(event: "turn.completed")
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "claude", userInfo: claude), [])
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "codex", userInfo: codex), [.list])
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: "other", resumeID: route.sessionID)
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "other", userInfo: claude), [.list])
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: installationID, resumeID: nil)
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "changed", userInfo: claude), [.list])
     }
 
     func testModalOverWorkbenchFallsBackToSystemBanner() {

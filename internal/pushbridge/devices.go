@@ -23,7 +23,7 @@ const (
 	minRefreshAhead = 7 * 24 * time.Hour
 )
 
-var errTooManyDevices = errors.New("已注册设备数量达到上限")
+var ErrTooManyDevices = errors.New("已注册设备数量达到上限")
 
 type Device struct {
 	ID                    string    `json:"id"`
@@ -37,10 +37,19 @@ type Device struct {
 	// SupportsDeepSeekMessages 由能解码 runtime=deepseek 的 App 声明。旧版 App 包里
 	// 没有对应的标题文案，系统会把本地化 key 原样显示在锁屏上，所以不能发给它们。
 	SupportsDeepSeekMessages bool `json:"supports_deepseek_messages,omitempty"`
+	Paused                   bool `json:"paused,omitempty"`
+	// 订阅编号只在本机用于校验旧卡片，换票时保留，注销后重建时更新。
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	Version        int64  `json:"registration_version,omitempty"`
+	OperationID    string `json:"operation_id,omitempty"`
+	CreatedBy      string `json:"created_by,omitempty"`
 }
 
 // acceptsMessage 按设备声明的能力过滤回复提醒；Codex/Claude 终态对所有设备开放。
 func (d Device) acceptsMessage(message Message) bool {
+	if !message.CompletedAt.IsZero() && (d.RegisteredAt.IsZero() || !message.CompletedAt.After(d.RegisteredAt)) {
+		return false
+	}
 	if d.TerminalOnly && (message.Intermediate || !isTerminalEvent(message.Event)) {
 		return false
 	}
@@ -56,13 +65,21 @@ func (d Device) acceptsMessage(message Message) bool {
 // NeedsRefresh 让 App 在 Ticket 剩余不足一周时前台刷新，而不是等它过期后
 // 悄悄失去提醒能力。
 func (d Device) NeedsRefresh(now time.Time) bool {
-	return d.ExpiresAt.Sub(now) < minRefreshAhead
+	return d.Paused || d.ExpiresAt.Sub(now) < minRefreshAhead
+}
+
+func (d Device) Status() string {
+	if d.Paused {
+		return "paused"
+	}
+	return "active"
 }
 
 type DeviceStore struct {
 	path    string
 	mu      sync.Mutex
 	devices map[string]Device
+	retired []retiredRegistration
 	now     func() time.Time
 }
 
@@ -82,26 +99,34 @@ func (s *DeviceStore) load() error {
 		}
 		return err
 	}
-	var devices []Device
+	var devices []deviceRow
 	if err := json.Unmarshal(raw, &devices); err != nil {
 		// 文件损坏时按空注册表继续：提醒能力可以重新注册，但 agentd 不能起不来。
 		return nil
 	}
-	for _, device := range devices {
-		if strings.TrimSpace(device.ID) == "" {
+	for _, row := range devices {
+		if row.Retired != nil {
+			s.retired = append(s.retired, *row.Retired)
 			continue
 		}
-		s.devices[device.ID] = device
+		device := row.Device
+		if device == nil || strings.TrimSpace(device.ID) == "" || device.Ticket == "" {
+			continue
+		}
+		s.devices[device.ID] = *device
 	}
 	return nil
 }
 
 func (s *DeviceStore) saveLocked() error {
-	devices := make([]Device, 0, len(s.devices))
+	devices := make([]deviceRow, 0, len(s.devices)+len(s.retired))
 	for _, device := range s.devices {
-		devices = append(devices, device)
+		devices = append(devices, deviceRow{Device: &device})
 	}
 	sort.Slice(devices, func(i, j int) bool { return devices[i].ID < devices[j].ID })
+	for i := range s.retired {
+		devices = append(devices, deviceRow{Retired: &s.retired[i]})
+	}
 	encoded, err := json.MarshalIndent(devices, "", "  ")
 	if err != nil {
 		return err
@@ -120,33 +145,7 @@ func (s *DeviceStore) saveLocked() error {
 // Register 新增或刷新一台设备。同一 device_id 重复注册即为刷新，旧 Ticket
 // 由调用方负责请求 Provider 撤销。
 func (s *DeviceStore) Register(device Device) (Device, error) {
-	if strings.TrimSpace(device.ID) == "" || strings.TrimSpace(device.Ticket) == "" {
-		return Device{}, errors.New("device_id 与 ticket 必填")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	s.pruneLocked(now)
-	existing, exists := s.devices[device.ID]
-	if !exists && len(s.devices) >= MaxDevices {
-		return Device{}, errTooManyDevices
-	}
-	if exists {
-		device.RegisteredAt = existing.RegisteredAt
-	} else {
-		device.RegisteredAt = now
-	}
-	device.RefreshedAt = now
-	s.devices[device.ID] = device
-	if err := s.saveLocked(); err != nil {
-		if exists {
-			s.devices[device.ID] = existing
-		} else {
-			delete(s.devices, device.ID)
-		}
-		return Device{}, err
-	}
-	return device, nil
+	return s.register(device, nil)
 }
 
 // Remove 是「关闭开关」的落点：删除本地 Ticket，让 agentd 立刻停止推送。
@@ -158,12 +157,10 @@ func (s *DeviceStore) Remove(deviceID string) (Device, bool, error) {
 	if !ok {
 		return Device{}, false, nil
 	}
-	delete(s.devices, deviceID)
-	if err := s.saveLocked(); err != nil {
-		s.devices[deviceID] = device
-		return Device{}, false, err
+	if device.Version != 0 {
+		return Device{}, false, ErrRegistrationConflict
 	}
-	return device, true, nil
+	return s.removeLocked(device)
 }
 
 // RemoveIfTicket 只在本地记录仍是这张 Ticket 时删除。投递失败回报的是发出请求时的
@@ -172,15 +169,10 @@ func (s *DeviceStore) RemoveIfTicket(deviceID string, ticket string) (Device, bo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	device, ok := s.devices[deviceID]
-	if !ok || device.Ticket != ticket {
+	if !ok || device.Version != 0 || !device.holds(ticket) {
 		return Device{}, false, nil
 	}
-	delete(s.devices, deviceID)
-	if err := s.saveLocked(); err != nil {
-		s.devices[deviceID] = device
-		return Device{}, false, err
-	}
-	return device, true, nil
+	return s.removeLocked(device)
 }
 
 func (s *DeviceStore) Get(deviceID string) (Device, bool) {
@@ -193,12 +185,24 @@ func (s *DeviceStore) Get(deviceID string) (Device, bool) {
 
 // Active 返回仍可投递的设备。过期 Ticket 不参与推送，也不再自动续期。
 func (s *DeviceStore) Active() []Device {
+	return s.list(false)
+}
+
+// LegacyStatus 包含暂停登记，旧版发现失效后可换票。v2 只按归属单独查询。
+func (s *DeviceStore) LegacyStatus() []Device {
+	return s.list(true)
+}
+
+func (s *DeviceStore) list(legacyStatus bool) []Device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.pruneLocked(now)
 	devices := make([]Device, 0, len(s.devices))
 	for _, device := range s.devices {
+		if (legacyStatus && device.Version != 0) || (!legacyStatus && device.Paused) {
+			continue
+		}
 		devices = append(devices, device)
 	}
 	sort.Slice(devices, func(i, j int) bool { return devices[i].ID < devices[j].ID })
@@ -206,9 +210,10 @@ func (s *DeviceStore) Active() []Device {
 }
 
 func (s *DeviceStore) pruneLocked(now time.Time) {
-	changed := false
+	changed := s.pruneRetiredLocked(now)
 	for id, device := range s.devices {
 		if !device.ExpiresAt.IsZero() && !now.Before(device.ExpiresAt) {
+			s.rememberLocked(device, now)
 			delete(s.devices, id)
 			changed = true
 		}

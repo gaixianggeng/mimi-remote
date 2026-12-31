@@ -40,14 +40,39 @@ struct ConversationLiveStatus: Equatable {
         }
     }
 
+    /// 恢复/重开已缓存运行态时，尚未收到服务端确认前对外呈现的真实等待阶段。
+    enum ResumingFeedback: Equatable {
+        case connecting
+        case syncing
+
+        var title: String {
+            switch self {
+            case .connecting:
+                return L10n.text("ui.connecting")
+            case .syncing:
+                return L10n.text("ui.live_status_syncing_progress")
+            }
+        }
+    }
+
     let phase: Phase
     let startedAt: Date?
     let lastActivityAt: Date?
     let outputTokens: Int?
     let readiness: ConversationReadiness
+    let resumingSince: Date?
+    let resumingFeedback: ResumingFeedback?
 
     /// 连接正常但超过该时长没有任何 runtime 事件时转为警示态，与导航栏副标题同一阈值。
     static let staleThreshold = RuntimeActivityDisplay.staleThreshold
+
+    /// 仅当本进程近期刚观察到该回合活动时，才允许在极短防闪窗口内沿用上一帧计时（#1423）。
+    /// 超过该时长（如退后台数分钟或 1 小时后重开），缓存状态已不可信，首帧即如实提示同步/连接。
+    static let resumingFreshCacheWindow: TimeInterval = 30
+
+    /// 即使刚刚离开，只要本次恢复/重连耗时超过该防闪宽限期，也立即切为明确等待文案，
+    /// 防止网络或历史读取偏慢时界面继续假装「思考中…」。
+    static let resumingGraceInterval: TimeInterval = 1.5
 
     static func make(
         session: AgentSession?,
@@ -55,7 +80,9 @@ struct ConversationLiveStatus: Equatable {
         foregroundActivity: SessionForegroundActivity?,
         runtimeActivity: RuntimeActivitySnapshot?,
         tokenCounter: TurnOutputTokenCounter?,
-        readiness: ConversationReadiness
+        readiness: ConversationReadiness,
+        resumingSince: Date? = nil,
+        resumingFeedback: ResumingFeedback? = nil
     ) -> ConversationLiveStatus? {
         let showsForExternalActivity = session.map {
             $0.isExternallyRunningOnComputer || $0.isExternallyWaitingOnComputer
@@ -88,7 +115,9 @@ struct ConversationLiveStatus: Equatable {
             outputTokens: readiness == .observingComputerRunning
                 ? nil
                 : tokenCounter?.displayOutputTokens(activeTurnID: session.activeTurnID),
-            readiness: readiness
+            readiness: readiness,
+            resumingSince: readiness == .resumingTurn ? resumingSince : nil,
+            resumingFeedback: readiness == .resumingTurn ? (resumingFeedback ?? .syncing) : nil
         )
     }
 
@@ -200,9 +229,26 @@ struct ConversationLiveStatus: Equatable {
         readiness.animates
     }
 
+    /// `.resumingTurn` 只有在「缓存仍新鲜」且「本次恢复未超防闪宽限期」时才沿用上一帧计时；
+    /// 否则直接展示真实的连接/同步阶段，避免离屏很久后出现失真的 `1h 14m · 思考中…`。
+    func resumingFeedbackTitle(at now: Date) -> String? {
+        guard readiness == .resumingTurn else { return nil }
+        let feedback = resumingFeedback ?? .syncing
+        guard let lastActivityAt else { return feedback.title }
+        let cacheAge = now.timeIntervalSince(lastActivityAt)
+        if cacheAge > Self.resumingFreshCacheWindow || cacheAge < -300 {
+            return feedback.title
+        }
+        if let resumingSince, now.timeIntervalSince(resumingSince) >= Self.resumingGraceInterval {
+            return feedback.title
+        }
+        return nil
+    }
+
     func text(at now: Date, includesTokens: Bool = true) -> String {
         // 创建、恢复历史和建立订阅时不展示缓存中上一轮的时长与 Token。
         if let title = readiness.title { return title }
+        if let resumingTitle = resumingFeedbackTitle(at: now) { return resumingTitle }
         if readiness == .observingComputerRunning {
             let base = L10n.text("ui.live_status_computer_running_auto_sync")
             switch phase {

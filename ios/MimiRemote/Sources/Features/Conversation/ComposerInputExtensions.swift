@@ -220,18 +220,10 @@ extension ComposerView {
 import UIKit
 
 enum ComposerTextLayoutPolicy {
-    static func minimumHeight(
-        isPhone: Bool,
-        usesCompactMetrics: Bool,
-        fontLineHeight: CGFloat
-    ) -> CGFloat {
-        guard isPhone else {
-            // 平板先为两到三行文字留出空间，长草稿继续跟随 TextKit 增高。
-            return max(usesCompactMetrics ? 56 : 64, ceil(fontLineHeight) + 8)
-        }
-        // 36pt 只承载一行正文；外围卡片 padding 继续提供可点击余量。
-        // 大字号按真实行高增长，避免 Dynamic Type 首行被裁切。
-        return max(36, ceil(fontLineHeight) + 8)
+    static func minimumHeight(isPhone: Bool, fontLineHeight: CGFloat) -> CGFloat {
+        // 平板空输入与收起按钮同高。大字号按真实行高留白，多行草稿跟随 TextKit 增高。
+        let singleLine: CGFloat = isPhone ? 36 : ConversationMetrics.hitTarget
+        return max(singleLine, ceil(fontLineHeight) + 8)
     }
 
     static func maximumHeight(
@@ -242,11 +234,7 @@ enum ComposerTextLayoutPolicy {
         guard isPhone else {
             return usesCompactMetrics ? 220 : 300
         }
-        let minimum = minimumHeight(
-            isPhone: true,
-            usesCompactMetrics: usesCompactMetrics,
-            fontLineHeight: fontLineHeight
-        )
+        let minimum = minimumHeight(isPhone: true, fontLineHeight: fontLineHeight)
         // 标准字号约五行后转为内部滚动；辅助功能字号最多增至 180pt，
         // 避免输入区吞掉整块会话阅读空间。
         return max(minimum, min(180, ceil(fontLineHeight * 5.2)))
@@ -354,35 +342,28 @@ struct ComposerToolbarControlLabel: View {
 /// Menu/Popover。真正的复杂子树由 ComposerView 的独立非内联方法逐个构建。
 struct CompactComposerToolbarShell: View {
     let leadingControls: AnyView
-    let toolControls: AnyView
+    let permissionControl: AnyView
     let submitControl: AnyView
-    var spacing: CGFloat = 8
+    let stacksPermission: Bool
 
     var body: some View {
-        HStack(spacing: spacing) {
-            leadingControls
-            Spacer(minLength: 0)
-            toolControls
-            submitControl
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-/// 设置与语音各自保留 44pt 命中区和独立键帽；6pt 间隔表达同组关系，
-/// 不再用一整块胶囊把两个不同动作粘在一起。
-struct CompactComposerToolControlsShell: View {
-    let optionsControl: AnyView
-    let microphoneControl: AnyView?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            optionsControl
-            if let microphoneControl {
-                microphoneControl
+        VStack(alignment: .leading, spacing: 4) {
+            if stacksPermission {
+                permissionControl
+            }
+            HStack(spacing: 0) {
+                leadingControls
+                if !stacksPermission {
+                    // 圆钮的可见边缘缩进 4pt，两个胶囊之间直接留 8pt。
+                    permissionControl
+                        .padding(.leading, 8)
+                        .layoutPriority(1)
+                }
+                Spacer(minLength: 4)
+                submitControl
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -395,11 +376,12 @@ struct CompactComposerLeadingControlsShell: View {
 
     var body: some View {
         // 窄屏只允许模型名让位，两端的操作保持完整命中区。
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             addControl
             modelControl
             if let deliveryControl {
-                deliveryControl
+                // 短模型与投递菜单共用一行时，把可压缩空间留给模型，避免「排队」只显示半截。
+                deliveryControl.fixedSize(horizontal: true, vertical: false)
             }
         }
     }
@@ -412,12 +394,38 @@ enum PhoneComposerTrailingAction: Equatable {
 }
 
 enum PhoneComposerPresentation {
+    static let bottomPadding: CGFloat = 8
+    static let keyboardBottomPadding: CGFloat = 6
+    static let minimumBottomScreenMargin: CGFloat = 38
+    static let safeAreaThreshold: CGFloat = 64
+    static let expandedTextInset: CGFloat = 12
+
     static var verticalInset: CGFloat {
         (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
     }
 
     static func collapsedHeight(lineHeight: CGFloat) -> CGFloat {
         max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
+    }
+
+    static func standaloneButtonInset(collapsedHeight: CGFloat) -> CGFloat {
+        collapsedHeight + CompactBottomDockMetrics.interItemSpacing
+    }
+
+    /// 会话详情输入栏承接长正文阅读并频繁衔接键盘，与会话列表的悬浮底栏解耦：
+    /// - 无键盘态不向下借用底部安全区，在常规 34pt 安全区机型上保留 4pt 正留白（距物理屏底 38pt），
+    ///   让滚动正文在安全区内逐渐淡出；
+    /// - 键盘弹出态保持紧凑 6pt 底距；无底部安全区、iPad 紧凑分屏或较大底部遮挡（> 64pt）时保持 8pt 正间距。
+    static func dockBottomPadding(
+        bottomSafeAreaInset: CGFloat,
+        isKeyboardVisible: Bool
+    ) -> CGFloat {
+        guard !isKeyboardVisible else { return keyboardBottomPadding }
+        guard bottomSafeAreaInset > 0, bottomSafeAreaInset <= safeAreaThreshold else {
+            return bottomPadding
+        }
+        let targetPadding = minimumBottomScreenMargin - bottomSafeAreaInset
+        return max(0, min(bottomPadding, targetPadding))
     }
 
     static func showsSingleLine(
@@ -429,11 +437,37 @@ enum PhoneComposerPresentation {
             && draft.draft.isEmpty && draft.attachments.isEmpty && !draft.voiceDraftNeedsReview
     }
 
+    /// 仅在需要用户立即处理的只读原因、接管入口、电脑端等待确认或目标异常时撑开单行输入卡；
+    /// 单纯正在电脑端运行（无接管入口且无等待确认/报错）及非阻断额度接近上限提示改在展开输入时通过状态托盘展示，
+    /// 避免桌面端运行或额度偏高时让空闲会话一直呈展开态。
+    static func needsAttention(
+        hasSessionControlNotice: Bool,
+        hasOwnershipNotice: Bool,
+        hasWarningGoal: Bool,
+        hasGoalError: Bool
+    ) -> Bool {
+        hasSessionControlNotice || hasOwnershipNotice || hasWarningGoal || hasGoalError
+    }
+
+    /// 电脑端持有提示是否需要主动撑开单行输入卡：
+    /// 仅当存在可点击的接管入口、电脑端正在等待用户确认/输入或上次接管失败时才强制展开；
+    /// 单纯正在电脑端运行保持单行，点击输入展开后仍可查看状态托盘。
+    static func ownershipNoticeRequiresAttention(_ notice: SessionOwnershipNotice?) -> Bool {
+        guard let notice else { return false }
+        return notice.canTakeOver
+            || notice.isTakingOver
+            || notice.owner.waitingReason != nil
+            || notice.failureMessage != nil
+    }
+
     /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
     static func trailingAction(
         canSubmitDraft: Bool,
-        isStopPrimaryAction: Bool
+        isStopPrimaryAction: Bool,
+        isVoiceActive: Bool = false
     ) -> PhoneComposerTrailingAction {
+        // 实时转写会在录音结束前产生可发送的草稿。保留结束录音按钮直到转写完成。
+        if isVoiceActive { return .voice }
         if isStopPrimaryAction {
             return .stop
         }
@@ -467,13 +501,14 @@ extension ComposerView {
             ?? sessionStore.selectedProject?.name
         return PhoneComposerPresentation.contextualPlaceholder(
             defaultPlaceholder: composerPlaceholderText,
-            targetName: targetName,
+            targetName: targetName ?? "Mimi Remote",
             usesContextualPrompt: phoneKeyboardVisible != nil && isDefaultInputMode
         )
     }
     func handlePhoneDetailActiveChange(_ isActive: Bool) {
         if isActive {
             sessionStore.activeComposerInstanceID = composerInstanceID
+            restoreUnobservedQuote()
             return
         }
         if sessionStore.activeComposerInstanceID == composerInstanceID {
@@ -481,7 +516,7 @@ extension ComposerView {
         }
         isComposerTextEditing = false
         synchronizeComposerTextBeforeDraftScopeChange()
-        sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
+        sessionStore.saveObservedComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
     }
 
     var collapsedPhoneCardHeight: CGFloat {
@@ -495,16 +530,20 @@ extension ComposerView {
     var phoneTrailingAction: PhoneComposerTrailingAction {
         PhoneComposerPresentation.trailingAction(
             canSubmitDraft: canSubmitDraft,
-            isStopPrimaryAction: primaryComposerAction == .stopCurrentReply
+            isStopPrimaryAction: primaryComposerAction == .stopCurrentReply,
+            isVoiceActive: isVoiceActive
         )
     }
 
-    var phoneTrailingActionControl: some View {
+    func phoneTrailingActionControl(standalone: Bool) -> some View {
         let action = phoneTrailingAction
         return ZStack {
             switch action {
             case .voice:
-                microphoneControlBox()
+                microphoneControlBox(standalone: standalone)
+                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+            case .stop where standalone:
+                stopCurrentReplyButton(diameter: collapsedPhoneCardHeight)
                     .transition(.scale(scale: 0.85).combined(with: .opacity))
             case .send, .stop:
                 submitControlBox()
@@ -526,49 +565,55 @@ extension ComposerView {
             cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
         )
+        let buttonInset = singleLine
+            ? PhoneComposerPresentation.standaloneButtonInset(collapsedHeight: collapsedPhoneCardHeight)
+            : 0
 
-        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
+        let card = VStack(alignment: .leading, spacing: 4) {
             if !singleLine {
                 // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
                 composerStatusHeaderBox()
                     .transition(.opacity)
             }
-            HStack(spacing: 2) {
-                if singleLine {
-                    Color.clear.frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
-                }
+            HStack(alignment: .top, spacing: 2) {
                 // 编辑器始终留在同一位置，展开时只改变外壳和旁边的控件。
                 integratedPhoneEditorBox(tokens: tokens, singleLine: singleLine)
                 if singleLine {
-                    phoneTrailingActionBox()
+                    if showsCollapsedPermissionWarning {
+                        narrowPermissionControlBox(iconOnly: true)
+                            .layoutPriority(1)
+                    }
+                } else {
+                    // 将次要入口放到编辑行，模型和权限共用下排的横向空间。
+                    phoneEditorAccessoriesBox()
                         .transition(.opacity)
                 }
             }
             if !singleLine {
-                compactPrimaryComposerToolbar(
-                    showsModelTitle: compactToolbarShowsModelTitle,
-                    includesAddContent: false,
-                    usesIntegratedPhoneLayout: true
-                )
-                .transition(.opacity)
+                expandedPhoneToolbarBox()
+                    .transition(.opacity)
             }
         }
-        // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
-        // 单行胶囊态给「+」叠加柔和圆形底衬，明确左侧触控锚点而不改变展开态工具栏一致性。
-        .overlay(alignment: singleLine ? .leading : .bottomLeading) {
-            addContentControlBox()
-                .background {
-                    Circle()
-                        .fill(colorScheme == .light ? Color.black.opacity(0.055) : Color.white.opacity(0.10))
-                        .frame(width: 34, height: 34)
-                        .opacity(singleLine ? 1 : 0)
-                        .allowsHitTesting(false)
-                }
-        }
-        .padding(.horizontal, singleLine ? 6 : 8)
-        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : ConversationMetrics.composerSpacing)
+        .padding(.leading, singleLine ? 14 : 4)
+        .padding(.trailing, singleLine ? (showsCollapsedPermissionWarning ? 6 : 14) : 4)
+        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : 4)
         .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
+
+        return ZStack(alignment: .bottomLeading) {
+            card
+                .padding(.horizontal, buttonInset)
+                .overlay(alignment: .trailing) {
+                    if singleLine {
+                        phoneTrailingActionBox(standalone: true)
+                    }
+                }
+            // 两种形态共用「+」的弹出面板锚点，面板里的搜索键盘不会把它移除。
+            // 单行态独立悬浮在输入胶囊左侧，展开态收进底排工具栏左端，保持编辑器与底栏完整宽度。
+            addContentControlBox(standalone: singleLine)
+                .padding(.leading, singleLine ? 0 : 4)
+                .padding(.bottom, singleLine ? 0 : 4)
+        }
         .tint(tokens.accent)
         .onGeometryChange(for: CGFloat.self) { geometry in
             geometry.size.height
@@ -582,15 +627,39 @@ extension ComposerView {
 
     @ViewBuilder
     var addContentButton: some View {
+        addContentButton(standalone: false)
+    }
+
+    @ViewBuilder
+    func addContentButton(standalone: Bool) -> some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let anchorSize = standalone ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
         ZStack {
             Button {
                 showsAddContentPanel.toggle()
             } label: {
-                composerToolbarControlLabel(
-                    title: nil,
-                    systemImage: "plus",
-                    accessibilityLabel: L10n.text("ui.add_content")
-                )
+                if standalone {
+                    Image(systemName: "plus")
+                        .font(themeStore.uiFont(size: 19, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .frame(width: anchorSize, height: anchorSize)
+                        .modifier(
+                            composerCardSurfaceModifier(
+                                shape: Circle(),
+                                tokens: tokens,
+                                ignoresVoiceAccentBorder: true
+                            )
+                        )
+                        .contentShape(Circle())
+                } else {
+                    Image(systemName: "plus")
+                        .font(themeStore.uiFont(size: 18, weight: .medium))
+                        .foregroundStyle(tokens.conversationPrimaryText)
+                        .composerCircle()
+                        .frame(width: 44, height: 44)
+                        // 让整个 44pt 标签都响应点按，包含中心的图标区域。
+                        .contentShape(Rectangle())
+                }
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.add_content"))
@@ -600,13 +669,16 @@ extension ComposerView {
         }
         // Popover 必须挂在不会参与按压缩放的固定锚点上；否则系统可能在 spring
         // 回弹途中读取 source rect，让箭头与“+”入口出现瞬时偏移。
-        .frame(width: 44, height: 44)
+        .frame(width: anchorSize, height: anchorSize)
         #if DEBUG
         .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
         #endif
         .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
+            let request = composerSkillRequest
+            let manualTarget = manualSkillInputTarget
+            let skills = enabledSkillShortcuts
             AddContentPanel(
-                skillShortcuts: enabledSkillShortcuts,
+                skillShortcuts: skills,
                 pluginShortcuts: installedPluginShortcuts,
                 capabilityErrorMessage: sessionStore.capabilityErrorMessage,
                 isRefreshingCapabilities: sessionStore.isRefreshingCapabilities,
@@ -620,8 +692,10 @@ extension ComposerView {
                     for: composerRuntimeProvider
                 ),
                 showsCameraAction: showsCameraAttachmentAction,
+                showsInteractivePromptShortcut: sessionStore.appStore.allowsA2UIArtifact
+                    && RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
-                selectedSkillPaths: selectedSkillPaths,
+                selectedSkillPaths: selectedSkillPaths(in: skills),
                 onPickFile: {
                     presentFileImporter()
                 },
@@ -632,11 +706,12 @@ extension ComposerView {
                     presentPhotoLibraryPicker()
                 },
                 onToggleSkill: { skill in
+                    guard canSelectCatalogSkill(skill, from: request) else { return }
                     toggleSkillAttachment(skill)
                 },
                 onManualAddSkill: {
                     showsAddContentPanel = false
-                    showsManualSkillInputSheet = true
+                    presentManualSkillInput(for: manualTarget)
                 },
                 onPluginShortcut: { plugin in
                     composerState.insertPluginMention(plugin.presentationName)
@@ -654,6 +729,11 @@ extension ComposerView {
                     composerState.insertShortcut(shortcut)
                     clearVoiceTransientStatus()
                     showsAddContentPanel = false
+                },
+                skillCatalog: composerClaudeSkillCatalog,
+                onRefreshSkills: {
+                    guard let request else { return }
+                    Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 }
             )
             .environmentObject(themeStore)
@@ -792,10 +872,11 @@ extension ComposerView {
 
     func expandIPadComposer() {
         guard isIPadComposer else { return }
-        expandComposer()
+        let selection = composerTextSubmitBridge.consumeCollapsedSelection(contentRevision: composerState.contentRevision)
+        expandComposer(restoring: selection)
     }
 
-    func expandComposer() {
+    func expandComposer(restoring selection: ComposerLayoutSelection? = nil) {
         if isExternalQuestionFieldEditing {
             isExternalQuestionFieldEditing = false
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -803,7 +884,14 @@ extension ComposerView {
         isComposerCollapsed = false
         // 焦点请求只服务于这一次“点开输入框”；UITextView 消费后会清空 token，
         // 后续因附件或语音状态重建完整输入框时不会再次误弹键盘。
-        composerTextFocusRequestID = UUID()
+        let requestID = UUID()
+        composerTextFocusRequestID = requestID
+        if let selection {
+            composerTextSubmitBridge.pendingLayoutSelection = .init(
+                requestID: requestID, revision: composerTextExternalRevision,
+                selection: selection, store: sessionStore
+            )
+        }
     }
 
     func collapseIPadComposer() {
@@ -812,6 +900,10 @@ extension ComposerView {
     }
 
     func collapseComposer() {
+        // 先记住同一篇已确认的草稿位置。仅在主动点开预览且正文没有变动时交还选区。
+        composerTextSubmitBridge.rememberSelectionBeforeCollapse(
+            lease: sessionStore.currentSelectionLease(), contentRevision: composerState.contentRevision
+        )
         // 先让输入法提交 marked text，再把最终文本同步回草稿；折叠只改变展示，不丢编辑状态。
         composerTextSubmitBridge.resignFirstResponder()
         synchronizeComposerTextBeforeDraftScopeChange()
@@ -836,157 +928,18 @@ extension ComposerView {
     }
 
     @ViewBuilder
-    var attachmentStrip: some View {
-        if !composerState.attachments.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
-                        attachmentChip(item, index: index)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    func attachmentChip(_ item: CodexAppServerUserInput, index: Int) -> some View {
-        switch item {
-        case .skill(let name, let path):
-            let capability = enabledSkillShortcuts.first { $0.path == path || $0.name == name }
-            SkillAttachmentToken(
-                metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
-                onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        case .image(let url, _):
-            ComposerImageAttachmentThumbnail(
-                id: item.id,
-                source: .dataURL(url),
-                accessibilityLabel: item.previewText,
-                canPreview: canPreviewAttachment(item),
-                onPreview: { previewAttachment(item, at: index) },
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        case .localImage(let path, _):
-            ComposerImageAttachmentThumbnail(
-                id: item.id,
-                source: .localPath(path),
-                accessibilityLabel: item.previewText,
-                canPreview: canPreviewAttachment(item),
-                onPreview: { previewAttachment(item, at: index) },
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        default:
-            HStack(spacing: 6) {
-                Button {
-                    previewAttachment(item, at: index)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: attachmentSymbol(for: item))
-                        Text(item.previewText)
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!canPreviewAttachment(item))
-
-                Button {
-                    removeAttachment(item, at: index)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .accessibilityLabel(L10n.text("ui.remove"))
-                }
-                .buttonStyle(.plain)
-            }
-            .font(themeStore.uiFont(.caption))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(themeStore.tokens(for: colorScheme).elevatedSurface, in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(themeStore.tokens(for: colorScheme).border)
-            }
-        }
-    }
-
-    func removeAttachment(_ item: CodexAppServerUserInput, at index: Int) {
-        composerState.removeAttachment(at: index)
-        if previewingAttachment?.id == item.id {
-            previewingAttachment = nil
-        }
-    }
-
-    @ViewBuilder
-    var attachmentErrorNotice: some View {
-        if let attachmentErrorMessage {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle")
-                Text(attachmentErrorMessage)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-            }
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(.red)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    @ViewBuilder
     var voiceErrorMessage: some View {
         if let errorMessage = voiceInput.errorMessage {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                Text(errorMessage)
-                    .lineLimit(2)
-                    .layoutPriority(1)
-                    .foregroundStyle(.red)
-                Spacer(minLength: 0)
-                if retryableVoiceTranscription != nil {
-                    Button {
-                        retryVoiceTranscription()
-                    } label: {
-                        if isVoiceTranscribing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label(L10n.text("ui.try_transcribing_again"), systemImage: "arrow.clockwise")
-                        }
-                    }
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(isVoiceTranscribing)
-                    .accessibilityLabel(L10n.text("ui.retry_speech_transcription"))
-                    .help(L10n.text("ui.resubmit_the_recording_you_just_made"))
-                }
-                if selectedVoiceInputProvider == .apple, retryableVoiceTranscription == nil {
-                    Button {
-                        voiceInputProviderRawValue = VoiceInputProvider.codex.rawValue
-                        clearVoiceTransientStatus()
-                    } label: {
-                        Label(L10n.text("ui.use_codex_voice_input"), systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .accessibilityIdentifier("composer.voice.useCodex")
-                }
-                Button {
+            ComposerVoiceErrorRow(
+                message: errorMessage,
+                isTranscribing: isVoiceTranscribing,
+                retry: retryableVoiceTranscription == nil ? nil : { retryVoiceTranscription() },
+                useCodex: selectedVoiceInputProvider == .apple ? {
+                    voiceInputProviderRawValue = VoiceInputProvider.codex.rawValue
                     clearVoiceTransientStatus()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .imageScale(.medium)
-                        .foregroundStyle(.red.opacity(0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.text("ui.turn_off_speech_transcription_error_prompts"))
-                .help(L10n.text("ui.close_prompt"))
-            }
-            .font(themeStore.uiFont(.caption))
-            .frame(maxWidth: .infinity, alignment: .leading)
+                } : nil,
+                dismiss: { clearVoiceTransientStatus() }
+            )
         }
     }
 
@@ -1158,7 +1111,7 @@ extension ComposerView {
     func sendButton(showLabels: Bool) -> some View {
         Group {
             if primaryComposerAction == .stopCurrentReply {
-                stopCurrentReplyButton
+                stopCurrentReplyButton()
                     .transition(.scale(scale: 0.88).combined(with: .opacity))
             } else {
                 submitDraftButton(showLabels: showLabels)
@@ -1185,7 +1138,6 @@ extension ComposerView {
         let symbol = composerState.voiceDraftNeedsReview ? "checkmark.circle.fill" : (isGoalMode ? "target" : isPlanMode ? "list.clipboard" : isGuidedFollowUp ? "text.bubble.fill" : standardSendSymbol)
         let enabled = canSubmitDraft
         let cornerRadius: CGFloat = showLabels ? 12 : 22
-        let surfaceInset: CGFloat = usesPhonePrimaryStyle ? 2 : 4
         let foreground: Color = enabled
             ? tokens.primaryActionForeground
             : (usesPhonePrimaryStyle ? tokens.composerInactiveActionForeground : tokens.tertiaryText)
@@ -1219,7 +1171,7 @@ extension ComposerView {
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(fill)
-                    .padding(surfaceInset)
+                    .padding(4)
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
@@ -1230,7 +1182,7 @@ extension ComposerView {
         .accessibilityIdentifier("composer.send")
     }
 
-    var stopCurrentReplyButton: some View {
+    func stopCurrentReplyButton(diameter: CGFloat = 36) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         return Button {
@@ -1239,13 +1191,12 @@ extension ComposerView {
             ZStack {
                 Circle()
                     .fill(tokens.primaryText)
-                    .frame(width: 36, height: 36)
+                    .frame(width: diameter, height: diameter)
                 RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                     .fill(tokens.inputBackground)
                     .frame(width: 11, height: 11)
             }
-            // 视觉尺寸与 Mac Codex 接近，同时保留 Apple 平台要求的 44pt 触控区域。
-            .frame(width: 44, height: 44)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1257,6 +1208,7 @@ extension ComposerView {
     }
 
     var permissionTitle: String {
+        let baseTitle: String
         switch ComposerPermissionMenuLabel.resolve(
             preservesThreadSettings: composerState.turnOptions.preservesThreadPermissionSettings,
             selectedMode: composerState.permissionMode,
@@ -1264,14 +1216,23 @@ extension ComposerView {
             activeProfileID: activePermissionProfile?.id
         ) {
         case .inherited:
-            return L10n.text("ui.follow_the_current_thread_permissions")
+            baseTitle = L10n.text("ui.follow_the_current_thread_permissions")
         case .sessionProfile(let id):
-            return L10n.format("ui.session_permission_settings_value", id)
+            baseTitle = L10n.format("ui.session_permission_settings_value", permissionDisplayName(for: id))
         case .nextMode(let mode):
-            return L10n.format("ui.next_turn_permission_value", mode.title)
+            baseTitle = L10n.format("ui.next_turn_permission_value", mode.title)
         case .nextProfile(let id):
-            return L10n.format("ui.next_turn_permission_value", permissionDisplayName(for: id))
+            baseTitle = L10n.format("ui.next_turn_permission_value", permissionDisplayName(for: id))
         }
+        if !composerState.turnOptions.preservesThreadPermissionSettings,
+           let activeProfileID = activePermissionProfile?.id {
+            let activeSummary = L10n.format(
+                "ui.session_permission_settings_value",
+                permissionDisplayName(for: activeProfileID)
+            )
+            return "\(activeSummary) · \(baseTitle)"
+        }
+        return baseTitle
     }
 
     var permissionTint: Color {
@@ -1289,7 +1250,7 @@ extension ComposerView {
             : themeStore.tokens(for: colorScheme).accent
     }
 
-    private func permissionTint(for mode: ComposerPermissionMode) -> Color {
+    func permissionTint(for mode: ComposerPermissionMode) -> Color {
         switch mode {
         case .requestApproval:
             return themeStore.tokens(for: colorScheme).accent
@@ -1316,7 +1277,6 @@ extension ComposerView {
     var composerMinHeight: CGFloat {
         let minimum = ComposerTextLayoutPolicy.minimumHeight(
             isPhone: usesNarrowComposerLayout,
-            usesCompactMetrics: usesCompactComposerMetrics,
             fontLineHeight: composerUIFont.lineHeight
         )
         return usesIntegratedPhoneComposer ? max(ConversationMetrics.hitTarget, minimum) : minimum
@@ -1351,8 +1311,12 @@ extension ComposerView {
         ConversationMetrics.composerSpacing
     }
 
+    var composerInputSize: CGFloat {
+        typography.composerSize(phone: usesIntegratedPhoneComposer)
+    }
+
     var composerUIFont: UIFont {
-        let size = themeStore.scaledFontSize(typography.bodySize)
+        let size = themeStore.scaledFontSize(composerInputSize)
         let base = UIFont.systemFont(ofSize: size)
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {

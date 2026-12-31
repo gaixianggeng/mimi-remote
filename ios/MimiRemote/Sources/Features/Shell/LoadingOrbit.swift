@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// 全 App 统一的"内容还没到"图形：一枚淡色粗圆环当轨道，上面一段实心弧绕圈转。
+/// 内容加载图形：一枚淡色粗圆环当轨道，上面一段实心弧绕圈转。
 ///
-/// 只用在整页或整块面板等内容的位置：连接过渡、会话列表 / 工作区首屏、Git 面板、
+/// 只用在整页或整块面板等内容的位置：会话列表 / 工作区首屏、Git 面板、
 /// 目录浏览、图片占位。按钮、行尾、徽标和胶囊里的小转圈仍用系统 `ProgressView`——
 /// 那些位置要贴着文字基线，粗环缩到十几点只会糊成一个点。
 ///
@@ -10,7 +10,7 @@ import SwiftUI
 /// 视图被复用或重建都不会重新起拍，也不会叠加出多个动画源。
 struct LoadingOrbit: View {
     enum Size {
-        /// 整页：连接过渡、会话 / 工作区 / 时间线首屏。
+        /// 整页：会话 / 工作区 / 时间线首屏。
         case large
         /// 面板：侧栏、检查器、图片占位这类窄区域。
         case regular
@@ -92,11 +92,15 @@ struct LoadingOrbit: View {
     }
 }
 
-/// 整页或面板的加载态：`LoadingOrbit` 加一到两行说明。
+/// 连接与内容加载共用布局和旁白，图形随任务而变。
 struct LoadingStateView: View {
+    enum Indicator {
+        case orbit
+        case connection
+    }
+
     enum Placement {
-        /// 铺满容器并纵向延伸到屏幕上下边缘，**圆环中心**落在这块区域正中；
-        /// 说明挂在圆环下方，不参与居中。
+        /// 指示器中心对准整页中心，说明文字不参与居中。
         case centered
         /// 跟随所在位置排版（列表行、滚动内容），圆环与说明上下排列。
         case inline
@@ -109,29 +113,30 @@ struct LoadingStateView: View {
     var message: String?
     var size: LoadingOrbit.Size = .large
     var placement: Placement = .centered
+    var indicator: Indicator = .orbit
 
     var body: some View {
         switch placement {
         case .centered:
             VStack(spacing: captionSpacing) {
                 // 上方垫一份看不见的同尺寸说明，与下方真实说明对称：
-                // 被居中的是圆环本身，而不是"圆环 + 文字"整块（#624）。
+                // 会话页和工作区页切换时，指示器保持原位（#624）。
                 captions.hidden()
-                LoadingOrbit(size: size)
+                graphic
                 captions
             }
             .modifier(LoadingStateAccessibility(title: title, message: message))
             .padding(.horizontal, 32)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // 纵向越过顶栏与 Tab 栏的安全区，按整屏高度居中：会话页有顶栏、工作区页没有，
-            // 只按安全区居中两页会差出一条顶栏的高度，切 Tab 时圆环上下跳。
+            // 只按安全区居中两页会差出一条顶栏的高度，切 Tab 时指示器上下跳。
             // 只忽略容器安全区，弹出键盘时仍在键盘之上居中。
             .ignoresSafeArea(.container, edges: .vertical)
             // 铺满容器只为了定位，不挡住底下的胶囊行、搜索框和浮动按钮。
             .allowsHitTesting(false)
         case .inline:
             VStack(spacing: captionSpacing) {
-                LoadingOrbit(size: size)
+                graphic
                 captions
             }
             .modifier(LoadingStateAccessibility(title: title, message: message))
@@ -139,10 +144,18 @@ struct LoadingStateView: View {
         }
     }
 
+    @ViewBuilder
+    private var graphic: some View {
+        switch indicator {
+        case .orbit: LoadingOrbit(size: size)
+        case .connection: ConnectionLoop()
+        }
+    }
+
     private var captionSpacing: CGFloat {
-        switch size {
-        case .large: 20
-        case .regular: 12
+        switch indicator {
+        case .connection: 18
+        case .orbit: size == .large ? 20 : 12
         }
     }
 
@@ -173,7 +186,7 @@ struct LoadingStateView: View {
     }
 }
 
-/// 圆环本身不发声，整块读成一句"在加载什么"。
+/// 图形本身不发声，整块读成一句"在加载什么"。
 private struct LoadingStateAccessibility: ViewModifier {
     let title: String?
     let message: String?

@@ -48,4 +48,29 @@ fi
 bash "$CHECK" --check-duplicates "$ROOT_DIR/ios/MimiRemote/Resources/Localizable.xcstrings" \
   || fail "仓库 Localizable.xcstrings 仍有重复 key"
 
+# Simulate a scope regression for only the English smoke path.
+mkdir -p "$TEMP_DIR/scripts"
+ln -s "$ROOT_DIR/ios" "$TEMP_DIR/ios"
+ln -s "$ROOT_DIR/.github" "$TEMP_DIR/.github"
+for name in test-conversation-regressions.sh test-ios-localization-smoke.sh; do
+  ln -s "$ROOT_DIR/scripts/$name" "$TEMP_DIR/scripts/$name"
+done
+cat > "$TEMP_DIR/scripts/ci-pr-scope.sh" <<'SH'
+[[ "$1" == --paths-file ]] || exit 2
+IFS= read -r -d '' path < "$2" || exit 2
+if [[ "$path" == scripts/check-ios-localization.sh ]]; then
+  echo ios=true
+else
+  echo ios=false
+fi
+SH
+if (cd "$TEMP_DIR" && bash "$CHECK") 2>"$TEMP_DIR/scope.err"; then
+  fail "英文冒烟路径漏掉 iOS 检查时应失败"
+fi
+grep -qx -- '- Localization change must trigger iOS checks: scripts/test-ios-localization-smoke.sh' \
+  "$TEMP_DIR/scope.err" || fail "未指出英文冒烟路径缺失"
+if grep -q 'trigger iOS checks: scripts/check-ios-localization.sh' "$TEMP_DIR/scope.err"; then
+  fail "已覆盖的静态检查路径不应误报"
+fi
+
 echo "本地化检查自测通过"

@@ -115,8 +115,8 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
 	let approvalInbox = LockScreenApprovalInbox()
 	var handleApprovalAction: ((LockScreenApprovalDelivery) async -> Void)?
     private var approvalInboxObservation: AnyCancellable?
-    private var visibleSessionRoutesByScene: [UUID: SessionNotificationRoute] = [:]
-    private var visibleMessageTagsByScene: [UUID: (profile: String, session: String)] = [:]
+    private var visibleSessionRoutesByScene: [UUID: VisibleSessionNotificationRoute] = [:]
+    private var visibleMessageTargetsByScene: [UUID: Set<ForegroundSessionNotice.Target>] = [:]
     /// 此刻处于前台、挂着工作台的 Scene，以及“现在能否让用户看到轻提示”的判断。
     /// 没有任何一个能显示时（还没进入工作台；控制中心、通知中心盖住 App 使 Scene 变为
     /// inactive；工作台上正盖着 sheet 等模态页面）回复类通知仍交给系统横幅，不能静默丢掉。
@@ -160,22 +160,37 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
         pendingRoute = nil
     }
 
+    /// 两个入口共用导航权，只有最后一次仍在等待打开的点击能盖住工作台。
+    var pendingSessionOpenIntent: UUID? {
+        if let pendingRouteIntent, navigationOwnership.isCurrent(pendingRouteIntent) {
+            return pendingRouteIntent
+        }
+        guard let delivery = approvalInbox.pending, delivery.opensSession,
+              navigationOwnership.isCurrent(delivery.navigationIntent) else { return nil }
+        return delivery.navigationIntent
+    }
+
+    func cancelSessionOpen(_ intent: UUID) {
+        guard pendingSessionOpenIntent == intent, !navigationOwnership.hasCommitted(intent) else { return }
+        navigationOwnership.userNavigated()
+        if let pendingRoute, pendingRouteIntent == intent {
+            consume(pendingRoute)
+        } else if let delivery = approvalInbox.pending, delivery.navigationIntent == intent {
+            approvalInbox.consume(delivery)
+        }
+    }
+
     /// 每个 Scene 独立登记当前真正可见的会话；任一窗口正在展示目标会话时，
     /// 对应运行态通知都不应再用横幅和声音重复打断用户。
-    func setVisibleSessionRoute(_ route: SessionNotificationRoute?, for sceneID: UUID, installationID: String? = nil) {
-        if let route, let installationID {
-            visibleMessageTagsByScene[sceneID] = (
-                LockScreenApprovalRouting.profileTag(installationID: installationID),
-                LockScreenApprovalRouting.messageSessionTag(threadID: route.sessionID)
-            )
-        } else {
-            visibleMessageTagsByScene.removeValue(forKey: sceneID)
-        }
-        if let route {
-            visibleSessionRoutesByScene[sceneID] = route
-        } else {
-            visibleSessionRoutesByScene.removeValue(forKey: sceneID)
-        }
+    func setVisibleSessionRoute(
+        _ route: SessionNotificationRoute?,
+        for sceneID: UUID,
+        installationID: String? = nil,
+        resumeID: String? = nil
+    ) {
+        let visible = route.map { VisibleSessionNotificationRoute(route: $0, installationID: installationID, resumeID: resumeID) }
+        visibleSessionRoutesByScene[sceneID] = visible
+        visibleMessageTargetsByScene[sceneID] = visible?.messageTargets
         // 用户自己打开了提示对应的会话，轻提示已经没有意义。
         if let notice = foregroundNotice, isTargetVisible(notice.target) {
             foregroundNotice = nil
@@ -227,7 +242,11 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
             }
             return replyPresentation(
                 tone: tone,
-                target: .message(profileTag: message.profileID, sessionTag: message.sessionTag)
+                target: .message(
+                    profileTag: message.profileID,
+                    runtime: message.runtime.rawValue,
+                    sessionTag: message.sessionTag
+                )
             )
         }
         guard isRuntimeNotification, let route = SessionNotificationRoute(userInfo: userInfo) else {
@@ -330,11 +349,9 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
     private func isTargetVisible(_ target: ForegroundSessionNotice.Target) -> Bool {
         switch target {
         case .route(let route):
-            return visibleSessionRoutesByScene.values.contains(route)
-        case .message(let profileTag, let sessionTag):
-            return visibleMessageTagsByScene.values.contains {
-                $0.profile == profileTag && $0.session == sessionTag
-            }
+            return visibleSessionRoutesByScene.values.contains { $0.matches(route) }
+        case .message:
+            return visibleMessageTargetsByScene.values.contains { $0.contains(target) }
         }
     }
 
@@ -424,11 +441,14 @@ final class SessionNotificationResponseAdapter: NSObject, ObservableObject, UNUs
 
 @main
 struct MimiRemoteApp: App {
+    // 所有窗口共用一次冷启动预算。重建 Scene 或再次前台激活都不重置。
+    @State private var coldLaunch = ColdLaunch()
 #if canImport(UIKit)
     // Device Token 只在 UIApplicationDelegate 回调里出现，SwiftUI App 拿不到它。
     @UIApplicationDelegateAdaptor(PushApplicationDelegate.self) private var pushDelegate
 #endif
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
+    @State private var showsRetiredRedemption = false
     @StateObject private var appStore: AppStore
     @StateObject private var conversationStore: ConversationStore
     @StateObject private var logStore: LogStore
@@ -527,6 +547,7 @@ struct MimiRemoteApp: App {
         _notificationResponseAdapter = StateObject(wrappedValue: notificationResponseAdapter)
         _hostStatusStore = StateObject(wrappedValue: HostStatusStore())
 		let lockScreenApprovalStore = LockScreenApprovalStore()
+        sessionStore.pushRegistrationStore = lockScreenApprovalStore
 		_lockScreenApprovalStore = StateObject(wrappedValue: lockScreenApprovalStore)
 		// 会话标题缓存只在锁屏提醒开启时维护；写入防抖并在后台队列完成。
 		let notificationTitleCacheWriter = NotificationTitleCacheWriter()
@@ -588,24 +609,10 @@ struct MimiRemoteApp: App {
         )
         _sessionStore = StateObject(wrappedValue: sessionStore)
         // 桥接必须在 delegate 可能回调之前装好，否则冷启动拿到的 Token 会被丢弃。
-		PushDeviceTokenBridge.onToken = { [weak appStore, weak lockScreenApprovalStore] token in
-			guard let appStore, let lockScreenApprovalStore,
-				  lockScreenApprovalStore.handleDeviceToken(token),
-				  let profileID = lockScreenApprovalStore.registeredProfileID else { return }
-			Task { @MainActor in
-				guard let client = try? await LockScreenApprovalRouting.client(
-					profileID: profileID,
-					appStore: appStore
-				) else {
-					lockScreenApprovalStore.markRegistrationFailed()
-					return
-				}
-				await lockScreenApprovalStore.refreshRegistrationAfterDeviceTokenChange(
-					client: client,
-					profileID: profileID
-				)
-			}
-		}
+		PushDeviceTokenBridge.onToken = { [weak lockScreenApprovalStore] token in
+            // 只标记变化，等工作台首屏完成后再逐来源对账，冷启动不抢网络。
+            lockScreenApprovalStore?.handleDeviceToken(token)
+        }
         PushDeviceTokenBridge.onFailure = { [weak lockScreenApprovalStore] error in
             lockScreenApprovalStore?.handleDeviceTokenFailure(error)
         }
@@ -628,15 +635,21 @@ struct MimiRemoteApp: App {
             DebugImageRecoveryFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-agy-html-preview-fixture") {
             DebugAgyHTMLPreviewFixture(appStore: appStore)
-        } else if ProcessInfo.processInfo.arguments.contains("--debug-writer-conflict-guide-fixture") {
-            DebugWriterConflictGuideFixture(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-a2ui-p0-gallery") {
+            DebugA2UIP0GalleryFixture()
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-a2ui-conversation") {
+            DebugA2UIConversationFixture()
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-intelligent-ui-samples") {
+            DebugA2UIComparison(appStore: appStore)
+        } else if ProcessInfo.processInfo.arguments.contains("--debug-desktop-queue-fixture") {
+            DebugDesktopQueueFixture(appStore: appStore)
         } else if ProcessInfo.processInfo.arguments.contains("--debug-seed-perf-workspace-ui") {
             DebugWorkspacePerfFixtureView(appStore: appStore)
         } else {
-            RootView()
+            RootView(coldLaunch: $coldLaunch)
         }
 #else
-        RootView()
+        RootView(coldLaunch: $coldLaunch)
 #endif
     }
 
@@ -654,13 +667,20 @@ struct MimiRemoteApp: App {
                 .environmentObject(contextStore)
                 .environmentObject(themeStore)
                 .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
+                .environment(\.themePreset, themeStore.preset)
                 .environmentObject(workspaceAppearanceStore)
                 .environmentObject(notificationResponseAdapter)
                 .environmentObject(hostStatusStore)
                 .environmentObject(tailcatExperimentController)
                 .environmentObject(managedConnectionEntitlementStore)
                 .environmentObject(managedConnectionDeviceStore)
+                .alert(L10n.text("ui.managed_subscription_title"), isPresented: $showsRetiredRedemption) {
+                    Button(L10n.text("ui.got_it"), role: .cancel) {}
+                } message: {
+                    Text(ManagedRedemptionLink.retiredMessage)
+                }
                 .onOpenURL { url in
+                    coldLaunch.dismiss()
                     if let link = MimiTurnActivityLink(url: url) {
                         // 点按 Live Activity：本机能映射到会话就打开它；冷启动时等会话列表加载，
                         // 映射不到只回到 App。
@@ -672,11 +692,8 @@ struct MimiRemoteApp: App {
                         )
                         return
                     }
-                    if let link = ManagedRedemptionLink(url: url) {
-                        // 入口关闭的构建里没有兑换码这回事，链接也不能绕过开关。
-                        Task { @MainActor in
-                            await managedConnectionEntitlementStore.redeemFromLink(link)
-                        }
+                    if ManagedRedemptionLink(url: url) != nil {
+                        showsRetiredRedemption = true
                         return
                     }
                     Task { @MainActor in

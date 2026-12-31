@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -14,13 +15,31 @@ type appServerGatewayTurnWire struct {
 type appServerGatewayRelationItem struct {
 	SenderThreadID    json.RawMessage `json:"senderThreadId"`
 	Type              string          `json:"type"`
+	Tool              json.RawMessage `json:"tool"`
+	Kind              json.RawMessage `json:"kind"`
 	ReceiverThreadIDs []string        `json:"receiverThreadIds"`
 	AgentThreadID     string          `json:"agentThreadId"`
+	AgentPath         string          `json:"agentPath"`
+}
+
+// Legacy items omitted the discriminator. An explicit null, invalid value or
+// unknown operation must not fall back to that legacy shape.
+func matchesSubagentOperation(raw json.RawMessage, operations ...string) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var value string
+	return json.Unmarshal(raw, &value) == nil && slices.Contains(operations, value)
 }
 
 func (item appServerGatewayRelationItem) appendReceivers(ids []string, parentID string) []string {
+	// A worker may contact its parent or a peer. Treating the recipient as
+	// its child would make that thread read-only across every connection.
 	switch item.Type {
 	case "collabAgentToolCall":
+		if !matchesSubagentOperation(item.Tool, "spawnAgent", "spawn_agent") {
+			return ids
+		}
 		if len(item.SenderThreadID) > 0 {
 			var sender string
 			if json.Unmarshal(item.SenderThreadID, &sender) != nil || sender == "" || sender != parentID {
@@ -29,6 +48,9 @@ func (item appServerGatewayRelationItem) appendReceivers(ids []string, parentID 
 		}
 		return append(ids, item.ReceiverThreadIDs...)
 	case "subAgentActivity":
+		if item.AgentPath == "/root" || !matchesSubagentOperation(item.Kind, "started", "completed", "interrupted") {
+			return ids
+		}
 		return append(ids, item.AgentThreadID)
 	}
 	return ids

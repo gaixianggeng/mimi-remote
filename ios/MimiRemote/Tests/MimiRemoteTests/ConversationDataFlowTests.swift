@@ -892,26 +892,43 @@ final class ConversationDataFlowTests: XCTestCase {
             CGPoint(x: 0, y: -firstScrollView.adjustedContentInset.top),
             animated: false
         )
+        XCTAssertGreaterThan(distanceFromBottom(firstScrollView), 200)
+        let expected = conversationStore.messages(for: secondSessionID).map(\.id)
+        let expectedIDs = Set(expected)
+        let last = try XCTUnwrap(expected.last)
         sessionStore.selectedSessionID = secondSessionID
 
-        var secondSessionOffsetSamples: [CGFloat] = []
-        let samplingDeadline = Date().addingTimeInterval(1.1)
+        // 列表可以跨会话复用。以首个显示 B 内容的帧开始取样，不能等贴底后才检查。
+        let timeout = Date().addingTimeInterval(8)
+        var sampleUntil: Date?
         repeat {
             host.view.layoutIfNeeded()
-            if let candidate = conversationTimelineScrollView(in: host.view),
-               candidate !== firstScrollView,
-               !conversationTimelineIsStabilizing(in: host.view) {
-                secondSessionOffsetSamples.append(distanceFromBottom(candidate))
+            if let list = conversationTimelineScrollView(in: host.view) as? UICollectionView,
+               let layout = list.collectionViewLayout as? ConversationTimelineCollectionLayout,
+               isViewEffectivelyVisible(list, within: host.view),
+               !conversationTimelineIsStabilizing(in: host.view),
+               layout.items.contains(where: { !expectedIDs.isDisjoint(with: $0.anchorMessageIDs) }) {
+                XCTAssertLessThanOrEqual(distanceFromBottom(list), 4)
+                XCTAssertEqual(layout.items.flatMap(\.anchorMessageIDs), expected)
+                var visible = Set<UUID>()
+                var pending: [UIView] = list.visibleCells
+                while let view = pending.popLast() {
+                    guard !view.isHidden, view.alpha > 0.01 else { continue }
+                    if let marker = view as? ConversationHistoryAnchorView.MarkerView {
+                        visible.formUnion(marker.messageIDs)
+                    } else if !(view is UITextView) {
+                        pending.append(contentsOf: view.subviews)
+                    }
+                }
+                XCTAssertTrue(visible.isSubset(of: expectedIDs), "切换后仍在显示 A 的消息")
+                XCTAssertTrue(visible.contains(last), "B 的最后一条消息不可见")
+                if sampleUntil == nil { sampleUntil = Date().addingTimeInterval(1.1) }
+            } else if sampleUntil != nil {
+                return XCTFail("切换后的可读时间线不能再次消失或退回旧会话")
             }
             try await Task.sleep(nanoseconds: 16_000_000)
-        } while Date() < samplingDeadline
-
-        XCTAssertFalse(secondSessionOffsetSamples.isEmpty, "切换会话后应建立独立的 List")
-        XCTAssertLessThanOrEqual(
-            secondSessionOffsetSamples.max() ?? .infinity,
-            4,
-            "切换后的首帧和 900ms 旧兜底窗口内都不能出现可见的顶部跳转"
-        )
+        } while Date() < (sampleUntil ?? timeout)
+        XCTAssertNotNil(sampleUntil, "一直没有显示 B 的消息")
 
         let secondScrollView = try await waitForConversationTimelineAtBottom(
             in: host.view,
@@ -997,6 +1014,33 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertFalse(increasedContrast.hidesBottomScrollEdge)
         XCTAssertTrue(increasedContrast.paintsBackingPlate)
         XCTAssertFalse(increasedContrast.groupsLiquidGlass)
+    }
+
+    func testComposerBackdropExtendsIntoBottomSafeAreaOnlyWithoutKeyboard() {
+        XCTAssertTrue(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: false
+            )
+        )
+        XCTAssertTrue(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: nil
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: true,
+                phoneKeyboardVisible: true
+            )
+        )
+        XCTAssertFalse(
+            ConversationView.shouldExtendComposerBackdropIntoBottomSafeArea(
+                paintsBackingPlate: false,
+                phoneKeyboardVisible: false
+            )
+        )
     }
 
     func testTranslucentComposerBackdropRequiresSystemSoftScrollEdge() {
@@ -1171,6 +1215,42 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertEqual(assistant.createdAt, startedAt)
         XCTAssertEqual(assistant.updatedAt, latestAt)
         XCTAssertTrue(assistant.timestampCaptionText.contains(L10n.text("ui.recently")))
+    }
+
+    func testPiStreamingSnapshotAndReplayedDeltasShareOneTextPosition() throws {
+        let store = ConversationStore()
+        let sessionID = "pi-resume"
+        let prefix = "Turn 3: "
+        store.setHistory([CodexHistoryMessage(
+            id: "appserver:turn:item", role: "assistant", content: prefix, createdAt: nil,
+            turnID: "turn", itemID: "item", sendStatus: .sending
+        )], sessionID: sessionID)
+        var projector = CodexAppServerEventProjector()
+        func event(_ text: String, through cumulative: String) throws -> AgentEvent {
+            try XCTUnwrap(projector.project(.init(method: "item/agentMessage/delta", params: .object([
+                "threadId": .string(sessionID), "turnId": .string("turn"), "itemId": .string("item"),
+                "delta": .string(text), "utf8End": .int(Int64(cumulative.utf8.count))
+            ])), runtimeProvider: "pi"))
+        }
+        func apply(_ event: AgentEvent) {
+            guard case .assistantDelta(let delta, let metadata) = event else { return XCTFail("expected delta") }
+            store.applyAssistantDelta(delta, metadata: metadata, fallbackSessionID: sessionID)
+        }
+
+        apply(try event(prefix, through: prefix))
+        store.flushPendingAssistantDelta(sessionID: sessionID)
+        XCTAssertEqual(store.messages(for: sessionID).map(\.content), [prefix])
+
+        // A replay can overlap only part of a coalesced chunk. Identical text at
+        // a new byte position is still real output, even before the UI flushes.
+        let replay = try event(prefix, through: prefix)
+        let tail = try event("好🙂", through: prefix + "好🙂")
+        XCTAssertNil(replay.mergingContiguous(with: replay))
+        apply(try XCTUnwrap(replay.mergingContiguous(with: tail)))
+        apply(try event("好🙂", through: prefix + "好🙂"))
+        apply(try event("好🙂", through: prefix + "好🙂好🙂"))
+        store.flushPendingAssistantDelta(sessionID: sessionID)
+        XCTAssertEqual(store.messages(for: sessionID).map(\.content), [prefix + "好🙂好🙂"])
     }
 
     func testHistoryHydrationKeepsLiveActivityPayloadWhenSnapshotLacksPayload() throws {
@@ -1656,12 +1736,17 @@ final class ConversationDataFlowTests: XCTestCase {
 
         let partition = SessionListPartition(sessions: sessions)
 
-        XCTAssertEqual(partition.active.map(\.id), ["running", "approval"])
+        XCTAssertEqual(partition.attention.map(\.id), ["approval"])
+        XCTAssertEqual(partition.active.map(\.id), ["running"])
         XCTAssertEqual(partition.history.map(\.id), ["failed", "history"])
+        let failedAt = SessionIndexStore.orderingDate(for: sessions[2])
+        let withinWindow = SessionListPartition(sessions: sessions, now: failedAt.addingTimeInterval(60))
+        XCTAssertEqual(withinWindow.attention.map(\.id), ["approval", "failed"])
+        XCTAssertEqual(withinWindow.active.map(\.id), ["running"])
+        XCTAssertEqual(withinWindow.history.map(\.id), ["history"])
         XCTAssertTrue(SessionLibraryStatusFilter.active.includes(sessions[1]))
         XCTAssertTrue(SessionLibraryStatusFilter.needsAttention.includes(sessions[1]))
         XCTAssertTrue(SessionLibraryStatusFilter.history.includes(sessions[2]))
-        let failedAt = SessionIndexStore.orderingDate(for: sessions[2])
         XCTAssertTrue(SessionLibraryStatusFilter.needsAttention.includes(sessions[2], now: failedAt.addingTimeInterval(60)))
         XCTAssertFalse(
             SessionLibraryStatusFilter.needsAttention.includes(
@@ -2345,6 +2430,19 @@ final class ConversationDataFlowTests: XCTestCase {
             return XCTFail("已提交补充信息应压缩为单行里程碑")
         }
         XCTAssertEqual(compactSubmitted.messages.first?.stableID, "input-submitted")
+    }
+
+    func testTimelineRecognizesResolvedHistoryInEitherLanguageWithoutHidingPrompts() {
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            func input(_ key: String) -> ConversationMessage {
+                ConversationMessage(role: .system, kind: .userInput, content: L10n.text(key, language: language))
+            }
+            XCTAssertEqual(input("ui.additional_information_has_been_submitted").timelineUserInputOutcome, .submitted)
+            XCTAssertEqual(input("ui.boot_input_submitted").timelineUserInputOutcome, .submitted)
+            XCTAssertEqual(input("ui.additional_information_skipped").timelineUserInputOutcome, .skipped)
+            XCTAssertEqual(input("ui.boot_input_skipped").timelineUserInputOutcome, .skipped)
+            XCTAssertNil(input("ui.waiting_for_boot_input").timelineUserInputOutcome)
+        }
     }
 
     func testTimelineBuilderKeepsInteractiveMessagesVisibleDuringActiveTurn() {
@@ -3631,7 +3729,7 @@ final class ConversationDataFlowTests: XCTestCase {
         XCTAssertEqual(restored.serviceTier, "priority")
     }
 
-    func testDefaultModelPreferencesUseGPT6MediumWithoutSavedSelection() throws {
+    func testCodexFollowsDefaultWithoutPinningOfflineModel() throws {
         let suiteName = "DefaultModelPreferencesInitialTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -3644,7 +3742,8 @@ final class ConversationDataFlowTests: XCTestCase {
             to: &options
         )
 
-        XCTAssertEqual(options.model, "gpt-6-astra")
+        XCTAssertNil(options.model)
+        XCTAssertNil(options.modelProvider)
         XCTAssertEqual(options.reasoningEffort, .medium)
         XCTAssertEqual(CodexAppServerModelOption.builtInFallback.filter(\.isDefault).map(\.model), ["gpt-6-astra"])
         XCTAssertEqual(CodexAppServerModelOption.builtInFallback.first?.defaultReasoningEffort, "medium")
@@ -3743,7 +3842,7 @@ final class ConversationDataFlowTests: XCTestCase {
             defaults: defaults,
             to: &turnOptions
         )
-        XCTAssertEqual(turnOptions.model, "gpt-6-luna")
+        XCTAssertNil(turnOptions.model, "失效的固定项应回到动态跟随，不把临时默认型号固定到草稿")
         XCTAssertEqual(turnOptions.reasoningEffort, .medium)
     }
 

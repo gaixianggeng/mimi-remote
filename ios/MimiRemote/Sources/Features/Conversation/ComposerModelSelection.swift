@@ -75,7 +75,8 @@ extension ComposerView {
     }
 
     var unavailableModelControl: some View {
-        Menu {
+        let tokens = themeStore.tokens(for: colorScheme)
+        return Menu {
             Section {
                 Button(action: {}) {
                     Label(L10n.text("ui.model"), systemImage: "cpu")
@@ -85,19 +86,54 @@ extension ComposerView {
                 Text(ComposerTurnSettingsPolicy.unavailableMenuNotice)
             }
         } label: {
-            composerToolbarControlLabel(
-                title: usesIntegratedPhoneComposer || !usesNarrowComposerLayout ? L10n.text("ui.model") : nil,
-                systemImage: usesNarrowComposerLayout && !usesIntegratedPhoneComposer ? "cpu" : nil,
-                trailingSystemImage: "lock.fill",
-                usesCondensedTitle: usesIntegratedPhoneComposer,
-                accessibilityLabel: L10n.text("ui.model")
-            )
+            if usesIntegratedPhoneComposer {
+                phoneUnavailableModelLabel(tokens: tokens)
+                    .contentShape(Rectangle())
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Label(L10n.text("ui.model"), systemImage: "lock.fill")
+                        .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                        .fixedSize()
+                    Image(systemName: "lock.fill")
+                }
+                .composerCapsule()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.model"))
         .accessibilityValue(ComposerTurnSettingsPolicy.unavailableMenuNotice)
         .accessibilityIdentifier("composer.model.unavailable")
+        #if DEBUG
+        // 仅读取锁定入口的实际位置，不注册打开模型选择器的动作。
+        .modifier(ComposerModelEntryTriggerRegistration(action: nil))
+        #endif
         .help(ComposerTurnSettingsPolicy.unavailableMenuNotice)
+    }
+
+    // 手机工具栏里的 Menu 会隐藏 Label 标题却仍为其占位。显式排列锁和标题，窄宽度下再退为圆钮。
+    private func phoneUnavailableModelLabel(tokens: ThemeTokens) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                Image(systemName: "lock.fill")
+                    .font(themeStore.uiFont(size: 12, weight: .semibold))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                Text(L10n.text("ui.model"))
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .foregroundStyle(tokens.conversationPrimaryText)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .composerCapsule()
+            .frame(minWidth: 44, minHeight: 44)
+
+            Image(systemName: "lock.fill")
+                .font(themeStore.uiFont(size: 14, weight: .medium))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .composerCircle()
+                .frame(width: 44, height: 44)
+        }
     }
 
     @ViewBuilder
@@ -107,76 +143,102 @@ extension ComposerView {
 
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
-        let visibleTitle = usesCompactTitle ? compactModelPickerTitle : modelPickerTriggerTitle
+        let isPi = RuntimeFeatureSupport.isPi(composerRuntimeProvider)
+        let piModel = isPi ? piComposerModel : nil
+        let piTitle = piModel?.name ?? piModel?.id ?? L10n.text("ui.pi_model_unknown")
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            if usesIntegratedPhoneComposer || (usesCompactTitle && showsTitle) {
-                compactModelLabel
-            } else {
-                composerToolbarControlLabel(
-                    // 分屏使用紧凑标题，完整名称通过 accessibilityValue 提供。
-                    title: showsTitle ? visibleTitle : nil,
-                    // 有名称时用展开箭头提示可选，只在名称放不下时退回图标。
-                    systemImage: showsTitle ? nil : "cpu",
-                    trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
-                        usesCompactMetrics: usesCompactComposerMetrics,
-                        isFastModeSelected: hasAcceleratedServiceTierSelected
-                    ) ? "bolt.fill" : (showsTitle && !usesCompactTitle ? "chevron.down" : nil),
-                    titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
-                        tier: composerTier,
-                        availableWidth: availableWidth,
-                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
-                        fontScale: themeStore.fontScale
-                    ),
-                    usesCondensedTitle: usesCompactTitle,
-                    fallbackTitle: showsTitle ? compactModelPickerTitle : nil,
-                    accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
+            if isPi && (showsTitle || usesIntegratedPhoneComposer) {
+                Text(piTitle)
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .truncationMode(.middle)
+                    .composerCapsule()
+                    .frame(minWidth: 44, maxWidth: usesCompactTitle ? nil : modelCapsuleWidth, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            } else if showsTitle || usesIntegratedPhoneComposer {
+                ComposerModelCapsule(
+                    title: selectedModelOption?.title ?? selectedModelSummaryTitle,
+                    effort: modelCapsuleEffort,
+                    showsFastIndicator: hasAcceleratedServiceTierSelected
                 )
+                .frame(maxWidth: usesCompactTitle ? nil : modelCapsuleWidth, alignment: .leading)
                 .contentTransition(.opacity)
+            } else {
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 17, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .composerCircle()
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
-        .accessibilityValue(modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
-        .accessibilityHint(L10n.text("ui.select_the_model_to_use_in_the_next"))
+        .accessibilityLabel(L10n.text(isPi ? "ui.model" : "ui.switch_model_and_inference_strength"))
+        .accessibilityValue(isPi ? piTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
+        .accessibilityHint(L10n.text(isPi ? "ui.pi_model_managed" : "ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
         #if DEBUG
         .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
         #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            modelGridPickerPopoverContent
+            if isPi {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal")
+                        Text("Pi")
+                        switch piModel?.source {
+                        case .live: Text(L10n.text("ui.pi_model_live"))
+                        case .history: Text(L10n.text("ui.pi_model_history"))
+                        case .default: Text(L10n.text("ui.default_model"))
+                        case nil: EmptyView()
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    Text(piTitle).font(.headline)
+                    if let piModel, piModel.provider != nil || piModel.id != piTitle {
+                        Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
+                            .font(.callout).textSelection(.enabled)
+                    }
+                    Text(L10n.text("ui.pi_model_managed"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(18)
+                .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
+                .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
+                .accessibilityIdentifier("composer.piModel")
+            } else {
+                modelGridPickerPopoverContent
+            }
         }
     }
 
-    /// 手机优先完整名称，窄分屏优先带推理档位的短名。两者都按实测空间退到短名或图标，
-    /// 保留同一个入口、完整的辅助功能值和独立的操作命中区。
-    private var compactModelLabel: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-        let title = usesIntegratedPhoneComposer
-            ? (selectedModelOption?.title ?? selectedModelSummaryTitle)
-            : compactModelPickerTitle
-        let shortName = effectiveModelID.flatMap {
-            ModelReasoningGridCatalog.compactTriggerTitle(for: $0, layout: modelReasoningGridLayout)
-        } ?? selectedModelSummaryTitle
-        return HStack(spacing: 5) {
-            ViewThatFits(in: .horizontal) {
-                Text(title).fixedSize()
-                Text(shortName).fixedSize()
-                Image(systemName: "cpu")
-                    .font(themeStore.uiFont(size: 17, weight: .medium))
-            }
-            .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-            if hasAcceleratedServiceTierSelected {
-                Image(systemName: "bolt.fill")
-                    .foregroundStyle(tokens.accent)
-            }
-            Image(systemName: "chevron.down")
-        }
-        .font(themeStore.uiFont(size: 11, weight: .semibold))
-        .foregroundStyle(tokens.conversationSecondaryText)
-        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-        .contentShape(Rectangle())
+    private var piComposerModel: PiSessionModel? {
+        if let session = sessionStore.selectedSession, !session.isLocalDraft { return session.piModel }
+        return PiSessionModel(draftDefault: CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu))
+    }
+
+    private var modelCapsuleWidth: CGFloat {
+        ConversationLayout.composerModelTitleMaxWidth(
+            tier: composerTier,
+            availableWidth: availableWidth,
+            showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
+            fontScale: themeStore.fontScale
+        ) + 20
+    }
+
+    /// 和模型矩阵使用相同的档位来源。默认模型尚未确认时不推断一个推理档位。
+    private var modelCapsuleEffort: String? {
+        guard effectiveModelID != nil else { return nil }
+        let effort = developerModeEnabled && modelReasoningGridLayout.kind != .deepSeek
+            ? composerState.turnOptions.reasoningEffort
+            : selectedModelGridSelection.effort
+        return effort.map { ModelReasoningGridCatalog.effortTitle($0, kind: modelReasoningGridLayout.kind) }
     }
 
     /// 会话输入卡、待发送预览、模型九宫格和「+」面板请求同一套悬浮玻璃。
@@ -239,6 +301,7 @@ extension ComposerView {
         if composerState.turnOptions.harnessComposerModelSource == .session {
             return composerState.turnOptions.model
         }
+        if isUnconfirmedDefault { return nil }
         return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
@@ -274,7 +337,7 @@ extension ComposerView {
 
     var selectedModelGridSelection: ModelReasoningGridSelection {
         let layout = modelReasoningGridLayout
-        if composerState.turnOptions.harnessComposerModelSource == .session {
+        if composerState.turnOptions.harnessComposerModelSource == .session || isUnconfirmedDefault {
             return ModelReasoningGridSelection(
                 modelID: composerState.turnOptions.model ?? "",
                 effort: composerState.turnOptions.reasoningEffort,
@@ -289,10 +352,11 @@ extension ComposerView {
         let effort = ModelReasoningGridCatalog.normalizedVisibleEffort(
             option: option,
             current: composerState.turnOptions.reasoningEffort,
-            layout: layout
+            layout: layout,
+            followsDefault: composerState.turnOptions.model == nil
         )
         return ModelReasoningGridSelection(
-            modelID: option?.model ?? "gpt-6-astra",
+            modelID: option?.model ?? "",
             effort: effort,
             provider: layout.kind == .deepSeek ? option?.provider : nil
         )
@@ -308,23 +372,6 @@ extension ComposerView {
                   ? composerState.turnOptions.reasoningEffort
                   : selectedModelGridSelection.effort,
               let title = ModelReasoningGridCatalog.triggerTitle(
-                  for: selectedModel,
-                  effort: selectedEffort,
-                  layout: modelReasoningGridLayout
-              )
-        else {
-            return selectedModelSummaryTitle
-        }
-        return title
-    }
-
-    var compactModelPickerTitle: String {
-        if modelReasoningGridLayout.kind == .deepSeek { return selectedModelSummaryTitle }
-        guard let selectedModel = effectiveModelID,
-              let selectedEffort = developerModeEnabled
-                  ? composerState.turnOptions.reasoningEffort
-                  : selectedModelGridSelection.effort,
-              let title = ModelReasoningGridCatalog.compactTriggerTitle(
                   for: selectedModel,
                   effort: selectedEffort,
                   layout: modelReasoningGridLayout
@@ -354,12 +401,13 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
-        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) {
+        // 已有 Harness 会话的双空值代表继承该会话。用户点目录默认项时要显式切换。
+        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider), sessionStore.selectedSession?.isLocalDraft == false {
             selectModel(option, effort: effort)
             return
         }
         composerState.updateTurnOptions { options in
-            // Default Model 只借用服务端默认模型的强度菜单，协议层继续提交 model = nil。
+            // 草稿保留跟随意图，发送前由 SessionStore 根据最新目录补齐型号。
             ModelReasoningGridCatalog.applySelection(
                 option: option,
                 effort: effort,
@@ -371,27 +419,19 @@ extension ComposerView {
     }
 
     var modelOptionsForMenu: [CodexAppServerModelOption] {
-        let source = sessionStore.appServerModelOptions.isEmpty
-            ? CodexAppServerModelOption.builtInFallback
-            : sessionStore.appServerModelOptions
-        let options = source.filter { !$0.hidden }
-        guard let runtimeProvider = selectedSessionRuntimeProviderForModelMenu else {
-            return options
+        let catalog = sessionStore.appServerModelOptions
+        if let runtime = selectedSessionRuntimeProviderForModelMenu {
+            return DefaultModelPreferences.options(for: runtime, allOptions: catalog)
         }
-        let scoped = options.filter { option in
-            normalizedRuntimeProvider(option.runtimeProvider) == runtimeProvider
-        }
-        if scoped.isEmpty, runtimeProvider == "claude" {
-            return CodexAppServerModelOption.builtInClaudeFallback
-        }
-        if scoped.isEmpty, runtimeProvider == "codex" {
-            return CodexAppServerModelOption.builtInFallback
-        }
-        return scoped
+        return catalog.isEmpty ? CodexAppServerModelOption.builtInFallback : catalog.filter { !$0.hidden }
     }
 
-    var isUsingBuiltInModelFallback: Bool {
-        sessionStore.appServerModelOptions.isEmpty
+    var isMissingModelCatalog: Bool {
+        !DefaultModelPreferences.hasResolvedCatalog(for: composerRuntimeProvider, in: sessionStore.appServerModelOptions)
+    }
+
+    private var isUnconfirmedDefault: Bool {
+        composerState.turnOptions.model == nil && (isMissingModelCatalog || composerState.turnOptions.pendingModelOptionID != nil)
     }
 
     var selectedModelSummaryTitle: String {
@@ -420,9 +460,11 @@ extension ComposerView {
 
     var defaultModelSummaryTitle: String {
         if composerState.turnOptions.harnessComposerModelSource == .session { return L10n.text("ui.default_model") }
-        guard let option = modelOptionsForMenu.first(where: \.isDefault)
-            ?? modelOptionsForMenu.first
-        else {
+        if isUnconfirmedDefault {
+            return L10n.text(composerState.turnOptions.pendingModelOptionID == nil
+                ? "ui.default_model_follow_default" : "ui.default_model_unconfirmed")
+        }
+        guard let option = CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu) else {
             return L10n.text("ui.default_model")
         }
         return developerModeEnabled ? option.menuTitle : option.title
@@ -441,7 +483,10 @@ extension ComposerView {
     }
 
     func clampModelSelectionToSelectedSessionRuntime() {
-        composerState.updateTurnOptions { ComposerModelSelectionCompatibility.apply(to: &$0) }
+        composerState.updateTurnOptions {
+            ComposerModelSelectionCompatibility.apply(to: &$0)
+            DefaultModelPreferences.resolvePendingModelPin(in: &$0, allOptions: sessionStore.appServerModelOptions)
+        }
         guard let runtimeProvider = selectedSessionRuntimeProviderForModelMenu else {
             return
         }
@@ -451,17 +496,17 @@ extension ComposerView {
             composerState.updateTurnOptions { $0.useHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection) }
             return
         }
+        // 会话投影不依赖目录。其他选择等到实际目录到达后再校验。
+        if !runtimeChanged, isMissingModelCatalog { return }
         let explicitModelID = composerState.turnOptions.model?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .appServerNilIfEmpty
         // 目录刷新淘汰并不等于用户撤回了路由选择，发送时由模型校验给出提示。
         if !runtimeChanged, RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
-           composerState.turnOptions.harnessComposerModelSource == nil,
            composerState.turnOptions.harnessModelSelection != nil, modelOption(matching: explicitModelID) == nil {
             return
         }
         let unsupportedModel = !developerModeEnabled
-            && !isUsingBuiltInModelFallback
             && explicitModelID != nil
             && modelOption(matching: explicitModelID) == nil
         let normalizedEffort: CodexAppServerReasoningEffort?
@@ -474,7 +519,8 @@ extension ComposerView {
             normalizedEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
                 option: option,
                 current: composerState.turnOptions.reasoningEffort,
-                layout: modelReasoningGridLayout
+                layout: modelReasoningGridLayout,
+                followsDefault: composerState.turnOptions.model == nil
             )
         }
         let unsupportedEffort = composerState.turnOptions.reasoningEffort != normalizedEffort
@@ -525,7 +571,7 @@ extension ComposerView {
         // 默认模型统一从本机设置读取；没有保存配置时使用当前目录默认项。
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
-            allOptions: modelOptionsForMenu,
+            allOptions: sessionStore.appServerModelOptions,
             session: sessionStore.selectedSession,
             to: &options
         )
@@ -551,6 +597,7 @@ extension ComposerView {
         _ options: inout CodexAppServerTurnOptions
     ) {
         guard options.harnessComposerModelSource != .session else { return }
+        guard !isMissingModelCatalog else { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,
@@ -560,7 +607,8 @@ extension ComposerView {
         options.reasoningEffort = ModelReasoningGridCatalog.normalizedVisibleEffort(
             option: option,
             current: options.reasoningEffort,
-            layout: modelReasoningGridLayout
+            layout: modelReasoningGridLayout,
+            followsDefault: options.model == nil
         )
         options.serviceTier = ModelReasoningGridCatalog.normalizedServiceTier(
             options.serviceTier,
@@ -601,9 +649,15 @@ extension ComposerView {
 
     func modelOption(matching modelID: String?) -> CodexAppServerModelOption? {
         guard let modelID else { return nil }
-        if modelReasoningGridLayout.kind == .deepSeek, let provider = composerState.turnOptions.modelProvider {
-            return modelOptionsForMenu.first { option in
-                option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+        if RuntimeFeatureSupport.isDeepSeek(composerRuntimeProvider) {
+            if composerState.turnOptions.model == nil {
+                // 目录中同名模型可来自不同供应商，跟随时必须使用完整的默认项。
+                return CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu)
+            }
+            if let provider = composerState.turnOptions.modelProvider {
+                return modelOptionsForMenu.first { option in
+                    option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+                }
             }
         }
         return modelOptionsForMenu.first {
@@ -787,7 +841,7 @@ final class ComposerModelEntryTriggerBridge {
         toggleAction != nil && triggerFrameInGlobal.width > 0 && triggerFrameInGlobal.height > 0
     }
 
-    func register(frame: CGRect, action: @escaping () -> Void) {
+    func register(frame: CGRect, action: (() -> Void)?) {
         triggerFrameInGlobal = frame
         toggleAction = action
     }
@@ -838,7 +892,7 @@ struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
 
 private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     @Environment(\.composerModelEntryTriggerBridge) private var bridge
-    let action: () -> Void
+    let action: (() -> Void)?
 
     func body(content: Content) -> some View {
         if let bridge {
@@ -853,3 +907,94 @@ private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     }
 }
 #endif
+
+/// 模型文字在 3× 屏幕上可能占用非整数点宽度。给候选标题向上取整，
+/// 避免 ViewThatFits 在嵌套布局时因不足一个像素的差异连续退到图标。
+private struct ModelTitleLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let size = label.sizeThatFits(.unspecified)
+        return CGSize(width: ceil(size.width), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+    }
+}
+
+/// 普通会话和发到电脑共用。只收缩可见文字，按钮上的读屏值和模型矩阵始终保留完整设置。
+struct ComposerModelCapsule: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+    @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = ConversationMetrics.metadataSize
+
+    let title: String
+    var effort: String? = nil
+    var showsFastIndicator = false
+
+    static func compactName(_ title: String) -> String {
+        if title.lowercased().hasPrefix("gpt-"), title.count > 4 {
+            return String(title.dropFirst(4)).replacingOccurrences(of: "-", with: " ")
+        }
+        if title.hasPrefix("Claude "), title.count > 7 {
+            return String(title.dropFirst(7))
+        }
+        return title
+    }
+
+    var body: some View {
+        let short = Self.compactName(title)
+        let compactEffort = effort == "Extra High" ? "XH" : effort
+        let tokens = themeStore.tokens(for: colorScheme)
+        HStack(spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                modelName(title, strength: effort)
+                if short != title || compactEffort != effort {
+                    modelName(short, strength: compactEffort)
+                }
+                if effort != nil {
+                    modelName(short, strength: nil)
+                }
+                if labelSize <= 16 {
+                    Text(short)
+                        .font(themeStore.uiFont(size: 12, weight: .medium))
+                        .tracking(-0.3)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 16, weight: .medium))
+            }
+            if showsFastIndicator {
+                Image(systemName: "bolt.fill")
+                    .font(themeStore.uiFont(size: 11, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(tokens.conversationPrimaryText)
+        .composerCapsule()
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func modelName(_ name: String, strength: String?) -> some View {
+        let label = HStack(spacing: 4) {
+            Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
+            if let strength {
+                Text(strength)
+                    .font(themeStore.uiFont(size: labelSize))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+            }
+        }
+        .lineLimit(1)
+        // 2× 屏保留半点宽度，避免把紧邻标题的加速图标推移一个像素。
+        if displayScale > 2 {
+            ModelTitleLayout { label }
+        } else {
+            label.fixedSize()
+        }
+    }
+}

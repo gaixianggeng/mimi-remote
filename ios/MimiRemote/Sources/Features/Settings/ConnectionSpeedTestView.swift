@@ -156,6 +156,7 @@ struct ConnectionSpeedTestView: View {
         // 这一页还检查助手连通、鉴权和握手，叫「诊断」比「测速」更准确；
         // 分项指标与默认检测目标的重排留在下一轮。
         .navigationTitle(L10n.text("ui.connection_diagnostics"))
+        .navigationBarTitleDisplayMode(.inline)
         .tint(tokens.accent)
         .onAppear {
             guard !transientPreferences.didSelectInitialSpeedTestRoute else { return }
@@ -504,14 +505,9 @@ struct ConnectionSpeedTestView: View {
     }
 
     private var selectedEndpoint: String? {
-        let value: String?
-        switch transientPreferences.speedTestRoute {
-        case .tailscale:
-            value = appStore.endpoint
-        case .tailcat:
-            value = tailcatController.isEnabled ? appStore.tailcatExperimentEndpoint : nil
-        }
-        guard let value else { return nil }
+        guard let value = transientPreferences.speedTestRoute.probeEndpoint(
+            in: appStore, tailcatEnabled: tailcatController.isEnabled
+        ) else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -584,7 +580,7 @@ struct ConnectionSpeedTestView: View {
             endpoint: endpoint,
             token: appStore.token,
             route: route,
-            affectsConnectionStatus: route.isActive(in: appStore)
+            statusPolicy: route.isActive(in: appStore) ? .update : .reportOnly
         )
 
         guard case .finished(let report) = outcome else { return }
@@ -732,6 +728,19 @@ extension ConnectionTestRoute: SettingsChoiceOption {
 
 extension ConnectionBenchmarkScenario: SettingsChoiceOption {
     var choiceTitle: String { title }
+}
+
+extension ConnectionTestRoute {
+    @MainActor
+    func probeEndpoint(in appStore: AppStore, tailcatEnabled: Bool) -> String? {
+        switch self {
+        case .tailscale:
+            // 当前线路可能使用验证过的 DNS 地址，不能以档案里的 IP 替代它。
+            return isActive(in: appStore) ? appStore.connectionEndpoint : appStore.endpoint
+        case .tailcat:
+            return tailcatEnabled ? appStore.tailcatExperimentEndpoint : nil
+        }
+    }
 }
 
 private extension ConnectionTestRoute {

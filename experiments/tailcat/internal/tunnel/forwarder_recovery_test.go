@@ -733,3 +733,217 @@ func TestForwarderRetriesSuccessfulDialInvalidatedByRecovery(t *testing.T) {
 		})
 	}
 }
+
+type stubListener struct {
+	addr net.Addr
+}
+
+func (l stubListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l stubListener) Close() error              { return nil }
+func (l stubListener) Addr() net.Addr            { return l.addr }
+
+func newSynctestForwarder(initial tunnelClient, factory func() tunnelClient) *Forwarder {
+	return newForwarder(
+		stubListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 49152}},
+		initial,
+		factory,
+	)
+}
+
+func TestForwarderDiscoPingHedgesAndStartsRecoveryAtSingleAttemptWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var oldProbes, created atomic.Int32
+		started := time.Now()
+		var recoveryStartedElapsed time.Duration
+		initial := &stubTunnelClient{
+			disco: func(ctx context.Context) (*ipnstate.PingResult, error) {
+				oldProbes.Add(1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		next := &stubTunnelClient{
+			ping: func(ctx context.Context) error {
+				recoveryStartedElapsed = time.Since(started)
+				select {
+				case <-time.After(6 * time.Second):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+			disco: func(ctx context.Context) (*ipnstate.PingResult, error) {
+				return &ipnstate.PingResult{
+					Endpoint:       "203.0.113.10:41641",
+					LatencySeconds: 0.042,
+				}, nil
+			},
+		}
+		f := newSynctestForwarder(initial, func() tunnelClient {
+			created.Add(1)
+			return next
+		})
+		defer f.Close()
+		originalEndpoint := f.Endpoint()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
+		defer cancel()
+		diagnostic, err := f.DiscoPing(ctx)
+		if err != nil {
+			t.Fatalf("对冲探测 + 原地恢复应成功：%v", err)
+		}
+		if oldProbes.Load() != 2 {
+			t.Fatalf("旧引擎对冲探测次数应为 2，实际 %d", oldProbes.Load())
+		}
+		if recoveryStartedElapsed != forwarderAttemptTimeout {
+			t.Fatalf("recoverClient 应在单个 %s 对冲窗口结束时立即启动，实际在 %s 启动", forwarderAttemptTimeout, recoveryStartedElapsed)
+		}
+		if created.Load() != 1 || initial.closes.Load() != 1 {
+			t.Fatalf("应原地重建恰好一次：created=%d oldCloses=%d", created.Load(), initial.closes.Load())
+		}
+		if f.Endpoint() != originalEndpoint {
+			t.Fatalf("原地恢复不得改变本地 loopback 端口：before=%s after=%s", originalEndpoint, f.Endpoint())
+		}
+		if diagnostic.Path != "direct" || diagnostic.LatencyMillis != 42 {
+			t.Fatalf("恢复后诊断结果异常：%+v", diagnostic)
+		}
+	})
+}
+
+func TestForwarderDiscoPingReturnsSlowFirstProbeWithinHedgedWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var probes, created atomic.Int32
+		secondCancelled := make(chan struct{})
+		initial := &stubTunnelClient{
+			disco: func(ctx context.Context) (*ipnstate.PingResult, error) {
+				if probes.Add(1) == 1 {
+					select {
+					case <-time.After(2 * time.Second):
+						return &ipnstate.PingResult{
+							Endpoint:       "203.0.113.20:41641",
+							LatencySeconds: 0.088,
+						}, nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				defer close(secondCancelled)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		f := newSynctestForwarder(initial, func() tunnelClient {
+			created.Add(1)
+			return &stubTunnelClient{}
+		})
+		defer f.Close()
+
+		started := time.Now()
+		diagnostic, err := f.DiscoPing(t.Context())
+		if err != nil {
+			t.Fatalf("慢首探测在窗口内返回应成功：%v", err)
+		}
+		<-secondCancelled
+		if elapsed := time.Since(started); elapsed != 2*time.Second {
+			t.Fatalf("应在首探测完成时立即返回（2s），实际 %s", elapsed)
+		}
+		if diagnostic.Path != "direct" || diagnostic.LatencyMillis != 88 {
+			t.Fatalf("应返回慢首探测的结果：%+v", diagnostic)
+		}
+		if probes.Load() != 2 || created.Load() != 0 || initial.closes.Load() != 0 {
+			t.Fatalf("慢首探测成功后不得重建引擎：probes=%d created=%d closes=%d", probes.Load(), created.Load(), initial.closes.Load())
+		}
+	})
+}
+
+func TestForwarderDiscoPingReturnsHedgedSecondProbeWhenFirstHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var probes, created atomic.Int32
+		firstCancelled := make(chan struct{})
+		initial := &stubTunnelClient{
+			disco: func(ctx context.Context) (*ipnstate.PingResult, error) {
+				if probes.Add(1) == 1 {
+					defer close(firstCancelled)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return &ipnstate.PingResult{
+					DERPRegionID:   14,
+					DERPRegionCode: "sin",
+					LatencySeconds: 0.031,
+				}, nil
+			},
+		}
+		f := newSynctestForwarder(initial, func() tunnelClient {
+			created.Add(1)
+			return &stubTunnelClient{}
+		})
+		defer f.Close()
+
+		started := time.Now()
+		diagnostic, err := f.DiscoPing(t.Context())
+		if err != nil {
+			t.Fatalf("半程补发探测成功应保留现有引擎：%v", err)
+		}
+		<-firstCancelled
+		if elapsed := time.Since(started); elapsed != forwarderAttemptTimeout/2 {
+			t.Fatalf("半程补发成功耗时应为 %s，实际 %s", forwarderAttemptTimeout/2, elapsed)
+		}
+		if diagnostic.Path != "derp" || diagnostic.DERPRegionCode != "sin" || diagnostic.LatencyMillis != 31 {
+			t.Fatalf("半程补发诊断结果异常：%+v", diagnostic)
+		}
+		if created.Load() != 0 || initial.closes.Load() != 0 {
+			t.Fatalf("半程补发成功后不得重建引擎：created=%d closes=%d", created.Load(), initial.closes.Load())
+		}
+	})
+}
+
+func TestForwarderDiscoPingConcurrentCallersShareInPlaceRecovery(t *testing.T) {
+	var created atomic.Int32
+	initial := &stubTunnelClient{
+		disco: func(context.Context) (*ipnstate.PingResult, error) {
+			return nil, errors.New("stale derp tunnel")
+		},
+	}
+	next := &stubTunnelClient{
+		disco: func(context.Context) (*ipnstate.PingResult, error) {
+			return &ipnstate.PingResult{
+				PeerRelay:      "198.51.100.2:41641",
+				LatencySeconds: 0.019,
+			}, nil
+		},
+	}
+	f := newStubForwarder(t, initial, func() tunnelClient {
+		created.Add(1)
+		return next
+	})
+	originalEndpoint := f.Endpoint()
+
+	const callers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			diag, err := f.DiscoPing(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if diag.Path != "peer-relay" || diag.LatencyMillis != 19 {
+				errs <- errors.New("恢复后路径诊断不符合预期")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("并发 DiscoPing 失败：%v", err)
+	}
+	if created.Load() != 1 || initial.closes.Load() != 1 || f.Endpoint() != originalEndpoint {
+		t.Fatalf("并发 DiscoPing 应共享一次原地恢复并保持端口不变：created=%d closes=%d", created.Load(), initial.closes.Load())
+	}
+}

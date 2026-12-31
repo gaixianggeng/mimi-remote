@@ -51,7 +51,9 @@ from pathlib import Path
 import json
 import plistlib
 import re
+import subprocess
 import sys
+import tempfile
 
 root = Path("ios/MimiRemote")
 catalog_path = root / "Resources/Localizable.xcstrings"
@@ -109,18 +111,25 @@ for language in ("en", "zh-Hans"):
     if expected_path not in project_yml:
         errors.append(f"project.yml does not include {expected_path} as a resource")
 
-# Localization regressions must be visible to pull requests, not only runnable by hand.
-# Keep the core suite on its established Chinese baseline and exercise the dedicated
-# catalog smoke independently in English on fresh GitHub runners.
+# The reusable workflow no longer owns push paths. Exercise the same scope
+# calculation as PR Gate and main, one path at a time so neither hides the other.
+for path in ("scripts/check-ios-localization.sh", "scripts/test-ios-localization-smoke.sh"):
+    with tempfile.NamedTemporaryFile() as paths:
+        paths.write(path.encode() + b"\0")
+        paths.flush()
+        scope = subprocess.run(["bash", "scripts/ci-pr-scope.sh", "--paths-file", paths.name],
+                               stdout=subprocess.PIPE, text=True)
+    if scope.returncode or "ios=true" not in scope.stdout.splitlines():
+        errors.append(f"Localization change must trigger iOS checks: {path}")
+
+# Verify the actual static and release-only English smoke steps as well.
 workflow_path = Path(".github/workflows/ios-ci.yml")
 if not workflow_path.is_file():
     errors.append("Missing iOS CI workflow")
 else:
     workflow = workflow_path.read_text()
     for required in (
-        '"scripts/check-ios-localization.sh"',
         "run: bash ./scripts/check-ios-localization.sh",
-        '"scripts/test-ios-localization-smoke.sh"',
         "run: bash ./scripts/test-ios-localization-smoke.sh",
         "inputs.publish_internal_testflight ||",
         "github.event_name == 'workflow_dispatch' && inputs.publish_app_store",

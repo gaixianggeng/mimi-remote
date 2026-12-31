@@ -222,6 +222,102 @@ describe("loaded threads", () => {
     // turn 结束后进程在空闲关闭前仍常驻。
     expect((await client.call("thread/loaded/list", {})).data).toContain(threadId);
   });
+
+  test("thread/resume reports effective runtime permissions instead of echoing fallback resume params", async () => {
+    const client = new Client();
+    const threadId = await newThread(client);
+
+    // 1. 运行时切入自动审批（auto_review）后，被动重连带默认 request-approval 参数时仍回报 auto_review。
+    const autoTurn = await client.call("turn/start", {
+      threadId,
+      input: text("run in auto mode"),
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [project], networkAccess: false },
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    });
+    await client.turnCompleted(autoTurn.turn.id);
+
+    const reconnectedAuto = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedAuto.approvalPolicy).toBe("on-request");
+    expect(reconnectedAuto.approvalsReviewer).toBe("auto_review");
+    expect(reconnectedAuto.sandbox).toEqual({
+      type: "workspaceWrite",
+      writableRoots: [project],
+      networkAccess: false,
+    });
+
+    // 2. Plan 协作模式覆盖工作区/自动审批权限后，重连回报 readOnly，退出 Plan 后恢复 auto_review。
+    const planTurn = await client.call("turn/start", {
+      threadId,
+      input: text("run in plan mode"),
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [project], networkAccess: false },
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      collaborationMode: { mode: "plan" },
+    });
+    await client.turnCompleted(planTurn.turn.id);
+
+    const reconnectedPlan = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedPlan.approvalPolicy).toBe("on-request");
+    expect(reconnectedPlan.approvalsReviewer).toBe("user");
+    expect(reconnectedPlan.sandbox).toEqual({
+      type: "readOnly",
+      networkAccess: false,
+    });
+
+    const resumedAutoTurn = await client.call("turn/start", {
+      threadId,
+      input: text("back to auto mode"),
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [project], networkAccess: false },
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+      collaborationMode: { mode: "default" },
+    });
+    await client.turnCompleted(resumedAutoTurn.turn.id);
+
+    const reconnectedAfterPlan = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedAfterPlan.approvalPolicy).toBe("on-request");
+    expect(reconnectedAfterPlan.approvalsReviewer).toBe("auto_review");
+
+    // 3. 运行时切入完全访问（bypassPermissions）后，被动重连同样回报 never + dangerFullAccess。
+    const fullTurn = await client.call("turn/start", {
+      threadId,
+      input: text("run in full access"),
+      sandboxPolicy: { type: "dangerFullAccess" },
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+    });
+    await client.turnCompleted(fullTurn.turn.id);
+
+    const reconnectedFull = await client.call("thread/resume", {
+      threadId,
+      cwd: project,
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+    });
+    expect(reconnectedFull.approvalPolicy).toBe("never");
+    expect(reconnectedFull.approvalsReviewer).toBe("user");
+    expect(reconnectedFull.sandbox).toEqual({ type: "dangerFullAccess" });
+  });
 });
 
 describe("approvals", () => {

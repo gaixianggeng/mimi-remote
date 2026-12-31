@@ -81,7 +81,28 @@ struct ExternalSessionLiveSyncTracker {
     var paginatedHistoryUnavailable = false
 }
 
+/// AGY 的重放环可能带回同一轮占用期间的多次释放状态。列表应用释放后会清空行内
+/// externalSyncState，所以在当前选择的租约上单独保留最后一次对账的版本。
+@MainActor
+final class AgyReleaseAlignment {
+    let lease: HostSessionLease
+    var latest: ExternalSessionSyncState?
+    var completed: ExternalSessionSyncState?
+    // 旧主机可能只解除占用而不带 externalSyncState。nil 不能用来判断是否有待处理的释放。
+    var needsResume = false
+    // 两次读取都超时后，系统才可能报告离线。只在下一次暂停并恢复后补读，
+    // 不让普通的在线状态刷新重新打开已经耗尽的重试窗口。
+    var retryAfterSuspension = false
+    var nextRead = Date.distantPast
+    var reconnect = false
+
+    init(lease: HostSessionLease) { self.lease = lease }
+}
+
 struct ExternalSessionLiveSyncRuntimeState {
+    var agyRelease: AgyReleaseAlignment?
+    // 读限额归属于电脑和会话，轮询和释放对账轮流持有读取权，两者共用截止时间。
+    var agyReadLimit: (lease: HostSessionLease, until: Date)?
     var configuration = ExternalSessionLiveSyncConfiguration()
     var nowProvider: () -> Date = { Date() }
     var generationCounter: UInt64 = 0
@@ -105,7 +126,7 @@ extension SessionStore {
               selectedSessionID == session.id,
               !session.isLocalDraft,
               session.cwdMissing != true,
-              session.isExternallyHeldOnComputer
+              (session.isExternallyHeldOnComputer || hasActiveWriterConflict(sessionID: session.id))
         else {
             return false
         }
@@ -118,7 +139,8 @@ extension SessionStore {
         let hasLiveSocket = connectedSessionID == session.id
             && connectedHostScope == hostScope
             && webSocketStatus == .connected
-        return !hasLiveSocket
+        // 空闲退订后仍保留消息通道；确认桌面接管时，这条通道已不再推送当前线程的正文。
+        return !hasLiveSocket || hasActiveWriterConflict(sessionID: session.id)
     }
 
     func hasActiveExternalLiveSync(sessionID: SessionID) -> Bool {
@@ -129,14 +151,52 @@ extension SessionStore {
     }
 
     func stopExternalLiveSync(sessionID: SessionID) {
+        if externalLiveSyncState.agyRelease?.lease.sessionID == sessionID {
+            externalLiveSyncState.agyRelease = nil
+        }
+        stopExternalPolling(sessionID: sessionID)
+        externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)?.cancel()
+    }
+
+    private func stopExternalPolling(sessionID: SessionID) {
         if let tracker = externalLiveSyncState.trackersBySessionID.removeValue(forKey: sessionID) {
             tracker.inFlightTask?.cancel()
             tracker.scheduledTask?.cancel()
         }
-        externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)?.cancel()
+    }
+
+    func stopPollingPreservingAgyRelease(sessionID: SessionID, hostScope: HostScope) {
+        if externalLiveSyncState.agyRelease?.lease == HostSessionLease(hostScope: hostScope, sessionID: sessionID) {
+            stopExternalPolling(sessionID: sessionID)
+        } else {
+            stopExternalLiveSync(sessionID: sessionID)
+        }
+    }
+
+    private var canRetainExternalSyncState: Bool {
+        connectionTermination == nil && !appStore.requiresRePairing &&
+            (appStore.isConfigured || (appStore.isCredentialMemorySuspended && appStore.canEnterWorkbench))
+    }
+
+    private func agyReadDeadline(for lease: HostSessionLease) -> Date? {
+        guard let limit = externalLiveSyncState.agyReadLimit, limit.lease == lease else { return nil }
+        return limit.until
+    }
+
+    private func rememberAgyReadLimit(_ deadline: Date, for lease: HostSessionLease) {
+        guard selectedSessionID == lease.sessionID, appStore.activeHostScope == lease.hostScope,
+              sessionsByID[lease.sessionID]?.runtimeProvider == "agy", canRetainExternalSyncState else { return }
+        externalLiveSyncState.agyReadLimit = (lease, max(agyReadDeadline(for: lease) ?? .distantPast, deadline))
     }
 
     func stopExternalLiveSync(exceptSessionID retainedSessionID: SessionID?) {
+        if let limit = externalLiveSyncState.agyReadLimit,
+           limit.lease.sessionID != retainedSessionID || limit.lease.hostScope != appStore.activeHostScope {
+            externalLiveSyncState.agyReadLimit = nil
+        }
+        if let alignment = externalLiveSyncState.agyRelease, alignment.lease.sessionID != retainedSessionID {
+            stopExternalLiveSync(sessionID: alignment.lease.sessionID)
+        }
         let staleTrackerIDs = externalLiveSyncState.trackersBySessionID.keys.filter { $0 != retainedSessionID }
         for id in staleTrackerIDs {
             if let tracker = externalLiveSyncState.trackersBySessionID.removeValue(forKey: id) {
@@ -150,7 +210,33 @@ extension SessionStore {
         }
     }
 
+    /// 暂时离线或进入后台时取消在途操作。只有同一台电脑上仍选中的会话保留
+    /// 释放版本、限流截止时间和未完成的读取。旧任务不能继续修改新的对账状态。
+    func suspendExternalLiveSync() {
+        let prior = externalLiveSyncState.agyRelease
+        let limit = externalLiveSyncState.agyReadLimit
+        let pending = prior.map { state in
+            state.needsResume || state.retryAfterSuspension
+                || externalLiveSyncState.releaseTasksBySessionID[state.lease.sessionID] != nil
+        } ?? false
+        stopAllExternalLiveSync()
+        guard canRetainExternalSyncState, let sessionID = selectedSessionID,
+              let session = sessionsByID[sessionID], session.runtimeProvider == "agy" else { return }
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID)
+        if limit?.lease == lease { externalLiveSyncState.agyReadLimit = limit }
+        guard let prior, prior.lease == lease, !session.isExternallyHeldOnComputer else { return }
+        let paused = AgyReleaseAlignment(lease: prior.lease)
+        paused.completed = prior.completed
+        paused.nextRead = prior.nextRead
+        paused.latest = prior.latest
+        paused.needsResume = pending
+        paused.reconnect = pending && prior.reconnect
+        externalLiveSyncState.agyRelease = paused
+    }
+
     func stopAllExternalLiveSync() {
+        externalLiveSyncState.agyReadLimit = nil
+        externalLiveSyncState.agyRelease = nil
         for tracker in externalLiveSyncState.trackersBySessionID.values {
             tracker.inFlightTask?.cancel()
             tracker.scheduledTask?.cancel()
@@ -172,7 +258,15 @@ extension SessionStore {
         }
         let hostScope = appStore.activeHostScope
         guard isEligibleForExternalLiveSync(session: session, hostScope: hostScope) else {
-            stopExternalLiveSync(sessionID: sessionID)
+            stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
+            if appStore.isConfigured, !isAppInBackground, !isNetworkUnavailable, session.runtimeProvider == "agy",
+               !session.isExternallyHeldOnComputer,
+               let pending = externalLiveSyncState.agyRelease, pending.needsResume {
+                handleExternalSessionReleased(
+                    sessionID: sessionID, previous: nil, updated: session,
+                    signal: pending.latest, hadWriterConflict: false, hostScope: hostScope
+                )
+            }
             return
         }
         var tracker = ensureExternalLiveSyncTracker(sessionID: sessionID, hostScope: hostScope)
@@ -210,6 +304,9 @@ extension SessionStore {
         let hadWriterConflict = hasActiveWriterConflict(sessionID: sessionID)
         let wasHeld = previous?.isExternallyHeldOnComputer == true || hadWriterConflict
         let isNowHeld = updated.isExternallyHeldOnComputer
+        if isNowHeld, externalLiveSyncState.agyRelease?.lease.sessionID == sessionID {
+            stopExternalLiveSync(sessionID: sessionID)
+        }
         let isExplicitRelease = syncState?.lastSyncReason == .released
         let didRelease = (isExplicitRelease && !isNowHeld) || (wasHeld && !isNowHeld)
 
@@ -218,6 +315,7 @@ extension SessionStore {
                 sessionID: sessionID,
                 previous: previous,
                 updated: updated,
+                signal: syncState,
                 hadWriterConflict: hadWriterConflict,
                 hostScope: hostScope
             )
@@ -225,7 +323,7 @@ extension SessionStore {
         }
 
         guard isEligibleForExternalLiveSync(session: updated, hostScope: hostScope) else {
-            stopExternalLiveSync(sessionID: sessionID)
+            stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
             return
         }
 
@@ -262,11 +360,12 @@ extension SessionStore {
         }
     }
 
-    /// 释放/解锁后做一次终态增量对齐并平滑解锁输入框（AGY/Claude 恢复可写、Codex 解除冲突卡）。
+    /// 电脑释放会话后做一次终态增量对齐，恢复普通输入框。
     private func handleExternalSessionReleased(
         sessionID: SessionID,
         previous: AgentSession?,
         updated: AgentSession,
+        signal: ExternalSessionSyncState?,
         hadWriterConflict: Bool,
         hostScope: HostScope
     ) {
@@ -274,8 +373,7 @@ extension SessionStore {
             if hadWriterConflict {
                 setActiveWriterConflict(false, sessionID: sessionID)
             }
-            if selectedSessionID == sessionID,
-               errorMessage == L10n.text("ui.codex_active_writer_conflict") {
+            if selectedSessionID == sessionID, errorMessageOrigin == .writerConflict {
                 setErrorMessage(nil)
             }
             if webSocketStatusLease == HostSessionLease(hostScope: hostScope, sessionID: sessionID),
@@ -283,17 +381,17 @@ extension SessionStore {
                 setWebSocketStatus(.disconnected)
             }
         }
-        let hadUnavailablePagination = externalLiveSyncState.trackersBySessionID[sessionID]?.paginatedHistoryUnavailable == true
-        let existingBackoffUntil = externalLiveSyncState.trackersBySessionID[sessionID]?.backoffUntil
-        stopExternalLiveSync(sessionID: sessionID)
+        let tracker = externalLiveSyncState.trackersBySessionID[sessionID].flatMap {
+            $0.hostScope == hostScope ? $0 : nil
+        }
+        let hadUnavailablePagination = tracker?.paginatedHistoryUnavailable == true
+        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+        let existingBackoffUntil = [tracker?.backoffUntil, agyReadDeadline(for: lease)].compactMap { $0 }.max()
+        stopPollingPreservingAgyRelease(sessionID: sessionID, hostScope: hostScope)
 
         guard selectedSessionID == sessionID,
               appStore.activeHostScope == hostScope,
-              appStore.isConfigured,
-              connectionTermination == nil,
-              !appStore.requiresRePairing,
-              !isAppInBackground,
-              !isNetworkUnavailable
+              canRetainExternalSyncState
         else {
             return
         }
@@ -303,10 +401,39 @@ extension SessionStore {
             && !updated.isExternallyHeldOnComputer
             && !updated.isWriterHeldElsewhere
 
+        let alignment: AgyReleaseAlignment?
+        if updated.runtimeProvider == "agy" {
+            let state = externalLiveSyncState.agyRelease.flatMap { $0.lease == lease ? $0 : nil }
+                ?? AgyReleaseAlignment(lease: lease)
+            state.reconnect = state.reconnect || shouldReconnectForClaudeOrAgy
+            if let existingBackoffUntil {
+                state.nextRead = max(state.nextRead, existingBackoffUntil)
+            }
+            state.needsResume = isAppInBackground || isNetworkUnavailable || !appStore.isConfigured
+            state.latest = signal
+            state.retryAfterSuspension = false
+            externalLiveSyncState.agyRelease = state
+            if state.needsResume || externalLiveSyncState.releaseTasksBySessionID[sessionID] != nil { return }
+            if previous?.isExternallyHeldOnComputer != true, !hadWriterConflict,
+               let signal, signal == state.completed,
+               signal.transcriptRevision != nil || signal.transcriptUpdatedAt != nil {
+                return
+            }
+            alignment = state
+        } else {
+            guard appStore.isConfigured, !isAppInBackground, !isNetworkUnavailable else { return }
+            alignment = nil
+        }
+
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID) }
-            if let existingBackoffUntil {
+            defer {
+                if !Task.isCancelled {
+                    self.externalLiveSyncState.releaseTasksBySessionID.removeValue(forKey: sessionID)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let existingBackoffUntil, alignment == nil || hadUnavailablePagination {
                 let remaining = existingBackoffUntil.timeIntervalSince(self.externalLiveSyncState.nowProvider())
                 if remaining > 0 {
                     let delayNs = UInt64(min(remaining, 15.0) * 1_000_000_000)
@@ -315,7 +442,7 @@ extension SessionStore {
                 }
             }
             guard self.selectedSessionID == sessionID,
-                  self.appStore.activeHostScope == hostScope,
+                  self.appStore.isConfigured, self.appStore.activeHostScope == hostScope,
                   !self.isAppInBackground,
                   !self.isNetworkUnavailable,
                   self.connectionTermination == nil,
@@ -334,25 +461,76 @@ extension SessionStore {
                         reason: .automatic
                     )
                 }
+            } else if let alignment {
+                await self.alignAgyRelease(alignment)
             } else {
                 await self.performReleaseAlignmentSync(sessionID: sessionID, hostScope: hostScope)
             }
 
             guard !Task.isCancelled,
                   self.selectedSessionID == sessionID,
-                  self.appStore.activeHostScope == hostScope,
+                  self.appStore.isConfigured, self.appStore.activeHostScope == hostScope,
                   !self.isAppInBackground,
                   !self.isNetworkUnavailable,
+                  self.connectionTermination == nil, !self.appStore.requiresRePairing,
                   let latest = self.sessionsByID[sessionID],
                   self.canControlSession(latest)
             else {
                 return
             }
-            if shouldReconnectForClaudeOrAgy, self.connectedSessionID != sessionID {
+            let shouldReconnect = alignment?.reconnect ?? shouldReconnectForClaudeOrAgy
+            alignment?.reconnect = false
+            if shouldReconnect, self.connectedSessionID != sessionID {
                 self.connectWebSocket(latest, replayBufferedEvents: false, allowNonRunning: true)
             }
         }
         externalLiveSyncState.releaseTasksBySessionID[sessionID] = task
+    }
+
+    /// 同一时间只读一次。等待期间若有新版本，只补最新版本，沿用旁观同步间隔及网关退避。
+    private func alignAgyRelease(_ state: AgyReleaseAlignment) async {
+        let lease = state.lease
+        let minimum = externalLiveSyncState.configuration.minEventSyncIntervalNanoseconds
+        var retried = false
+        while !Task.isCancelled {
+            let delay = state.nextRead.timeIntervalSince(externalLiveSyncState.nowProvider())
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            guard externalLiveSyncState.agyRelease === state, appStore.isConfigured,
+                  appStore.activeHostScope == lease.hostScope,
+                  selectedSessionID == lease.sessionID, !isAppInBackground, !isNetworkUnavailable,
+                  connectionTermination == nil, !appStore.requiresRePairing,
+                  sessionsByID[lease.sessionID]?.isExternallyHeldOnComputer == false else { return }
+            let requested = state.latest
+            let outcome = await performReleaseAlignmentSync(
+                sessionID: lease.sessionID,
+                hostScope: lease.hostScope,
+                transientReadDelay: externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds.first
+            )
+            guard !Task.isCancelled, externalLiveSyncState.agyRelease === state else { return }
+            var interval = minimum
+            switch outcome {
+            case .complete:
+                state.completed = requested
+            case .retry(let backoff):
+                interval = max(minimum, backoff ?? minimum)
+            }
+            state.nextRead = externalLiveSyncState.nowProvider().addingTimeInterval(Double(interval) / 1_000_000_000)
+            if case .retry(.some) = outcome {
+                rememberAgyReadLimit(state.nextRead, for: lease)
+            }
+            if requested == state.latest {
+                guard case .retry(.some) = outcome else { return }
+                if retried {
+                    state.retryAfterSuspension = true
+                    return
+                }
+                retried = true
+            } else {
+                retried = false
+            }
+        }
     }
 
     private func ensureExternalLiveSyncTracker(
@@ -375,6 +553,12 @@ extension SessionStore {
         )
         externalLiveSyncState.trackersBySessionID[sessionID] = tracker
         return tracker
+    }
+
+    func refreshDesktopQueueHistory(for lease: HostSessionLease) {
+        guard desktopQueueLease == lease else { return }
+        _ = ensureExternalLiveSyncTracker(sessionID: lease.sessionID, hostScope: lease.hostScope)
+        requestEventDrivenExternalSync(sessionID: lease.sessionID, targetRevision: nil)
     }
 
     private func requestEventDrivenExternalSync(
@@ -515,8 +699,9 @@ extension SessionStore {
                 hostScope: hostScope,
                 expectedGeneration: generation
             )
-            if outcome.hasUnbridgedTurnGap {
-                // 跨轮缺口超出有界回补页数：绝不吞掉 revision 或合并断层尾轮，静默回退完整历史重载以重建连续时间线。
+            if outcome.hasUnbridgedTurnGap || (outcome.hasTruncatedTerminalTurnItems && !outcome.hasRetryableItemError) {
+                // 跨轮缺口超出有界回补页数，或已结束轮次的 items 分页达到单次增量页数上限：
+                // 绝不吞掉 revision 或永久停在 summary，静默回退完整历史重载以重建连续时间线并继续补齐剩余分页。
                 guard let session = sessionsByID[sessionID] else {
                     return
                 }
@@ -580,6 +765,9 @@ extension SessionStore {
                     let backoffDate = externalLiveSyncState.nowProvider()
                         .addingTimeInterval(Double(itemsBackoff) / 1_000_000_000)
                     tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+                    rememberAgyReadLimit(
+                        backoffDate, for: HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+                    )
                 }
             }
             externalLiveSyncState.trackersBySessionID[sessionID] = tracker
@@ -636,6 +824,11 @@ extension SessionStore {
         let backoffDate = externalLiveSyncState.nowProvider()
             .addingTimeInterval(Double(delayNs) / 1_000_000_000)
         tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+        if rateLimitDelayNanoseconds != nil {
+            rememberAgyReadLimit(
+                backoffDate, for: HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+            )
+        }
         if let targetRevision {
             // 失败或未拉齐后保留待同步标记，退避窗口结束后自动补齐；若在途期间已到达更新 revision 则不倒退。
             tracker.hasPendingEventSync = true
@@ -662,57 +855,106 @@ extension SessionStore {
         }
     }
 
-    private func performReleaseAlignmentSync(sessionID: SessionID, hostScope: HostScope) async {
+    private func canAlignIdleHistory(_ observation: IdleWriterObservation) -> Bool {
+        let lease = observation.lease
+        return selectedSessionID == lease.sessionID && !isAppInBackground && !isNetworkUnavailable
+            && connectionTermination == nil && !appStore.requiresRePairing
+            && isCurrentWebSocketConnection(
+                sessionID: lease.sessionID, generation: observation.connectionGeneration, hostScope: lease.hostScope
+            )
+    }
+
+    // updatedAt 只表示已观察到变化。直到历史实际合并成功，保留同连接的一次待对齐请求。
+    func scheduleIdleHistoryAlignment(_ observation: IdleWriterObservation) {
+        guard canAlignIdleHistory(observation) else { return }
+        idleHistoryAlignmentPending = true
+        guard idleHistoryAlignmentTask == nil else { return }
+        idleHistoryAlignmentTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.webSocketConnectionGeneration == observation.connectionGeneration {
+                    self?.idleHistoryAlignmentTask = nil
+                }
+            }
+            var failures = 0
+            while !Task.isCancelled, let self, self.canAlignIdleHistory(observation), self.idleHistoryAlignmentPending {
+                self.idleHistoryAlignmentPending = false
+                let outcome = await self.performReleaseAlignmentSync(
+                    sessionID: observation.lease.sessionID, hostScope: observation.lease.hostScope
+                )
+                guard !Task.isCancelled, self.canAlignIdleHistory(observation) else { break }
+                if case .retry(let delay) = outcome {
+                    self.idleHistoryAlignmentPending = true
+                    let steps = self.externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds
+                    let fallback = steps.isEmpty ? 5_000_000_000 : steps[min(failures, steps.count - 1)]
+                    failures += 1
+                    do { try await Task.sleep(nanoseconds: max(delay ?? fallback, 1_000_000)) } catch { break }
+                } else {
+                    failures = 0
+                }
+            }
+        }
+    }
+
+    private enum AlignmentOutcome {
+        case complete, retry(UInt64?)
+    }
+
+    /// 请求发出后才超时时，传输层会把它标为结果未知。只允许补读这里用到的只读历史方法。
+    private func canRetryAlignmentRead(_ error: Error) -> Bool {
+        if case let CodexAppServerConnectionError.outcomeUnknown(method, _, _) = error {
+            return method == "thread/turns/list" || method == "thread/items/list" || method == "thread/read"
+        }
+        return ConnectionFailureGuidance.isReachabilityFailure(error)
+    }
+
+    @discardableResult
+    private func performReleaseAlignmentSync(
+        sessionID: SessionID,
+        hostScope: HostScope,
+        transientReadDelay: UInt64? = nil
+    ) async -> AlignmentOutcome {
         do {
             let outcome = try await fetchAndMergeLatestExternalTurn(
                 sessionID: sessionID,
                 hostScope: hostScope,
                 expectedGeneration: nil
             )
-            // 释放终态对齐若存在未补齐的跨轮缺口或非限流导致的 item 未拉齐，静默回退完整历史加载以保终态完整。
-            let shouldFallbackToFullHistory = outcome.hasUnbridgedTurnGap
-                || (outcome.hasRetryableItemError && outcome.itemsRateLimitBackoffNanoseconds == nil)
-            if shouldFallbackToFullHistory, let latest = sessionsByID[sessionID] {
-                _ = await loadHistory(
-                    for: latest,
-                    quiet: true,
-                    loadMode: .full,
-                    force: true,
-                    reason: .automatic
-                )
-            }
-        } catch is CancellationError {
-            return
+            if let delay = outcome.itemsRateLimitBackoffNanoseconds { return .retry(delay) }
+            guard outcome.hasUnbridgedTurnGap
+                || outcome.hasTruncatedTerminalTurnItems
+                || outcome.hasRetryableItemError else { return .complete }
         } catch CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable(_) {
-            if let latest = sessionsByID[sessionID] {
-                _ = await loadHistory(
-                    for: latest,
-                    quiet: true,
-                    loadMode: .full,
-                    force: true,
-                    reason: .automatic
-                )
-            }
+            // 旧服务端没有分页接口，回退完整历史。
         } catch {
-            // 终态对齐弱网/限流失败保持静默，不弹红条。
+            if let policy = historyPolicyFailure(from: error) {
+                return .retry(policy.retryAfterNanoseconds ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds)
+            }
+            if let transientReadDelay, canRetryAlignmentRead(error) {
+                return .retry(transientReadDelay)
+            }
+            return .retry(nil)
         }
+        guard !Task.isCancelled, appStore.activeHostScope == hostScope, selectedSessionID == sessionID,
+              let latest = sessionsByID[sessionID] else { return .retry(nil) }
+        let loaded = await loadHistory(for: latest, quiet: true, loadMode: .full, force: true, reason: .automatic)
+        return loaded ? .complete : .retry(nil)
     }
 
     private struct ExternalTurnFetchOutcome {
         let didMutate: Bool
         let latestTurnID: TurnID?
         let hasUnbridgedTurnGap: Bool
+        let hasTruncatedTerminalTurnItems: Bool
         let hasRetryableItemError: Bool
         let itemsRateLimitBackoffNanoseconds: UInt64?
     }
 
     private func validateExternalLiveSyncStillActive(
         sessionID: SessionID,
-        hostScope: HostScope,
+        scope: ConnectionProbeScope,
         expectedGeneration: UInt64?
     ) throws {
-        guard !Task.isCancelled,
-              appStore.activeHostScope == hostScope,
+        guard !Task.isCancelled, scope.canVerify(appStore), connectionTermination == nil,
               selectedSessionID == sessionID,
               !isAppInBackground,
               !isNetworkUnavailable
@@ -810,7 +1052,6 @@ extension SessionStore {
             notice: page.notice,
             authoritativeCompletedTurnItems: filteredAuthoritative,
             itemContinuations: filteredContinuations,
-            latestForkableTurnID: page.latestForkableTurnID,
             turnStates: filteredTurnStates,
             resetsPaginationContext: page.resetsPaginationContext
         )
@@ -821,6 +1062,29 @@ extension SessionStore {
         hostScope: HostScope,
         expectedGeneration: UInt64?
     ) async throws -> ExternalTurnFetchOutcome {
+        let scope = ConnectionProbeScope(appStore)
+        guard scope.host == hostScope else { throw CancellationError() }
+        do {
+            return try await readAndApplyExternalTurn(
+                sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+            )
+        } catch let error where isCredentialInvalidatingError(error) {
+            // 历史首屏、回补和条目分页都可能先于订阅报告凭据失效。
+            // 只允许仍归当前选择、线路和凭据的请求终止连接。
+            try validateExternalLiveSyncStillActive(
+                sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+            )
+            terminateConnectionIfCredentialsInvalid(error)
+            throw CancellationError()
+        }
+    }
+
+    private func readAndApplyExternalTurn(
+        sessionID: SessionID,
+        scope: ConnectionProbeScope,
+        expectedGeneration: UInt64?
+    ) async throws -> ExternalTurnFetchOutcome {
+        let hostScope = scope.host
         let client = try clientFactory()
         let currentMessages = conversationStore.messages(for: sessionID)
         let anchorTurnID = externalSyncAnchorTurnID(
@@ -844,13 +1108,14 @@ extension SessionStore {
                 didMutate: false,
                 latestTurnID: nil,
                 hasUnbridgedTurnGap: false,
+                hasTruncatedTerminalTurnItems: false,
                 hasRetryableItemError: false,
                 itemsRateLimitBackoffNanoseconds: nil
             )
         }
         try validateExternalLiveSyncStillActive(
             sessionID: sessionID,
-            hostScope: hostScope,
+            scope: scope,
             expectedGeneration: expectedGeneration
         )
 
@@ -884,7 +1149,7 @@ extension SessionStore {
             )
             try validateExternalLiveSyncStillActive(
                 sessionID: sessionID,
-                hostScope: hostScope,
+                scope: scope,
                 expectedGeneration: expectedGeneration
             )
             backfillPages.append(olderPage)
@@ -897,6 +1162,7 @@ extension SessionStore {
                 didMutate: false,
                 latestTurnID: latestTurnID,
                 hasUnbridgedTurnGap: true,
+                hasTruncatedTerminalTurnItems: false,
                 hasRetryableItemError: false,
                 itemsRateLimitBackoffNanoseconds: nil
             )
@@ -912,14 +1178,18 @@ extension SessionStore {
             orderedPages[0] = Self.trimmingTurnsOlderThan(anchorTurnID, in: orderedPages[0])
         }
 
-        var mergedHistory: [CodexHistoryMessage] = []
         var authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
         var turnLifecycleByID: [TurnID: ConversationTurnLifecycle] = [:]
         var continuationByTurnID: [TurnID: HistoryTurnItemsContinuation] = [:]
         var continuationTurnOrder: [TurnID] = []
+        var summaryMessagesByTurnID: [TurnID: [CodexHistoryMessage]] = [:]
 
         for page in orderedPages {
-            mergedHistory.append(contentsOf: page.messages)
+            for message in page.messages {
+                if let turnID = message.turnID, !turnID.isEmpty {
+                    summaryMessagesByTurnID[turnID, default: []].append(message)
+                }
+            }
             for (turnID, itemIDs) in page.authoritativeCompletedTurnItems {
                 authoritativeCompletedTurnItems[turnID] = itemIDs
             }
@@ -939,7 +1209,9 @@ extension SessionStore {
 
         var itemsRateLimitBackoff: UInt64?
         var hasRetryableItemError = false
+        var hasTruncatedTerminalTurnItems = false
         let maxItemPages = max(1, externalLiveSyncState.configuration.maxItemContinuationPagesPerTurn)
+        var hydratedMessagesByTurnID: [TurnID: [CodexHistoryMessage]] = [:]
 
         // Codex 的 turns/list(itemsView:summary) 只返回摘要；对每个需要补齐工具项的轮次，
         // 沿 `itemsPage.continuation` 有界分页拉齐超过 50 项的剩余工具步骤（续页受网关 continuation 放行）。
@@ -947,9 +1219,11 @@ extension SessionStore {
             guard let initialContinuation = continuationByTurnID[turnID] else { continue }
             var nextContinuation: HistoryTurnItemsContinuation? = initialContinuation
             var seenItemCursors: Set<String> = []
+            var accumulatedMessages: [CodexHistoryMessage] = []
             var accumulatedItemIDs: Set<AgentItemID> = []
             var pagesFetched = 0
             var exhaustedAllPages = false
+            var stoppedByError = false
 
             while let currentContinuation = nextContinuation {
                 guard pagesFetched < maxItemPages else {
@@ -967,11 +1241,11 @@ extension SessionStore {
                     )
                     try validateExternalLiveSyncStillActive(
                         sessionID: sessionID,
-                        hostScope: hostScope,
+                        scope: scope,
                         expectedGeneration: expectedGeneration
                     )
                     pagesFetched += 1
-                    mergedHistory.append(contentsOf: itemsPage.messages)
+                    accumulatedMessages.append(contentsOf: itemsPage.messages)
                     accumulatedItemIDs.formUnion(itemsPage.itemIDs)
                     if let following = itemsPage.continuation {
                         nextContinuation = following
@@ -982,20 +1256,49 @@ extension SessionStore {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    if isCredentialInvalidatingError(error) { throw error }
                     hasRetryableItemError = true
                     if let policy = historyPolicyFailure(from: error) {
                         let delay = policy.retryAfterNanoseconds
                             ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds
                         itemsRateLimitBackoff = max(itemsRateLimitBackoff ?? 0, delay)
                     }
-                    break hydrateTurnsLoop
+                    stoppedByError = true
+                    break
                 }
             }
 
+            let isTerminalTurn = Self.isTerminalHydrationTurn(
+                turnID: turnID,
+                continuation: initialContinuation,
+                turnLifecycleByID: turnLifecycleByID,
+                summaryMessages: summaryMessagesByTurnID[turnID] ?? []
+            )
+            // 已结束轮次只有完整拉完所有 items/list 分页后才替换摘要，避免半截过程页与无序号 summary 最终答复错位混排；
+            // 进行中轮次即使后续页报错或限流，也要先合并已成功拉取的页。
+            if !accumulatedMessages.isEmpty, exhaustedAllPages || !isTerminalTurn {
+                hydratedMessagesByTurnID[turnID] = accumulatedMessages
+            }
+            if isTerminalTurn, !exhaustedAllPages, !stoppedByError {
+                // 达到单次增量页数上限或提前止步导致终态轮次无法拉齐时，交由调用方回退完整历史重载继续补齐。
+                hasTruncatedTerminalTurnItems = true
+            }
             if exhaustedAllPages, turnLifecycleByID[turnID]?.isTerminal == true {
                 authoritativeCompletedTurnItems[turnID] = accumulatedItemIDs
             }
+            if stoppedByError {
+                break hydrateTurnsLoop
+            }
         }
+
+        // 发送后取消也可能由传输层报告为结果未知。合并已取到的摘要前重新确认归属。
+        try validateExternalLiveSyncStillActive(
+            sessionID: sessionID, scope: scope, expectedGeneration: expectedGeneration
+        )
+        let mergedHistory = Self.assemblingExternalLiveTurnHistory(
+            orderedPages: orderedPages,
+            hydratedMessagesByTurnID: hydratedMessagesByTurnID
+        )
 
         ingestHistoryContext(latestPage.context, fallbackSessionID: sessionID)
         let didMutate = conversationStore.mergeExternalLiveTurnSnapshot(
@@ -1003,13 +1306,144 @@ extension SessionStore {
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
         )
+        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+        if let latestTurnID, var queue = desktopQueues[lease] {
+            let latest = latestPage.turnStates.last
+            let interrupted = latest?.id == latestTurnID && latest?.lifecycle == .interrupted
+            if queue.latestTurnID != latestTurnID || queue.checkInterruption != interrupted {
+                queue.latestTurnID = latestTurnID
+                queue.checkInterruption = interrupted
+                if queue.interruptedTurnID != latestTurnID { queue.interruptedTurnID = nil }
+                desktopQueues[lease] = queue
+            }
+        }
+        reconcileDesktopQueueHistory(for: lease)
         return ExternalTurnFetchOutcome(
             didMutate: didMutate,
             latestTurnID: latestTurnID,
             hasUnbridgedTurnGap: false,
+            hasTruncatedTerminalTurnItems: hasTruncatedTerminalTurnItems,
             hasRetryableItemError: hasRetryableItemError,
             itemsRateLimitBackoffNanoseconds: itemsRateLimitBackoff
         )
+    }
+
+    private static func isTerminalHydrationTurn(
+        turnID: TurnID,
+        continuation: HistoryTurnItemsContinuation,
+        turnLifecycleByID: [TurnID: ConversationTurnLifecycle],
+        summaryMessages: [CodexHistoryMessage]
+    ) -> Bool {
+        if let lifecycle = turnLifecycleByID[turnID], lifecycle != .unknown {
+            return lifecycle.isTerminal
+        }
+        if let raw = continuation.turn["status"]?.stringValue
+            ?? continuation.turn["status"]?.objectValue?["type"]?.stringValue
+            ?? continuation.turn["status"]?.objectValue?["status"]?.stringValue {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "active", "running", "inprogress", "in_progress", "waiting_for_approval", "waiting_for_input":
+                return false
+            case "completed", "complete", "succeeded", "success",
+                 "failed", "failure", "systemerror", "system_error",
+                 "interrupted", "cancelled", "canceled", "aborted":
+                return true
+            default:
+                break
+            }
+        }
+        return summaryMessages.contains {
+            $0.turnLifecycle?.isTerminal == true
+                || ($0.role == "assistant" && $0.kind == .message && $0.sendStatus != .sending)
+        }
+    }
+
+    /// 将 turns/list 摘要页与 thread/items/list 规范分页按轮次原位组装：
+    /// 已有完整/进行中规范 Item 的轮次直接以规范 Item 为主，只保留未被覆盖的用户占位或轮次级错误，
+    /// 避免把无序 summary 最终答复拼在中间汇报与工具过程之前。
+    private static func assemblingExternalLiveTurnHistory(
+        orderedPages: [HistoryMessagesPage],
+        hydratedMessagesByTurnID: [TurnID: [CodexHistoryMessage]]
+    ) -> [CodexHistoryMessage] {
+        var result: [CodexHistoryMessage] = []
+        var emittedHydratedTurns: Set<TurnID> = []
+
+        func appendHydratedTurn(
+            _ turnID: TurnID,
+            hydrated: [CodexHistoryMessage],
+            summaryMessages: [CodexHistoryMessage]
+        ) {
+            let coveredItemIDs = Set(hydrated.compactMap(\.itemID).filter { !$0.isEmpty })
+            let coveredClientMessageIDs = Set(hydrated.compactMap(\.clientMessageID).filter { !$0.isEmpty })
+            let coveredAssistantSignatures: Set<String> = Set(hydrated.compactMap { message in
+                guard message.role == "assistant" else { return nil }
+                let normalized = AssistantTextNormalizer.normalizedAssistantTextForDedup(message.content)
+                guard !normalized.isEmpty else { return nil }
+                return "\(message.kind.rawValue):\(normalized)"
+            })
+
+            var leadingSummary: [CodexHistoryMessage] = []
+            var trailingSummary: [CodexHistoryMessage] = []
+            for message in summaryMessages {
+                if let itemID = message.itemID, !itemID.isEmpty, coveredItemIDs.contains(itemID) {
+                    continue
+                }
+                if message.role == "user",
+                   let clientID = message.clientMessageID, !clientID.isEmpty,
+                   coveredClientMessageIDs.contains(clientID) {
+                    continue
+                }
+                if message.role == "assistant" {
+                    let normalized = AssistantTextNormalizer.normalizedAssistantTextForDedup(message.content)
+                    if !normalized.isEmpty,
+                       coveredAssistantSignatures.contains("\(message.kind.rawValue):\(normalized)") {
+                        continue
+                    }
+                }
+                if message.role == "user" {
+                    leadingSummary.append(message)
+                } else {
+                    trailingSummary.append(message)
+                }
+            }
+            result.append(contentsOf: leadingSummary)
+            result.append(contentsOf: hydrated)
+            result.append(contentsOf: trailingSummary)
+        }
+
+        for page in orderedPages {
+            let summaryByTurnInPage = Dictionary(grouping: page.messages) { $0.turnID ?? "" }
+            for message in page.messages {
+                guard let turnID = message.turnID, !turnID.isEmpty else {
+                    result.append(message)
+                    continue
+                }
+                guard let hydrated = hydratedMessagesByTurnID[turnID] else {
+                    result.append(message)
+                    continue
+                }
+                guard emittedHydratedTurns.insert(turnID).inserted else {
+                    continue
+                }
+                appendHydratedTurn(
+                    turnID,
+                    hydrated: hydrated,
+                    summaryMessages: summaryByTurnInPage[turnID] ?? []
+                )
+            }
+            for continuation in page.itemContinuations {
+                let turnID = continuation.turnID
+                guard let hydrated = hydratedMessagesByTurnID[turnID],
+                      emittedHydratedTurns.insert(turnID).inserted else {
+                    continue
+                }
+                appendHydratedTurn(
+                    turnID,
+                    hydrated: hydrated,
+                    summaryMessages: summaryByTurnInPage[turnID] ?? []
+                )
+            }
+        }
+        return result
     }
 
     func nextAllowedAutoSyncDelayNanoseconds(
@@ -1020,7 +1454,8 @@ extension SessionStore {
         let windowStart = now.addingTimeInterval(-config.budgetWindowSeconds)
         tracker.autoSyncTimestamps.removeAll { $0 <= windowStart }
 
-        var earliestAllowed = now
+        let lease = HostSessionLease(hostScope: tracker.hostScope, sessionID: tracker.sessionID)
+        var earliestAllowed = max(now, agyReadDeadline(for: lease) ?? .distantPast)
         if let backoffUntil = tracker.backoffUntil, backoffUntil > earliestAllowed {
             earliestAllowed = backoffUntil
         }

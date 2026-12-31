@@ -100,10 +100,10 @@ final class MarkdownRenderingTests: XCTestCase {
         """
         let blocks = MarkdownParser.shared.parse(text).blocks
         let files = Array(ConversationFileReferenceDetector.references(in: text).prefix(1))
-        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        let artifact = HTMLArtifactPresentation(blocks: blocks, references: files)
         XCTAssertEqual(artifact.paths, ["/tmp/preview one.html"])
         XCTAssertEqual(artifact.blocks, Array(blocks.dropFirst()))
-        XCTAssertEqual(AgyHTMLArtifactPresentation(blocks: blocks, references: []).blocks, blocks)
+        XCTAssertEqual(HTMLArtifactPresentation(blocks: blocks, references: []).blocks, blocks)
     }
 
     func testAgyHTMLArtifactPresentationHidesAdjacentEmbedsButKeepsOtherHTML() {
@@ -115,7 +115,7 @@ final class MarkdownRenderingTests: XCTestCase {
         """
         let blocks = MarkdownParser.shared.parse(text).blocks
         let files = ConversationFileReferenceDetector.references(in: text)
-        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        let artifact = HTMLArtifactPresentation(blocks: blocks, references: files)
         XCTAssertEqual(artifact.paths, ["/tmp/first.html", "/tmp/second.html"])
         guard let block = artifact.blocks.first, case .paragraph(let visible) = block.kind else {
             return XCTFail("Expected plain HTML text")

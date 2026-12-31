@@ -344,6 +344,10 @@ extension ComposerView {
     }
 
     func remainingImageAttachmentCapacity(in attachments: [CodexAppServerUserInput]) -> Int {
+        Self.availableImageSlots(in: attachments)
+    }
+
+    static func availableImageSlots(in attachments: [CodexAppServerUserInput]) -> Int {
         let imageCount = attachments.reduce(into: 0) { count, input in
             switch input {
             case .image, .localImage:

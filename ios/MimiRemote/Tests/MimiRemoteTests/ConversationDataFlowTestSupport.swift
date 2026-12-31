@@ -474,6 +474,9 @@ final class ThreadSearchResponseGate {
 }
 
 final class MockSessionStoreClient: SessionStoreAPIClient {
+    var desktopQueueClient: (any DesktopQueueClient)?
+    func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { desktopQueueClient }
+
     private let requestLogLock = NSLock()
     private var requestedProjectIDsStorage: [String?] = []
     private var requestedWorkspaceIDsStorage: [String] = []
@@ -623,8 +626,18 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock { requestedDirectoryPathsStorage }
     }
     private var requestedDirectoryPathsStorage: [String] = []
-    var requestedFileReadPaths: [String] = []
-    var requestedHistoryMediaIDs: [String] = []
+    // 同屏图片会并发读取媒体和回退文件，路径与读取上限必须属于同一次请求。
+    private var fileReadRequests: [(path: String, maxBytes: Int?)] = []
+    var requestedFileReadPaths: [String] {
+        requestLogLock.withLock { fileReadRequests.map(\.path) }
+    }
+    var requestedFileReadMaxBytes: [Int?] {
+        requestLogLock.withLock { fileReadRequests.map(\.maxBytes) }
+    }
+    private var requestedHistoryMediaIDsStorage: [String] = []
+    var requestedHistoryMediaIDs: [String] {
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage }
+    }
     var requestedHistoryOutputIDs: [String] = []
     var requestedCommandActionPaths: [String] = []
     var requestedCommandActionRuns: [RequestedCommandActionRun] = []
@@ -640,8 +653,14 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     var requestedGitPushes: [RequestedGitPush] = []
     var requestedGitPullRequests: [RequestedGitPullRequest] = []
     var requestedGitPullRequestStatusPaths: [String] = []
-    var requestedSessionIDs: [String] = []
-    var requestedSessionAfterSeqs: [EventSequence?] = []
+    // 线路恢复时多个运行中会话可能同时点读。用同一把锁记录一整次请求，供断言读取快照。
+    private var sessionReadRequests: [(id: String, afterSeq: EventSequence?)] = []
+    var requestedSessionIDs: [String] {
+        requestLogLock.withLock { sessionReadRequests.map(\.id) }
+    }
+    var requestedSessionAfterSeqs: [EventSequence?] {
+        requestLogLock.withLock { sessionReadRequests.map(\.afterSeq) }
+    }
     var requestedSessionArchives: [RequestedSessionArchive] {
         requestLogLock.withLock { requestedSessionArchivesStorage }
     }
@@ -1012,8 +1031,17 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         }
     }
 
+    var fileReadHandler: ((String, Int?) async throws -> FileReadResponse)?
+
     func readFile(path: String) async throws -> FileReadResponse {
-        requestedFileReadPaths.append(path)
+        try await readFile(path: path, maxBytes: nil)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        requestLogLock.withLock { fileReadRequests.append((path, maxBytes)) }
+        if let fileReadHandler {
+            return try await fileReadHandler(path, maxBytes)
+        }
         switch fileReadResults[path] {
         case .success(let response):
             return response
@@ -1025,7 +1053,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
-        requestedHistoryMediaIDs.append(id)
+        requestLogLock.withLock { requestedHistoryMediaIDsStorage.append(id) }
         switch historyMediaResults[id] {
         case .success(let response):
             return response
@@ -1273,8 +1301,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
-        requestedSessionIDs.append(id)
-        requestedSessionAfterSeqs.append(afterSeq)
+        requestLogLock.withLock {
+            sessionReadRequests.append((id, afterSeq))
+        }
         if let sessionHandler {
             return try await sessionHandler(id, afterSeq)
         }
@@ -1565,6 +1594,7 @@ final class MutableSessionPageClient: SessionStoreAPIClient {
     }
 }
 
+@MainActor
 final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
     let projectsResult: [AgentProject]
     let page: SessionsPage

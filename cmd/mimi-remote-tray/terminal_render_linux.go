@@ -257,7 +257,17 @@ func (s *linuxTerminalScreen) drawPair(w io.Writer, width, height int) {
 	bitmap := code.Bitmap() // includes the required quiet zone
 	columns, rows := len(bitmap), (len(bitmap)+1)/2
 	if columns+4 > width || rows+10 > height {
-		fmt.Fprintf(w, linuxText("  二维码需要至少 %d 列 × %d 行。\n\n  请放大窗口或调小终端字号，二维码会自动显示。\n", "  QR code needs %d columns by %d rows.\n\n  Enlarge the window or reduce the font.\n"), columns+4, rows+10)
+		message := fmt.Sprintf(linuxText(
+			"二维码需要至少 %d 列 × %d 行。\n\n请放大窗口或调小终端字号，二维码会自动显示。",
+			"QR code needs %d columns by %d rows.\n\nEnlarge the window or reduce the font.",
+		), columns+4, rows+10)
+		for _, line := range wrappedTerminalLines(message, max(1, width-4)) {
+			if strings.TrimSpace(line) == "" {
+				fmt.Fprintln(w)
+				continue
+			}
+			fmt.Fprintln(w, "  "+line)
+		}
 	} else {
 		// Fixed black-on-white cells make QR contrast independent of the theme.
 		for y := 0; y < len(bitmap); y += 2 {

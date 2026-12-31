@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 struct ManagedConnectionPairingAuthorization: Equatable, Sendable {
@@ -68,6 +69,7 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
     }
 
     private struct ManagementLeaseScope: Equatable {
+        let revision: Int
         let entitlementID: String?
         let redemptionCode: String?
     }
@@ -85,6 +87,8 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
     private var managementSession: CachedManagementSession?
     private var pendingPairing: PendingPairingAuthorization?
     private var registeredEntitlementID: String?
+    private var entitlementObservation: AnyCancellable?
+    private var entitlementRevision = 0
 
     init(
         entitlementStore: ManagedConnectionEntitlementStore,
@@ -104,6 +108,11 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         self.now = now
         self.makeUUID = makeUUID
         self.makeToken = makeToken
+        entitlementObservation = entitlementStore.$currentGrant
+            .map { $0?.entitlement.id }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in self?.resetForEntitlementChange() }
     }
 
     var macCount: Int { devices.lazy.filter { $0.deviceType == .mac }.count }
@@ -115,9 +124,11 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
 
     func refreshDevices() async {
         guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
         let originalScope = currentManagementScope()
+        isRefreshing = true
+        defer {
+            if entitlementRevision == originalScope.revision { isRefreshing = false }
+        }
         let observedDeviceIDBeforeRefresh = currentDeviceID
         do {
             let refreshedDevices = try await withRefreshedManagementToken(scope: originalScope) { token in
@@ -135,15 +146,18 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         } catch ManagementLeaseError.entitlementChanged {
             return
         } catch {
+            guard currentManagementScope() == originalScope else { return }
             errorMessage = userFacingMessage(for: error)
         }
     }
 
     func removeDevice(_ device: ManagedConnectionDevice) async {
         guard removingDeviceID == nil else { return }
-        removingDeviceID = device.id
-        defer { removingDeviceID = nil }
         let originalScope = currentManagementScope()
+        removingDeviceID = device.id
+        defer {
+            if entitlementRevision == originalScope.revision { removingDeviceID = nil }
+        }
         do {
             do {
                 try await withRefreshedManagementToken(scope: originalScope) { token in
@@ -163,6 +177,7 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         } catch ManagementLeaseError.entitlementChanged {
             return
         } catch {
+            guard currentManagementScope() == originalScope else { return }
             errorMessage = userFacingMessage(for: error)
         }
     }
@@ -264,6 +279,15 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         }
     }
 
+    private func resetForEntitlementChange() {
+        // 切换时立即清空旧列表。即使切回原权益，在途的旧请求也不能再写回。
+        entitlementRevision &+= 1
+        devices = []
+        errorMessage = nil
+        isRefreshing = false
+        removingDeviceID = nil
+    }
+
     private func reconcileEntitlement(_ id: String) {
         guard registeredEntitlementID != id else { return }
         // 换码或转订阅后，旧配对会话和设备管理凭证仍属于原权益，不能跨权益复用。
@@ -275,26 +299,20 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
     private func validEntitlementGrant(
         refreshIfMissing: Bool = true
     ) async throws -> ManagedConnectionEntitlementGrant {
-        if let grant = entitlementStore.currentGrant,
-           grant.entitlement.expiresAt > now(),
-           grant.tokenExpiresAt > now()
-        {
-            return grant
-        }
-        if refreshIfMissing {
+        let valid = entitlementStore.currentGrant.map { $0.tokenExpiresAt > now() && $0.entitlement.expiresAt > now() }
+        if refreshIfMissing, valid != true {
             await entitlementStore.refreshEntitlement()
-            if let grant = entitlementStore.currentGrant,
-               grant.entitlement.expiresAt > now(),
-               grant.tokenExpiresAt > now()
-            {
-                return grant
-            }
         }
-        throw ManagedConnectionDeviceStoreError.subscriptionRequired
+        guard entitlementStore.canPairNewDevice, let grant = entitlementStore.currentGrant,
+              grant.entitlement.expiresAt > now(), grant.tokenExpiresAt > now() else {
+            throw ManagedConnectionDeviceStoreError.subscriptionRequired
+        }
+        return grant
     }
 
     private func currentManagementScope() -> ManagementLeaseScope {
         ManagementLeaseScope(
+            revision: entitlementRevision,
             entitlementID: entitlementStore.currentGrant?.entitlement.id,
             redemptionCode: entitlementStore.managementRedemptionCode
         )
@@ -370,11 +388,11 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         do {
             return try await request(token)
         } catch let error as ManagedConnectionDeviceAPIError where error.rejectionCode == "unauthorized" {
-            invalidateManagementSession(matching: token)
             // 收到 401 时若已切到新权益，不能拿新权益的 token 重试旧权益发起的请求。
             guard currentManagementScope() == expectedScope else {
                 throw ManagementLeaseError.entitlementChanged
             }
+            invalidateManagementSession(matching: token)
         }
 
         let refreshedToken = try await validManagementToken(for: expectedScope)
@@ -382,7 +400,8 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
             return try await request(refreshedToken)
         } catch {
             // 第二次 401 仍清除缓存，但不继续重试，避免失效凭证形成请求循环。
-            if let apiError = error as? ManagedConnectionDeviceAPIError,
+            if currentManagementScope() == expectedScope,
+               let apiError = error as? ManagedConnectionDeviceAPIError,
                apiError.rejectionCode == "unauthorized" {
                 invalidateManagementSession(matching: refreshedToken)
             }

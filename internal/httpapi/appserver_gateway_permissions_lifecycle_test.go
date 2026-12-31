@@ -959,19 +959,17 @@ func TestRound3RegressionsOverlappingListsPushSeedCodexRecoveryAndSymlinkDrift(t
 	_ = policy1B.rememberPendingThreadRequest(&idB, appServerGatewayPendingThreadRequest{method: "thread/list", globalDiscovery: true})
 	respAllow := []byte(fmt.Sprintf(`{"id":501,"result":{"data":[{"id":"t-overlap","cwd":%q,"canAcceptDirectInput":true}],"nextCursor":null}}`, projectDir))
 	respDeny := []byte(fmt.Sprintf(`{"id":502,"result":{"data":[{"id":"t-overlap","cwd":%q,"canAcceptDirectInput":false}],"nextCursor":null}}`, projectDir))
-	var frameA, frameB appServerGatewayFrame
-	_ = json.Unmarshal(respAllow, &frameA)
-	_ = json.Unmarshal(respDeny, &frameB)
-	claimA := policy1A.claimUpstreamResponse(respAllow, &frameA)
-	claimB := policy1B.claimUpstreamResponse(respDeny, &frameB)
+	frameA, frameB := decodeGatewayUpstreamFrame(respAllow), decodeGatewayUpstreamFrame(respDeny)
+	claimA := policy1A.claimUpstreamResponse(frameA)
+	claimB := policy1B.claimUpstreamResponse(frameB)
 	if claimA.threadListBinding == nil || claimB.threadListBinding == nil || claimB.threadListBinding.claimDirectInputVersion <= claimA.threadListBinding.claimDirectInputVersion {
 		t.Fatalf("overlapping claims must allocate strictly increasing versions: A=%+v B=%+v", claimA.threadListBinding, claimB.threadListBinding)
 	}
-	decA := policy1A.processPendingThreadListResponse(respAllow, frameA, *claimA.threadListBinding)
+	decA := policy1A.processPendingThreadListResponse(respAllow, *frameA.rpc, *claimA.threadListBinding)
 	if !decA.forward || decA.policyErr != nil {
 		t.Fatalf("list A failed: %+v", decA)
 	}
-	decB := policy1B.processPendingThreadListResponse(respDeny, frameB, *claimB.threadListBinding)
+	decB := policy1B.processPendingThreadListResponse(respDeny, *frameB.rpc, *claimB.threadListBinding)
 	if !decB.forward || decB.policyErr != nil {
 		t.Fatalf("list B failed: %+v", decB)
 	}

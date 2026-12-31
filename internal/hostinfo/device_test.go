@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -112,32 +113,44 @@ func TestResolverCachesEmptyResult(t *testing.T) {
 
 // 过期后先返回旧值，再在后台刷新，请求路径不会被重新解析阻塞。
 func TestResolverRefreshesInBackgroundAfterTTL(t *testing.T) {
-	var calls atomic.Int32
-	resolver := newResolver(30*time.Millisecond, func(context.Context) string {
-		if calls.Add(1) == 1 {
-			return "studio-mac"
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 30 * time.Millisecond
+		var calls atomic.Int32
+		release := make(chan struct{})
+		resolver := newResolver(ttl, func(context.Context) string {
+			if calls.Add(1) == 1 {
+				return "studio-mac"
+			}
+			<-release
+			return "renamed-mac"
+		})
+		resolver.Lookup(t.Context())
+		synctest.Wait()
+		if got := resolver.Lookup(t.Context()); got != "studio-mac" {
+			t.Errorf("首次读取异常：%q", got)
 		}
-		return "renamed-mac"
+
+		// 预热完成后再推进虚拟时钟，避免首次读取就因调度延迟触发刷新。
+		time.Sleep(ttl)
+		if got := resolver.Lookup(t.Context()); got != "studio-mac" {
+			t.Errorf("过期缓存应先返回旧值：%q", got)
+		}
+		synctest.Wait()
+		if got := calls.Load(); got != 2 {
+			t.Errorf("首次过期读取应触发后台刷新，calls=%d", got)
+		}
+		if got := resolver.Lookup(t.Context()); got != "studio-mac" {
+			t.Errorf("后台刷新期间应继续返回旧值：%q", got)
+		}
+		close(release)
+		synctest.Wait()
+		if got := resolver.Lookup(t.Context()); got != "renamed-mac" {
+			t.Fatalf("过期后未在后台刷新设备名：%q", got)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("过期刷新应只解析一次，calls=%d", calls.Load())
+		}
 	})
-	resolver.Lookup(context.Background())
-	waitForResolver(t, resolver)
-	if got := resolver.Lookup(context.Background()); got != "studio-mac" {
-		t.Fatalf("首次读取异常：%q", got)
-	}
-	time.Sleep(40 * time.Millisecond)
-	if got := resolver.Lookup(context.Background()); got != "studio-mac" {
-		t.Fatalf("过期缓存应先返回旧值：%q", got)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for resolver.Lookup(context.Background()) != "renamed-mac" {
-		if time.Now().After(deadline) {
-			t.Fatal("过期后未在后台刷新设备名")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("过期刷新应只解析一次，calls=%d", calls.Load())
-	}
 }
 
 func TestResolverColdLookupNeverBlocksOrDuplicatesPrewarm(t *testing.T) {

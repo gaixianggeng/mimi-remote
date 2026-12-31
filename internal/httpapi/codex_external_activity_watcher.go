@@ -855,19 +855,21 @@ func (p *appServerGatewayPolicy) observeCodexExternalWatchNotification(frame *ap
 	if p == nil || frame == nil || p.runtimeID != appServerRuntimeCodexID {
 		return
 	}
+	method := strings.TrimSpace(frame.Method)
+	switch method {
+	case "turn/started", "turn/completed", "item/started", "item/completed", "thread/started", "thread/closed", "thread/status/changed":
+	default:
+		return
+	}
 	w := p.codexWatcher()
 	if w == nil {
 		return
 	}
-	method := strings.TrimSpace(frame.Method)
 	threadID := appServerGatewayThreadIDFromParams(frame.Params)
 	if threadID == "" {
 		return
 	}
 	switch method {
-	case "turn/started", "turn/completed", "item/started", "item/completed", "thread/started":
-		// 共享 App Server 自身发出的运行通知，说明该会话已在共享实例加载，必须停止外部监听。
-		w.MarkLoaded(threadID)
 	case "thread/closed":
 		w.Unwatch(threadID)
 	case "thread/status/changed":
@@ -877,6 +879,9 @@ func (p *appServerGatewayPolicy) observeCodexExternalWatchNotification(frame *ap
 		if json.Unmarshal(frame.Params, &params) == nil && len(params.Status) > 0 && !gatewayThreadStatusIsNotLoaded(params.Status) {
 			w.MarkLoaded(threadID)
 		}
+	default:
+		// 共享 App Server 自身发出的运行通知，说明该会话已在共享实例加载，必须停止外部监听。
+		w.MarkLoaded(threadID)
 	}
 }
 

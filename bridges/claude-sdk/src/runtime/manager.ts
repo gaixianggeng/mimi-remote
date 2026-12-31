@@ -35,6 +35,7 @@ interface PendingRequest {
 export interface ManagerOptions {
   claudeExecutable(): string;
   promptSuggestionsSupported?(): boolean;
+  deliveryOptions?: RuntimeHost["deliveryOptions"];
   log(message: string): void;
   idleCloseMs?: number;
   startQuery?: RuntimeHost["startQuery"];
@@ -124,6 +125,7 @@ export class ThreadManager {
       claudeExecutable: options.claudeExecutable,
       previousTasks: options.previousTasks,
       ...(options.promptSuggestionsSupported ? { promptSuggestionsSupported: options.promptSuggestionsSupported } : {}),
+      ...(options.deliveryOptions ? { deliveryOptions: options.deliveryOptions } : {}),
       log: options.log,
       ownPids: this.ownPids,
       processReady: () => void this.ownership.scanNow(),

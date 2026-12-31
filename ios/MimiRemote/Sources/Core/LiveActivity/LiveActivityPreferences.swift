@@ -40,14 +40,24 @@ struct LiveActivityTicketRecord: Codable, Equatable {
     let profileID: String
     let providerURL: String
     let hostTag: String
+    /// v2 来源使用独立 deviceID；旧版记录缺省为 nil，等价于安装级 legacy deviceID。
+    var deviceID: String?
     var start: Entry?
     /// 键为 App 端 `Activity.id`。
     var updates: [String: Entry]
 
-    init(profileID: String, providerURL: String, hostTag: String, start: Entry? = nil, updates: [String: Entry] = [:]) {
+    init(
+        profileID: String,
+        providerURL: String,
+        hostTag: String,
+        deviceID: String? = nil,
+        start: Entry? = nil,
+        updates: [String: Entry] = [:]
+    ) {
         self.profileID = profileID
         self.providerURL = providerURL
         self.hostTag = hostTag
+        self.deviceID = deviceID
         self.start = start
         self.updates = updates
     }
@@ -93,6 +103,8 @@ struct LiveActivityRevocationBacklog: Codable, Equatable {
     /// 关闭开关时 agentd 暂时联系不上，注销留到之后重试；只在实时活动仍关闭时有意义，
     /// 重新开启后新票据会覆盖旧的，这一步随之放弃。
     var unregisterProfileID: String?
+    /// 与 `unregisterProfileID` 配套的远端设备标识，兼容 v2 独立来源 deviceID。
+    var unregisterDeviceID: String?
 
     var isEmpty: Bool { tickets.isEmpty && unregisterProfileID == nil }
 
@@ -124,8 +136,10 @@ enum LiveActivityTicketRevocation {
             do {
                 try await unregister(profileID)
                 remaining.unregisterProfileID = nil
+                remaining.unregisterDeviceID = nil
             } catch LiveActivityRevocationError.hostGone {
                 remaining.unregisterProfileID = nil
+                remaining.unregisterDeviceID = nil
             } catch {
                 // 暂时联系不上：保留这一步，推送服务撤销照常进行。
             }

@@ -1215,21 +1215,24 @@ final class PairingLinkTests: XCTestCase {
     }
 
     func testParsesEncodedPairingURL() throws {
-        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=http%3A%2F%2F100.64.0.1%3A8787&token=0123456789abcdef0123456789abcdef"))
-
-        let credentials = try AppStore.pairingCredentials(from: url)
-
-        XCTAssertEqual(credentials.endpoint, "http://100.64.0.1:8787")
-        XCTAssertEqual(credentials.token, "0123456789abcdef0123456789abcdef")
+        try assertPairingURL("mimiremote://pair", host: "100.64.0.1")
     }
 
     func testParsesConnectURL() throws {
-        let url = try XCTUnwrap(URL(string: "mimiremote://connect?endpoint=http%3A%2F%2F100.64.0.1%3A8787&token=0123456789abcdef0123456789abcdef"))
+        try assertPairingURL("mimiremote://connect", host: "100.64.0.1")
+    }
 
+    func testParsesLegacyMimiScheme() throws {
+        try assertPairingURL("mimi://connect", host: "192.168.31.163")
+    }
+
+    private func assertPairingURL(_ route: String, host: String) throws {
+        let token = "0123456789abcdef0123456789abcdef"
+        let url = try XCTUnwrap(URL(string: "\(route)?endpoint=http%3A%2F%2F\(host)%3A8787&token=\(token)"))
         let credentials = try AppStore.pairingCredentials(from: url)
 
-        XCTAssertEqual(credentials.endpoint, "http://100.64.0.1:8787")
-        XCTAssertEqual(credentials.token, "0123456789abcdef0123456789abcdef")
+        XCTAssertEqual(credentials.endpoint, "http://\(host):8787", route)
+        XCTAssertEqual(credentials.token, token, route)
     }
 
     func testConnectionTransferLinkUsesMacCompatibleConnectFormatAndTenMinuteWindow() throws {
@@ -1584,24 +1587,6 @@ final class PairingLinkTests: XCTestCase {
                 return XCTFail("WebSocket 也必须阻止公网明文地址")
             }
         }
-    }
-
-    func testParsesMimiRemoteScheme() throws {
-        let url = try XCTUnwrap(URL(string: "mimiremote://connect?endpoint=http%3A%2F%2F100.64.0.1%3A8787&token=0123456789abcdef0123456789abcdef"))
-
-        let credentials = try AppStore.pairingCredentials(from: url)
-
-        XCTAssertEqual(credentials.endpoint, "http://100.64.0.1:8787")
-        XCTAssertEqual(credentials.token, "0123456789abcdef0123456789abcdef")
-    }
-
-    func testParsesLegacyMimiScheme() throws {
-        let url = try XCTUnwrap(URL(string: "mimi://connect?endpoint=http%3A%2F%2F192.168.31.163%3A8787&token=0123456789abcdef0123456789abcdef"))
-
-        let credentials = try AppStore.pairingCredentials(from: url)
-
-        XCTAssertEqual(credentials.endpoint, "http://192.168.31.163:8787")
-        XCTAssertEqual(credentials.token, "0123456789abcdef0123456789abcdef")
     }
 
     func testInitializationRemovesRetiredFallbackEndpoint() throws {

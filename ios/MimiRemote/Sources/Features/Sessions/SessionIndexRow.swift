@@ -30,8 +30,11 @@ enum SessionIndexRowDensity: Equatable {
     /// 来源图标的绘制尺寸，在前导槽里居中。
     static let runtimeIconSize: CGFloat = 14
 
-    /// 前导槽左缘到来源图标的距离；派生会话的连接线停在图标之前。
+    /// 前导槽左缘到来源图标的距离。
     static var runtimeIconInset: CGFloat { (compact.stateGutterWidth - runtimeIconSize) / 2 }
+
+    /// 几何图形左侧的未读点向前探出槽位的距离。层级线也要让出这段空间。
+    var geometricUnreadInset: CGFloat { self == .table ? 10 : 9 }
 
     /// 状态字形在槽内的绘制尺寸，比槽略小以便居中。
     var stateGlyphSize: CGFloat { 16 }
@@ -100,6 +103,7 @@ struct SessionRuntimePresentation: Equatable {
         case claude
         case antigravity = "agy"
         case deepSeek = "deepseek"
+        case pi
     }
 
     let kind: Kind
@@ -141,6 +145,24 @@ struct SessionRuntimePresentation: Equatable {
             return "Antigravity"
         case .deepSeek:
             return "DeepSeek"
+        case .pi:
+            return "Pi"
+        }
+    }
+
+    /// 宽屏方案 1 右侧元数据用的精简助手标签（替代含义模糊的 `Other`）。
+    var compactBadgeTitle: String {
+        switch kind {
+        case .codex:
+            return "Codex"
+        case .claude:
+            return "Claude"
+        case .antigravity:
+            return "Agy"
+        case .deepSeek:
+            return "DeepSeek"
+        case .pi:
+            return "Pi"
         }
     }
 
@@ -154,6 +176,8 @@ struct SessionRuntimePresentation: Equatable {
             return .antigravity
         case .deepSeek:
             return .deepSeek
+        case .pi:
+            return .pi
         }
     }
 }
@@ -222,6 +246,7 @@ enum SessionRowState: Equatable {
 enum SessionIndexRowLeadingSlot: Equatable {
     case state
     case runtimeIcon
+    case geometricGlyph
     case none
 }
 
@@ -370,8 +395,8 @@ struct SessionRuntimeBadge: View {
     }
 }
 
-/// Antigravity 会话来源小标识（`CLI` / `Other`），与时间戳并列但不抢夺标题主视觉。
-struct SessionOriginBadge: View {
+/// 混合列表的助手名由行级 VoiceOver 标签完整朗读。
+private struct SessionListAssistantBadge: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
 
@@ -379,24 +404,73 @@ struct SessionOriginBadge: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let isCLI = title.caseInsensitiveCompare("CLI") == .orderedSame
 
         Text(title)
             .font(themeStore.uiFont(size: 9.5, weight: .medium))
-            .foregroundStyle(isCLI ? tokens.secondaryText : tokens.tertiaryText)
+            .foregroundStyle(tokens.secondaryText)
             .lineLimit(1)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(
-                tokens.elevatedSurface.opacity(isCLI ? 0.82 : 0.56),
+                tokens.elevatedSurface.opacity(0.56),
                 in: Capsule()
             )
             .overlay {
                 Capsule()
-                    .stroke(tokens.border.opacity(isCLI ? 0.56 : 0.44), lineWidth: 0.5)
+                    .stroke(tokens.border.opacity(0.44), lineWidth: 0.5)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .accessibilityLabel(title)
+            .accessibilityHidden(true)
+    }
+}
+
+/// 等待回复/确认的轻量圆环问号图标：右上角开口嵌入暖琥珀提示点，与右轨时间戳同宽对齐。
+struct SessionAwaitingReplyIcon: View {
+    let size: CGFloat
+    let strokeColor: Color
+    let dotColor: Color
+
+    var body: some View {
+        let ringLineWidth = max(1.2, size * 0.082)
+        let dotDiameter = max(4.5, size * 0.285)
+        let radius = (size - ringLineWidth) / 2
+        // SwiftUI 坐标系 y 轴向下：-42° 落在右上角，与 [-70°, -14°] 的圆弧缺口居中对齐。
+        let dotAngle = Angle.degrees(-42)
+        let dotRadius = radius * 1.04
+
+        ZStack {
+            Canvas { context, canvasSize in
+                let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
+                var arc = Path()
+                arc.addArc(
+                    center: center,
+                    radius: radius,
+                    startAngle: .degrees(-14),
+                    endAngle: .degrees(290),
+                    clockwise: false
+                )
+                context.stroke(
+                    arc,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: ringLineWidth, lineCap: .round)
+                )
+            }
+
+            Image(systemName: "questionmark")
+                .font(.system(size: size * 0.50, weight: .medium))
+                .foregroundStyle(strokeColor)
+
+            Circle()
+                .fill(dotColor)
+                .frame(width: dotDiameter, height: dotDiameter)
+                .offset(
+                    x: cos(dotAngle.radians) * dotRadius,
+                    y: sin(dotAngle.radians) * dotRadius
+                )
+        }
+        .frame(width: size, height: size)
+        .fixedSize()
+        .accessibilityHidden(true)
     }
 }
 
@@ -533,10 +607,12 @@ struct SessionIndexRow: View {
     @ScaledMetric(relativeTo: .footnote) private var metadataPointSize = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var timestampPointSize: CGFloat = 13
     @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 10
-    @ScaledMetric(relativeTo: .subheadline) private var computerIconPointSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .caption) private var compactStatusPillFontSize: CGFloat = 11
+    @ScaledMetric(relativeTo: .footnote) private var computerIconPointSize: CGFloat = 12.5
 
     let session: AgentSession
     let foregroundActivity: SessionForegroundActivity?
+    var isCachedPreview = false
     let isSelected: Bool
     let isPinned: Bool
     let isArchived: Bool
@@ -547,12 +623,18 @@ struct SessionIndexRow: View {
     var searchSnippet: String? = nil
     /// 会话库 iPad 宽列跨项目时才传入右轨标签；不改变工作区中的单项目行。
     var projectIdentity: String? = nil
+    /// 紧凑「全部」复用同名消歧时算出的标题。单项目和宽列按需计算。
+    var preparedTitle: String? = nil
+    /// 紧凑会话行仅在同屏同名冲突时传入的轻量消歧副标题；不与搜索命中和 iPad 项目右轨冲突。
+    var disambiguationSubtitle: String? = nil
     /// 详细行可选的 Git 分支；为 nil 时身份槽按调用方指定的规则回退。
     var branch: String? = nil
     /// 会话库默认回退项目名；目录身份仍可用于辅助技术说明 worktree。
     var identityFallback: SessionIndexRowIdentityFallback = .project
-    /// 前导槽承载什么。会话 tab 与工作区「全部」传 `.runtimeIcon`；`.state` 留给旧式详细行。
+    /// 前导槽承载什么。默认会话列表（iPad 与 iPhone）统一传 `.geometricGlyph`；`.state` 留给旧式详细行。
     var leadingSlot: SessionIndexRowLeadingSlot = .state
+    /// `.geometricGlyph` 行是否在尾部展示精简助手标签（如 `Codex` / `Agy`）。单助手筛选视图可关闭以腾出标题宽度。
+    var showsRuntimeBadge = true
     /// 会话 tab 只在 iPad 宽列保留普通摘要；窄屏仅为搜索命中增加第二行。
     var showsSessionPreview = false
     /// `.state` 槽在无状态时是否画灰环兜底；工作区总览关闭它来降低重复噪声。
@@ -612,6 +694,18 @@ struct SessionIndexRow: View {
         return hasSearchSnippet ? 2 : 1
     }
 
+    /// 来源属于会话详情，列表中的标签只回答它属于哪个助手。
+    static func badgeTitle(
+        for session: AgentSession,
+        leadingSlot: SessionIndexRowLeadingSlot,
+        showsRuntimeBadge: Bool
+    ) -> String? {
+        guard leadingSlot == .geometricGlyph, showsRuntimeBadge else {
+            return nil
+        }
+        return SessionRuntimePresentation.listPresentation(for: session)?.compactBadgeTitle
+    }
+
     /// 视觉上省略的默认状态仍要交给 VoiceOver；已经显示在行内的状态不重复朗读。
     static func accessibilityValue(
         status: AgentSessionDisplayStatus,
@@ -663,17 +757,20 @@ struct SessionIndexRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        let titleAlignment = leadingSlot == .runtimeIcon ? VerticalAlignment(TitleCenter.self) : .center
+        let title = preparedTitle ?? SessionListPresentation.titleDisplayText(for: session)
+        let titleAlignment = (leadingSlot == .runtimeIcon || leadingSlot == .geometricGlyph)
+            ? VerticalAlignment(TitleCenter.self)
+            : .center
         HStack(alignment: titleAlignment, spacing: density.stateGutterSpacing) {
             leadingGutter(tokens: tokens)
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
-                titleBlock(tokens: tokens)
+                titleBlock(title, tokens: tokens)
                 if let memberSlot { MemberActivityLabel(slot: memberSlot) }
                 if isSessionLibrary {
-                    sessionLibraryPreviewLine(librarySupportingText, tokens: tokens)
+                    sessionLibraryPreviewLine(librarySupportingText(title: title), tokens: tokens)
                 } else {
-                    standardMetadataLine(tokens: tokens)
+                    standardMetadataLine(title: title, tokens: tokens)
                 }
 
                 if !isSessionLibrary, let searchSnippet, !searchSnippet.isEmpty {
@@ -691,6 +788,7 @@ struct SessionIndexRow: View {
                     .padding(.vertical, 3)
             }
         }
+        .observeDesktopStatus(session.id)
         // 选中态过去还在最左画一条 3pt 胶囊。前导状态槽占的正是同一个位置，
         // 两者叠在一起会读成"状态变了"；选中只留背景填充。
     }
@@ -712,23 +810,127 @@ struct SessionIndexRow: View {
         return .statusText
     }
 
+    private var usesCompactStatusPill: Bool {
+        leadingSlot == .geometricGlyph && !dynamicTypeSize.isAccessibilitySize
+    }
+
+    private var suppressesObservingEyeIcon: Bool {
+        usesCompactStatusPill && titleMetadata == .statusText
+    }
+
+    private var showsObservingEyeIcon: Bool {
+        isObserving && !suppressesObservingEyeIcon
+    }
+
+    private var highlightsUnreadTitle: Bool {
+        leadingSlot == .geometricGlyph
+            && isUnread
+            && !isSelected
+            && SessionGeometricGlyphResolver.visualState(
+                for: session,
+                foregroundActivity: foregroundActivity
+            ) == .normal
+    }
+
+    static func showsGeometricStatusPip(for status: AgentSessionDisplayStatus) -> Bool {
+        status.tone == .danger
+    }
+
+    struct CompactStatusPillSpec: Equatable {
+        enum LeadingVisual: Equatable {
+            case systemImage(String)
+            case activeDot
+            case none
+        }
+
+        enum Tone: Equatable {
+            case computerRunningIcon
+            case localRunning
+            case awaitingReplyIcon
+            case danger
+            case neutral
+        }
+
+        let leading: LeadingVisual
+        let title: String
+        let accessibilityLabel: String
+        let tone: Tone
+    }
+
+    static func compactStatusPillSpec(
+        for session: AgentSession,
+        status: AgentSessionDisplayStatus
+    ) -> CompactStatusPillSpec {
+        switch status.tone {
+        case .active:
+            if status.systemImage == "desktopcomputer" {
+                return CompactStatusPillSpec(
+                    leading: .systemImage("desktopcomputer"),
+                    title: "",
+                    accessibilityLabel: status.title,
+                    tone: .computerRunningIcon
+                )
+            }
+            return CompactStatusPillSpec(
+                leading: .activeDot,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .localRunning
+            )
+        case .warning:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: "",
+                accessibilityLabel: status.title,
+                tone: .awaitingReplyIcon
+            )
+        case .danger:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .danger
+            )
+        case .complete, .neutral:
+            return CompactStatusPillSpec(
+                leading: .none,
+                title: status.title,
+                accessibilityLabel: status.title,
+                tone: .neutral
+            )
+        }
+    }
+
+    private struct RowTitle {
+        let text: String
+        let metadata: TitleMetadata
+        let timestamp: String
+    }
+
     @ViewBuilder
-    private func titleBlock(tokens: ThemeTokens) -> some View {
+    private func titleBlock(_ text: String, tokens: ThemeTokens) -> some View {
         let hasBadge = session.cwdMissing == true
         let metadata = titleMetadata
+        // ViewThatFits 的两套排版共用一次格式化，运行中等无时间的行无需读取时钟。
+        let title = RowTitle(text: text, metadata: metadata, timestamp: metadata == .timestamp ? timestampText : "")
+        let keepsStatusPillInline = usesCompactStatusPill && metadata == .statusText
         let canMoveMetadata = isSessionLibrary && (
-            metadata == .statusText || isArchived || reminder != nil || isObserving ||
-                (showsWorkspacePin && isPinned) || (metadata == .timestamp && dynamicTypeSize.isAccessibilitySize)
+            (!keepsStatusPillInline && metadata == .statusText)
+                || isArchived
+                || reminder != nil
+                || showsObservingEyeIcon
+                || (showsWorkspacePin && isPinned)
+                || (metadata == .timestamp && dynamicTypeSize.isAccessibilitySize)
         )
         if hasBadge || canMoveMetadata {
             // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
             ViewThatFits(in: .horizontal) {
-                titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: hasBadge)
+                titleLine(title, tokens: tokens, showsCwdMissingBadge: hasBadge)
                 VStack(alignment: .leading, spacing: density.contentSpacing) {
-                    titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
+                    titleLine(title, tokens: tokens, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
                     if canMoveMetadata {
                         HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            trailingMetadata(tokens: tokens, metadata: metadata)
+                            trailingMetadata(title, tokens: tokens)
                         }
                     }
                     if hasBadge {
@@ -737,27 +939,37 @@ struct SessionIndexRow: View {
                 }
             }
         } else {
-            titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false)
+            titleLine(title, tokens: tokens, showsCwdMissingBadge: false)
         }
     }
 
     private func titleLine(
+        _ title: RowTitle,
         tokens: ThemeTokens,
-        metadata: TitleMetadata,
         showsCwdMissingBadge: Bool,
         showsMetadata: Bool = true
     ) -> some View {
-        let alignment: VerticalAlignment = metadata == .computerIcon
+        let metadata = title.metadata
+        let centersTrailingControls = metadata == .computerIcon || (usesCompactStatusPill && metadata == .statusText)
+        let alignment: VerticalAlignment = centersTrailingControls
             ? VerticalAlignment(TitleCenter.self)
             : (dynamicTypeSize.isAccessibilitySize ? .top : .firstTextBaseline)
+        let titleWeight: Font.Weight = if isSelected {
+            isSessionLibrary ? .medium : .semibold
+        } else if highlightsUnreadTitle {
+            .medium
+        } else {
+            .regular
+        }
+        let titleColor = (isSelected || highlightsUnreadTitle) ? tokens.primaryText : tokens.listTitleText
         return HStack(alignment: alignment, spacing: 7) {
             if isPinned && !isSessionLibrary {
                 SessionPinnedBadge(compact: true)
             }
 
-            Text(visibleTitle)
-                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? (isSessionLibrary ? .medium : .semibold) : .regular))
-                .foregroundStyle(isSelected ? tokens.primaryText : tokens.listTitleText)
+            Text(title.text)
+                .font(themeStore.uiFont(size: titlePointSize, weight: titleWeight))
+                .foregroundStyle(titleColor)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
@@ -781,36 +993,40 @@ struct SessionIndexRow: View {
                 cwdMissingBadge(tokens: tokens, allowsWrapping: false)
             }
 
-            if let originBadgeTitle = session.antigravityOriginBadgeTitle {
-                SessionOriginBadge(title: originBadgeTitle)
+            if let badgeTitle = Self.badgeTitle(
+                for: session,
+                leadingSlot: leadingSlot,
+                showsRuntimeBadge: showsRuntimeBadge
+            ) {
+                SessionListAssistantBadge(title: badgeTitle)
                     .layoutPriority(2)
             }
 
             if showsMetadata {
-                trailingMetadata(tokens: tokens, metadata: metadata)
+                trailingMetadata(title, tokens: tokens)
             }
             // 即使置顶、提醒等标记换行，电脑图标也始终留在标题首行末尾。
             if metadata == .computerIcon {
                 let status = self.status
-                Image(systemName: status.systemImage)
-                    .font(themeStore.uiFont(size: computerIconPointSize))
-                    .foregroundStyle(tokens.conversationSecondaryText)
-                    .fixedSize()
-                    .accessibilityLabel(status.title)
+                computerStatusIcon(
+                    systemImage: status.systemImage,
+                    tint: tokens.conversationSecondaryText.opacity(0.82),
+                    accessibilityLabel: status.title
+                )
             }
         }
     }
 
     @ViewBuilder
-    private func trailingMetadata(tokens: ThemeTokens, metadata: TitleMetadata) -> some View {
+    private func trailingMetadata(_ title: RowTitle, tokens: ThemeTokens) -> some View {
         if isSessionLibrary {
             stableStateIcons(tokens: tokens)
         }
-        switch metadata {
+        switch title.metadata {
         case .statusText:
             animatedStatusLabel(tokens: tokens)
         case .timestamp:
-            timestamp(tokens: tokens)
+            timestamp(title.timestamp, tokens: tokens)
         case .computerIcon:
             EmptyView()
         }
@@ -838,6 +1054,12 @@ struct SessionIndexRow: View {
         return !projectIdentity.isEmpty
     }
 
+    private var resolvedDisambiguationSubtitle: String? {
+        guard let disambiguationSubtitle else { return nil }
+        let trimmed = disambiguationSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     @ViewBuilder
     private func sessionLibraryPreviewLine(_ preview: String, tokens: ThemeTokens) -> some View {
         if showsProjectRail, let projectIdentity {
@@ -857,6 +1079,13 @@ struct SessionIndexRow: View {
             }
         } else if !preview.isEmpty {
             libraryPreviewText(preview, tokens: tokens)
+        } else if let subtitle = resolvedDisambiguationSubtitle {
+            Text(subtitle)
+                .font(themeStore.uiFont(size: timestampPointSize))
+                .foregroundStyle(tokens.conversationTertiaryText)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         }
     }
 
@@ -871,9 +1100,9 @@ struct SessionIndexRow: View {
             .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
     }
 
-    private var librarySupportingText: String {
+    private func librarySupportingText(title: String) -> String {
         let ordinaryPreview = showsSessionPreview
-            ? SessionListPresentation.distinctPreviewDisplayText(for: session)
+            ? SessionListPresentation.distinctPreviewDisplayText(title: title, preview: session.preview)
             : ""
         return Self.librarySupportingText(
             searchSnippet: searchSnippet,
@@ -891,9 +1120,9 @@ struct SessionIndexRow: View {
         return preview.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private func standardMetadataLine(tokens: ThemeTokens) -> some View {
+    private func standardMetadataLine(title: String, tokens: ThemeTokens) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            let preview = SessionListPresentation.distinctPreviewDisplayText(for: session)
+            let preview = SessionListPresentation.distinctPreviewDisplayText(title: title, preview: session.preview)
             if !preview.isEmpty {
                 Text(preview)
                     .font(themeStore.uiFont(size: previewPointSize))
@@ -1005,16 +1234,37 @@ struct SessionIndexRow: View {
                 }
             }
             .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
+        case .geometricGlyph:
+            let glyphState = SessionGeometricGlyphResolver.visualState(
+                for: session,
+                foregroundActivity: foregroundActivity
+            )
+            let glyphSize: CGFloat = density == .compact ? 19 : 22
+            SessionGeometricGlyph(
+                sessionID: session.id,
+                state: glyphState,
+                size: glyphSize,
+                showsStatusPip: Self.showsGeometricStatusPip(for: status),
+                pipCutoutColor: tokens.workbenchCanvasBackground
+            )
+            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
+            // 未读点落在图标左侧留白轨内，与标题同一水平中轴，避免垂挂在图标正下方打歪节奏。
+            .overlay(alignment: .leading) {
+                if isUnread && glyphState == .normal {
+                    unreadIndicator(tokens: tokens, size: 5.5)
+                        .offset(x: -density.geometricUnreadInset)
+                }
+            }
         case .none:
             // 不占位：HStack 不会为空视图留间距，标题从行内边距处开始。
             EmptyView()
         }
     }
 
-    private func unreadIndicator(tokens: ThemeTokens) -> some View {
+    private func unreadIndicator(tokens: ThemeTokens, size: CGFloat = 6) -> some View {
         Circle()
             .fill(tokens.sessionUnreadAccent)
-            .frame(width: 6, height: 6)
+            .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 
@@ -1038,7 +1288,7 @@ struct SessionIndexRow: View {
                 .foregroundStyle(tokens.warning)
                 .accessibilityLabel(L10n.text("ui.reminder"))
         }
-        if isObserving {
+        if showsObservingEyeIcon {
             Image(systemName: "eye")
                 .font(themeStore.uiFont(size: statusIconPointSize, weight: .semibold))
                 .foregroundStyle(tokens.conversationTertiaryText)
@@ -1068,15 +1318,127 @@ struct SessionIndexRow: View {
     private func animatedStatusLabel(tokens: ThemeTokens) -> some View {
         ZStack(alignment: .trailing) {
             if shouldShowStatusLabel(status) {
-                statusLabel(tokens: tokens)
-                    .id(status)
-                    .transition(.opacity)
+                if usesCompactStatusPill {
+                    compactStatusPill(tokens: tokens)
+                        .id(status)
+                        .transition(.opacity)
+                } else {
+                    statusLabel(tokens: tokens)
+                        .id(status)
+                        .transition(.opacity)
+                }
             }
         }
         .animation(
             MimiMotion.stateTransition.animation(reduceMotion: reduceMotion),
             value: status
         )
+    }
+
+    private func computerStatusIcon(
+        systemImage: String,
+        tint: Color,
+        accessibilityLabel: String
+    ) -> some View {
+        let iconSize = density == .table ? computerIconPointSize + 0.5 : computerIconPointSize
+        return Image(systemName: systemImage)
+            .font(themeStore.uiFont(size: iconSize, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(minWidth: 18, alignment: .trailing)
+            .fixedSize()
+            .layoutPriority(3)
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    @ViewBuilder
+    private func compactStatusPill(tokens: ThemeTokens) -> some View {
+        let spec = Self.compactStatusPillSpec(for: session, status: status)
+        switch spec.tone {
+        case .computerRunningIcon:
+            let runningColor = SessionGeometricGlyphResolver.strokeColor(
+                paletteIndex: 0,
+                state: .running,
+                colorScheme: colorScheme
+            )
+            computerStatusIcon(
+                systemImage: "desktopcomputer",
+                tint: runningColor,
+                accessibilityLabel: spec.accessibilityLabel
+            )
+        case .awaitingReplyIcon:
+            SessionAwaitingReplyIcon(
+                size: density == .table ? 19 : 18,
+                strokeColor: tokens.conversationSecondaryText,
+                dotColor: tokens.warning
+            )
+            .layoutPriority(3)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(spec.accessibilityLabel)
+        case .localRunning, .danger, .neutral:
+            compactStatusCapsule(spec: spec, tokens: tokens)
+        }
+    }
+
+    private func compactStatusCapsule(spec: CompactStatusPillSpec, tokens: ThemeTokens) -> some View {
+        let isDark = colorScheme == .dark
+        let runningColor = SessionGeometricGlyphResolver.strokeColor(
+            paletteIndex: 0,
+            state: .running,
+            colorScheme: colorScheme
+        )
+        let foreground: Color
+        let fill: Color
+        let border: Color
+        switch spec.tone {
+        case .localRunning:
+            foreground = tokens.conversationSecondaryText
+            fill = tokens.elevatedSurface.opacity(isDark ? 0.72 : 0.84)
+            border = tokens.border.opacity(0.60)
+        case .danger:
+            let dangerColor = Self.statusColor(for: status, tokens: tokens)
+            foreground = dangerColor
+            fill = dangerColor.opacity(isDark ? 0.14 : 0.10)
+            border = dangerColor.opacity(isDark ? 0.28 : 0.22)
+        case .computerRunningIcon, .awaitingReplyIcon, .neutral:
+            foreground = tokens.conversationSecondaryText
+            fill = tokens.elevatedSurface.opacity(isDark ? 0.64 : 0.78)
+            border = tokens.border.opacity(0.54)
+        }
+
+        return HStack(spacing: 4) {
+            switch spec.leading {
+            case .systemImage(let name):
+                Image(systemName: name)
+                    .font(themeStore.uiFont(size: compactStatusPillFontSize - 0.5, weight: .medium))
+                    .accessibilityHidden(true)
+            case .activeDot:
+                Circle()
+                    .fill(runningColor)
+                    .frame(width: 5.5, height: 5.5)
+                    .accessibilityHidden(true)
+            case .none:
+                EmptyView()
+            }
+
+            Text(spec.title)
+                .font(themeStore.uiFont(
+                    size: compactStatusPillFontSize,
+                    weight: spec.tone == .danger ? .semibold : .medium
+                ))
+                .lineLimit(1)
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(fill, in: Capsule())
+        .overlay {
+            Capsule()
+                .stroke(border, lineWidth: 0.5)
+        }
+        .fixedSize()
+        .layoutPriority(3)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spec.accessibilityLabel)
     }
 
     /// 状态只出文案，不再自带图标或 spinner——前导槽已经画了同一件事的字形，
@@ -1094,7 +1456,7 @@ struct SessionIndexRow: View {
     }
 
     @ViewBuilder
-    private func timestamp(tokens: ThemeTokens) -> some View {
+    private func timestamp(_ timestampText: String, tokens: ThemeTokens) -> some View {
         if !timestampText.isEmpty {
             Text(timestampText)
                 .font(themeStore.uiFont(size: timestampPointSize))
@@ -1105,17 +1467,15 @@ struct SessionIndexRow: View {
         }
     }
 
-    private var visibleTitle: String {
-        SessionListPresentation.titleDisplayText(for: session)
-    }
-
     /// 会话 tab 与工作区共用的布局（有无来源标记都算）。
     private var isSessionLibrary: Bool {
         leadingSlot != .state
     }
 
     private var status: AgentSessionDisplayStatus {
-        session.displayStatus(foregroundActivity: foregroundActivity)
+        SessionListPresentation.rowStatus(
+            for: session, isCachedPreview: isCachedPreview, foregroundActivity: foregroundActivity
+        )
     }
 
     private var rowState: SessionRowState? {
@@ -1151,8 +1511,7 @@ struct SessionIndexRow: View {
             for: session.recencyAt ?? session.updatedAt ?? session.createdAt,
             now: currentDate(),
             calendar: resolvedCalendar,
-            locale: resolvedLocale,
-            timeZone: resolvedTimeZone
+            locale: locale ?? environmentLocale
         )
     }
 
@@ -1164,13 +1523,5 @@ struct SessionIndexRow: View {
             value.timeZone = environmentTimeZone
         }
         return value
-    }
-
-    private var resolvedLocale: Locale {
-        locale ?? environmentLocale
-    }
-
-    private var resolvedTimeZone: TimeZone {
-        timeZone ?? resolvedCalendar.timeZone
     }
 }

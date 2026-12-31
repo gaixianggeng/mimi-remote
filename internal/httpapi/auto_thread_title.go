@@ -439,6 +439,13 @@ func (r *Router) isAutoThreadTitleNotification(raw json.RawMessage) bool {
 	if r == nil || len(raw) == 0 {
 		return false
 	}
+	// 没有内部标题会话时，普通增量无需为此再次解码 params。
+	r.autoThreadTitleThreadsMu.Lock()
+	empty := len(r.autoThreadTitleThreads) == 0
+	r.autoThreadTitleThreadsMu.Unlock()
+	if empty {
+		return false
+	}
 	var params struct {
 		ThreadID string `json:"threadId"`
 		Thread   struct {

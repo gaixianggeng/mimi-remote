@@ -21,10 +21,10 @@ gh release view --repo gaixianggeng/mimi-remote --json tagName,assets --jq '.tag
 | chat、changes | ConversationView 与悬浮标题栏，普通对话和详细记录 | 780 × 1688 |
 | progress、review | ConversationTimelineView 读取文件、修改文件与运行测试 | 780 × 860 |
 | ask、approve | PendingUserInputActionCard、PendingApprovalActionCard | 780 × 860 |
-| ipad | 侧栏项目行和与之对应的同一会话 | 2200 × 1650 |
+| ipad | 侧栏项目行和与之对应的同一会话 | 2316 × 1512 |
 
 1. 按 [iOS 约定](agent-guides/ios.md) 使用固定 M5 模拟器与 `ios-dev.sh`。如需重拍，在本地测试夹具中参照 `ConversationTimelineProviderPresentationSnapshotTests` 的内存会话和主题设置。以表中像素的一半作为点尺寸，2 倍输出。手机先给顶部预留 49 点。当前故事是退出编辑器丢失草稿、选择停笔一秒后保存、批准测试、核对保存逻辑。检查中英文换行和键盘、标题遮挡。
-2. 只使用演示数据。移除路径、标识符和元数据，核对图片、封面、视频转场与最后一帧。新图按 WebP 质量 89 左右导出。玻璃风格短片用 H.264、yuv420p、无音频，保留静态封面、原生播放控制与说明，禁止自动播放。变更比例时同步修改 HTML 尺寸和设备框。
+2. 只使用演示数据。移除路径、标识符和元数据，核对图片、封面、视频转场与最后一帧。新图按 WebP 质量 89 左右导出。同名替换图片时同步提升 `web/site.js` 与 `web/appearance.js` 的资源版本，并更新 `web/check-site.sh` 和页面引用的对应缓存参数。玻璃风格短片用 H.264、yuv420p、无音频，保留静态封面、原生播放控制与说明，禁止自动播放。变更比例时同步修改 HTML 尺寸和设备框。
 3. 更新 `assets/og.png` 时用浅色首页、图标、真实预览和简短标题，导出 1200 × 630。同步三页分享标签、缓存版本、双语描述和首页结构化数据。新增页面要检查 canonical、hreflang 与 `sitemap.xml`。
 
 ## 预览和检查

@@ -1,150 +1,312 @@
+import CryptoKit
 import SwiftUI
 import WebKit
 
-struct AgyHTMLPreview: Identifiable {
-    let name: String
-    let fileURL: URL
-
-    var id: URL { fileURL }
-}
-
-struct AgyHTMLPreviewView: View {
+struct HTMLPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSize
+    @Environment(\.verticalSizeClass) private var verticalSize
     @EnvironmentObject private var themeStore: ThemeStore
-    @State private var page: AgyHTMLPreviewPage?
-    @State private var failed = false
-    let preview: AgyHTMLPreview
+    @EnvironmentObject private var store: SessionStore
+    let player: HTMLPreviewPlayer
+    private var session: HTMLWebSession { player.session }
+    private var version: String { player.version }
+    private var title: String { player.title }
+    @State private var isClosing = false
+    @State private var capturing = false
+    @State private var showsSliders = false
+    @State private var reading = false
+    @State private var feedback: HTMLFeedback?
+    @State private var comparison: HTMLVersionComparison?
+    let request: HTMLPreviewRequest
+    let previews: ConversationHTMLPreviews
+
+    private var isCurrent: Bool {
+        previews.presented?.id == request.id && store.canDisplayHTML(request)
+    }
+
+    private var inlineSliders: Bool { horizontalSize == .compact || verticalSize == .compact }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            previewContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
+        let tokens = themeStore.tokens(for: colorScheme)
+        ZStack {
+            GeometryReader { geometry in
+                VStack(spacing: 0) {
+                    if reading && session.ready {
+                        readingControls
+                            .frame(height: max(44, geometry.safeAreaInsets.top), alignment: .bottom)
+                    } else {
+                        header
+                            .padding(.top, geometry.safeAreaInsets.top)
+                        if let notice = player.notice {
+                            Text(verbatim: notice)
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .padding(.horizontal).padding(.vertical, 6)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    previewContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .allowsHitTesting(!capturing && !isClosing)
+                    if session.ready, !reading {
+                        if inlineSliders, showsSliders, session.metadata?.controls.isEmpty == false {
+                            HTMLAdjustmentPanel(session: session, compact: true)
+                        } else {
+                            footer
+                        }
+                    }
+                }
+                .ignoresSafeArea(.container, edges: .top)
+            }
+            .accessibilityHidden(feedback != nil)
+            .allowsHitTesting(feedback == nil)
+            .disabled(feedback != nil)
+            if let feedback {
+                HTMLFeedbackView(
+                    feedback: feedback,
+                    canCommit: { isCurrent && self.feedback?.id == feedback.id && session.ready && !isClosing },
+                    onCancel: { self.feedback = nil }, onCommit: close
+                )
+                    .id(feedback.id)
+                    .background(tokens.surface.ignoresSafeArea())
+            }
         }
-        .task { await preparePage() }
-    }
-
-    // Keep dismissal in the sheet layout, outside WebKit's zoomable viewport.
-    private var header: some View {
-        HStack(spacing: 12) {
-            Button {
+        .background(tokens.surface.ignoresSafeArea())
+        .preferredColorScheme(themeStore.preferredColorScheme)
+        .statusBarHidden(reading && session.ready)
+        .onChange(of: session.ready) { _, ready in
+            if !ready { reading = false }
+        }
+        .tint(tokens.accent)
+        .onChange(of: session.metadata?.controls.isEmpty) { _, empty in
+            if empty != false { showsSliders = false }
+        }
+        .onChange(of: store.canDisplayHTML(request), initial: true) { _, authorized in
+            if !authorized, previews.presented?.id == request.id {
+                previews.reset()
                 dismiss()
-            } label: {
-                Text(L10n.text("ui.close"))
-                    .frame(minWidth: 44, minHeight: 44)
             }
-            .buttonStyle(.bordered)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityIdentifier("conversation.agyHTML.close")
-
-            Text(verbatim: preview.name)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .accessibilityAddTraits(.isHeader)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .background(themeStore.tokens(for: colorScheme).surface)
+        .sheet(item: $comparison) { pair in
+            ConversationVersionComparison(pair: pair)
+        }
     }
 
-    @ViewBuilder
-    private var previewContent: some View {
-        if failed {
-            ContentUnavailableView(
-                L10n.text("ui.file_preview_file_read_failed"), systemImage: "doc.badge.exclamationmark"
-            )
-        } else if let page {
-            VStack(spacing: 0) {
-                if page.missingTailwind {
-                    Text(L10n.text("ui.file_preview_agy_styles_unavailable"))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(10)
+    // Keep navigation and capture outside WebKit's zoomable viewport.
+    private var closeButton: some View {
+        Button(action: close) {
+            Image(systemName: "xmark")
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .keyboardShortcut(.cancelAction)
+        .accessibilityLabel(L10n.text("ui.close"))
+        .accessibilityIdentifier("conversation.agyHTML.close")
+    }
+
+    // Reserve a separate strip for leaving reading mode. Page taps and
+    // vertical pans always belong to WebKit, including at the edges.
+    private var readingControls: some View {
+        HStack(spacing: 0) {
+            closeButton
+            Spacer()
+            Button { reading = false } label: {
+                Label(L10n.text("ui.html_show_tools"), systemImage: "chevron.down")
+                    .font(themeStore.uiFont(.footnote, weight: .medium))
+                    .labelStyle(.titleAndIcon)
+                    .lineLimit(1)
+                    .frame(maxWidth: 110, minHeight: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("conversation.html.showTools")
+        }
+        .font(.system(size: 16, weight: .medium))
+        .buttonStyle(.plain)
+        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+        .padding(.leading, 16).padding(.trailing, 24)
+    }
+
+    private var header: some View {
+        HStack(spacing: 0) {
+            closeButton
+            Text(verbatim: title)
+                .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle)
+                .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+            if session.ready, let before = previews.previousImage(for: request, excluding: version) {
+                Button { compare(with: before) } label: {
+                    Image(systemName: "rectangle.split.2x1").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-                AgyHTMLWebView(page: page) {
-                    failed = true
+                .accessibilityLabel(L10n.text("ui.html_comparison"))
+                .accessibilityIdentifier("conversation.html.compare")
+            }
+            if let metadata = session.metadata, session.ready, !metadata.controls.isEmpty {
+                Button { showsSliders.toggle() } label: {
+                    if inlineSliders && showsSliders {
+                        Image(systemName: "checkmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                    } else {
+                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                }
+                .accessibilityLabel(L10n.text(inlineSliders && showsSliders ? "ui.done" : "ui.html_adjust"))
+                .accessibilityIdentifier("conversation.html.adjust")
+                .popover(isPresented: Binding(
+                    get: { !inlineSliders && showsSliders },
+                    set: { if !inlineSliders { showsSliders = $0 } }
+                )) {
+                    HTMLAdjustmentPanel(session: session, compact: false)
                 }
             }
+            if session.ready {
+                if let destination = store.quoteDestination(for: request.selection) {
+                    if destination.acceptsImage {
+                        Button { capture(for: destination, annotate: true) } label: {
+                            Image(systemName: "pencil.tip.crop.circle")
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L10n.text("ui.html_mark"))
+                        .accessibilityIdentifier("conversation.html.annotate")
+                    }
+                    Button { capture(for: destination, annotate: false) } label: {
+                        Image(systemName: "quote.opening")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(L10n.text(destination.acceptsImage ? "ui.html_quote_frame" : "ui.html_quote_text"))
+                    .accessibilityIdentifier("conversation.html.quote")
+                }
+                Button {
+                    showsSliders = false
+                    reading = true
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(L10n.text("ui.html_hide_tools"))
+                .accessibilityIdentifier("conversation.html.hideTools")
+            }
+        }
+        .disabled(capturing || isClosing)
+        .buttonStyle(.plain)
+        .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
+        .font(.system(size: 17, weight: .medium))
+        .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder private var previewContent: some View {
+        if let error = session.failure {
+            ContentUnavailableView {
+                Label(L10n.text("ui.html_unavailable"), systemImage: "doc.badge.exclamationmark")
+            } description: {
+                if error != .unavailable { Text(error.localizedDescription) }
+            } actions: {
+                if error.allowsRetry {
+                    Button(L10n.text("ui.retry")) {
+                        player.retry(in: store, previous: previews.lastView(request.key, in: request.scope),
+                                     tokens: themeStore.tokens(for: colorScheme))
+                    }.buttonStyle(.bordered)
+                }
+            }
+        } else if let surface = player.surface {
+            AgyHTMLWebView(surface: surface, inline: false)
+                .id(ObjectIdentifier(surface))
+                .overlay { if !session.ready { ProgressView() } }
+                .onChange(of: session.retriedStartup, initial: true) { _, _ in player.retryStartup() }
         } else {
             ProgressView()
         }
     }
 
-    private func preparePage() async {
-        do {
-            let url = preview.fileURL
-            let data = try await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: url)
-            }.value
-            let source = try AgyHTMLPreviewSource(data: data)
-            let tailwind = source.usesTailwind ? try? await AgyTailwindDownload.fetch() : nil
-            try Task.checkCancellation()
-            guard let ruleList = try await WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: "MimiAgyHTMLPreview",
-                encodedContentRuleList: """
-                [
-                  {"trigger":{"url-filter":"^https?:"},"action":{"type":"block"}},
-                  {"trigger":{"url-filter":"^wss?:"},"action":{"type":"block"}},
-                  {"trigger":{"url-filter":"^ftp:"},"action":{"type":"block"}},
-                  {"trigger":{"url-filter":"^file:"},"action":{"type":"block"}}
-                ]
-                """
-            ) else {
-                throw URLError(.cannotLoadFromNetwork)
+    private var footer: some View {
+        VStack(spacing: 0) {
+            if let metadata = session.metadata, metadata.variants.count > 1 {
+                HStack(spacing: 12) {
+                    sceneButton(metadata, direction: -1)
+                    Text(verbatim: "\(metadata.scene + 1) / \(metadata.variants.count)  \(metadata.sceneLabel ?? "")")
+                        .font(themeStore.uiFont(.subheadline)).lineLimit(1)
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).primaryText)
+                    sceneButton(metadata, direction: 1)
+                }
             }
-            try Task.checkCancellation()
-            page = AgyHTMLPreviewPage(
-                html: source.document(themeCSS: themeCSS),
-                tailwind: tailwind,
-                missingTailwind: source.usesTailwind && tailwind == nil,
-                ruleList: ruleList
-            )
-        } catch {
-            if !Task.isCancelled {
-                failed = true
+            let destination = store.quoteDestination(for: request.selection)
+            if destination?.acceptsImage != true {
+                Text(L10n.text(destination == nil
+                               ? "ui.html_quote_unavailable" : "ui.html_text_only_hint"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+
+    private func sceneButton(_ metadata: HTMLPreviewMetadata, direction: Int) -> some View {
+        let next = metadata.scene + direction
+        return Button {
+            Task { await session.update("scene", index: next) }
+        } label: {
+            Image(systemName: direction > 0 ? "chevron.right" : "chevron.left")
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(!metadata.variants.indices.contains(next) || capturing || isClosing)
+        .accessibilityLabel(L10n.text(direction > 0 ? "ui.html_next" : "ui.html_previous"))
+        .accessibilityIdentifier(direction > 0 ? "conversation.html.next" : "conversation.html.previous")
+    }
+
+    private func compare(with before: UIImage) {
+        guard isCurrent, !capturing, !isClosing else { return }
+        capturing = true
+        Task { @MainActor in
+            defer { capturing = false }
+            do {
+                let current = try await session.snapshot(thumbnail: true)
+                guard isCurrent, !isClosing, previews.previousImage(for: request, excluding: version) === before else { return }
+                comparison = HTMLVersionComparison(before: before, current: current)
+            } catch {
+                player.notice = L10n.text("ui.image_annotation_failed")
             }
         }
     }
 
-    private var themeCSS: String {
-        let tokens = themeStore.tokens(for: colorScheme)
-        let isDark = tokens.resolvedScheme == .dark
-        let traits = UITraitCollection(userInterfaceStyle: isDark ? .dark : .light)
-        func cssColor(_ color: Color) -> String {
-            let uiColor = UIColor(color).resolvedColor(with: traits)
-            var red: CGFloat = 0
-            var green: CGFloat = 0
-            var blue: CGFloat = 0
-            var alpha: CGFloat = 0
-            uiColor.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
-            func channel(_ component: CGFloat) -> Int {
-                Int((min(max(component, 0), 1) * 255).rounded())
+    private func capture(for destination: ConversationQuoteDestination, annotate: Bool) {
+        guard isCurrent, !capturing, !isClosing else { return }
+        capturing = true
+        Task { @MainActor in
+            defer { capturing = false }
+            do {
+                await session.update("capture")
+                guard isCurrent, !isClosing, session.ready else { return }
+                let image = destination.acceptsImage ? try await session.snapshot() : nil
+                guard isCurrent, !isClosing, store.quoteDestination(for: request.selection) == destination else { return }
+                feedback = HTMLFeedback(selection: request.selection, destination: destination,
+                                        name: request.artifact.isVisualization ? title : request.artifact.name, metadata: session.metadata,
+                                        image: image, annotate: annotate)
+            } catch {
+                player.notice = L10n.text("ui.image_annotation_failed")
             }
-            return "rgb(\(channel(red)) \(channel(green)) \(channel(blue)) / \(Int((alpha * 100).rounded()))%)"
         }
+    }
 
-        return """
-        :root {
-            color-scheme: \(isDark ? "dark" : "light");
-            --background: \(cssColor(tokens.conversationCanvasBackground));
-            --foreground: \(cssColor(tokens.conversationPrimaryText));
-            --card: \(cssColor(tokens.elevatedSurface));
-            --card-background: var(--card);
-            --card-foreground: var(--foreground);
-            --primary: \(cssColor(tokens.primaryAction));
-            --primary-foreground: \(cssColor(tokens.primaryActionForeground));
-            --muted: \(cssColor(tokens.surface));
-            --muted-foreground: \(cssColor(tokens.conversationSecondaryText));
-            --border: \(cssColor(tokens.border));
-            --card-border: var(--border);
+    private func close() {
+        guard !isClosing, isCurrent, session.ready else { dismiss(); return }
+        isClosing = true
+        // A slow or unresponsive page must not trap the user while making a thumbnail.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            if isCurrent, isClosing {
+                isClosing = false
+                dismiss()
+            }
         }
-        html { background-color: var(--background); color: var(--foreground); }
-        """
+        Task { @MainActor in
+            let view = await player.lastView()
+            guard isCurrent, isClosing else { return }
+            if let view { previews.save(view, for: request) }
+            isClosing = false
+            dismiss()
+        }
     }
 }
 
@@ -153,10 +315,6 @@ struct AgyHTMLPreviewSource {
     fileprivate static let localScheme = "mimi-agy-preview"
     fileprivate static let documentURL = URL(string: "\(localScheme)://artifact/preview.html")!
     fileprivate static let localScriptURL = URL(string: "\(localScheme)://artifact/tailwind.js")!
-    private static let tailwindReference = try! NSRegularExpression(
-        pattern: #"(<script\b(?:"[^"]*"|'[^']*'|[^"'<>])*?\ssrc\s*=\s*)(["'])\#(NSRegularExpression.escapedPattern(for: scriptURL.absoluteString))\2"#,
-        options: .caseInsensitive
-    )
     // The first tokens in the document set policy before any artifact content is parsed.
     // The content rule list also blocks network loads independently of these directives.
     private static let policy = [
@@ -164,80 +322,66 @@ struct AgyHTMLPreviewSource {
         "script-src 'unsafe-inline' \(localScheme):",
         "style-src 'unsafe-inline'",
         "img-src data:",
+        "font-src data:",
+        "media-src data:",
         "base-uri 'none'",
         "form-action 'none'"
     ].joined(separator: "; ")
 
-    let usesTailwind: Bool
-    private let html: String
+    private let markup: HTMLPreviewMarkup
+    var usesTailwind: Bool { markup.usesTailwind }
+    var isFullPage: Bool { markup.isFullPage }
 
     init(data: Data) throws {
         guard let source = String(data: data, encoding: .utf8) else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        let range = NSRange(source.startIndex..., in: source)
-        usesTailwind = Self.tailwindReference.firstMatch(in: source, range: range) != nil
-        html = Self.tailwindReference.stringByReplacingMatches(
-            in: source, range: range, withTemplate: "$1$2\(Self.localScriptURL.absoluteString)$2"
-        )
+        markup = HTMLPreviewMarkup(source)
     }
 
-    func document(themeCSS: String) -> Data {
-        Data("""
+    func requireSupportedDependencies(artifact: HTMLArtifact) throws {
+        if markup.unsupported || (usesTailwind && !artifact.allowsAgyStyles) {
+            throw HTMLPreviewFailure.dependency
+        }
+    }
+
+    func document(themeCSS: String, includeTailwind: Bool = true) -> Data {
+        let content = markup.content(tailwindURL: includeTailwind ? Self.localScriptURL : nil)
+        return Data("""
         <!doctype html>
         <meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(Self.policy)">
-        <style>\(themeCSS)</style>
-        \(html)
+        \(!markup.hasViewport
+           ? #"<meta name="viewport" content="width=device-width, initial-scale=1">"# : "")
+        <style>\(themeCSS)
+        [data-variant][hidden] { display: none !important; }</style>
+        \(content)
         """.utf8)
     }
 }
 
-private final class AgyTailwindDownload: NSObject, URLSessionTaskDelegate {
-    static func fetch() async throws -> Data {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForResource = 6
-        let session = URLSession(configuration: configuration, delegate: AgyTailwindDownload(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-
-        let maxSize = 1_048_576
-        let (bytes, response) = try await session.bytes(from: AgyHTMLPreviewSource.scriptURL)
-        guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-              response.mimeType == "text/javascript" || response.mimeType == "application/javascript",
-              response.expectedContentLength <= maxSize else {
-            throw URLError(.badServerResponse)
-        }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < maxSize else { throw URLError(.dataLengthExceedsMaximum) }
-            data.append(byte)
-        }
-        guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+// Only the recognized agy script URL maps to this pinned, packaged runtime. No download,
+// redirects, cache warming or loading content from the workspace as a shared dependency.
+enum AgyTailwindRuntime {
+    static let script: Data? = {
+        guard let url = Bundle.main.url(forResource: "tailwind-3.4.17.min", withExtension: "js"),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count == 407_279 else { return nil }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest == "176e894661aa9cdc9a5cba6c720044cbbf7b8bd80d1c9a142a7c24b1b6c50d15" else { return nil }
         return data
-    }
-
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
+    }()
 }
 
-private final class AgyHTMLPreviewPage: NSObject, WKURLSchemeHandler {
+final class AgyHTMLPreviewPage: NSObject, WKURLSchemeHandler {
     let html: Data
     let tailwind: Data?
-    let missingTailwind: Bool
+    let bridge: WKUserScript
     let ruleList: WKContentRuleList
 
-    init(html: Data, tailwind: Data?, missingTailwind: Bool, ruleList: WKContentRuleList) {
+    init(html: Data, tailwind: Data?, bridge: WKUserScript, ruleList: WKContentRuleList) {
         self.html = html
         self.tailwind = tailwind
-        self.missingTailwind = missingTailwind
+        self.bridge = bridge
         self.ruleList = ruleList
     }
 
@@ -270,42 +414,164 @@ private final class AgyHTMLPreviewPage: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
-private struct AgyHTMLWebView: UIViewRepresentable {
+@MainActor
+final class HTMLWebSurface {
     let page: AgyHTMLPreviewPage
-    let onFailure: () -> Void
+    let view: WKWebView
+    private let coordinator: Coordinator
+    private var sizeObservation: NSKeyValueObservation?
+    private var refit: Task<Void, Never>?
+    private var inline = false
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onFailure: onFailure)
-    }
-
-    func makeUIView(context: Context) -> WKWebView {
+    init(page: AgyHTMLPreviewPage, session: HTMLWebSession) {
+        self.page = page
+        coordinator = Coordinator(session: session)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.add(page.ruleList)
+        configuration.userContentController.addUserScript(page.bridge)
         configuration.setURLSchemeHandler(page, forURLScheme: AgyHTMLPreviewSource.localScheme)
-        let view = WKWebView(frame: .zero, configuration: configuration)
-        view.accessibilityIdentifier = "conversation.agyHTML.web"
-        view.uiDelegate = context.coordinator
-        view.navigationDelegate = context.coordinator
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        view = WKWebView(frame: .zero, configuration: configuration)
+        view.allowsLinkPreview = false
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        session.webView = view
+        view.uiDelegate = coordinator
+        view.navigationDelegate = coordinator
+        sizeObservation = view.scrollView.observe(\.contentSize, options: [.new]) { [weak self, weak session] _, _ in
+            Task { @MainActor in
+                guard let self, let session, session.webView === self.view else { return }
+                self.requestRefit()
+                guard self.inline else { return }
+                let scroll = self.view.scrollView
+                scroll.pinchGestureRecognizer?.isEnabled = false
+                // Do not size the row using the magnified fullscreen document.
+                guard !self.coordinator.canResetScale || scroll.zoomScale <= 1.01 else { return }
+                let height = scroll.contentSize.height
+                guard height.isFinite, height > 0 else { return }
+                // Provide the initial fit and a fallback for documents without
+                // a measurable body. The isolated reader can also shrink a row.
+                if !session.ready {
+                    session.measureInlineContent(height)
+                }
+                self.updateScrollMode()
+            }
+        }
         view.load(URLRequest(url: AgyHTMLPreviewSource.documentURL))
-        return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {}
+    func mount(in container: UIView, inline: Bool) {
+        guard view.superview !== container else { return }
+        let returningAtEnd = inline && !self.inline && atEnd
+        self.inline = inline
+        coordinator.canResetScale = coordinator.wasZoomed
+        refit?.cancel()
+        view.removeFromSuperview()
+        view.accessibilityIdentifier = inline ? "conversation.html.inline.web" : "conversation.agyHTML.web"
+        let scroll = view.scrollView
+        scroll.bounces = !inline
+        resize(to: container.bounds)
+        container.addSubview(view)
+        updateScrollMode()
+        if let pinch = scroll.pinchGestureRecognizer {
+            pinch.isEnabled = !inline
+            pinch.removeTarget(coordinator, action: #selector(Coordinator.beganZoom(_:)))
+            if !inline { pinch.addTarget(coordinator, action: #selector(Coordinator.beganZoom(_:))) }
+        }
+        requestRefit(keepEnd: returningAtEnd)
+    }
 
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+    private var atEnd: Bool {
+        let scroll = view.scrollView
+        let bottom = scroll.contentSize.height - view.bounds.height
+        return view.bounds.height > 0 && bottom > 1 && abs(scroll.contentOffset.y - bottom) <= 1
+            && !scroll.isTracking && !scroll.isDecelerating && !scroll.isZooming && scroll.zoomScale <= 1.01
+    }
+
+    // WebKit preserves the top offset. Keep the last row visible instead
+    // when the toolbar returns while the reader is at the end.
+    func resize(to frame: CGRect) {
+        let keepEnd = view.bounds.height > frame.height && atEnd
+        view.frame = frame
+        if keepEnd {
+            let scroll = view.scrollView
+            scroll.contentOffset.y = max(0, scroll.contentSize.height - frame.height)
+        }
+    }
+
+    // Only a document taller than its row should consume vertical swipes.
+    func updateScrollMode() {
+        let scroll = view.scrollView
+        scroll.isScrollEnabled = !inline || scroll.contentSize.height > view.bounds.height + 1
+    }
+
+    // After the first pinch WebKit can preserve the visible CSS width when
+    // reparented, magnifying the page on return to a larger viewport. Refit
+    // after layout, but never undo a pinch in the current presentation.
+    private func requestRefit(keepEnd: Bool = false) {
+        let scroll = view.scrollView
+        guard !view.bounds.isEmpty, keepEnd || (coordinator.canResetScale && scroll.zoomScale > 1.01) else { return }
+        refit?.cancel()
+        refit = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard let self, view.window != nil,
+                  !scroll.isZooming, !scroll.isZoomBouncing, !scroll.isZoomAnimating else { return }
+            // Returning to the card also changes the CSS width. WebKit can
+            // restore its old offset when it finishes that asynchronous layout.
+            if keepEnd, scroll.zoomScale <= 1.01, !scroll.isTracking, !scroll.isDecelerating {
+                scroll.contentOffset.y = max(0, scroll.contentSize.height - view.bounds.height)
+            }
+            guard coordinator.canResetScale else { return }
+            let scale = min(scroll.maximumZoomScale, max(1, scroll.minimumZoomScale))
+            guard abs(scroll.zoomScale - scale) > 0.01 else { return }
+            coordinator.canResetScale = false
+            scroll.setZoomScale(scale, animated: false)
+        }
+    }
+
+    func stop() {
+        refit?.cancel()
+        sizeObservation?.invalidate()
+        coordinator.detach(view)
         view.uiDelegate = nil
         view.navigationDelegate = nil
         view.stopLoading()
+        view.removeFromSuperview()
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let onFailure: () -> Void
+        private let session: HTMLWebSession
         private var hasStarted = false
+        var canResetScale = false
+        var wasZoomed = false
 
-        init(onFailure: @escaping () -> Void) {
-            self.onFailure = onFailure
+        @objc func beganZoom(_ gesture: UIPinchGestureRecognizer) {
+            if gesture.state == .began {
+                wasZoomed = true
+                canResetScale = false
+            }
+        }
+
+        init(session: HTMLWebSession) {
+            self.session = session
+        }
+
+        func detach(_ webView: WKWebView) {
+            if session.webView === webView { session.webView = nil }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            Task {
+                guard session.webView === webView, session.failure == nil else { return }
+                await session.update()
+            }
+        }
+
+        @available(iOS 18.4, macCatalyst 18.4, *)
+        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+            completionHandler(nil)
         }
 
         func webView(
@@ -330,15 +596,11 @@ private struct AgyHTMLWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if (error as? URLError)?.code != .cancelled {
-                onFailure()
-            }
+            session.navigationFailed(in: webView, error: error)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            if (error as? URLError)?.code != .cancelled {
-                onFailure()
-            }
+            session.navigationFailed(in: webView, error: error)
         }
 
         func webView(
@@ -350,7 +612,43 @@ private struct AgyHTMLWebView: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            onFailure()
+            session.contentProcessTerminated(in: webView)
         }
     }
+}
+
+/// SwiftUI first proposes zero or transitional sizes. Passing those through to
+/// WebKit after a pinch can multiply its page scale when reparenting the view.
+/// An outgoing holder must also never reclaim the page from its new owner.
+final class HTMLWebHolder: UIView {
+    var surface: HTMLWebSurface?
+    var inline = false
+    private var mounted = false
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let surface, bounds.width > 1, bounds.height > 1 else { return }
+        if !mounted {
+            mounted = true
+            surface.mount(in: self, inline: inline)
+        } else if surface.view.superview === self, surface.view.frame != bounds {
+            surface.resize(to: bounds)
+            surface.updateScrollMode()
+        }
+    }
+}
+
+struct AgyHTMLWebView: UIViewRepresentable {
+    let surface: HTMLWebSurface
+    let inline: Bool
+
+    func makeUIView(context: Context) -> HTMLWebHolder {
+        let holder = HTMLWebHolder()
+        holder.clipsToBounds = true
+        holder.surface = surface
+        holder.inline = inline
+        return holder
+    }
+
+    func updateUIView(_ holder: HTMLWebHolder, context: Context) {}
 }

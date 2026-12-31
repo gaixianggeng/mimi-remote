@@ -128,7 +128,7 @@ struct PairingSheet: View {
         VStack(spacing: 14) {
             HStack {
                 Text("配对设备")
-                    .font(.title2.weight(.semibold))
+                    .font(.workspaceHeading)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("关闭") { dismiss() }
@@ -156,7 +156,8 @@ struct PairingSheet: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 18)
-        .frame(width: 568, height: 378)
+        .frame(width: 568, height: 400)
+        .tint(Color.mimiControlAccent)
         .background(.background)
         .interactiveDismissDisabled(cannotDismiss)
     }
@@ -373,15 +374,13 @@ struct PairingSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text("用 iPhone 或 iPad 扫码")
-                                .font(.title3.weight(.semibold))
-                            Text("在 mimi 中打开「连接电脑」，扫描左侧二维码或粘贴配对链接。")
+                                .font(.workspaceHeading)
+                            Text("打开 Mimi Remote，轻点「连接电脑」，扫描左侧二维码或粘贴配对链接。")
+                                .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .help("在 App Store 搜索 Mimi Remote")
-                        }
-                        if !pairing.expiresAt.isEmpty {
-                            PairingExpiryStatus(rawValue: pairing.expiresAt, inline: true)
                         }
                         if PairingView.showsEndpoint(for: pairing) {
                             Divider()
@@ -410,8 +409,12 @@ struct PairingSheet: View {
                     .padding(.vertical, 2)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                .defaultScrollAnchor(.center, for: .alignment)
                 .id(controller.selectedTransport)
 
+                if !pairing.expiresAt.isEmpty {
+                    PairingExpiryStatus(rawValue: pairing.expiresAt, inline: true)
+                }
                 PairingActionBar(
                     didCopy: controller.didCopyPairingLink,
                     canCopy: controller.canCopyPairingLink,
@@ -731,7 +734,8 @@ private struct PairingActionBar: View {
 
         Button(action: refresh) {
             Label("刷新二维码", systemImage: "arrow.clockwise")
-                .frame(maxWidth: .infinity, minHeight: 20)
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 22, minHeight: 20)
         }
         .keyboardShortcut("r", modifiers: .command)
         .help("生成一张新的短期配对二维码（⌘R）")

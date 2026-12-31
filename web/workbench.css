@@ -41,6 +41,8 @@ p { text-wrap: pretty; }
 :lang(zh) :is(.lede, .body) { line-height: 1.8; }
 .meta, .fine, figcaption { color: var(--ink-3); font-size: .86rem; }
 .meta { margin-top: 19px; }
+.setup-hint { margin-top: 8px; max-width: 38em; line-height: 1.6; text-wrap: balance; }
+.setup-hint .arrow { font-size: inherit; white-space: nowrap; }
 .fine { margin-top: 16px; max-width: 32em; }
 .row-links, .actions { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .row-links { gap: 12px 26px; margin-top: 22px; }
@@ -115,11 +117,14 @@ p { text-wrap: pretty; }
   background: #101113; overflow: hidden; isolation: isolate; position: relative;
   box-shadow: 0 0 0 1px #ccc9ce, 0 0 0 2px #726e77, 0 2px 5px 2px #18172233, var(--shadow);
 }
-.phone { width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 16.2% / 7.7%; }
-.phone :is(img, video) { display: block; width: 94.8%; height: auto; margin: 2.6%; border-radius: 14% / 6.5%; }
-#preview::after { content: ""; position: absolute; background: #050505; width: 27%; aspect-ratio: 3.5; top: 2.5%; left: 36.5%; border-radius: 100px; }
-#preview { aspect-ratio: 390 / 820; }
-#preview img { width: 94.8%; height: 97.52%; object-fit: cover; }
+.phone {
+  width: min(79%, clamp(245px, 32svh, 313px)); border-radius: 18.45% / 8.84%;
+  background: #000; box-shadow: inset 0 0 0 4px #2c2c2c, var(--shadow);
+}
+.phone :is(img, video) { display: block; width: 92.82%; height: auto; margin: 3.59%; border-radius: 15.76% / 7.26%; }
+#preview::after { content: ""; position: absolute; background: #000; width: 21.7%; aspect-ratio: 133 / 51.5; top: 3.32%; left: 39.15%; border-radius: 100px; }
+#preview { aspect-ratio: 613 / 1280; }
+#preview img { width: 92.82%; height: 96.56%; object-fit: cover; }
 
 /* Four views of one task, with a readable caption on either side of the breakpoint. */
 .band { background: var(--panel); }
@@ -157,19 +162,20 @@ p { text-wrap: pretty; }
 .recording { width: min(74%, 270px); margin-inline: auto; }
 .movie figcaption { margin-top: 27px; }
 .play {
-  position: absolute; top: 63%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
-  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 90%);
-  border-radius: 50%; box-shadow: 0 4px 30px #0003; transition: transform .18s var(--ease);
+  position: absolute; top: 74%; left: 50%; z-index: 1; transform: translate(-50%, -50%);
+  width: 60px; height: 60px; color: #29112c; background: rgb(255 255 255 / 92%);
+  border: 1px solid rgb(41 17 44 / 10%);
+  border-radius: 50%; box-shadow: 0 4px 28px #0002; transition: transform .18s var(--ease);
 }
 .play:hover { transform: translate(-50%, -50%) scale(1.08); }
-.play:focus-visible { outline-color: #fff; }
+.play:focus-visible { outline-color: #4a144a; }
 .tablet-band {
   overflow: clip; text-align: center;
   background: radial-gradient(ellipse 67% 55% at 50% 72%, var(--aura), transparent),var(--panel);
 }
 .center .body { margin-inline: auto; text-wrap: balance; }
-.tablet { margin: clamp(34px,4vw,58px) auto 0; width: min(100%, 910px); border-radius: 4.5% / 6%; }
-.tablet img { width: 95.2%; height: auto; margin: 2.4%; border-radius: 2.2% / 2.9%; }
+.tablet { margin: clamp(34px,4vw,58px) auto 0; width: min(100%, 910px); border-radius: 6.49% / 9.57%; }
+.tablet img { width: 92.79%; height: auto; margin: 3.61%; border-radius: 5.26% / 8.06%; }
 .tablet-band figcaption { margin-top: 28px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; justify-content: center; }
 dialog { position: fixed; overflow: hidden; max-width: 96vw; max-height: 94dvh; border: none; padding: 0; background: var(--bg); color: var(--ink); border-radius: 18px; }
 dialog::backdrop { background: rgb(12 10 15 / 72%); }
@@ -248,6 +254,7 @@ details[open] summary::after { content: "−"; }
   .intro .actions { justify-content: center; margin-top: 22px; gap: 9px; }
   .intro .pill { font-size: .91rem; padding: 7px 15px; gap: 6px; }
   .meta { font-size: .77rem; margin-top: 14px; }
+  .setup-hint { margin: 8px auto 0; max-width: 28em; }
   .eyebrow { font-size: .86rem; margin-bottom: 12px; }
   .stage { width: 100%; gap: 23px; }
   .stage .switch { order: -1; }

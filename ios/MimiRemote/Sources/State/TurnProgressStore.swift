@@ -121,26 +121,71 @@ struct TurnProgressLayout: Equatable {
 final class MemberDirectoryNames {
     private(set) var labels: [SessionID: String] = [:]
 
-    func update(_ rows: [SessionContextSubagent]) {
-        let next = Self.makeLabels(rows)
-        if labels != next { labels = next }
+    // Reserve both actual names and generated labels. A second use of an
+    // actual name changes the first member's label as well as the new one.
+    @ObservationIgnored private var firstOwner: [String: Int] = [:]
+    @ObservationIgnored private var defaultName: String?
+
+    func update(_ rows: [SessionContextSubagent], appendedOne: Bool = false) {
+        let fallback = L10n.text("ui.sub_agent")
+        if appendedOne, defaultName == fallback, rows.count == labels.count + 1,
+           let last = rows.last, labels[last.id] == nil, append(last, to: rows) { return }
+
+        let next = Self.directoryLabels(rows)
+        firstOwner = next.firstOwner
+        defaultName = fallback
+        if labels != next.labels { labels = next.labels }
+    }
+
+    private func append(_ member: SessionContextSubagent, to rows: [SessionContextSubagent]) -> Bool {
+        let name = member.displayName
+        let index = rows.count - 1
+        guard let first = firstOwner[name] else {
+            firstOwner[name] = index
+            labels[member.id] = name
+            return true
+        }
+        let original = rows[first]
+        let originalName = original.displayName
+        // An incoming real name like "Review #1" can displace a generated
+        // label. Rebuild with all real names reserved before numbering.
+        guard originalName == name else { return false }
+        if labels[original.id] == name {
+            let firstLabel = Self.numbered(originalName, at: first, in: &firstOwner)
+            let newLabel = Self.numbered(name, at: index, in: &firstOwner)
+            labels.merge([original.id: firstLabel, member.id: newLabel]) { _, new in new }
+        } else {
+            labels[member.id] = Self.numbered(name, at: index, in: &firstOwner)
+        }
+        return true
+    }
+
+    private static func numbered(_ name: String, at index: Int, in owners: inout [String: Int]) -> String {
+        var label = name
+        repeat { label += " #\(index + 1)" } while owners[label] != nil
+        owners[label] = index
+        return label
     }
 
     static func makeLabels(_ rows: [SessionContextSubagent]) -> [SessionID: String] {
+        directoryLabels(rows).labels
+    }
+
+    private static func directoryLabels(
+        _ rows: [SessionContextSubagent]
+    ) -> (labels: [SessionID: String], firstOwner: [String: Int]) {
         let names = rows.map(\.displayName)
-        var taken = Set<String>()
+        var firstOwner = [String: Int]()
         var repeated = Set<String>()
-        for name in names where !taken.insert(name).inserted { repeated.insert(name) }
+        for (offset, name) in names.enumerated() {
+            if firstOwner[name] == nil { firstOwner[name] = offset } else { repeated.insert(name) }
+        }
         var result: [SessionID: String] = [:]
         for (offset, row) in rows.enumerated() {
             let name = names[offset]
-            var label = name
-            if repeated.contains(name) {
-                repeat { label += " #\(offset + 1)" } while !taken.insert(label).inserted
-            }
-            result[row.id] = label
+            result[row.id] = repeated.contains(name) ? numbered(name, at: offset, in: &firstOwner) : name
         }
-        return result
+        return (result, firstOwner)
     }
 }
 
@@ -215,7 +260,20 @@ struct TurnProgressContent: Equatable {
     }
 
     var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
-    var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
+    var hasPendingSteps: Bool {
+        planNeedsSync
+            || plan?.isCompleteList == false
+            || team?.isCompleteList == false
+            || plan?.steps.contains { $0.status != "completed" } == true
+            || team?.steps.contains { $0.status != "completed" } == true
+    }
+    var isAllCompleted: Bool {
+        !isEmpty && !hasPendingSteps && members.allSatisfy { $0.displayStatus == .completed }
+    }
+    var defaultExpanded: Bool {
+        guard !isAllCompleted else { return false }
+        return members.count < SubagentStatusPresentation.collapseThreshold
+    }
     var hiddenFailures: Int { max(0, (counts[.failed] ?? 0) - MemberWindow.failurePreview) }
 }
 
@@ -265,6 +323,7 @@ struct TurnProgressDisclosure: Equatable {
     var memberLimit = MemberWindow.batch
     var showsPlan = false
     var showsTeam = false
+    var showsCompletedMembers = false
 
     mutating func toggleSteps(team: Bool) {
         if team { showsTeam.toggle() }
@@ -446,19 +505,24 @@ final class TurnProgressStore {
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
     @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
 
+    @ObservationIgnored var liveMembersToRetain: ((ScopedSessionID) -> Set<SessionID>)?
     @ObservationIgnored var didRemoveScope: ((ScopedSessionID) -> Void)?
 
     private struct Owner {
         let turn: TurnID
         let history: Bool
-        let position: MemberHistoryPosition?
+        var position: MemberHistoryPosition?
         let sequence: EventSequence?
         var earlierTurns: Set<TurnID> = []
 
         func accepts(_ other: Owner) -> Bool {
             if other.history {
-                guard history, let incoming = other.position else { return false }
-                return position.map { incoming > $0 } ?? true
+                guard history else { return false }
+                guard let current = position else {
+                    return turn == other.turn || !earlierTurns.contains(other.turn)
+                }
+                guard let incoming = other.position else { return false }
+                return incoming > current
             }
             if turn != other.turn && earlierTurns.contains(other.turn) { return false }
             if !history, let sequence, let incoming = other.sequence { return incoming > sequence }
@@ -468,6 +532,11 @@ final class TurnProgressStore {
 
     func owns(_ id: SessionID, turn: TurnID, in scope: ScopedSessionID) -> Bool {
         owners[scope]?[id]?.turn == turn
+    }
+
+    func isSuperseded(_ id: SessionID, turn: TurnID, in scope: ScopedSessionID) -> Bool {
+        guard let owner = owners[scope]?[id] else { return false }
+        return owner.turn != turn
     }
 
     func mayUpdateDirectory(_ id: SessionID, change: TurnProgressUpdate, in scope: ScopedSessionID) -> Bool {
@@ -483,11 +552,27 @@ final class TurnProgressStore {
         slots[scope]?[turn]
     }
 
-    func remove(scope: ScopedSessionID) {
+    func hasState(for scope: ScopedSessionID) -> Bool {
+        slots[scope] != nil || owners[scope] != nil || latestSequence[scope] != nil || layouts[scope] != nil
+    }
+
+    func removeDirectory(for scope: ScopedSessionID) {
         directories.removeValue(forKey: scope)?.update([])
-        latestSequence[scope] = nil
+    }
+
+    func remove(scope: ScopedSessionID, evictingTranscript: Bool = false) {
+        // Cards belong to the evicted transcript. In-flight members can still
+        // be visible, so keep their event ordering until the connection resets.
+        let retained = evictingTranscript && owners[scope] != nil ? liveMembersToRetain?(scope) : nil
+        if let retained, !retained.isEmpty, let current = owners[scope] {
+            let live = current.filter { retained.contains($0.key) && !$0.value.history }
+            owners[scope] = live.isEmpty ? nil : live
+        } else {
+            owners[scope] = nil
+        }
+        removeDirectory(for: scope)
+        if owners[scope] == nil { latestSequence[scope] = nil }
         slots[scope] = nil
-        owners[scope] = nil
         if layouts[scope] != nil { layouts[scope] = nil }
         didRemoveScope?(scope)
     }
@@ -505,13 +590,16 @@ final class TurnProgressStore {
     func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool, restoresChecklist: Bool = false) {
         if retiringConnection {
             owners[scope] = nil
+            if slots[scope] == nil { latestSequence[scope] = nil }
             if layouts[scope]?.latestLiveTurn != nil { layouts[scope]?.latestLiveTurn = nil }
             for slot in slots[scope]?.values ?? [:].values { slot.retireConnection(restoresChecklist: restoresChecklist) }
-        } else if let known = owners[scope] {
-            for (id, owner) in known where owner.history {
+        } else if var known = owners[scope] {
+            for (id, var owner) in known where owner.history {
                 slots[scope]?[owner.turn]?.refreshInteraction(for: id, current: nil)
+                owner.position = nil
+                known[id] = owner
             }
-            owners[scope] = known.filter { !$0.value.history }
+            owners[scope] = known
         }
     }
 
@@ -534,6 +622,7 @@ final class TurnProgressStore {
             for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
                 var candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
                 let previous = owners[scope]?[member.id]
+                let provenSupersession = !candidate.history || (previous?.position != nil)
                 if let previous {
                     guard previous.accepts(candidate) else {
                         if previous.turn != turn && (!candidate.history || candidate.position != nil) {
@@ -541,10 +630,14 @@ final class TurnProgressStore {
                         }
                         continue
                     }
-                    candidate.earlierTurns = previous.earlierTurns
+                    if provenSupersession || previous.turn == turn {
+                        candidate.earlierTurns = previous.earlierTurns
+                    }
                 }
                 if let previous, previous.turn != turn {
-                    candidate.earlierTurns.insert(previous.turn)
+                    if provenSupersession {
+                        candidate.earlierTurns.insert(previous.turn)
+                    }
                     slots[scope]?[previous.turn]?.refreshInteraction(for: member.id, current: nil)
                 }
                 owners[scope, default: [:]][member.id] = candidate

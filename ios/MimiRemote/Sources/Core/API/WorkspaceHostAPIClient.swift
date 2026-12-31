@@ -29,10 +29,15 @@ enum FileImageReadResponse: Decodable {
 
 protocol FileImageReading {
     func readFile(path: String) async throws -> FileReadResponse
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse
 }
 
 extension FileImageReading {
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await readFile(path: path)
+    }
+
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
         .content(try await readFile(path: path), version: nil)
     }
@@ -85,6 +90,9 @@ struct SessionClientWorkspaceHostAdapter: WorkspaceHostAPIClient {
         try await client.listDirectories(path: path)
     }
     func readFile(path: String) async throws -> FileReadResponse { try await client.readFile(path: path) }
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await client.readFile(path: path, maxBytes: maxBytes)
+    }
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
         try await client.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
     }

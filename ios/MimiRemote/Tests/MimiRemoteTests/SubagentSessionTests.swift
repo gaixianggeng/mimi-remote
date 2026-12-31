@@ -820,12 +820,50 @@ extension CodexAppServerProtocolTests {
         XCTAssertEqual(restored.first?.first?.id, last?.id)
     }
 
+    func testWorkerReplyBeforeParentLoadNeverReversesMemberOrApprovalOwnership() async throws {
+        let reply: [String: CodexAppServerJSONValue] = [
+            "type": .string("subAgentActivity"), "kind": .string("interacted"),
+            "id": .string("reply"), "agentThreadId": .string("main"), "agentPath": .string("/root")
+        ]
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let worker = try await runtime.agentSession(from: [
+            "id": .string("worker"), "parentThreadId": .string("main"),
+            "cwd": .string("/project"), "status": .object(["type": .string("idle")]),
+            "turns": .array([.object(["id": .string("turn"), "items": .array([.object(reply)])])])
+        ], projects: [], fallbackProject: nil)
+        XCTAssertEqual(worker.parentThreadID, "main")
+        XCTAssertFalse(worker.context?.subagents.contains { $0.id == "main" } == true)
+        let historyOwners = await runtime.subagentParentByID
+        XCTAssertEqual(historyOwners, ["worker": "main"])
+
+        let live = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        var peer = reply
+        peer["agentPath"] = .string("/root/sibling")
+        for item in [reply, peer] {
+            await live.handle(CodexAppServerNotification(method: "item/completed", params: .object([
+                "threadId": .string("worker"), "turnId": .string("turn"), "item": .object(item)
+            ])))
+            XCTAssertTrue(CodexSubagentItemProjection.contextSubagents(from: item, parentThreadID: "worker").isEmpty)
+        }
+        let before = await live.subagentParentByID
+        XCTAssertTrue(before.isEmpty)
+        await live.recordSubagentOwnership(from: [
+            "type": .string("subAgentActivity"), "kind": .string("started"), "agentThreadId": .string("worker")
+        ], parent: "main")
+        let after = await live.subagentParentByID
+        XCTAssertEqual(after, ["worker": "main"])
+    }
+
     func testMessageReceiverDoesNotGrantParentApprovalControl() async {
         let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
-        await runtime.recordSubagentOwnership(from: [
-            "type": .string("collabAgentToolCall"), "tool": .string("sendInput"),
-            "receiverThreadIds": .array([.string("other")])
-        ], parent: "parent")
+        for tool in ["sendInput", "sendMessage"] {
+            let item: [String: CodexAppServerJSONValue] = [
+                "type": .string("collabAgentToolCall"), "tool": .string(tool),
+                "receiverThreadIds": .array([.string("other")])
+            ]
+            await runtime.recordSubagentOwnership(from: item, parent: "parent")
+            XCTAssertTrue(CodexSubagentItemProjection.contextSubagents(from: item, parentThreadID: "parent").isEmpty)
+        }
         await runtime.recordSubagentOwner(child: "parent", parent: "parent")
         let parents = await runtime.subagentParentByID
         XCTAssertTrue(parents.isEmpty)

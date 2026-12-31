@@ -32,19 +32,31 @@ final class OperationFeedbackSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
-    func testHostErrorBannerWrapsActionsOnIPhoneDark() {
+    func testHostErrorBannerWrapsActionsOnIPhoneDark() async throws {
+        let size = CGSize(width: 320, height: 240)
+        let layout = ConversationLayout(containerWidth: size.width, horizontalSizeClass: .compact)
         let presentation = UserFacingError(AgentAPIError.server(status: 500, message: "internal error"))
-        assertSnapshot(
-            of: host(width: 390, height: 170, colorScheme: .dark) {
-                ErrorPresentationBanner(
-                    presentation: presentation,
-                    isReconnecting: false,
-                    onReconnect: {},
-                    onDismiss: {}
-                )
-            },
-            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 170))
+        let snapshot = try await renderDarkFeedback(
+            size: size,
+            upperID: "conversation.errorBanner.reconnect",
+            lowerID: "feedback.details"
+        ) { _ in
+            ErrorPresentationBanner(
+                presentation: presentation,
+                isReconnecting: false,
+                onReconnect: {},
+                onDismiss: {}
+            )
+            .dynamicTypeSize(.accessibility2)
+            .padding(.horizontal, layout.horizontalInset)
+            .padding(.top, 10)
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        XCTAssertGreaterThanOrEqual(
+            snapshot.lower.minY, snapshot.upper.maxY, "「显示详情」必须换到「重新连接」下方"
         )
+        XCTAssertEqual(snapshot.lower.minX, snapshot.upper.minX, accuracy: 1)
+        assertSnapshot(of: snapshot.image, as: .image(precision: 0.98))
     }
 
     func testFailureToastWithRetryAndExpandedDetailsOnIPhone() {

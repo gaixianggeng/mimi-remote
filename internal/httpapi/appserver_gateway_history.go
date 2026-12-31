@@ -34,6 +34,7 @@ func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, meth
 	}
 	// 保留原有列表预算桶，规范目录只影响查询身份。
 	pending.cwd = cwd
+	pending.artifactSinkGen = p.activeSinkGen()
 	pending.fingerprint = gatewayHistoryRequestFingerprint(p.runtimeID, pending)
 	pending.inflightOwner = p.historyInflightOwnerPrefix() + key
 	p.mu.Lock()

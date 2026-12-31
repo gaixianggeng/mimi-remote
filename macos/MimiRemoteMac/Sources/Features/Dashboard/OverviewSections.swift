@@ -1,145 +1,94 @@
 import SwiftUI
 
-struct OverviewHeader: View {
-    let store: HostStore
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceTransparency) private var opaque
-    @ScaledMetric private var wide: CGFloat = 560
-
-    enum NextStep {
-        case loading, permissions, connections, checkingAssistants, assistants, pairing
+private struct OverviewDetailStyle: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+        Color.primary.opacity(environment.colorSchemeContrast == .increased ? 1 : 0.76)
     }
-
-    var step: NextStep {
-        if store.lifecycle != .ready { return .loading }
-        if store.owner != .homebrew && store.agentRegistrationState == .requiresApproval { return .permissions }
-        if store.availablePairingNetworks.isEmpty { return .connections }
-        if store.canPair { return .pairing }
-        if HostModuleGroup.agents.modules.contains(where: {
-            store.moduleEnabled($0) && store.runtime(for: $0)?.reason == "refresh_in_progress"
-        }) { return .checkingAssistants }
-        return .assistants
-    }
-
-    private var message: String {
-        switch step {
-        case .loading: return store.startingDetail ?? "正在检查后台服务和连接方式。"
-        case .permissions: return "允许后台服务运行后，即可从移动设备访问。"
-        case .connections: return "还没有可用的连接方式。"
-        case .checkingAssistants: return "正在检查已启用的代理…"
-        case .assistants:
-            return HostModuleGroup.agents.modules.contains(where: { store.moduleEnabled($0) })
-                ? "暂无可用于配对的代理，请检查代理状态。"
-                : "请先启用一个代理并完成登录。"
-        case .pairing:
-            let available = HostModuleGroup.connections.modules.filter { module in
-                guard let network = module.network else { return false }
-                return store.availablePairingNetworks.contains(network)
-            }
-            return available.map { $0 == .tailcat ? "内置连接" : $0.title }.joined(separator: "、") + "可用"
-        }
-    }
-
-    @ViewBuilder private var action: some View {
-        switch step {
-        case .loading, .checkingAssistants: ProgressView().controlSize(.small)
-        case .permissions:
-            Button("打开登录项设置…", systemImage: "gearshape") { store.openLoginItemsSettings() }
-        case .connections:
-            Button("设置连接", systemImage: "network") { store.workspace.navigate(.connections) }
-        case .assistants:
-            Button("管理代理", systemImage: "sparkles") { store.workspace.navigate(.assistants) }
-        case .pairing:
-            Button("配对设备", systemImage: "qrcode") { store.presentPairing() }
-                .accessibilityIdentifier("overview.pair")
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label {
-                    Text(store.lifecycle == .ready ? "Mac 服务运行中" : store.lifecycle.title)
-                } icon: {
-                    Image(systemName: store.lifecycle.symbolName)
-                        .foregroundStyle(store.lifecycle == .ready ? Color.mimiSuccess : .secondary)
-                }
-                .font(.title.weight(.semibold))
-                Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Group {
-                    if #available(macOS 26, *), !opaque, contrast == .standard {
-                        action.buttonStyle(.glassProminent)
-                    } else {
-                        action.buttonStyle(.borderedProminent)
-                    }
-                }
-                .controlSize(.large)
-                .tint(Color.mimiControlAccent)
-                .disabled(store.isBusy)
-                .padding(.top, 3)
-            }
-            Spacer(minLength: 0)
-            if showsIllustration {
-                DeviceIllustration()
-                    .frame(width: 193, height: 105)
-                    .accessibilityHidden(true)
-            }
-        }
-        .padding(22)
-        .background {
-            RoundedRectangle(cornerRadius: 18)
-                .fill(LinearGradient(colors: [Color.mimiPrimary.opacity(0.045), Color.mimiPrimary.opacity(0.12)],
-                                     startPoint: .topLeading, endPoint: .bottomTrailing))
-        }
-        .onGeometryChange(for: Bool.self) { $0.size.width >= wide } action: { showsIllustration = $0 }
-    }
-
-    @State private var showsIllustration = true
 }
 
-private struct DeviceIllustration: View {
+struct OverviewClientLink: View {
+    let store: HostStore
+
     var body: some View {
-        ZStack {
-            Ellipse()
-                .fill(Color.mimiPrimary.opacity(0.08))
-                .frame(width: 178, height: 13)
-                .offset(y: 43)
-            Image(systemName: "laptopcomputer")
-                .font(.system(size: 96, weight: .ultraLight))
-                .foregroundStyle(Color.mimiPrimary)
-                .offset(x: -14)
-            Image(nsImage: NSApplication.shared.applicationIconImage)
-                .resizable()
-                .frame(width: 48, height: 48)
-                .offset(x: -14, y: -5)
-            Image(systemName: "iphone")
-                .font(.system(size: 67, weight: .light))
-                .foregroundStyle(Color.mimiPrimary)
-                .background(.background, in: RoundedRectangle(cornerRadius: 9))
-                .offset(x: 61, y: 12)
+        Button {
+            store.workspace.showClients()
+        } label: {
+            HStack(spacing: 4) {
+                Text(store.workspace.presence.state.overviewTitle)
+                    .multilineTextAlignment(.leading)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 20)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help("查看连接")
+        .accessibilityHint("查看连接")
+        .accessibilityIdentifier("workspace.connectedClients")
+    }
+}
+
+private struct OverviewSectionLink: View {
+    let title: String
+    let hint: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(title).font(.workspaceHeading)
+                Image(systemName: "chevron.right")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(hint)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityHint(hint)
     }
 }
 
 struct RecentSessionsView: View {
     let store: HostStore
+    let rows: [DesktopSession]
+    let rowHeight: CGFloat
+    let showsFeatured: Bool
     private var sessions: SessionsStore { store.workspace.sessions }
-    private var recent: [DesktopSession] {
-        sessions.recent(for: store.sessionScope)
+
+    private func browse() {
+        sessions.browseCurrentFilter()
+        store.workspace.navigate(.sessions)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("最近会话").font(.title3.weight(.semibold))
+                OverviewSectionLink(title: "最近会话", hint: "查看会话", action: browse)
                 Spacer()
-                Button("查看会话") {
-                    sessions.browseCurrentFilter()
-                    store.workspace.navigate(.sessions)
+                if sessions.phase == .loaded, sessions.refreshNotice == nil, sessions.hasOverviewNotice(for: store.sessionScope) {
+                    Button(action: browse) {
+                        HStack(spacing: 5) {
+                            Label("部分会话暂时无法读取", systemImage: "exclamationmark.triangle")
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 24)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(OverviewDetailStyle())
+                    .help("前往会话查看原因")
+                    .accessibilityHint("前往会话查看原因")
                 }
-                .buttonStyle(.link)
             }
-            .padding(.bottom, 6)
             switch sessions.phase {
             case .idle, .loading:
                 ProgressView(sessions.progressTitle).controlSize(.small).padding(.vertical)
@@ -169,80 +118,116 @@ struct RecentSessionsView: View {
                     }
                     .font(.callout)
                     .padding(.vertical, 6)
-                } else if !sessions.notices.isEmpty {
-                    Label("部分会话暂时无法读取，可在会话页查看原因。", systemImage: "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
                 }
-                if recent.isEmpty && sessions.waitingForFilteredSource {
+                if rows.isEmpty && sessions.waitingForFilteredSource {
                     ProgressView().controlSize(.small)
-                } else if recent.isEmpty {
-                    Text("暂无最近会话。在手机或电脑上使用已启用的代理后，会话会显示在这里。")
+                } else if rows.isEmpty {
+                    Text(showsFeatured ? "暂无其他会话" : "在手机或电脑上开始会话后，记录会显示在这里。")
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
-                }
-                ForEach(recent) { session in
-                    Button {
-                        sessions.focus(session)
-                        store.workspace.navigate(.sessions)
-                    } label: {
-                        HStack(spacing: 12) {
-                            RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 22)
-                                .accessibilityLabel(session.runtime.title)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(session.title).fontWeight(.medium).lineLimit(1)
-                                Text(session.projectName.isEmpty ? session.runtime.title : session.projectName)
-                                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(rows) { session in
+                            sessionRow(session)
+                            if session.id != rows.last?.id {
+                                Divider().padding(.leading, 46).padding(.trailing, 8)
                             }
-                            Spacer()
-                            if let updated = session.updatedAt {
-                                Text(SessionRowBadge.timeText(for: updated)).font(.callout).foregroundStyle(.secondary)
-                            }
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
-                        .padding(.vertical, 9)
-                        .padding(.horizontal, 8)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(WorkspaceRowStyle())
-                    Divider().padding(.leading, 42)
+                    .padding(.horizontal, -8)
                 }
             }
         }
-        .padding(.top, 3)
+    }
+
+    private func sessionRow(_ session: DesktopSession) -> some View {
+        let title = session.projectName.isEmpty ? session.title : "\(session.runtime.title)，\(session.title)"
+        return Button {
+            store.workspace.showSession(session)
+        } label: {
+            HStack(spacing: 12) {
+                RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 22).frame(width: 26)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(session.title)
+                        .font(.workspaceRow)
+                        .lineLimit(1)
+                        .accessibilityLabel(title)
+                    HStack(spacing: 6) {
+                        Text(session.projectName.isEmpty ? session.runtime.title : session.projectName)
+                            .lineLimit(1)
+                        if session.activity != .idle {
+                            Text("·").accessibilityHidden(true)
+                            Text(SessionRowBadge.activity(session.activity).title).fixedSize()
+                        }
+                    }
+                    .font(.callout)
+                    .foregroundStyle(OverviewDetailStyle())
+                }
+                Spacer(minLength: 0)
+                if let updated = session.updatedAt {
+                    Text(SessionRowBadge.timeText(for: updated))
+                        .font(.callout)
+                        .foregroundStyle(OverviewDetailStyle())
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 7)
+            .frame(minHeight: rowHeight)
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceRowStyle())
+        .help(session.title)
+        .accessibilityHint("查看会话详情")
     }
 }
 
 struct AssistantOverview: View {
     let store: HostStore
+    let rowHeight: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("代理").font(.title3.weight(.semibold))
-                Spacer()
-                Button("管理代理") { store.workspace.navigate(.assistants) }.buttonStyle(.link)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 8)], alignment: .leading) {
+        VStack(alignment: .leading, spacing: 8) {
+            OverviewSectionLink(title: "代理", hint: "管理代理") { store.workspace.navigate(.assistants) }
+            VStack(spacing: 0) {
                 ForEach(HostModuleGroup.agents.modules) { module in
                     Button {
                         store.workspace.reveal(module)
                     } label: {
-                        HStack(spacing: 9) {
+                        HStack(spacing: 12) {
                             if let mark = module.brandMark {
-                                RuntimeBrandMarkIcon(mark: mark, size: 22)
+                                RuntimeBrandMarkIcon(mark: mark, size: 22, isMuted: !store.moduleEnabled(module))
+                                    .frame(width: 26)
                             }
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(module == .deepseek ? "DeepSeek" : module.title).fontWeight(.medium)
-                                Text(store.moduleStateTitle(module)).font(.callout).foregroundStyle(.secondary)
+                            let name = module == .deepseek ? "DeepSeek" : module.title
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 6) {
+                                    Text(name).fixedSize()
+                                    Spacer(minLength: 0)
+                                    WorkspaceModuleStatus(store: store, module: module).fixedSize()
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(name)
+                                    WorkspaceModuleStatus(store: store, module: module)
+                                }
                             }
-                            Spacer(minLength: 0)
+                            .font(.workspaceRow)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .padding(8)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: rowHeight)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(WorkspaceRowStyle())
+                    .accessibilityHint("查看代理详情")
+                    if module != HostModuleGroup.agents.modules.last {
+                        Divider().padding(.leading, 46).padding(.trailing, 8)
+                    }
                 }
             }
+            .padding(.horizontal, -8)
         }
     }
 }

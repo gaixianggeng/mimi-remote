@@ -103,8 +103,9 @@ xcodebuild 对不存在的 `-only-testing` 类名或方法会静默执行 0 个�
 这些拦截本身有效。
 
 `scripts/test-ios-full-suite.sh` 在固定 `iPad Pro 13-inch (M5)` Simulator 上运行全量
-`MimiRemoteTests`，用 xcresult 按类统计实际执行数；任何应执行的类执行 0 个、执行数与源码清单
-不一致，或存在失败用例，都返回非零。
+`MimiRemoteTests`，用 xcresult 逐个核对方法，再按类统计。漏跑、同一方法多条记录、清单外方法、
+隔离方法仍执行或非预期跳过都会失败。跳过不计入实际执行数。全量仅允许下述 4 个依赖外部环境的
+核心用例及未配置社区联系方式时的 `CommunityContactTests/testBundledContactProducesScannableQRCode` 跳过。
 
 失败的用例自动重试一次（`-retry-tests-on-failure -test-iterations 2`）：
 
@@ -113,17 +114,16 @@ xcodebuild 对不存在的 `-only-testing` 类名或方法会静默执行 0 个�
   Actions 上生成 warning 注解。抖动不能放着不管：要么按条件等待修正测试，要么登记隔离清单和 Issue。
 - 快照不享受重试：重录模式下首次比对失败就已写入新图，重试必然通过，所以只要有快照被重录，
   任务就判失败。
-- PR Gate 的 iOS 回归不重试。
+- PR 核心逐个核对首轮执行结果。只允许明确列出的 4 个依赖外部环境的用例跳过。两组 UI 必须全部通过。手动运行 `test-conversation-regressions.sh` 默认仍含桌面队列 UI。
+- 触发全量的 PR 从全量结果核对核心。核心出现重试、漏跑或重复都失败，即使全量重试后通过也不能合并。
 
-每晚任务是 `.github/workflows/ios-full-tests.yml`：每天北京时间 03:40 在 GitHub 托管的
-`macos-26` 上运行该入口，Simulator 与 PR Gate 的 iOS 回归相同（iOS 26.2 的 M5），
-`check-critical-regressions.sh` 校验两边 runtime 一致。修改该工作流、全量入口、测试归属或隔离
-清单，以及 `__Snapshots__` 下基线的 PR，也会在同一环境完整跑一次。
+每日全量任务由 Mac Studio 的 LaunchAgent（`scripts/ci-apple-daily-full.py`，北京时间 03:40）执行同一全量入口，与 PR Gate 固定相同的 iOS 26.2 M5 Simulator；`.github/workflows/ios-full-tests.yml` 保留给 `PR Gate`（`workflow_call`）和手动触发（`workflow_dispatch`，含快照重录），`check-critical-regressions.sh` 校验两边 runtime 一致。改动全量工作流或入口、测试清单、共用模拟器准备和缓存键、`__Snapshots__` 基线的 PR，由 `PR Gate` 按路径调用并等待全量。可信的 Studio 全量可按任务复用，快照基线重录仍由托管机验证。
 
 快照基线以这个环境为准。当前基线的录制环境是 GitHub 托管 `macos-26-arm64` 镜像
 （20261012）、Xcode 26.6（17F113）、iOS 26.2（23C54）的 iPad Pro 13-inch (M5)。PR Gate 与
-每晚任务都使用镜像默认的 Xcode；镜像升级导致两边一起漂移时，按下面的流程重录。本机 Xcode
-版本不同（例如 27.2）时渲染会漂移，本地结果不能替代 CI，也不要用本机重录基线。需要更新基线时：
+每晚任务都使用镜像默认的 Xcode。普通 PR 可按[专用 Mac 验证流程](operations/apple-ci.md)
+复用已核实的只读测试结果。不同 Xcode 版本可能有渲染差异，修改快照基线仍须在托管环境
+完整验证并归档，不要在本机重录。镜像升级或其他原因需要更新基线时：
 
 1. 看每晚任务（或触发它的 PR）中失败的快照用例。工作流带 `--record-failed-snapshots` 运行，
    不匹配的快照会在该环境重录，用例仍判失败。

@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -471,7 +470,14 @@ func (c *relayGatewayConnMonitor) recordForward(direction string, payloadBytes i
 	if c == nil || c.parent == nil {
 		return
 	}
-	c.parent.recordGatewayForward(c.id, direction, payloadBytes, forwardedBytes, policyDuration, writeDuration, payload)
+	c.parent.recordGatewayForward(c.id, direction, payloadBytes, forwardedBytes, policyDuration, writeDuration, decodeGatewayFrame(payload))
+}
+
+func (c *relayGatewayConnMonitor) recordUpstreamForward(payloadBytes int, frame decodedGatewayFrame, forwarded []byte, policyDuration, writeDuration time.Duration) {
+	if c == nil || c.parent == nil {
+		return
+	}
+	c.parent.recordGatewayForward(c.id, "upstream_to_client", payloadBytes, len(forwarded), policyDuration, writeDuration, frame.forPayload(forwarded))
 }
 
 // beginRPCRequest 必须在把请求写给上游前调用。上游可能在 Write 返回后立刻响应，
@@ -529,8 +535,8 @@ func (m *relayMonitor) cancelGatewayRPC(connectionID string, requestID string) {
 	m.gateway.RPC.OutstandingMillisMax = maxOutstandingMillisAcross(m.active, now)
 }
 
-func (m *relayMonitor) recordGatewayForward(id string, direction string, payloadBytes int, forwardedBytes int, policyDuration time.Duration, writeDuration time.Duration, payload []byte) {
-	meta := relayFrameMetaFromPayload(payload)
+func (m *relayMonitor) recordGatewayForward(id string, direction string, payloadBytes int, forwardedBytes int, policyDuration time.Duration, writeDuration time.Duration, frame decodedGatewayFrame) {
+	meta := frame.relayMeta()
 	now := time.Now().UTC()
 	policyMillis := policyDuration.Milliseconds()
 	writeMillis := writeDuration.Milliseconds()
@@ -551,7 +557,7 @@ func (m *relayMonitor) recordGatewayForward(id string, direction string, payload
 		return
 	}
 	stats.LastUpstreamMethod = meta.Method
-	recordGatewayLifecycle(id, meta.Method, payload)
+	recordGatewayLifecycle(id, meta.Method, frame.payload)
 	stats.LastUpstreamBytes = int64(payloadBytes)
 	if meta.ID != "" && meta.IsResponse {
 		m.completeGatewayRPC(stats, meta.ID, forwardedBytes, now, meta.IsError)
@@ -858,8 +864,12 @@ func applyRelayRPCStats(stats *relayGatewayRPCStats, sample relayGatewayRPCSampl
 }
 
 func relayFrameMetaFromPayload(payload []byte) relayFrameMeta {
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
+	return decodeGatewayFrame(payload).relayMeta()
+}
+
+func (f decodedGatewayFrame) relayMeta() relayFrameMeta {
+	frame := f.rpc
+	if frame == nil {
 		return relayFrameMeta{}
 	}
 	meta := relayFrameMeta{Method: strings.TrimSpace(frame.Method)}

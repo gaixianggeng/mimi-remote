@@ -246,6 +246,10 @@ extension ConversationDataFlowTests {
                     return SessionsPage(sessions: [claudeSession])
                 case "agy":
                     return SessionsPage(sessions: [agySession])
+                case "pi":
+                    return SessionsPage(sessions: [makeSession(
+                        id: "pi-global", projectID: project.id, title: "Pi", status: "history", source: "pi"
+                    )])
                 case "deepseek":
                     return SessionsPage(sessions: [harnessSession])
                 default:
@@ -265,12 +269,12 @@ extension ConversationDataFlowTests {
 
         XCTAssertEqual(
             client.requestedControlledGlobalRuntimes,
-            ["codex", "claude", "agy", "deepseek"],
+            ["codex", "claude", "agy", "pi", "deepseek"],
             "每个支持的 runtime 都要遍历，且顺序稳定"
         )
         XCTAssertEqual(
             Set(store.sessions.map(\.id)),
-            ["codex-global", "claude-global", "agy-global", "harness-global"],
+            ["codex-global", "claude-global", "agy-global", "pi-global", "harness-global"],
             "各 runtime 的结果并进同一份 canonical sessions"
         )
     }
@@ -3573,10 +3577,18 @@ extension ConversationDataFlowTests {
             .store(in: &cancellables)
 
         // 已经处于列表时仍需发布一次 invalidation 来淘汰迟到任务，但不能重复发布 nil/disconnected。
+        let original = store.currentSelectionLease()
         store.returnToSessionList()
 
         XCTAssertEqual(publishCount, 1)
         XCTAssertEqual(store.lastSelectionCommit?.reason, .invalidation)
+        XCTAssertFalse(store.isSelectionLeaseCurrent(original))
+
+        store.writerConflictRetryLease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: "old")
+        let retry = store.currentSelectionLease()
+        store.returnToSessionList()
+        XCTAssertNil(store.writerConflictRetryLease)
+        XCTAssertFalse(store.isSelectionLeaseCurrent(retry))
     }
 
     func testSelectingAlreadySelectedHistoryPublishesOnlyNavigationIntentWhenHistoryLoaded() async {

@@ -5,33 +5,52 @@ import Foundation
 final class AppServerRuntimeRouteStore: @unchecked Sendable {
     private var lock = NSLock()
     private var runtimeBySessionID: [SessionID: String] = [:]
+    private var cwdBySessionID: [SessionID: String] = [:]
 
-    /// 同一档案换用候选 bundle 时，把旧表已知的路由带进新表（只补缺）。
+    private static func normalizedCWD(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// 同一档案换用候选 bundle 时，把旧表已知的路由与工作目录带进新表（只补缺）。
     func rememberMissing(from other: AppServerRuntimeRouteStore) {
         guard other !== self else { return }
         other.lock.lock()
-        let known = other.runtimeBySessionID
+        let knownRuntimes = other.runtimeBySessionID
+        let knownCWDs = other.cwdBySessionID
         other.lock.unlock()
         lock.lock()
         defer { lock.unlock() }
-        for (sessionID, runtime) in known where runtimeBySessionID[sessionID] == nil {
+        for (sessionID, runtime) in knownRuntimes where runtimeBySessionID[sessionID] == nil {
             runtimeBySessionID[sessionID] = runtime
+        }
+        for (sessionID, cwd) in knownCWDs where cwdBySessionID[sessionID] == nil {
+            cwdBySessionID[sessionID] = cwd
         }
     }
 
     func removeAll() {
         lock.lock()
         runtimeBySessionID.removeAll()
+        cwdBySessionID.removeAll()
         lock.unlock()
     }
 
-    /// 用本地已知会话（列表缓存、恢复快照）补齐缺失的路由（#784）。网络学到的路由优先，
-    /// 这里不覆盖；provider 与 source 都认不出 Runtime 时跳过，不替未知会话写成 Codex。
+    /// 用本地已知会话（列表缓存、恢复快照）补齐缺失的路由与工作目录（#784、#1687）。
+    /// 网络学到的路由优先，这里不覆盖；provider 与 source 都认不出 Runtime 时跳过，不替未知会话写成 Codex。
     func rememberMissing(_ sessions: [AgentSession]) {
         let knownRuntimes = RuntimeFeatureSupport.knownRuntimeProviderSet
         lock.lock()
         defer { lock.unlock() }
-        for session in sessions where runtimeBySessionID[session.id] == nil {
+        for session in sessions {
+            if cwdBySessionID[session.id] == nil,
+               let cwd = Self.normalizedCWD(session.dir) {
+                cwdBySessionID[session.id] = cwd
+            }
+            guard runtimeBySessionID[session.id] == nil else { continue }
             if let explicit = session.runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
                !explicit.isEmpty {
                 runtimeBySessionID[session.id] = CodexAppServerSessionRuntime.normalizedRuntimeProvider(explicit)
@@ -47,6 +66,7 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
 
     func remember(_ session: AgentSession) {
         remember(runtimeProvider: session.runtimeProvider, source: session.source, for: session.id)
+        remember(cwd: session.dir, for: session.id)
     }
 
     func remember(_ sessions: [AgentSession]) {
@@ -59,6 +79,13 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         lock.lock()
         runtimeBySessionID[sessionID] = runtime.isEmpty ? "codex" : runtime
+        lock.unlock()
+    }
+
+    func remember(cwd: String?, for sessionID: SessionID) {
+        guard let normalized = Self.normalizedCWD(cwd) else { return }
+        lock.lock()
+        cwdBySessionID[sessionID] = normalized
         lock.unlock()
     }
 
@@ -79,9 +106,16 @@ final class AppServerRuntimeRouteStore: @unchecked Sendable {
         return runtimeBySessionID[sessionID]
     }
 
+    func cwd(for sessionID: SessionID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cwdBySessionID[sessionID]
+    }
+
     func remove(sessionID: SessionID) {
         lock.lock()
         runtimeBySessionID.removeValue(forKey: sessionID)
+        cwdBySessionID.removeValue(forKey: sessionID)
         lock.unlock()
     }
 }
@@ -126,32 +160,38 @@ final class AppServerRuntimeBundle {
     init(
         endpoint: String,
         token: String,
+        allowsA2UIArtifact: Bool = false,
         harnessFactory: HarnessSessionClientFactory? = nil,
         routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
     ) {
         foregroundConfigProvider = {
             try await AgentAPIClient(endpoint: endpoint, token: token).appServerConfig(preferCodex: true)
         }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
         for provider in providers {
             built[provider] = CodexAppServerSessionRuntime(
                 endpoint: endpoint,
                 token: token,
-                runtimeProvider: provider
+                runtimeProvider: provider,
+                allowsA2UIArtifact: allowsA2UIArtifact,
+                threadRuntimeOwnerLookup: ownerLookup,
+                threadCWDLookup: cwdLookup
             )
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
-        installThreadRuntimeOwnerLookup()
     }
 
     init(
         endpoint: String,
         token: String,
         requestTimeout: TimeInterval = 20,
+        allowsA2UIArtifact: Bool = false,
         preparedConfig: CodexAppServerConfigResponse,
         harnessFactory: HarnessSessionClientFactory? = nil,
         configProvider suppliedConfigProvider: (() async throws -> CodexAppServerConfigResponse)? = nil,
@@ -161,6 +201,8 @@ final class AppServerRuntimeBundle {
         let configProvider = suppliedConfigProvider ?? { preparedConfig }
         foregroundConfigProvider = nil
         let transportFactory = transportFactory ?? { URLSessionCodexAppServerTransport() }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
         for provider in providers {
@@ -168,17 +210,19 @@ final class AppServerRuntimeBundle {
                 endpoint: endpoint,
                 token: token,
                 runtimeProvider: provider,
+                allowsA2UIArtifact: allowsA2UIArtifact,
                 transportFactory: transportFactory,
                 requestTimeout: requestTimeout,
                 initialConfig: preparedConfig,
-                configProvider: configProvider
+                configProvider: configProvider,
+                threadRuntimeOwnerLookup: ownerLookup,
+                threadCWDLookup: cwdLookup
             )
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
-        installThreadRuntimeOwnerLookup()
     }
 
     init(
@@ -210,14 +254,17 @@ final class AppServerRuntimeBundle {
         installThreadRuntimeOwnerLookup()
     }
 
-    /// 重新授权翻列表前先问路由表：已知属于另一个 Runtime 的会话不会出现在本通道的列表里（#784）。
+    /// 重新授权翻列表前先问路由表：已知属于另一个 Runtime 的会话不会出现在本通道的列表里（#784）；
+    /// 跨 bundle 重建后仍已知工作目录的会话优先走目录作用域列表，避免退化为全局扫描（#1687）。
     private func installThreadRuntimeOwnerLookup() {
         let routes = routes
-        let lookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let ownerLookup: @Sendable (SessionID) -> String? = { routes.runtimeProvider(for: $0) }
+        let cwdLookup: @Sendable (SessionID) -> String? = { routes.cwd(for: $0) }
         let runtimes = Array(appServerRuntimes.values)
         Task {
             for runtime in runtimes {
-                await runtime.setThreadRuntimeOwnerLookup(lookup)
+                await runtime.setThreadRuntimeOwnerLookup(ownerLookup)
+                await runtime.setThreadCWDLookup(cwdLookup)
             }
         }
     }
@@ -235,6 +282,46 @@ final class AppServerRuntimeBundle {
         Task {
             for runtime in runtimes {
                 await runtime.setSessionIndexObserver(observer)
+            }
+        }
+    }
+
+    func setAllowsA2UIArtifact(_ enabled: Bool) {
+        Task {
+            await syncAllowsA2UIArtifact(enabled)
+        }
+    }
+
+    func syncAllowsA2UIArtifact(_ enabled: Bool) async {
+        let runtimes = Array(appServerRuntimes.values)
+        for runtime in runtimes {
+            await runtime.setAllowsA2UIArtifact(enabled)
+        }
+    }
+
+    func setA2UIArtifactObserver(_ observer: (@Sendable (A2UIArtifactEvent) -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setA2UIArtifactObserver(observer)
+            }
+        }
+    }
+
+    func setBeforeConnectCapabilitySync(_ handler: (@Sendable () async -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setBeforeConnectCapabilitySync(handler)
+            }
+        }
+    }
+
+    func setUnexpectedDisconnectObserver(_ observer: (@Sendable () -> Void)?) {
+        let runtimes = Array(appServerRuntimes.values)
+        Task {
+            for runtime in runtimes {
+                await runtime.setUnexpectedDisconnectObserver(observer)
             }
         }
     }
@@ -265,10 +352,15 @@ final class AppServerRuntimeBundle {
         try runtime(for: routes.runtimeProvider(for: sessionID))
     }
 
+    /// 旧服务的通道 ID 不一定是运行时名称，识别方式和实际网关选择保持一致。
+    private static func matchesRuntime(_ runtime: String, channel: CodexAppServerChannelMetadata) -> Bool {
+        CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
+            CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime
+    }
+
     static func preferredAvailableRuntimeProvider(in config: CodexAppServerConfigResponse) -> String? {
         let codexChannel = config.channels.first {
-            CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+            matchesRuntime("codex", channel: $0)
         }
         if codexChannel?.gatewayAvailable == true
             || (config.channels.isEmpty && config.runtime.gatewayAvailable) {
@@ -398,16 +490,13 @@ final class AppServerRuntimeBundle {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(raw)
         if runtime == "codex" {
             let channel = config.channels.first {
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.runtimeID ?? $0.id) == "codex" ||
-                    CodexAppServerSessionRuntime.normalizedRuntimeProvider($0.provider) == "codex"
+                matchesRuntime("codex", channel: $0)
             }
             return channel?.gatewayAvailable
                 ?? (config.channels.isEmpty && config.runtime.gatewayAvailable)
         }
         return config.channels.contains { channel in
-            (CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id) == runtime ||
-                CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.provider) == runtime) &&
-                channel.gatewayAvailable
+            matchesRuntime(runtime, channel: channel) && channel.gatewayAvailable
         }
     }
 
@@ -510,7 +599,10 @@ final class AppServerRuntimeBundle {
         return Self.channelAvailable(runtimeProvider: "codex", in: config) ? "codex" : nil
     }
 
-    func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws {
+    /// 主机可用而 AGY 暂不可用时返回局部提示。只在另一条通道实际握手后才允许提交。
+    @discardableResult
+    func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws -> String? {
+        let deadline = handshakeTimeout.map { Date().addingTimeInterval($0) }
         let config = try await currentConfiguration()
         guard let preferred = Self.preferredAvailableRuntimeProvider(in: config) else {
             let diagnostics = Self.channelDiagnostics(in: config)
@@ -520,15 +612,59 @@ final class AppServerRuntimeBundle {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
         if preferred == Self.nativeRuntimeProvider {
-            guard harness != nil else {
+            guard let harness else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
             guard try Self.nativeHarnessIsConfigured(in: config) else {
                 throw HarnessNativeUnavailableError.agentdUpgradeRequired
             }
-            return
+            // 旧配置可能省略 enabled。只有明确禁用 AGY 才可跳过备用通道的实际握手。
+            if config.channels.contains(where: { channel in
+                channel.enabled != false && !channel.gatewayAvailable && Self.matchesRuntime("agy", channel: channel)
+            }) {
+                let remaining = deadline?.timeIntervalSinceNow
+                if let remaining, remaining <= 0 { throw URLError(.timedOut) }
+                try await Self.checkNativeAvailability(harness, remaining: remaining)
+                try Task.checkCancellation()
+            }
+            return nil
         }
-        try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
+        do {
+            try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
+            return nil
+        } catch {
+            try Task.checkCancellation()
+            guard preferred == "agy", CodexAppServerConnectionError.isAgyAdapterFailure(error) else { throw error }
+            let remaining = deadline?.timeIntervalSinceNow
+            if let remaining, remaining <= 0 { throw URLError(.timedOut) }
+            if let alternate = appServerRuntimeOrder.first(where: { provider in
+                provider != preferred && config.channels.contains { channel in
+                    channel.enabled != false && channel.gatewayAvailable && Self.matchesRuntime(provider, channel: channel)
+                }
+            }) {
+                try await runtime(for: alternate).prepareForHostActivation(handshakeTimeout: remaining)
+            } else if let harness, try Self.nativeHarnessIsConfigured(in: config) {
+                try await Self.checkNativeAvailability(harness, remaining: remaining)
+            } else {
+                throw error
+            }
+            try Task.checkCancellation()
+            return UserFacingError(error).message
+        }
+    }
+
+    private static func checkNativeAvailability(_ harness: HarnessSessionClient, remaining: TimeInterval?) async throws {
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await harness.channelAvailable() }
+            if let remaining {
+                group.addTask {
+                    try await Task.sleep(for: .seconds(remaining))
+                    throw URLError(.timedOut)
+                }
+            }
+            guard try await group.next() == true else { throw CodexAppServerSessionRuntimeError.gatewayUnavailable }
+        }
     }
 
     func shutdownForHostSwitch() async {
@@ -544,5 +680,28 @@ final class AppServerRuntimeBundle {
             }
         }
         await harness?.shutdownForHostSwitch()
+    }
+
+    func hasVerifiedLiveConnection(freshWindow: TimeInterval = 5, pingTimeout: TimeInterval = 3) async -> Bool {
+        guard configLock.withLock({ !isRetired }) else { return false }
+        for provider in appServerRuntimeOrder {
+            if let runtime = appServerRuntimes[provider],
+               await runtime.hasVerifiedLiveConnection(freshWindow: freshWindow, pingTimeout: pingTimeout) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func probeActiveConnections(timeout: TimeInterval = 3) async {
+        guard configLock.withLock({ !isRetired }) else { return }
+        let runtimes = appServerRuntimeOrder.compactMap { appServerRuntimes[$0] }
+        await withTaskGroup(of: Void.self) { group in
+            for runtime in runtimes {
+                group.addTask {
+                    await runtime.probeLiveConnectionIfReady(timeout: timeout)
+                }
+            }
+        }
     }
 }

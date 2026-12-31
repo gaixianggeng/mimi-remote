@@ -359,6 +359,7 @@ final class DashboardPreflightCoordinator {
 struct DashboardView: View {
     let store: HostStore
 
+    var compact = false
     @State private var preflight = DashboardPreflightCoordinator()
 
     var body: some View {
@@ -376,40 +377,44 @@ struct DashboardView: View {
             remediation: remediation
         )
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if !showsOnboardingWizard && (remediation != nil || store.lifecycle == .migrationRequired) {
-                    HostStatusHeader(lifecycle: store.lifecycle, showsDetail: remediation == nil)
-                }
+        Group {
+            if store.lifecycle == .ready && !showsOnboardingWizard {
+                ReadyOverview(store: store, compact: compact, error: extraError)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if showsOnboardingWizard {
+                            OnboardingView(store: store)
+                        } else if store.lifecycle == .migrationRequired {
+                            HostStatusHeader(lifecycle: store.lifecycle)
+                            MigrationView(store: store)
+                        } else {
+                            ServiceOverviewView(
+                                store: store,
+                                remediation: remediation,
+                                repairAndStart: { await preflight.performRepairAndStart(store: store) },
+                                recheckRecovery: { await preflight.performRecheck(store: store) }
+                            )
+                        }
 
-                if showsOnboardingWizard {
-                    OnboardingView(store: store)
-                } else if store.lifecycle == .migrationRequired {
-                    MigrationView(store: store)
-                } else {
-                    ServiceOverviewView(
-                        store: store,
-                        remediation: remediation,
-                        repairAndStart: { await preflight.performRepairAndStart(store: store) },
-                        recheckRecovery: { await preflight.performRecheck(store: store) }
-                    )
-                }
+                        if !showsOnboardingWizard, let loginWarning = store.loginItemWarning {
+                            Label(loginWarning, systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .textSelection(.enabled)
+                        }
 
-                if !showsOnboardingWizard, let loginWarning = store.loginItemWarning {
-                    Label(loginWarning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .textSelection(.enabled)
-                }
-
-                if let extraError {
-                    Text(extraError)
-                        .font(.callout)
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
+                        if let extraError {
+                            Text(extraError)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
                 }
             }
-            .padding(24)
         }
         .task(id: DashboardPreflightCoordinator.triggerKey(for: store)) {
             await preflight.handleLifecycleTask(store: store)
@@ -427,42 +432,39 @@ private struct ServiceOverviewView: View {
     let repairAndStart: () async -> Void
     let recheckRecovery: () async -> Void
 
-
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             if let remediation {
-                InfoCard(remediation.title) {
+                ContentUnavailableView {
+                    Label(remediation.title, systemImage: store.lifecycle.symbolName)
+                } description: {
                     Text(remediation.message)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
-
-                    HStack(spacing: 10) {
-                        Button(remediation.primaryButtonTitle) {
-                            perform(remediation.primaryAction)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(store.isBusy)
-
-                        ForEach(remediation.secondaryActions) { action in
-                            Button(action.title) {
-                                perform(action)
-                            }
-                            .disabled(store.isBusy || (action == .recheck && store.isRefreshingStatus))
-                        }
+                } actions: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { actions(for: remediation) }
+                        VStack(spacing: 10) { actions(for: remediation) }
+                    }
+                    if case .online = store.workspace.presence.state, store.lifecycle != .stopped {
+                        OverviewClientLink(store: store).font(.callout)
                     }
                 }
-            }
-
-            if remediation == nil {
+                .frame(maxWidth: .infinity, minHeight: 340)
+            } else {
                 OverviewHeader(store: store)
             }
-            ClientPanel(store: store, compact: true)
-            if store.lifecycle == .ready {
-                RecentSessionsView(store: store)
-                AssistantOverview(store: store)
-            }
+        }
+    }
+
+    @ViewBuilder private func actions(for remediation: DashboardRemediation) -> some View {
+        Button(remediation.primaryButtonTitle) { perform(remediation.primaryAction) }
+            .buttonStyle(.borderedProminent)
+            .disabled(store.isBusy)
+        ForEach(remediation.secondaryActions) { action in
+            Button(action.title) { perform(action) }
+                .buttonStyle(.bordered)
+                .disabled(store.isBusy || (action == .recheck && store.isRefreshingStatus))
         }
     }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installLinuxAdapter } from "../scripts/install-linux.ts";
+import { installLinuxAdapter, assertPinnedBun, linuxInstallDir } from "../scripts/install-linux.ts";
 import { ADAPTER_NAME, ADAPTER_VERSION, MINIMUM_AGY_VERSION } from "../src/version.ts";
 
 const version = `${ADAPTER_NAME} ${ADAPTER_VERSION}`;
@@ -27,7 +27,8 @@ esac
   return file;
 }
 
-describe.skipIf(process.platform !== "linux")("Linux Antigravity installer", () => {
+// POSIX shell 夹具在 macOS 与 Linux 都能离线执行；Windows 无 /bin/sh 时跳过。
+describe.skipIf(process.platform === "win32")("Linux Antigravity installer", () => {
   let bin: string;
   let dest: string;
 
@@ -37,6 +38,15 @@ describe.skipIf(process.platform !== "linux")("Linux Antigravity installer", () 
   });
   afterEach(() => rmSync(bin, { recursive: true, force: true }));
 
+  test("installs into the current user's ~/.local/bin without system paths", () => {
+    expect(linuxInstallDir("/home/alice")).toBe(join("/home/alice", ".local", "bin"));
+  });
+
+  test("requires the Bun version pinned in .bun-version", () => {
+    expect(() => assertPinnedBun("1.2.22", "1.2.22")).not.toThrow();
+    expect(() => assertPinnedBun("1.2.21", "1.2.22")).toThrow("Bun 1.2.22");
+  });
+
   test("publishes only the verified executable and preserves it on a second install", () => {
     installLinuxAdapter(bin, fixture);
     expect(readdirSync(bin)).toEqual([ADAPTER_NAME]);
@@ -44,6 +54,13 @@ describe.skipIf(process.platform !== "linux")("Linux Antigravity installer", () 
     const original = readFileSync(dest, "utf8");
     expect(() => installLinuxAdapter(bin, fixture)).toThrow("already exists");
     expect(readFileSync(dest, "utf8")).toBe(original);
+  });
+
+  test("preserves an existing manual installation", () => {
+    writeFileSync(dest, "manual adapter");
+    expect(() => installLinuxAdapter(bin, fixture)).toThrow("already exists");
+    expect(readFileSync(dest, "utf8")).toBe("manual adapter");
+    expect(readdirSync(bin)).toEqual([ADAPTER_NAME]);
   });
 
   test("leaves a dangling destination symlink untouched", () => {

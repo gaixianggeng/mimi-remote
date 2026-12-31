@@ -3,6 +3,30 @@ import XCTest
 @testable import MimiRemote
 
 final class ProtocolContractTests: XCTestCase {
+    func testNotificationResultRequiresAuthorizationAndInvalidPreviewDoesNotBreakRouting() throws {
+        let data = try fixtureData("notification-result.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func decode() throws -> PushActionRouteResponse {
+            try AgentAPIClient.decoder.decode(PushActionRouteResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        XCTAssertEqual(try decode().resultPreview, NotificationResultPreview(
+            turnID: "turn-one", itemID: "answer-1", text: "本轮结果已生成。"
+        ))
+        json["thread_authorized"] = false
+        XCTAssertNil(try decode().resultPreview)
+        json["thread_authorized"] = true
+        json["result_preview"] = ["turn_id": "one"]
+        XCTAssertEqual(try decode().resultPreview?.turnID, "one")
+        for invalid in [42, ["turn_id": ""], ["turn_id": "one", "text": "answer"],
+                        ["turn_id": "one", "item_id": "i", "text": String(repeating: "文", count: 11000)]] as [Any] {
+            json["result_preview"] = invalid
+            XCTAssertNil(try decode().resultPreview)
+            XCTAssertEqual(try decode().threadID, "thread-1")
+        }
+        json.removeValue(forKey: "result_preview")
+        XCTAssertNil(try decode().resultPreview)
+    }
+
     func testFileUploadPreviewIsOptionalAndUsedForOfficeAttachments() async throws {
         let data = try fixtureData("file-upload-preview.json")
         let response = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: data)

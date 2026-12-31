@@ -44,7 +44,7 @@ private struct WorkbenchTopScrollEdgeSample: Equatable {
 /// 强度随正文上滚淡入，静止贴顶时为 0：那时这一层盖住的是一整块纯色画布，玻璃对纯色不产生
 /// 任何虚化，只会把顶部这一条提亮，没有可读性收益。
 @available(iOS 26.0, *)
-private struct WorkbenchTopScrollEdgeBoost: View {
+struct WorkbenchTopScrollEdgeBoost: View {
     /// 0 = 完全不绘制，1 = 满强度。
     let intensity: Double
     let topInset: CGFloat

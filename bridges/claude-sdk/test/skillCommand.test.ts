@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runsAsClaudeCommand } from "../src/claude/skillCommand.ts";
+import { isCatalogSkillSource, runsAsClaudeCommand } from "../src/claude/skillCommand.ts";
 
 let root: string;
 let repo: string;
@@ -28,6 +28,20 @@ function skill(base: string, folder: string, name?: string): string {
 const userSkills = () => path.join(config, "skills");
 const projectSkills = (dir: string) => path.join(dir, ".claude", "skills");
 const runs = (name: string, file: string) => runsAsClaudeCommand({ name, path: file }, cwd, config);
+
+test("只有用户和当前工作区的技能能作为目录来源，排除祖先、外部和越界链接", () => {
+  const local = (name: string, file: string) => isCatalogSkillSource({ name, path: file }, cwd, config);
+  const here = skill(projectSkills(cwd), "review");
+  expect(local("review", here)).toBe(true);
+  expect(local("review", skill(userSkills(), "review"))).toBe(true);
+  expect(local("review", skill(projectSkills(repo), "review"))).toBe(false);
+  expect(local("other", here)).toBe(false);
+  const foreign = skill(path.join(root, "codex", "skills"), "external");
+  expect(local("external", foreign)).toBe(false);
+  const link = path.join(projectSkills(cwd), "external");
+  symlinkSync(path.dirname(foreign), link, process.platform === "win32" ? "junction" : "dir");
+  expect(local("external", path.join(link, "SKILL.md"))).toBe(false);
+});
 
 describe("CLI 加载的唯一定义才当命令", () => {
   test("用户技能、cwd 与 git 根之间各级的项目技能", () => {

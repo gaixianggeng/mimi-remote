@@ -7,6 +7,8 @@ struct TerminalHandoffCommand: Decodable, Equatable, Sendable {
     let argv: [String]
     /// 决定会话存放位置的环境变量（如 CLAUDE_CONFIG_DIR）；旧版 agentd 不给。
     var env: [String: String]? = nil
+    /// 启动前需要剥离的宿主环境变量名或前缀通配（如 __CFBundleIdentifier、ANTIGRAVITY_*）；旧版 agentd 不给。
+    var unsetEnv: [String]? = nil
 }
 
 enum TerminalLaunchError: LocalizedError, Equatable {
@@ -40,6 +42,7 @@ enum TerminalLaunchError: LocalizedError, Equatable {
 enum TerminalLauncher {
     static func script(for command: TerminalHandoffCommand) -> String {
         let invocation = command.argv.map(shellQuoted).joined(separator: " ")
+        let unsets = unsetStatements(for: command.unsetEnv ?? [])
         // 变量名只接受常规形式，值一律单引号转义，不能借此注入命令。
         let exports = (command.env ?? [:])
             .filter { $0.key.range(of: "^[A-Z_][A-Z0-9_]*$", options: .regularExpression) != nil }
@@ -50,10 +53,29 @@ enum TerminalLauncher {
         #!/bin/zsh -l
         # Mimi Remote：在终端继续会话。脚本只用一次，打开后即删除。
         rm -f -- "$0"
-        \(exports)cd -- \(shellQuoted(command.cwd)) || exit 1
+        \(unsets)\(exports)cd -- \(shellQuoted(command.cwd)) || exit 1
         exec \(invocation)
 
         """
+    }
+
+    /// 剥离可能污染 CLI 数据目录的宿主环境变量；只接受常规变量名或 `PREFIX_*` 通配，防止命令注入。
+    private static func unsetStatements(for patterns: [String]) -> String {
+        var seen = Set<String>()
+        var lines: [String] = []
+        var usedPrefixLoop = false
+        for pattern in patterns where seen.insert(pattern).inserted {
+            if pattern.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil {
+                lines.append("unset \(pattern) 2>/dev/null || true")
+            } else if pattern.range(of: "^[A-Za-z_][A-Za-z0-9_]*\\*$", options: .regularExpression) != nil {
+                usedPrefixLoop = true
+                lines.append("for _mimi_env in ${(k)parameters[(I)\(pattern)]}; do unset \"$_mimi_env\" 2>/dev/null || true; done")
+            }
+        }
+        if usedPrefixLoop {
+            lines.append("unset _mimi_env 2>/dev/null || true")
+        }
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 
     /// POSIX 单引号转义：单引号内一切按字面量处理，只有单引号本身要拆开拼接。

@@ -3,6 +3,104 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+extension ComposerView {
+    @ViewBuilder
+    var attachmentStrip: some View {
+        if !composerState.attachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    let ids = composerState.attachmentIDs
+                    ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
+                        attachmentChip(item, id: ids[index], index: index)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
+        switch item {
+        case .skill(let name, let path):
+            SkillAttachmentToken(
+                metadata: SkillVisualMetadata(
+                    name: name, path: path, skills: enabledSkillShortcuts, allowsNameFallback: composerRuntimeProvider != "claude"
+                ),
+                isUnlisted: sessionStore.isUnlistedClaudeSkill(name: name, path: path, for: composerSkillRequest),
+                onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .image(let url, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .dataURL(url),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .localImage(let path, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .localPath(path),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        default:
+            HStack(spacing: 6) {
+                Button {
+                    previewAttachment(item, at: index)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: attachmentSymbol(for: item))
+                        Text(item.previewText)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canPreviewAttachment(item))
+
+                Button {
+                    removeAttachment(item, at: index)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel(L10n.text("ui.remove"))
+                }
+                .buttonStyle(.plain)
+            }
+            .font(themeStore.uiFont(.caption))
+            .composerCapsule(horizontalPadding: 9)
+        }
+    }
+
+    func removeAttachment(_ item: CodexAppServerUserInput, at index: Int) {
+        composerState.removeAttachment(at: index)
+        if previewingAttachment?.id == item.id {
+            previewingAttachment = nil
+        }
+    }
+
+    @ViewBuilder
+    var attachmentErrorNotice: some View {
+        if let attachmentErrorMessage {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                Text(attachmentErrorMessage)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .font(themeStore.uiFont(.caption))
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct AttachmentPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var sessionStore: SessionStore
@@ -478,6 +576,7 @@ struct AddContentPanel: View {
     let showsAttachmentActions: Bool
     let showsSkillActions: Bool
     let showsCameraAction: Bool
+    var showsInteractivePromptShortcut: Bool = false
     var usesFloatingGlass: Bool = false
     let selectedSkillPaths: Set<String>
     let onPickFile: () -> Void
@@ -489,6 +588,8 @@ struct AddContentPanel: View {
     let onRefreshCapabilities: () -> Void
     let onPermissionMode: (ComposerPermissionMode) -> Void
     let onShortcut: (String) -> Void
+    var skillCatalog: ConversationSkillCatalog?
+    var onRefreshSkills: (() -> Void)?
 
     private var increasedContrast: Bool {
         colorSchemeContrast == .increased
@@ -530,8 +631,8 @@ struct AddContentPanel: View {
                     SkillSelectionContent(
                         skills: skillShortcuts,
                         selectedPaths: selectedSkillPaths,
-                        errorMessage: capabilityErrorMessage,
-                        isRefreshing: isRefreshingCapabilities,
+                        errorMessage: skillCatalog == nil ? capabilityErrorMessage : skillCatalog?.errorMessage,
+                        isRefreshing: skillCatalog == nil ? isRefreshingCapabilities : skillCatalog?.requestID != nil,
                         maxListHeight: 320,
                         usesTranslucentChrome: usesTranslucentInnerChrome,
                         onBack: {
@@ -539,7 +640,7 @@ struct AddContentPanel: View {
                             page = .root
                         },
                         onToggle: onToggleSkill,
-                        onRefresh: onRefreshCapabilities,
+                        onRefresh: onRefreshSkills ?? onRefreshCapabilities,
                         onManualAdd: {
                             // 先让当前展示层退出，再交给外层打开手动添加 Sheet，
                             // 避免两个 presentation 在同一更新周期争抢宿主控制器。
@@ -720,6 +821,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.addContent.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -795,6 +897,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.addContent.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -1078,9 +1181,99 @@ struct AddContentPanel: View {
         .scrollIndicators(.hidden)
     }
 
+    private func interactiveShortcutButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tokens: ThemeTokens,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(themeStore.uiFont(.callout, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 36, height: 36)
+                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(themeStore.uiFont(.callout, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                    Text(subtitle)
+                        .font(themeStore.uiFont(.caption))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.leading)
+                Image(systemName: "plus.circle.fill")
+                    .foregroundStyle(tokens.accent)
+            }
+            .padding(10)
+            .frame(minHeight: 54)
+            .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+    }
+
     private func shortcutList(tokens: ThemeTokens) -> some View {
         ScrollView {
             LazyVStack(spacing: 7) {
+                if showsInteractivePromptShortcut {
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_generate"),
+                        subtitle: L10n.text("ui.a2ui_generate_subtitle"),
+                        icon: "wand.and.stars",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.generationPrompt())
+                    }
+                    .accessibilityIdentifier("composer.controls.generate")
+
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_shortcut_title"),
+                        subtitle: L10n.text("ui.a2ui_shortcut_subtitle"),
+                        icon: "slider.horizontal.3",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.visiblePrompt())
+                    }
+                    .accessibilityIdentifier("composer.a2ui.prompt")
+
+                    Button {
+                        onShortcut(A2UIVisualExamples.prompt)
+                    } label: {
+                        HStack(spacing: 11) {
+                            Image(systemName: "circle.dashed")
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.accent)
+                                .frame(width: 36, height: 36)
+                                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text(L10n.text("ui.a2ui_scene_shortcut"))
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(tokens.accent)
+                        }
+                        .padding(10)
+                        .frame(minHeight: 54)
+                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityIdentifier("composer.controls.visualPrompt")
+                }
+
                 ForEach(Self.shortcuts, id: \.self) { shortcut in
                     Button {
                         onShortcut(shortcut)

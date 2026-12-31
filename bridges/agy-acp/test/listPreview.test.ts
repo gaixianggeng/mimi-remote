@@ -1911,21 +1911,12 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(extractTranscriptUserPreviewText(solR5NestedAttachmentSample)).toBe("");
       expect(extractTranscriptUserPreviewText(solR5IndentedFenceWithTrailingMeta)).toBe("");
 
-      // 干净用例：规则 A（单包装 + 可选单个干净尾部元数据块）与规则 B（纯普通话）。
+      // 干净用例：规则 A（单包装 + 可选单个或多个相邻干净尾部元数据块）与规则 B（纯普通话）。
       const cleanWrappedWithMeta =
         "<USER_REQUEST>\n帮我修 bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>";
       const cleanWrappedWithSettings =
         "  \n<USER_REQUEST>\n帮我切模型\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>\n";
-      const cleanPlainText = "就是一句普通的话";
-      const cleanPlainInlineCode = "帮我看下 `foo` 和 <div> 的渲染";
-
-      expect(extractTranscriptUserPreviewText(cleanWrappedWithMeta)).toBe("帮我修 bug");
-      expect(extractTranscriptUserPreviewText(cleanWrappedWithSettings)).toBe("帮我切模型");
-      expect(extractTranscriptUserPreviewText(cleanPlainText)).toBe("就是一句普通的话");
-      expect(extractTranscriptUserPreviewText(cleanPlainInlineCode)).toBe(cleanPlainInlineCode);
-
-      // 其他歧义结构：多尾部元数据块、嵌套开标签、闭合后多余文本、尾部未闭合、自定义 Text Block、无标签缩进/波浪线围栏行。
-      const multiTrailingMeta = [
+      const cleanWrappedWithMultiTrailingMeta = [
         "<USER_REQUEST>",
         "正文",
         "</USER_REQUEST>",
@@ -1935,6 +1926,26 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         "<USER_SETTINGS_CHANGE>",
         "model",
         "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+      const cleanPlainText = "就是一句普通的话";
+      const cleanPlainInlineCode = "帮我看下 `foo` 和 <div> 的渲染";
+
+      expect(extractTranscriptUserPreviewText(cleanWrappedWithMeta)).toBe("帮我修 bug");
+      expect(extractTranscriptUserPreviewText(cleanWrappedWithSettings)).toBe("帮我切模型");
+      expect(extractTranscriptUserPreviewText(cleanWrappedWithMultiTrailingMeta)).toBe("正文");
+      expect(extractTranscriptUserPreviewText(cleanPlainText)).toBe("就是一句普通的话");
+      expect(extractTranscriptUserPreviewText(cleanPlainInlineCode)).toBe(cleanPlainInlineCode);
+
+      // 其他歧义结构：嵌套尾部元数据块、嵌套开标签、闭合后多余文本、尾部未闭合、自定义 Text Block、无标签缩进/波浪线围栏行。
+      const nestedTrailingMeta = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "model",
+        "</USER_SETTINGS_CHANGE>",
+        "</ADDITIONAL_METADATA>",
       ].join("\n");
       const nestedOpenUserRequest = "<USER_REQUEST>\n外层\n<USER_REQUEST>\n内层\n</USER_REQUEST>";
       const trailingPlainAfterClose = "<USER_REQUEST>\n正文\n</USER_REQUEST>\n多余尾随文本";
@@ -1951,7 +1962,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       const plainWithIndentedBacktickFence = "普通正文\n    ```ts\n    const x = 1;\n    ```";
       const plainWithTildeFence = "普通正文\n\t~~~sh\necho hi\n~~~";
 
-      expect(extractTranscriptUserPreviewText(multiTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(nestedTrailingMeta)).toBe("");
       expect(extractTranscriptUserPreviewText(nestedOpenUserRequest)).toBe("");
       expect(extractTranscriptUserPreviewText(trailingPlainAfterClose)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedTrailingMeta)).toBe("");
@@ -2295,6 +2306,184 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       const readNative = await handlers.read({ threadId: "s-native-only" });
       expect(readNative.thread.preview).toBe("仅原生首条正文词 UNIQUE_NATIVE_TOKEN");
       expect("searchPreview" in readNative.thread).toBe(false);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("gh-1576: extracts preview when USER_REQUEST is followed by multiple clean trailing metadata blocks", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1576-multi-tail-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const metaThenSettings = [
+        "<USER_REQUEST>",
+        "请排查列表副标题缺失原因",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-21T00:44:36+08:00.",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "The user changed setting `Model Selection` from None to Default.",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+      const settingsThenMetaWithPlan = [
+        "<USER_REQUEST>",
+        "按计划推进迁移步骤",
+        "</USER_REQUEST>",
+        "<USER_SETTINGS_CHANGE>",
+        "Model changed",
+        "</USER_SETTINGS_CHANGE>",
+        "<ADDITIONAL_METADATA>",
+        "<PLAN>step 1</PLAN>",
+        "The current local time is: 2026-12-21T00:44:36+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+      const mixedCaseMultiTail = [
+        "<user_request>",
+        "混合大小写尾部块",
+        "</User_Request>",
+        "<Additional_Metadata>",
+        "local time",
+        "</additional_metadata>",
+        "<user_settings_change>",
+        "setting changed",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(metaThenSettings)).toBe("请排查列表副标题缺失原因");
+      expect(extractTranscriptUserPreviewText(settingsThenMetaWithPlan)).toBe("按计划推进迁移步骤");
+      expect(extractTranscriptUserPreviewText(mixedCaseMultiTail)).toBe("混合大小写尾部块");
+
+      // 反例：块间自由文本、第二块未闭合、多余闭合标签、跨块/同名嵌套、第二个元数据块含 Text Block 引用。
+      const strayTextBetweenBlocks = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "time",
+        "</ADDITIONAL_METADATA>",
+        "块间多余文本",
+        "<USER_SETTINGS_CHANGE>",
+        "model",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+      const secondBlockUnclosed = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "time",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "model",
+      ].join("\n");
+      const strayTrailingCloseTag = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "time",
+        "</ADDITIONAL_METADATA>",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+      const nestedSameTagTail = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "outer",
+        "<ADDITIONAL_METADATA>",
+        "inner",
+        "</ADDITIONAL_METADATA>",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+      const secondMetaHasTextBlock = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<USER_SETTINGS_CHANGE>",
+        "model",
+        "</USER_SETTINGS_CHANGE>",
+        "<ADDITIONAL_METADATA>",
+        "@[Snippet] is a [Text Block]:",
+        "引用内容",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(strayTextBetweenBlocks)).toBe("");
+      expect(extractTranscriptUserPreviewText(secondBlockUnclosed)).toBe("");
+      expect(extractTranscriptUserPreviewText(strayTrailingCloseTag)).toBe("");
+      expect(extractTranscriptUserPreviewText(nestedSameTagTail)).toBe("");
+      expect(extractTranscriptUserPreviewText(secondMetaHasTextBlock)).toBe("");
+
+      const tValid = path.join(tmp, "s-multi-valid.jsonl");
+      const tMalformed = path.join(tmp, "s-multi-malformed.jsonl");
+      await writeFile(
+        tValid,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: metaThenSettings })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        tMalformed,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: strayTextBetweenBlocks })}\n`,
+        "utf8",
+      );
+      await utimes(tValid, new Date("2026-12-21T00:00:02Z"), new Date("2026-12-21T00:00:02Z"));
+      await utimes(tMalformed, new Date("2026-12-21T00:00:01Z"), new Date("2026-12-21T00:00:01Z"));
+
+      expect(await readTranscriptFirstUserPreview(tValid)).toEqual({
+        kind: "found",
+        preview: "请排查列表副标题缺失原因",
+      });
+      expect(await readTranscriptFirstUserPreview(tMalformed)).toEqual({ kind: "empty" });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-multi-valid", tValid],
+        ["s-multi-malformed", tMalformed],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-multi-valid", cwd: ws, title: "多尾部块会话标题", updatedAt: "2026-12-21T00:00:02Z" },
+        { sessionId: "s-multi-malformed", cwd: ws, title: "畸形尾部块回退标题", updatedAt: "2026-12-21T00:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["other"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "other";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-multi-valid", preview: "请排查列表副标题缺失原因" },
+        { id: "s-multi-malformed", preview: "畸形尾部块回退标题" },
+      ]);
+      expect((await handlers.read({ threadId: "s-multi-valid" })).thread.preview).toBe("请排查列表副标题缺失原因");
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

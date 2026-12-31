@@ -50,14 +50,14 @@ final class ConnectionProfileRouteTests: XCTestCase {
             tailcatAddress: "tailcat:managed",
             managed: true,
             token: "token",
-            profileTarget: .newProfile(id: "managed", displayName: "Managed")
+            selection: .specified(.newProfile(id: "managed", displayName: "Managed"))
         )
         let custom = try await store.prepareRoutedConnectionSettings(
             endpoint: "http://100.64.0.20:8787",
             activeEndpoint: "http://127.0.0.1:49153",
             tailcatAddress: "tailcat:custom",
             token: "token",
-            profileTarget: .newProfile(id: "custom", displayName: "Custom")
+            selection: .specified(.newProfile(id: "custom", displayName: "Custom"))
         )
 
         XCTAssertEqual(managed.route.profileRoute, .managedTailcat)
@@ -144,7 +144,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
         defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
         defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
         try tokenStore.save("token", profileID: profile.id)
-        let fixture = ClaudeOnlyProbeHTTPFixture(
+        let fixture = ConnectionProbeHTTPFixture(
             installationID: try XCTUnwrap(profile.installationID),
             failingConfigHosts: ["claude-managed.tailnet.ts.net"]
         )
@@ -170,7 +170,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
     }
 
     func testDefaultPreflightDistinguishesCancelledHandshakeFromNetworkFailure() async throws {
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        let fixture = ConnectionProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
         defer { fixture.invalidate() }
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
@@ -207,7 +207,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
 
     func testGatewayProbeHonorsItsInitializeTimeoutAndClosesTransport() async throws {
         let transport = FakeCodexAppServerTransport()
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        let fixture = ConnectionProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
         defer { fixture.invalidate() }
         let finished = expectation(description: "短连接在探测预算内结束")
         let probe = Task {
@@ -234,11 +234,51 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(closes, 1)
     }
 
+    func testRejectedSettingsRetestKeepsNumberedHostMismatchUntilVerifiedHandshake() async throws {
+        let suite = "ConnectionProfileRouteTests.Retest.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = ConnectionProbeHTTPFixture(installationID: "first")
+        defer { fixture.invalidate() }
+        let recorder = GatewayProbeURLRecorder()
+        let store = AppStore(
+            defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false, agentAPISession: fixture.session,
+            gatewayProbeTransportFactory: { AutoInitializingGatewayProbeTransport(recorder: recorder) }
+        )
+        for id in ["first", "second"] {
+            try await store.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: "https://\(id).example.invalid", token: UUID().uuidString,
+                profileTarget: .newProfile(id: id, displayName: "Studio"), installationID: id
+            ))
+        }
+        let rejection = AgentAPIError.server(status: 426, message: "upgrade required")
+        XCTAssertFalse(store.finishConnectionPreflight(with: rejection, usesTailcatExperiment: false))
+
+        await store.testConnection(endpoint: store.connectionEndpoint, token: store.token)
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Studio (2)")
+        XCTAssertEqual(store.lastConnectionTestReport?.stages.last?.kind, .version)
+        XCTAssertEqual(store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertTrue(fixture.configRequestHosts.isEmpty)
+        store.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: store.activeHostScope)
+        XCTAssertEqual(store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertEqual(store.lastError, mismatch.localizedDescription)
+        XCTAssertFalse(store.allowsAutomaticSessionTraffic)
+
+        fixture.respondWithInstallationID("second")
+        await store.testConnection(endpoint: store.connectionEndpoint, token: store.token)
+        let handshakes = await recorder.snapshot()
+        XCTAssertEqual(handshakes.count, 1)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.allowsAutomaticSessionTraffic)
+    }
+
     func testValidateConnectionUsesClaudeOnlyGateway() async throws {
         let suiteName = "ConnectionProfileRouteTests.Validate.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let fixture = ClaudeOnlyProbeHTTPFixture(
+        let fixture = ConnectionProbeHTTPFixture(
             installationID: "10000000-0000-4000-8000-000000000043"
         )
         defer { fixture.invalidate() }
@@ -265,15 +305,18 @@ final class ConnectionProfileRouteTests: XCTestCase {
     }
 
     func testCancelledSettingsGatewayHandshakeLeavesNoSampleAndRetriesOnReentry() async throws {
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        let fixture = ConnectionProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
         defer { fixture.invalidate() }
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
 
+        let revision = store.connectionStatusRevision
         let firstTest = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
         defer { firstTest.cancel() }
         let firstTransport = try await waitForFakeAppServerTransport(in: transports, index: 0)
         _ = try await waitForFakeAppServerRequest(firstTransport, method: "initialize")
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertEqual(store.connectionStatusRevision, revision)
         firstTest.cancel()
         let attempted = await firstTest.value
         XCTAssertTrue(attempted)
@@ -292,10 +335,33 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertNil(acceptedReport.failedStage)
         XCTAssertEqual(store.lastConnectionTestDurationMillis, acceptedReport.totalMillis)
         XCTAssertEqual(store.recentConnectionTestReports, [acceptedReport])
+        XCTAssertEqual(store.connectionStatusRevision, revision)
+    }
+
+    func testSettingsMeasurementDistinguishesTimeoutFromCredentialRejection() async throws {
+        for rejection in [false, true] {
+            let fixture = ConnectionProbeHTTPFixture(installationID: UUID().uuidString)
+            defer { fixture.invalidate() }
+            let transports = FakeCodexAppServerTransportPool()
+            let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+            let test = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
+            defer { test.cancel() }
+            let transport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+            _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            XCTAssertTrue(store.connectionStatus.isConnected)
+            if rejection {
+                transport.failReceive(AgentAPIError.credentialsInvalid(status: 401))
+            } else {
+                transport.failReceive(URLError(.timedOut))
+            }
+            _ = await test.value
+            XCTAssertEqual(store.connectionStatus.isConnected, !rejection)
+            XCTAssertNotNil(store.lastConnectionTestReport?.failedStage)
+        }
     }
 
     func testWrappedConnectionDiagnosticCancellationDoesNotReplacePreviousReport() async throws {
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        let fixture = ConnectionProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
         defer { fixture.invalidate() }
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
@@ -320,7 +386,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
     }
 
     func testConnectionDiagnosticPublishesGenuineGatewayFailure() async throws {
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        let fixture = ConnectionProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
         defer { fixture.invalidate() }
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
@@ -392,7 +458,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
         verify: (AppStore, Task<ConnectionTestOutcome, Never>) async throws -> Void
     ) async throws {
         let installationID = "10000000-0000-4000-8000-000000000043"
-        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: installationID)
+        let fixture = ConnectionProbeHTTPFixture(installationID: installationID)
         defer { fixture.invalidate() }
         let transports = FakeCodexAppServerTransportPool()
         let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
@@ -413,9 +479,243 @@ final class ConnectionProfileRouteTests: XCTestCase {
         try await verify(store, test)
     }
 
+    private func agyChannel(available: Bool) -> CodexAppServerChannelMetadata {
+        CodexAppServerChannelMetadata(
+            id: "agy", runtimeID: "agy", title: "Antigravity", provider: "agy",
+            type: "agy_acp_adapter", protocolName: "app_server_jsonrpc_stdio_v1",
+            enabled: true, gatewayWSURL: "ws://localhost:8787/api/app-server/ws?runtime=agy",
+            gatewayAvailable: available, managed: false, experimental: true, lifecycle: nil, bridge: nil,
+            methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"],
+            capabilities: nil
+        )
+    }
+
+    private func agyProbeFixture(
+        installationID: String, withNative: Bool, withClaude: Bool = false
+    ) -> ConnectionProbeHTTPFixture {
+        let agy = agyChannel(available: true)
+        var channels = [agy]
+        if withClaude { channels.append(makeClaudeChannelMetadata()) }
+        if withNative { channels.append(makeNativeChannel(enabled: true)) }
+        let fixture = ConnectionProbeHTTPFixture(installationID: installationID, channels: channels)
+        addTeardownBlock { fixture.invalidate() }
+        return fixture
+    }
+
+    private func rejectAgyHandshake(_ transports: FakeCodexAppServerTransportPool) async throws {
+        let gateway = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(gateway, method: "initialize")
+        gateway.enqueue(#"{"id":null,"error":{"code":-32081,"message":"busy","data":{"code":"AGY_ADAPTER_LIMIT_EXCEEDED"}}}"#)
+    }
+
+    func testVerifiedHostActivationCanUseNativeAssistantWhenAgyIsFull() async throws {
+        let fixture = agyProbeFixture(installationID: "test-installation", withNative: true)
+        let gateway = FakeCodexAppServerTransportPool()
+        let native = FakeHarnessSessionClient()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway, harness: native)
+        let task = Task {
+            try await store.prepareConnectionSettings(
+                endpoint: store.endpoint, token: store.token, selection: .specified(.newProfile(id: "b", displayName: "Test"))
+            )
+        }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        let prepared = try await task.value
+        XCTAssertEqual(native.channelAvailableCallCount, 1)
+        XCTAssertNil(store.currentAgyListError, "候选的故障不能提前发布到当前电脑")
+        _ = try await store.commitConnectionSettings(prepared)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertEqual(store.activeConnectionProfile?.installationID, "test-installation")
+        XCTAssertEqual(store.currentAgyListError, L10n.text("ui.workspace_agy_connection_limit"))
+        XCTAssertNil(store.lastError)
+    }
+
+    func testHostActivationRequiresWorkingAlternativeAfterAgyFailure() async throws {
+        let fixture = agyProbeFixture(installationID: "test-installation", withNative: true)
+        let gateway = FakeCodexAppServerTransportPool()
+        let native = FakeHarnessSessionClient()
+        native.channelAvailableResult = .success(false)
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway, harness: native)
+        let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        do {
+            let prepared = try await task.value
+            await prepared.hostContext?.discard()
+            XCTFail("替代助手离线时不能激活")
+        } catch {
+            XCTAssertEqual(native.channelAvailableCallCount, 1)
+            XCTAssertNil(store.currentAgyListError)
+        }
+    }
+
+    func testHostActivationInitializesAvailableClaudeAfterAgyFailure() async throws {
+        let fixture = agyProbeFixture(installationID: "test-installation", withNative: false, withClaude: true)
+        try await checkClaudeFallbackAfterAgyFailure(fixture)
+    }
+
+    func testHostActivationUsesProviderWhenLegacyClaudeChannelHasOpaqueID() async throws {
+        let channel = makeClaudeChannelMetadata(id: "legacy-channel", runtimeID: nil)
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agyChannel(available: true), channel]
+        )
+        defer { fixture.invalidate() }
+        try await checkClaudeFallbackAfterAgyFailure(fixture)
+    }
+
+    private func checkClaudeFallbackAfterAgyFailure(_ fixture: ConnectionProbeHTTPFixture) async throws {
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+        let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        let alternate = try await waitForFakeAppServerTransport(in: gateway, index: 1)
+        let initialize = try await waitForFakeAppServerRequest(alternate, method: "initialize")
+        transportResponse(alternate, id: initialize.id, result: #"{"userAgent":"fixture"}"#)
+        let prepared = try await task.value
+        XCTAssertNotNil(prepared.hostContext?.agyFailureMessage)
+        XCTAssertNil(store.currentAgyListError)
+        await prepared.hostContext?.discard()
+    }
+
+    func testAgyOnlyHostCannotClaimAReadyAlternative() async throws {
+        let fixture = agyProbeFixture(installationID: "test-installation", withNative: false)
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway, harness: FakeHarnessSessionClient())
+        let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        do {
+            let prepared = try await task.value
+            await prepared.hostContext?.discard()
+            XCTFail("没有其他可用助手时不能误报预热成功")
+        } catch {
+            XCTAssertTrue(CodexAppServerConnectionError.isAgyAdapterFailure(error))
+        }
+        XCTAssertNil(store.currentAgyListError)
+    }
+
+    func testManualTestPreservesVerifiedHostAndKeepsAgyGatewayDiagnostic() async throws {
+        for verified in [true, false] {
+            let fixture = agyProbeFixture(installationID: verified ? "original" : "different", withNative: true)
+            let gateway = FakeCodexAppServerTransportPool()
+            let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+            _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: store.endpoint, token: store.token,
+                profileTarget: .newProfile(id: "fixture", displayName: "Test"), installationID: "original"
+            ))
+            let task = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
+            defer { task.cancel() }
+            try await rejectAgyHandshake(gateway)
+            guard case .finished(let report) = await task.value else { return XCTFail("应保留诊断") }
+            XCTAssertEqual(report?.failedStage?.kind, .appServerGateway)
+            XCTAssertEqual(store.connectionStatus.isConnected, verified)
+            XCTAssertEqual(store.currentAgyListError, verified ? L10n.text("ui.workspace_agy_connection_limit") : nil)
+        }
+    }
+
+    func testSpeedTestUsesActiveDNSAndRetainsTheVerifiedHostWhenAgyIsFull() async throws {
+        let fixture = agyProbeFixture(installationID: "original", withNative: true)
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+        let dns = "studio.example.ts.net"
+        let activeEndpoint = "http://\(dns):8787"
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: store.endpoint, activeEndpoint: activeEndpoint, token: store.token,
+            profileTarget: .newProfile(id: "fixture", displayName: "Test"), installationID: "original",
+            tailscaleDNSName: dns
+        ))
+        XCTAssertNotEqual(store.endpoint, store.connectionEndpoint)
+        let endpoint = try XCTUnwrap(ConnectionTestRoute.tailscale.probeEndpoint(in: store, tailcatEnabled: false))
+        XCTAssertNil(ConnectionTestRoute.tailcat.probeEndpoint(in: store, tailcatEnabled: false))
+        XCTAssertEqual(endpoint, activeEndpoint)
+        let task = Task { await store.testConnection(endpoint: endpoint, token: store.token) }
+        defer { task.cancel() }
+        try await rejectAgyHandshake(gateway)
+        guard case .finished(let report) = await task.value else { return XCTFail("应保留测速结果") }
+        XCTAssertEqual(report?.failedStage?.kind, .appServerGateway)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertEqual(store.currentAgyListError, L10n.text("ui.workspace_agy_connection_limit"))
+        XCTAssertEqual(fixture.configRequestHosts, [dns])
+    }
+
+    func testRetryReadsFreshAgyConfigOnCommittedWarmConnection() async throws {
+        let claude = makeClaudeChannelMetadata()
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agyChannel(available: false), claude]
+        )
+        defer { fixture.invalidate() }
+        let gateway = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: gateway)
+        let task = Task { try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token) }
+        defer { task.cancel() }
+        let active = try await waitForFakeAppServerTransport(in: gateway, index: 0)
+        let initialize = try await waitForFakeAppServerRequest(active, method: "initialize")
+        transportResponse(active, id: initialize.id, result: #"{"userAgent":"fixture"}"#)
+        let prepared = try await task.value
+        _ = try await store.commitConnectionSettings(prepared)
+        let bundle = try XCTUnwrap(store.activeRuntimeBundle)
+        let before = try await bundle.channelAvailable(runtimeProvider: "agy")
+        XCTAssertFalse(before)
+        XCTAssertEqual(fixture.configRequestHosts.count, 1, "激活应复用预热配置")
+
+        fixture.setChannels([agyChannel(available: true), claude])
+        try await bundle.refreshConfiguration()
+        let available = try await bundle.channelAvailable(runtimeProvider: "agy")
+        XCTAssertEqual(fixture.configRequestHosts.count, 2)
+        guard available else { return XCTFail("重试必须反映刚恢复的通道") }
+        let runtime = try bundle.runtime(for: "agy")
+        let list = Task { try await runtime.sessionsPage(projectID: "claude-only-probe", cursor: nil, limit: 10) }
+        defer { list.cancel() }
+        let recovered = try await waitForFakeAppServerTransport(in: gateway, index: 1)
+        let start = try await waitForFakeAppServerRequest(recovered, method: "initialize")
+        transportResponse(recovered, id: start.id, result: #"{"userAgent":"fixture"}"#)
+        let request = try await waitForFakeAppServerRequest(recovered, method: "thread/list")
+        transportResponse(recovered, id: request.id, result: #"{"data":[],"nextCursor":null}"#)
+        let page = try await list.value
+        XCTAssertTrue(page.sessions.isEmpty)
+        XCTAssertTrue(store.connectionStatus.isConnected)
+    }
+
+    func testOfflineAgyAndUnavailableNativeDoNotActivateEmptyHost() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: true)
+    }
+
+    func testOfflineAgyWithoutLegacyEnabledFlagRequiresWorkingNative() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: nil)
+    }
+
+    func testExplicitlyDisabledAgyDoesNotRequireNativeFallbackProbe() async throws {
+        try await checkOfflineAgyWithUnavailableNative(enabled: false)
+    }
+
+    private func checkOfflineAgyWithUnavailableNative(enabled: Bool?) async throws {
+        var agy = agyChannel(available: false)
+        agy.enabled = enabled
+        let fixture = ConnectionProbeHTTPFixture(
+            installationID: "first", channels: [agy, makeNativeChannel(enabled: true)]
+        )
+        defer { fixture.invalidate() }
+        let native = FakeHarnessSessionClient()
+        native.channelAvailableResult = .success(false)
+        let store = try makeConnectionDiagnosticStore(
+            fixture: fixture, transports: FakeCodexAppServerTransportPool(), harness: native
+        )
+        do {
+            let candidate = try await store.prepareConnectionSettings(endpoint: store.endpoint, token: store.token)
+            await candidate.hostContext?.discard()
+            XCTAssertEqual(enabled, false, "仅有原生入口不代表电脑可用")
+        } catch {
+            if enabled == false { throw error }
+        }
+        XCTAssertEqual(native.channelAvailableCallCount, enabled == false ? 0 : 1)
+        XCTAssertNil(store.currentAgyListError)
+    }
+
     private func makeConnectionDiagnosticStore(
-        fixture: ClaudeOnlyProbeHTTPFixture,
-        transports: FakeCodexAppServerTransportPool
+        fixture: ConnectionProbeHTTPFixture,
+        transports: FakeCodexAppServerTransportPool,
+        harness: FakeHarnessSessionClient? = nil
     ) throws -> AppStore {
         let suiteName = "ConnectionDiagnostic.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -426,7 +726,9 @@ final class ConnectionProfileRouteTests: XCTestCase {
             routeProbeTimeout: 10,
             prefersLocalConnection: false,
             agentAPISession: fixture.session,
-            gatewayProbeTransportFactory: { transports.make() }
+            gatewayProbeTransportFactory: { transports.make() },
+            gatewayTransportFactory: { transports.make() },
+            nativeHarnessFactory: { _, _ in harness }
         )
         store.endpoint = "http://100.64.0.11:8787"
         store.token = "fixture-token"
@@ -446,33 +748,46 @@ final class ConnectionProfileRouteTests: XCTestCase {
     }
 }
 
-private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
+private final class ConnectionProbeHTTPFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var requestedConfigHosts: [String] = []
     private var heldRelayProbe: XCTestExpectation?
-    private let installationID: String
+    private var installationID: String
+    private var channels: [CodexAppServerChannelMetadata]
+
+    func setChannels(_ value: [CodexAppServerChannelMetadata]) {
+        lock.withLock { channels = value }
+    }
     private let failingConfigHosts: Set<String>
     private let fixtureID: String
     let session: URLSession
 
-    init(installationID: String, failingConfigHosts: Set<String> = []) {
+    init(
+        installationID: String, failingConfigHosts: Set<String> = [],
+        channels: [CodexAppServerChannelMetadata] = [makeClaudeChannelMetadata()]
+    ) {
+        self.channels = channels
         self.installationID = installationID
         self.failingConfigHosts = failingConfigHosts
         let configuration = URLSessionConfiguration.ephemeral
         fixtureID = UUID().uuidString
-        configuration.protocolClasses = [ClaudeOnlyProbeURLProtocol.self]
+        configuration.protocolClasses = [ConnectionProbeURLProtocol.self]
         configuration.httpAdditionalHeaders = ["X-Mimi-Probe-Fixture": fixtureID]
         session = URLSession(configuration: configuration)
-        ClaudeOnlyProbeURLProtocol.register(fixtureID: fixtureID, fixture: self)
+        ConnectionProbeURLProtocol.register(fixtureID: fixtureID, fixture: self)
     }
 
     func invalidate() {
-        ClaudeOnlyProbeURLProtocol.unregister(fixtureID: fixtureID)
+        ConnectionProbeURLProtocol.unregister(fixtureID: fixtureID)
         session.invalidateAndCancel()
     }
 
     var configRequestHosts: [String] {
         lock.withLock { requestedConfigHosts }
+    }
+
+    func respondWithInstallationID(_ value: String) {
+        lock.withLock { installationID = value }
     }
 
     func holdNextRelayProbe(_ began: XCTestExpectation) {
@@ -500,7 +815,7 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
             return (200, try JSONEncoder().encode(VersionResponse(
                 name: "agentd",
                 version: "0.1.0",
-                installationID: installationID,
+                installationID: lock.withLock { installationID },
                 platform: "macos"
             )))
         case "/api/app-server/config":
@@ -512,7 +827,7 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
             return (200, try JSONEncoder().encode(makeDirectAppServerConfig(
                 project: project,
                 gatewayAvailable: false,
-                channels: [makeClaudeChannelMetadata()]
+                channels: lock.withLock { channels }
             )))
         default:
             return (404, Data(#"{"error":"not found"}"#.utf8))
@@ -520,11 +835,11 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
     }
 }
 
-private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
+private final class ConnectionProbeURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var fixtures: [String: ClaudeOnlyProbeHTTPFixture] = [:]
+    private static var fixtures: [String: ConnectionProbeHTTPFixture] = [:]
 
-    static func register(fixtureID: String, fixture: ClaudeOnlyProbeHTTPFixture) {
+    static func register(fixtureID: String, fixture: ConnectionProbeHTTPFixture) {
         lock.withLock { fixtures[fixtureID] = fixture }
     }
 
@@ -538,7 +853,11 @@ private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
     override func startLoading() {
         do {
             let fixtureID = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mimi-Probe-Fixture"))
-            let fixture = try XCTUnwrap(Self.lock.withLock { Self.fixtures[fixtureID] })
+            // invalidateAndCancel 不等待已排队的 startLoading。注销后的请求属于上一轮测试。
+            guard let fixture = Self.lock.withLock({ Self.fixtures[fixtureID] }) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                return
+            }
             if fixture.shouldHold(request) { return }
             let (status, data) = try fixture.response(for: request)
             let response = try XCTUnwrap(HTTPURLResponse(
@@ -556,6 +875,10 @@ private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+func makeAutoInitializingGatewayTransport() -> CodexAppServerTransport {
+    AutoInitializingGatewayProbeTransport(recorder: GatewayProbeURLRecorder())
 }
 
 private actor GatewayProbeURLRecorder {

@@ -162,7 +162,7 @@ extension SessionStore {
     func usesLocalMemberDetails(
         _ relation: SessionContextSubagent, parent: SessionID, ancestors: [SessionID] = []
     ) -> Bool {
-        guard contextStore.ownsDisplayedTurn(relation, parent: parent),
+        guard !contextStore.isDisplayedTurnSuperseded(relation, parent: parent),
               let session = relatedParent(relation, parent: parent, ancestors: ancestors) else { return true }
         let provider = SessionRuntimePresentation(session: session).kind
         if provider == .claude || provider == .deepSeek || relation.harnessMember { return true }

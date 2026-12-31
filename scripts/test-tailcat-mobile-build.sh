@@ -4,12 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FIXTURE_DIR="$ROOT_DIR/scripts/testdata/tailcat-mobile"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mimi-tailcat-mobile-build.XXXXXX")"
+export MIMI_DEVELOPMENT_CACHE_ROOT="$TEMP_DIR/cache"
+artifacts="$(bash "$ROOT_DIR/scripts/development-cache-path.sh" go/tailcat-mobile/artifacts)"
 build_pid=""
 cleanup() {
   if [[ -n "$build_pid" ]]; then
     touch "$TEMP_DIR/bind-release"
     wait "$build_pid" || true
   fi
+  if [[ -n "${same_pid:-}" ]]; then wait "$same_pid" || true; fi
   rm -rf "$TEMP_DIR"
 }
 trap cleanup EXIT
@@ -87,6 +90,7 @@ assert_equal "1" "$(bind_count)" "测试和无关命令变化不得重建框架"
 
 cp -R "$module_dir" "$TEMP_DIR/relocated module"
 module_dir="$TEMP_DIR/relocated module"
+output_dir="$TEMP_DIR/other worktree"
 mkdir -p "$TEMP_DIR/relocated repo/scripts"
 cp "$builder_script" "$ROOT_DIR/scripts/development-cache-path.sh" \
   "$ROOT_DIR/scripts/development-cache-lock.sh" "$TEMP_DIR/relocated repo/scripts/"
@@ -126,7 +130,13 @@ rm "$tool_dir/bin/gomobile"
 
 rm -f "$output_dir/TailcatMobile.xcframework/ios-arm64/TailcatMobile.framework/Headers/TailcatMobile.h"
 run_builder >/dev/null
-assert_equal "9" "$(bind_count)" "缓存缺少 header 时必须重新生成"
+assert_equal "8" "$(bind_count)" "本地 header 丢失时应从共享缓存恢复"
+key="$(cat "$output_dir/.tailcat-mobile-fingerprint")"
+header="TailcatMobile.xcframework/ios-arm64/TailcatMobile.framework/Headers/TailcatMobile.h"
+[[ -s "$output_dir/$header" ]] || fail "未恢复本地 header"
+rm "$artifacts/$key/$header" "$output_dir/$header"
+run_builder >/dev/null
+assert_equal "9" "$(bind_count)" "共享缓存缺少 header 时必须重新生成"
 assert_equal "4" "$(install_count)" "仅重装缺失的工具"
 
 set +e
@@ -165,6 +175,8 @@ run_builder >/dev/null
 assert_equal "$((before + 2))" "$(bind_count)" "go.sum 输入变化必须重建"
 
 # 两个 Worktree 使用不同工具版本和不同产物目录，但必须共用整段 bind 的工具锁。
+printf '// concurrent cold build\n' >> "$module_dir/internal/tunnel/tunnel.go"
+before="$(bind_count)"
 version_a="$(cat "$tool_dir/bin/gomobile.version")"
 version_b="v0.0.0-20260909000000-test-version"
 output_dir="$TEMP_DIR/concurrent-a"
@@ -173,11 +185,15 @@ TAILCAT_TEST_BIND_RELEASE="$TEMP_DIR/bind-release" \
 TAILCAT_TEST_EXPECTED_VERSION="$version_a" \
   run_builder >"$TEMP_DIR/concurrent-a.log" 2>&1 &
 build_pid=$!
-for attempt in {1..400}; do
+for _ in {1..400}; do
   [[ -f "$TEMP_DIR/bind-started" ]] && break
   sleep 0.05
 done
 [[ -f "$TEMP_DIR/bind-started" ]] || fail "第一个构建未进入 bind"
+
+output_dir="$TEMP_DIR/concurrent-same"
+run_builder >"$TEMP_DIR/concurrent-same.log" 2>&1 &
+same_pid=$!
 
 sed "s/^GOMOBILE_VERSION=.*/GOMOBILE_VERSION=\"$version_b\"/" "$builder_script" \
   > "$TEMP_DIR/relocated repo/scripts/build-version-b.sh"
@@ -185,7 +201,8 @@ builder_script="$TEMP_DIR/relocated repo/scripts/build-version-b.sh"
 output_dir="$TEMP_DIR/concurrent-b"
 installs_before="$(install_count)"
 set +e
-MIMI_DEVELOPMENT_CACHE_LOCK_WAIT_SECONDS=0 TAILCAT_TEST_EXPECTED_VERSION="$version_b" \
+# 使用独立成品目录绕开成品锁，验证工具锁仍覆盖整个 bind。
+MIMI_DEVELOPMENT_CACHE_ROOT="$TEMP_DIR/other-cache" MIMI_DEVELOPMENT_CACHE_LOCK_WAIT_SECONDS=0 TAILCAT_TEST_EXPECTED_VERSION="$version_b" \
   run_builder >"$TEMP_DIR/concurrent-b-busy.log" 2>&1
 busy_status=$?
 set -e
@@ -195,6 +212,11 @@ assert_equal "$installs_before" "$(install_count)" "bind 期间不能安装其�
 touch "$TEMP_DIR/bind-release"
 wait "$build_pid" || fail "第一个构建未能始终使用自己的工具版本"
 build_pid=""
+wait "$same_pid" || fail "并发复用失败"
+same_pid=""
+assert_equal "$((before + 1))" "$(bind_count)" "同一指纹的并发构建只能执行一次 bind"
+cmp "$TEMP_DIR/concurrent-a/.tailcat-mobile-fingerprint" "$TEMP_DIR/concurrent-same/.tailcat-mobile-fingerprint"
+assert_equal "3" "$(find "$artifacts" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" "共享缓存应限制容量"
 TAILCAT_TEST_EXPECTED_VERSION="$version_b" run_builder >/dev/null
 assert_equal "$((installs_before + 2))" "$(install_count)" "锁释放后才能安装另一个版本并构建"
 [[ -f "$TEMP_DIR/concurrent-a/.tailcat-mobile-fingerprint" ]] || fail "第一个构建缺少有效指纹"

@@ -10,7 +10,6 @@ struct MimiTurnLiveActivityWidget: Widget {
             let presentation = Self.presentation(context)
             MimiTurnActivityLockScreenView(
                 presentation: presentation,
-                appIcon: Image("LiveActivityAppIcon"),
                 isStale: context.isStale,
                 staleText: Self.localize("live_activity.stale")
             )

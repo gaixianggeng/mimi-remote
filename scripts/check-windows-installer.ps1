@@ -15,11 +15,14 @@ foreach ($binary in $binaries) {
 # 安装包只发布由同一提交构建、版本一致的 agentd 与 Tailcat 辅助程序。
 if ($metadata.tailcat_version -ne $metadata.version) { throw "Embedded Tailcat helper version '$($metadata.tailcat_version)' does not match installer version $($metadata.version)." }
 if ($metadata.client_version -ne $metadata.version) { throw "Embedded WinUI client version '$($metadata.client_version)' does not match installer version $($metadata.version)." }
-if ($metadata.assets -notcontains 'mimi-remote.ico') { throw 'Metadata does not declare the Windows application icon.' }
+foreach ($icon in @('mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico')) {
+    if ($metadata.assets -notcontains $icon) { throw "Metadata does not declare the Windows icon: $icon" }
+}
 if ($metadata.assets -notcontains 'THIRD_PARTY_NOTICES.md') { throw 'Metadata does not declare the bundled third-party notices.' }
+if ($metadata.payload_sha256.'app/agentd.exe') { throw 'The installed client must share the root CLI.' }
 if ($metadata.binaries -contains 'mimi-remote-tray.exe' -or $metadata.payload_sha256.'mimi-remote-tray.exe') { throw 'Windows installer must not ship the legacy tray.' }
 $required = $binaries + @(
-    'mimi-remote.ico', 'THIRD_PARTY_NOTICES.md', 'stop-desktop.ps1', 'app/mimi-remote.ico', 'app/MimiRemote.dll',
+    'mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'THIRD_PARTY_NOTICES.md', 'stop-desktop.ps1', 'app/mimi-remote.ico', 'app/MimiRemote.dll', 'app/MimiRemote.Core.dll',
     'app/MimiRemote.runtimeconfig.json', 'app/coreclr.dll', 'app/Microsoft.UI.Xaml.dll', 'app/MimiRemote.pri',
     'app/LICENSE', 'app/NOTICE.md', 'app/THIRD_PARTY_NOTICES.md', 'app/licenses.json'
 )

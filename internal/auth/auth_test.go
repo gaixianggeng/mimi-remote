@@ -2,50 +2,39 @@ package auth
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
-func TestAuthenticatorValidBearerToken(t *testing.T) {
-	a := NewWithOptions("0123456789abcdef0123456789abcdef", false, Options{})
-	req, err := http.NewRequest(http.MethodGet, "/api/projects", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer 0123456789abcdef0123456789abcdef")
-	if !a.ValidRequest(req) {
-		t.Fatal("期望合法 token 通过校验")
-	}
-}
-
-func TestAuthenticatorRejectsWrongToken(t *testing.T) {
-	a := NewWithOptions("0123456789abcdef0123456789abcdef", false, Options{})
-	req, err := http.NewRequest(http.MethodGet, "/api/projects?token=bad-token", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.ValidRequest(req) {
-		t.Fatal("期望错误 token 被拒绝")
-	}
-}
-
-func TestAuthenticatorRejectsQueryTokenByDefault(t *testing.T) {
-	a := NewWithOptions("0123456789abcdef0123456789abcdef", false, Options{})
-	req, err := http.NewRequest(http.MethodGet, "/api/projects?token=0123456789abcdef0123456789abcdef", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.ValidRequest(req) {
-		t.Fatal("默认不应接受 query token，避免 URL 和日志泄漏凭证")
-	}
-}
-
-func TestAuthenticatorCanAllowQueryTokenForBrowserCompatibility(t *testing.T) {
-	a := NewWithOptions("0123456789abcdef0123456789abcdef", false, Options{AllowQueryToken: true})
-	req, err := http.NewRequest(http.MethodGet, "/api/projects?token=0123456789abcdef0123456789abcdef", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !a.ValidRequest(req) {
-		t.Fatal("显式兼容模式应允许 query token")
+func TestAuthenticatorValidRequest(t *testing.T) {
+	const token = "0123456789abcdef0123456789abcdef"
+	const wrong = "0123456789abcdef0123456789abcdee"
+	for _, tc := range []struct {
+		name       string
+		bearer     string
+		query      string
+		allowQuery bool
+		want       bool
+	}{
+		{name: "valid bearer", bearer: token, want: true},
+		{name: "wrong bearer of same length", bearer: wrong},
+		{name: "query disabled by default", query: token},
+		{name: "browser compatibility", query: token, allowQuery: true, want: true},
+		{name: "wrong query in compatibility mode", query: wrong, allowQuery: true},
+		{name: "query cannot override wrong bearer", bearer: wrong, query: token, allowQuery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewWithOptions(token, false, Options{AllowQueryToken: tc.allowQuery})
+			req := httptest.NewRequest(http.MethodGet, "/api/projects", nil)
+			if tc.bearer != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
+			if tc.query != "" {
+				req.URL.RawQuery = "token=" + tc.query
+			}
+			if got := a.ValidRequest(req); got != tc.want {
+				t.Fatalf("ValidRequest() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

@@ -92,6 +92,40 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         XCTAssertEqual(draft.localError, "Late switch failure")
     }
 
+    func testAddComputerFeedbackSurvivesDevicePathMigrationBothWays() {
+        let navigation = SettingsNavigationState()
+        let draft = navigation.connectionDraft
+        navigation.push(.addComputer, usesDevicePath: true)
+        let guidance = PairingErrorMapper.synthesizeLocal(code: "command_timeout")
+        draft.setConnectionAttemptError(
+            guidance.message, route: .lan, onboardingError: guidance, forAddComputer: true
+        )
+        draft.pendingPairingCompletion = .finish
+
+        navigation.migrateDevicesToCompact()
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        XCTAssertTrue(navigation.devicePath.isEmpty)
+        XCTAssertEqual(draft.addComputerError, guidance.message)
+        XCTAssertEqual(draft.addComputerErrorRoute, .lan)
+        XCTAssertEqual(draft.addComputerOnboardingError, guidance)
+        XCTAssertEqual(draft.pendingPairingCompletion, .finish)
+
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer])
+        XCTAssertTrue(navigation.mePath.isEmpty)
+        XCTAssertEqual(draft.addComputerError, guidance.message)
+        XCTAssertEqual(draft.addComputerErrorRoute, .lan)
+        XCTAssertEqual(draft.addComputerOnboardingError, guidance)
+        XCTAssertEqual(draft.pendingPairingCompletion, .finish)
+
+        navigation.devicePath = []
+        navigation.push(.addComputer, usesDevicePath: true)
+        XCTAssertNil(draft.addComputerError)
+        XCTAssertNil(draft.addComputerErrorRoute)
+        XCTAssertNil(draft.addComputerOnboardingError)
+        XCTAssertNil(draft.pendingPairingCompletion)
+    }
+
     func testRootWorkbenchPresentationKeepsTabBarAfterForgettingComputer() {
         var presentation = RootWorkbenchPresentation()
 
@@ -587,17 +621,32 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         func assertTopControllerRendered(
             in nav: UINavigationController,
             expectedCount: Int,
+            expectedTitle: String? = nil,
             context: String
         ) throws {
+            // UIKit 先改栈深度，SwiftUI 随后回写 path。需等可见控制器和路径都完成
+            // 转场，再模拟下一次点按，否则上次 pop 的回写可能覆盖下一次 push。
             let settled = waitUntil {
                 nav.viewControllers.count == expectedCount
+                    && navigation.devicePath.count + 1 == expectedCount
+                    && nav.visibleViewController === nav.topViewController
+                    && nav.topViewController?.viewIfLoaded?.window != nil
                     && nav.transitionCoordinator == nil
                     && !(nav.topViewController?.view.subviews.isEmpty ?? true)
                     && !((nav.topViewController?.navigationItem.title ?? "").isEmpty)
+                    && (expectedTitle == nil || nav.topViewController?.navigationItem.title == expectedTitle)
+            }
+            if settled {
+                var nextRunLoop = false
+                DispatchQueue.main.async { nextRunLoop = true }
+                XCTAssertTrue(waitUntil { nextRunLoop })
             }
             XCTAssertTrue(settled, "\(context): 顶层页面应完成转场并带标题和内容子视图")
             let top = try XCTUnwrap(nav.topViewController, context)
             XCTAssertEqual(nav.viewControllers.count, expectedCount, context)
+            if let expectedTitle {
+                XCTAssertEqual(top.navigationItem.title, expectedTitle, context)
+            }
             XCTAssertFalse((top.navigationItem.title ?? "").isEmpty, "\(context): 顶层不应无导航标题")
             XCTAssertFalse(top.view.subviews.isEmpty, "\(context): 顶层不应为空内容视图")
         }
@@ -616,13 +665,21 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         navigation.devicePath = [.addComputer]
         try assertTopControllerRendered(in: nav, expectedCount: 2, context: "再次进入添加电脑页")
         navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
-        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "添加电脑扫 Mimi 码替换为中转页")
+        try assertTopControllerRendered(
+            in: nav, expectedCount: 2,
+            expectedTitle: L10n.text("ui.managed_subscription_title"),
+            context: "添加电脑扫 Mimi 码替换为中转页"
+        )
         navigation.devicePath = []
         try assertTopControllerRendered(in: nav, expectedCount: 1, context: "从中转页返回设备首页")
 
         // 3. 设备首页重新配对扫 Mimi 码 -> 通过 devicePath 推出中转配置页并可正常返回。
         navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
-        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "设备首页重扫 Mimi 码推出中转页")
+        try assertTopControllerRendered(
+            in: nav, expectedCount: 2,
+            expectedTitle: L10n.text("ui.managed_subscription_title"),
+            context: "设备首页重扫 Mimi 码推出中转页"
+        )
         navigation.devicePath = []
         try assertTopControllerRendered(in: nav, expectedCount: 1, context: "首页重扫中转页返回设备首页")
     }
@@ -659,15 +716,211 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         }
     }
 
+    func testCompactScannerManualConnectionAndManagedRecoverySurviveWidening() {
+        let navigation = SettingsNavigationState(isWorkbench: true)
+        navigation.mePath = [.connection]
+        let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        let repair = ConnectionQRCodeScanIntent.repairCurrentProfile(expectedProfileID: "current")
+        var requestedManualConnection = false
+        scanner.request(
+            repair, from: .connectionSettings,
+            onChooseManualConnection: { _ in requestedManualConnection = true },
+            onDismiss: {
+                if requestedManualConnection { navigation.openManualConnectionInDevices() }
+            }
+        )
+        scanner.chooseManualConnection(for: repair)
+        scanner.dismiss()
+        XCTAssertEqual(navigation.mePath, [.connection])
+        scanner.didDismiss(from: .connectionSettings)
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer])
+
+        navigation.migrateDevicesToCompact()
+        scanner.request(.addConnectionProfile, from: .addComputer)
+        scanner.openManagedConnection {
+            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+        }
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer])
+        scanner.didDismiss(from: .addComputer)
+        XCTAssertNil(scanner.managedConnectionHost)
+        XCTAssertEqual(navigation.mePath, [.connection, .addComputer, .managedConnection])
+        navigation.migrateDevicesToWide()
+        XCTAssertEqual(navigation.devicePath, [.addComputer, .managedConnection])
+    }
+
+    func testCompactMimiScanReplacesAddComputerAndFollowsTheActiveHost() {
+        for activeID in ["paired", "different"] {
+            let navigation = SettingsNavigationState(isWorkbench: true)
+            navigation.mePath = [.connection, .addComputer]
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: true, isPresentedInScanner: true, wantsMimiRelaySetup: true,
+                mode: .addComputer, isPresentedInSettingsSheet: true, activeProfileID: "paired",
+                usesDevicePath: navigation.isWorkbench
+            )
+            XCTAssertEqual(completion, .managedInDevices("paired"))
+            let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+            scanner.request(.addConnectionProfile, from: .addComputer, onDismiss: {
+                navigation.finishPairingInDevices(completion, activeProfileID: activeID)
+            })
+            scanner.dismiss()
+            scanner.didDismiss(from: .addComputer)
+            let expected: [SettingsDestination] = activeID == "paired" ? [.managedConnection] : []
+            XCTAssertEqual(navigation.mePath, [.connection] + expected)
+            XCTAssertNil(scanner.managedConnectionHost)
+            navigation.migrateDevicesToWide()
+            XCTAssertEqual(navigation.devicePath, expected)
+            navigation.migrateDevicesToCompact()
+            XCTAssertEqual(navigation.mePath, [.connection] + expected)
+        }
+    }
+
     func testPendingRelaySetupTriggerTracksScannerCoverLifecycle() {
-        let presenting = UnifiedWorkbenchShell.PendingRelaySetupTrigger(
-            profileID: "mac-1",
-            isScannerCoverPresented: true
+        typealias Host = UnifiedWorkbenchShell.PendingDeviceRouteHost
+        let presenting = Host.resolve(
+            usesCompactNavigation: true, sheet: .me, lastPresentedSheet: .me, settingsModalIsPresented: true
         )
-        let dismissed = UnifiedWorkbenchShell.PendingRelaySetupTrigger(
-            profileID: "mac-1",
-            isScannerCoverPresented: false
+        let dismissed = Host.resolve(
+            usesCompactNavigation: true, sheet: .me, lastPresentedSheet: .me, settingsModalIsPresented: false
         )
-        XCTAssertNotEqual(presenting, dismissed)
+        XCTAssertEqual(presenting, .blocked)
+        XCTAssertEqual(dismissed, .compact)
+        XCTAssertNotEqual(
+            UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: presenting),
+            UnifiedWorkbenchShell.PendingRelaySetupTrigger(profileID: "mac-1", host: dismissed)
+        )
+    }
+
+    func testRelaySetupWaitsForSheetDismissalAndReplaysOnce() async throws {
+        typealias Host = UnifiedWorkbenchShell.PendingDeviceRouteHost
+        let suite = "DeferredDeviceRoutes.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "paired", displayName: "Mac", endpoint: "https://paired.example.invalid", lastSuccessfulAt: nil
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let vault = TokenStore(keychain: TestKeychainOperations())
+        try vault.save(UUID().uuidString, profileID: profile.id)
+        let app = AppStore(defaults: defaults, tokenStore: vault, prefersLocalConnection: false)
+        XCTAssertEqual(app.activeConnectionProfileID, profile.id)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+
+        for destination in [WorkbenchSheetDestination.settings, .newSession] {
+            var sheet = WorkbenchSheetPresentationState()
+            sheet.present(destination)
+            store.mimiRelaySetupProfileID = profile.id
+            for isDismissing in [false, true] {
+                if isDismissing { sheet.replace(with: nil) }
+                let host = Host.resolve(
+                    usesCompactNavigation: true, sheet: sheet.presentation?.destination,
+                    lastPresentedSheet: destination, settingsModalIsPresented: false
+                )
+                XCTAssertEqual(host, .blocked)
+                XCTAssertFalse(host.consumeRelaySetup(from: store))
+                XCTAssertEqual(store.mimiRelaySetupProfileID, profile.id)
+            }
+
+            let host = Host.resolve(
+                usesCompactNavigation: destination == .settings, sheet: nil,
+                lastPresentedSheet: nil, settingsModalIsPresented: false
+            )
+            XCTAssertEqual(host, destination == .settings ? .compact : .wide)
+            XCTAssertTrue(host.consumeRelaySetup(from: store))
+            XCTAssertFalse(host.consumeRelaySetup(from: store))
+        }
+
+        store.mimiRelaySetupProfileID = "previous"
+        XCTAssertFalse(Host.wide.consumeRelaySetup(from: store))
+        XCTAssertNil(store.mimiRelaySetupProfileID)
+    }
+
+    func testMeSettingsSectionsGroupSessionAppAndMoreEntries() {
+        XCTAssertEqual(
+            SettingsMeSection.orderedSections,
+            [.remainingQuota, .sessionPreferences, .appPreferences, .more]
+        )
+        XCTAssertEqual(SettingsMeSection.remainingQuota.titleKey, "ui.remaining_quota")
+        XCTAssertEqual(SettingsMeSection.sessionPreferences.titleKey, "ui.session_preferences")
+        XCTAssertEqual(SettingsMeSection.appPreferences.titleKey, "ui.app_preferences")
+        XCTAssertEqual(SettingsMeSection.more.titleKey, "ui.more")
+
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .remainingQuota, hasCommunityContact: true),
+            [.quota]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .sessionPreferences, hasCommunityContact: true),
+            [.defaultModels, .defaultPermissions, .defaultSendMethod]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .appPreferences, hasCommunityContact: true),
+            [.appearance, .language]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .more, hasCommunityContact: false),
+            [.diagnostics, .advanced, .about]
+        )
+        XCTAssertEqual(
+            SettingsMeSection.items(in: .more, hasCommunityContact: true),
+            [.diagnostics, .advanced, .about, .community]
+        )
+    }
+
+    func testQuotaHeaderComputerNameOnlyDisplaysWhenConfiguredWithNonEmptyName() {
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: false,
+                currentProfileDisplayName: "Studio Mac"
+            )
+        )
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: nil
+            )
+        )
+        XCTAssertNil(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: "   \n  "
+            )
+        )
+        XCTAssertEqual(
+            SettingsView.quotaHeaderComputerName(
+                isConfigured: true,
+                currentProfileDisplayName: "  Studio Mac  "
+            ),
+            "Studio Mac"
+        )
+    }
+
+    func testDeviceNotificationRowShowsPreferenceInsteadOfBindingToCurrentComputer() {
+        for key in ["ui.push_disable_incomplete", "ui.push_status_waiting", "ui.push_status_on", "ui.push_partial"] {
+            let status = L10n.text(key)
+            let row = DeviceNotificationRowPresentation.resolve(statusDescription: status)
+            XCTAssertEqual(row.title, L10n.text("ui.push_lock_screen_approval"))
+            XCTAssertEqual(row.value, status)
+            XCTAssertNil(row.footer)
+        }
+    }
+
+    func testSettingsNavigationPushTargetsDeviceOrMePathWithoutDuplicates() {
+        let navigation = SettingsNavigationState()
+
+        navigation.push(.tailcat, usesDevicePath: true)
+        navigation.push(.tailcat, usesDevicePath: true)
+        XCTAssertEqual(navigation.devicePath, [.tailcat])
+        XCTAssertEqual(navigation.mePath, [])
+
+        navigation.push(.tailcat, usesDevicePath: false)
+        navigation.push(.tailcat, usesDevicePath: false)
+        XCTAssertEqual(navigation.devicePath, [.tailcat])
+        XCTAssertEqual(navigation.mePath, [.tailcat])
     }
 }

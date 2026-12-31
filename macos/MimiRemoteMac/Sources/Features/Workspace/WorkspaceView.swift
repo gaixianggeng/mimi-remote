@@ -5,6 +5,7 @@ struct WorkspaceView: View {
     @Environment(\.openSettings) private var openSettings
     @State private var narrow = false
     @State private var opensNarrowSidebar = false
+    @State private var compactToolbar = false
     @State private var restart = false
     @State private var visible = true
     @State private var reading = false
@@ -32,11 +33,13 @@ struct WorkspaceView: View {
                     .navigationTitle("Mimi Remote Mac")
             } else {
                 NavigationSplitView(columnVisibility: columns) {
-                    sidebar
+                    WorkspaceSidebar(store: store, showsClients: polling.active && polling.ready)
                         .navigationSplitViewColumnWidth(min: 168, ideal: 196, max: 240)
                 } detail: {
                     content
-                        .navigationTitle(workspace.page.title)
+                        .onGeometryChange(for: Bool.self) { $0.size.width < 800 } action: { compactToolbar = $0 }
+                        .navigationTitle(showsCover ? "" : workspace.page.title)
+                        .toolbarBackground(showsCover ? .hidden : .automatic, for: .windowToolbar)
                         .toolbar { workspaceToolbar }
                 }
                 .navigationSplitViewStyle(.balanced)
@@ -108,43 +111,8 @@ struct WorkspaceView: View {
         }
     }
 
-    private var sidebar: some View {
-        List(selection: Binding<WorkspacePage?>(
-            get: { workspace.page },
-            set: { if let page = $0 { workspace.navigate(page) } }
-        )) {
-            Section(workspace.isDemo ? "Mimi Remote · 演示" : "Mimi Remote") {
-                ForEach(WorkspacePage.allCases) { page in
-                    WorkspaceLabel(page: page, selected: workspace.page == page)
-                        .tag(page)
-                        .padding(.vertical, 4)
-                        .accessibilityIdentifier("workspace.\(page)")
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 6) {
-                Button {
-                    workspace.navigate(.overview)
-                } label: {
-                    Label(store.lifecycle.title, systemImage: store.lifecycle.symbolName)
-                        .foregroundStyle(store.lifecycle == .ready ? Color.mimiSuccess : .secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                Divider()
-                SettingsLink {
-                    Label("设置", systemImage: "gearshape")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 5)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 12)
-        }
+    private var showsCover: Bool {
+        workspace.page == .overview && store.lifecycle == .ready && workspace.returnTransport == nil
     }
 
     @ViewBuilder private var content: some View {
@@ -162,7 +130,7 @@ struct WorkspaceView: View {
                 Divider()
             }
             switch workspace.page {
-            case .overview: DashboardView(store: store)
+            case .overview: DashboardView(store: store, compact: columns.wrappedValue == .detailOnly)
             case .sessions: SessionsWindowView(host: store, store: workspace.sessions)
             case .connections: ModuleBrowser(store: store, group: .connections, selection: $workspace.networks)
             case .assistants: ModuleBrowser(store: store, group: .agents, selection: $workspace.agents)
@@ -173,23 +141,31 @@ struct WorkspaceView: View {
     }
 
     @ToolbarContentBuilder private var workspaceToolbar: some ToolbarContent {
-        if workspace.page == .overview || workspace.page == .connections || workspace.page == .assistants {
-            ToolbarItem {
-                Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
-                    .keyboardShortcut("r")
-                    .disabled(reading || store.isRefreshingStatus || store.isBusy)
-                    .help("刷新状态 (⌘R)")
-            }
+        if showsCover {
+            if #available(macOS 26, *) { ToolbarSpacer(.flexible, placement: .automatic) }
         }
-        if workspace.page == .connections {
-            ToolbarItem {
-                Button("配对设备", systemImage: "qrcode") { store.presentPairing() }
-                    .disabled(store.isBusy)
+        if !showsCover && workspace.page != .sessions && workspace.page != .diagnostics {
+            ToolbarItem { refreshButton }
+        }
+        if workspace.page == .connections || (showsCover && store.canPair && workspace.sessions.hasRecent(for: store.sessionScope)) {
+            ToolbarItem(placement: .primaryAction) {
+                Button { store.presentPairing() } label: {
+                    let label = Label("配对设备", systemImage: "qrcode")
+                    if showsCover && compactToolbar {
+                        label.labelStyle(.iconOnly)
+                    } else {
+                        label.labelStyle(.titleAndIcon)
+                    }
+                }
+                .disabled(store.isBusy)
+                .accessibilityIdentifier("workspace.pair")
+                .help("配对设备 (⇧⌘P)")
             }
         }
         if workspace.page == .overview || workspace.page == .diagnostics {
-            ToolbarItem {
-                Menu("服务操作", systemImage: "ellipsis.circle") {
+            ToolbarItem(placement: .primaryAction) {
+                Menu("服务操作", systemImage: "ellipsis") {
+                    if showsCover { refreshButton }
                     Button("重新启动服务…") { restart = true }
                         .disabled(store.owner != .macApp || store.isBusy)
                     Button("高级设置…") {
@@ -197,9 +173,17 @@ struct WorkspaceView: View {
                         openSettings()
                     }
                 }
+                .menuIndicator(.hidden)
                 .help("服务操作")
             }
         }
+    }
+
+    private var refreshButton: some View {
+        Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
+            .keyboardShortcut("r")
+            .disabled(reading || store.isRefreshingStatus || store.isBusy)
+            .help("刷新状态 (⌘R)")
     }
 
     private func refresh() async {

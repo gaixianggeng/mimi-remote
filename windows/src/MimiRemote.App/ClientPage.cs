@@ -72,5 +72,10 @@ public abstract class ClientPage : Page
     }
     public virtual void ShowDetails(string key) { }
     protected ClientPage() { NavigationCacheMode = NavigationCacheMode.Required; }
-    protected override void OnNavigatedFrom(NavigationEventArgs e) { _ = Model.SetActiveAsync(false); base.OnNavigatedFrom(e); }
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        Model.OnNavigatedFrom();
+        _ = Model.SetActiveAsync(false);
+        base.OnNavigatedFrom(e);
+    }
 }

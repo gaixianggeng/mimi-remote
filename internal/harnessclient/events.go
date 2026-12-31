@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -298,12 +299,13 @@ func websocketURL(baseURL, path string) (string, error) {
 }
 
 var streamSequence atomic.Uint64
+var streamIDReplacer = strings.NewReplacer("/", "-", "$", "")
 
 // newStreamID 生成连接内唯一的订阅编号。用 endpoint 前缀便于在日志里分辨，
 // 但日志本身不应打印 streamId 之外的会话标识。
 func newStreamID(endpoint string) string {
-	sanitized := strings.NewReplacer("/", "-", "$", "").Replace(endpoint)
-	return fmt.Sprintf("%s-%d", sanitized, streamSequence.Add(1))
+	sanitized := streamIDReplacer.Replace(endpoint)
+	return sanitized + "-" + strconv.FormatUint(streamSequence.Add(1), 10)
 }
 
 // API 路径前缀。

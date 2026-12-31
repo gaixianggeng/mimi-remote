@@ -16,6 +16,12 @@ struct ConversationTimelineReducer {
         case incrementalFragments
     }
 
+    /// 游标明确给出了整页的相邻窗口。相同或估算的时间戳不能替代这个顺序。
+    struct PageAnchors {
+        let olderTurns: Set<TurnID>
+        let newerTurns: Set<TurnID>
+    }
+
     struct RebaseResult {
         let messages: [ConversationMessage]
         let stableIDAliases: [MessageID: UUID]
@@ -34,7 +40,8 @@ struct ConversationTimelineReducer {
         current rawCurrent: [ConversationMessage],
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
         snapshotOrdering: SnapshotOrdering = .authoritative,
-        resumesStreamingItems: Bool = false
+        resumesStreamingItems: Bool = false,
+        pageAnchors: PageAnchors? = nil
     ) -> RebaseResult {
         let snapshot = deduplicatedSnapshot(rawSnapshot)
         let current = reconcilingLocalUserEchoes(rawCurrent, with: snapshot)
@@ -72,7 +79,11 @@ struct ConversationTimelineReducer {
             } else {
                 candidates = []
             }
-            if let match = candidates.first(where: { !consumedCurrentIndices.contains($0) }) {
+            if let match = candidates.first(where: { index in
+                let local = current[index]
+                return !consumedCurrentIndices.contains(index)
+                    && (local.userDelivery != .desktopQueued || (item.role == .user && item.clientMessageID == local.clientMessageID))
+            }) {
                 matchedCurrentBySnapshotIndex[snapshotIndex] = match
                 consumedCurrentIndices.insert(match)
             }
@@ -146,6 +157,7 @@ struct ConversationTimelineReducer {
         if matchedCurrentBySnapshotIndex.count < snapshot.count {
             for index in current.indices where !consumedCurrentIndices.contains(index) {
                 let local = current[index]
+                guard local.userDelivery != .desktopQueued else { continue }
                 if local.sendStatus != .confirmed || (local.role == .user && local.clientMessageID != nil) {
                     echoIndices[local.role, default: []].append(index)
                 }
@@ -265,6 +277,23 @@ struct ConversationTimelineReducer {
             if snapshotOrdering == .authoritative
                 || nodes[pair.0].message.turnID == nodes[pair.1].message.turnID {
                 addEdge(pair.0, pair.1)
+            }
+        }
+
+        if let pageAnchors, let first = snapshotNodeIndices.first, let last = snapshotNodeIndices.last {
+            // 重叠页已有共享节点。排他游标返回的独立页则接到旧窗口末尾和新窗口开头。
+            let turns = Set(snapshot.compactMap(\.turnID))
+            if turns.isDisjoint(with: pageAnchors.olderTurns),
+               let left = keptCurrentNodeIndices.last(where: { index in
+                   nodes[index].message.turnID.map(pageAnchors.olderTurns.contains) == true
+               }) {
+                addEdge(left, first)
+            }
+            if turns.isDisjoint(with: pageAnchors.newerTurns),
+               let right = keptCurrentNodeIndices.first(where: { index in
+                   nodes[index].message.turnID.map(pageAnchors.newerTurns.contains) == true
+               }) {
+                addEdge(last, right)
             }
         }
 
@@ -428,13 +457,48 @@ struct ConversationTimelineReducer {
     }
 
     private func deduplicatedSnapshot(_ snapshot: [ConversationMessage]) -> [ConversationMessage] {
-        var seenUUIDs = Set<UUID>()
-        var seenPrimaryKeys = Set<String>()
-        return snapshot.filter { message in
-            guard seenUUIDs.insert(message.id).inserted else { return false }
-            guard let key = primaryKey(for: message) else { return true }
-            return seenPrimaryKeys.insert(key).inserted
+        var keptIndices: [Int] = []
+        keptIndices.reserveCapacity(snapshot.count)
+        var removed = Set<Int>()
+        var keptIndexByUUID: [UUID: Int] = [:]
+        var keptIndexByPrimaryKey: [String: Int] = [:]
+
+        for index in snapshot.indices {
+            let message = snapshot[index]
+            let key = primaryKey(for: message)
+            var duplicateIndices: [Int] = []
+            if let uuidIndex = keptIndexByUUID[message.id] {
+                duplicateIndices.append(uuidIndex)
+            }
+            if let key, let keyIndex = keptIndexByPrimaryKey[key], !duplicateIndices.contains(keyIndex) {
+                duplicateIndices.append(keyIndex)
+            }
+            if !duplicateIndices.isEmpty {
+                // 同一快照里同时出现无序号 summary 占位与带规范 timelineOrdinal 的分页项时，
+                // 必须保留规范项及其所在位置，不能把 summary 锁在过程项之前并丢掉规范序号。
+                guard message.timelineOrdinal != nil,
+                      duplicateIndices.allSatisfy({ snapshot[$0].timelineOrdinal == nil }) else {
+                    continue
+                }
+                for duplicateIndex in duplicateIndices {
+                    let previous = snapshot[duplicateIndex]
+                    removed.insert(duplicateIndex)
+                    if keptIndexByUUID[previous.id] == duplicateIndex {
+                        keptIndexByUUID.removeValue(forKey: previous.id)
+                    }
+                    if let previousKey = primaryKey(for: previous),
+                       keptIndexByPrimaryKey[previousKey] == duplicateIndex {
+                        keptIndexByPrimaryKey.removeValue(forKey: previousKey)
+                    }
+                }
+            }
+            keptIndices.append(index)
+            keptIndexByUUID[message.id] = index
+            if let key {
+                keptIndexByPrimaryKey[key] = index
+            }
         }
+        return keptIndices.compactMap { removed.contains($0) ? nil : snapshot[$0] }
     }
 
     private func mergedMessage(

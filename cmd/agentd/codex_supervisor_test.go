@@ -95,7 +95,7 @@ func newHarnessCatalogFixture(t *testing.T, catalog http.HandlerFunc) config.Dee
 	token := filepath.Join(t.TempDir(), "harness-token")
 	configtest.CreatePrivateFile(t, token, []byte("harness-fixture"))
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/session/modelCatalog", catalog)
+	mux.HandleFunc("/api/models/catalog", catalog)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "harness", Value: "fixture"})
 		w.WriteHeader(http.StatusSeeOther)

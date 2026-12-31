@@ -13,6 +13,9 @@ enum SessionAttentionPolicy {
         _ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()
     ) -> Bool {
         if members[session] == .attention { return true }
+        if session.writerHeldElsewhere == true && session.externalWaitingReason != nil {
+            return true
+        }
         let state = session.activityState
         if state.needsYou {
             return true

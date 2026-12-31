@@ -4,6 +4,147 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    #if DEBUG
+    func testLateRunningSessionWaitsForExplicitStartAcrossRefreshes() async throws {
+        var config = DebugWorkspacePerfClientConfig(workspaceCount: 2, sessionsPerWorkspace: 11)
+        config.pageDelayMilliseconds = 0
+        config.lateRunningSession = true
+        let client = DebugWorkspacePerfAPIClient(config: config)
+        let first = client.seededWorkspaces[0]
+        func read() async throws -> [AgentSession] {
+            let page = try await client.sessionsPage(
+                workspace: first, runtimeProvider: "codex", cursor: nil, limit: 20, consistency: .authoritative
+            )
+            XCTAssertFalse(page.hasMore)
+            return page.sessions
+        }
+        for _ in 0..<3 {
+            let rows = try await read()
+            XCTAssertEqual(rows.count, 10)
+        }
+        client.startLateSession()
+        let started = try await read()
+        XCTAssertEqual(started.count, 11)
+        XCTAssertTrue(try XCTUnwrap(started.last).activityState.isRunning)
+        let other = client.syntheticSessions(for: client.seededWorkspaces[1], runtimeProvider: "codex")
+        XCTAssertFalse(try XCTUnwrap(other.last).activityState.isRunning)
+        client.resetState()
+        let reset = try await read()
+        XCTAssertEqual(reset.count, 10)
+    }
+    #endif
+
+    func testSingleRuntimeFirstPageReplacesOnlyOlderMergedMembership() async throws {
+        let project = makeProject(id: "workspace_late_codex")
+        let previous = makeSession(
+            id: "previous", projectID: project.id, title: "已结束", status: "history", source: "codex"
+        )
+        let running = makeSession(
+            id: "running", projectID: project.id, title: "进行中", status: "running", source: "codex",
+            runtimeProvider: "codex", activeTurnID: "turn", updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        let client = MutableSessionPageClient(projects: [project], page: SessionsPage(sessions: [previous]))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let mixed = WorkspaceMergedPresentationKey(
+            hostScope: store.appStore.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.codex]
+        )
+        let single = WorkspaceSessionPresentationKey(
+            hostScope: mixed.hostScope, workspaceID: project.id, workspacePath: project.path, runtimeProvider: "codex"
+        )
+        func visibleIDs() -> [SessionID] {
+            coordinator.projection(for: mixed, sessionStore: store).visibleSessions.map(\.id)
+        }
+        func readSingle() async throws -> SessionsPage {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: project.id, runtimeProvider: "codex", cursor: nil,
+                limit: 20, restartFromFirst: true, preservesWireOrder: true
+            )
+        }
+
+        await coordinator.refresh(project: project, key: mixed, sessionStore: store)
+        XCTAssertFalse(coordinator.needsInitialPages(for: mixed))
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        client.page = SessionsPage(sessions: [running, previous])
+        let live = try await readSingle()
+        XCTAssertEqual(live.sessions.map(\.id), [running.id, previous.id])
+        XCTAssertEqual(visibleIDs(), [previous.id], "末页不能凭缓存时间或运行标记复活会话")
+        let wrongScope = WorkspaceSessionPresentationKey(
+            hostScope: single.hostScope, workspaceID: project.id, workspacePath: "/other", runtimeProvider: "codex"
+        )
+        coordinator.applySingleRuntimeFirstPage(live, for: wrongScope, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        coordinator.cancelActiveRefresh(forWorkspaceID: project.id)
+        XCTAssertEqual(visibleIDs(), [running.id, previous.id])
+        XCTAssertFalse(coordinator.needsInitialPages(for: mixed))
+        XCTAssertEqual(client.requestedSessionCursors.count, 2, "切回已有列表不追加请求")
+
+        client.page = SessionsPage(sessions: [previous])
+        let deleted = try await readSingle()
+        coordinator.applySingleRuntimeFirstPage(deleted, for: single, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id])
+        coordinator.applySingleRuntimeFirstPage(live, for: single, to: mixed, sessionStore: store)
+        XCTAssertEqual(visibleIDs(), [previous.id], "迟到首屏不能覆盖已确认的删除")
+    }
+
+    func testMergedWindowKeepsRunningSessionBeyondTwentyWithoutLosingPagination() {
+        let host = makeIsolatedAppStore().activeHostScope
+        var engine = WorkspaceMergedSessionEngine(hostScope: host, enabledRuntimes: [.codex, .agy])
+        let recent = (0..<20).map { index in
+            let runtime = index.isMultiple(of: 2) ? "codex" : "agy"
+            return makeSession(
+                id: "recent-\(index)", projectID: "workspace", title: "近期 \(index)", status: "history",
+                source: runtime, runtimeProvider: runtime, updatedAt: Date(timeIntervalSince1970: Double(100 - index))
+            )
+        }
+        var running = makeSession(
+            id: "running", projectID: "workspace", title: "较早开始", status: "running", source: "codex",
+            runtimeProvider: "codex", activeTurnID: "turn", updatedAt: Date(timeIntervalSince1970: 5)
+        )
+        let all = recent + [running]
+        let preview = engine.projection(targetVisibleCount: 20, cachedFallbackSessions: all)
+        let expected = Set(recent.prefix(19).map(\.id) + [running.id])
+        XCTAssertEqual(Set(preview.visibleSessions.map(\.id)), expected)
+        for runtime in [WorkspaceSessionRuntimeChoice.codex, .agy] {
+            let rows = all.filter { $0.runtimeProvider == runtime.runtimeProvider }
+            engine.ingestPage(
+                runtime: runtime,
+                page: SessionsPage(sessions: rows, listMeta: SessionListMeta(complete: true)), isRefresh: true
+            )
+        }
+        let key = CanonicalSessionKey(session: running, hostScope: host)
+        let first = engine.projection(targetVisibleCount: 20, cachedFallbackSessions: all)
+        XCTAssertEqual(first.visibleSessions.count, 20)
+        XCTAssertEqual(Set(first.visibleSessions.map(\.id)), expected)
+        XCTAssertEqual(first.visibleSessions.filter { $0.activityState.isRunning }.map(\.id), [running.id])
+        XCTAssertEqual(first.strictCommittedCount, 21)
+        XCTAssertTrue(first.canLoadMore)
+        let expanded = engine.projection(targetVisibleCount: 40, cachedFallbackSessions: all)
+        XCTAssertEqual(expanded.visibleSessions.map(\.id), all.map(\.id))
+        XCTAssertFalse(expanded.canLoadMore)
+
+        running.activeTurnID = nil
+        running.status = SessionStatus.completed.rawValue
+        let finished = engine.projection(targetVisibleCount: 20, canonicalByKey: [key: running])
+        XCTAssertEqual(finished.visibleSessions.map(\.id), recent.map(\.id))
+        let archived = engine.projection(targetVisibleCount: 20, archivedKeys: [key])
+        XCTAssertEqual(archived.visibleSessions.map(\.id), recent.map(\.id))
+        XCTAssertFalse(archived.canLoadMore)
+
+        running.status = SessionStatus.waitingForApproval.rawValue
+        let waiting = engine.projection(targetVisibleCount: 20, canonicalByKey: [key: running])
+        XCTAssertEqual(Set(waiting.visibleSessions.map(\.id)), expected)
+        XCTAssertEqual(waiting.visibleSessions.filter { $0.activityState.needsYou }.map(\.id), [running.id])
+    }
+
     func testWorkspaceNeighborPrefetchWaitsForEachRuntimeSpecificFirstPage() {
         XCTAssertTrue(
             WorkspaceSessionPresentation.needsFirstPagePrefetch(cachedPageState: nil),
@@ -1095,6 +1236,84 @@ extension ConversationDataFlowTests {
 
 @MainActor
 extension WorkspaceStripPresentationTests {
+    func testAgyWorkspaceFailureWithAndWithoutSavedRows() async throws {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        let suite = "WorkspaceAgyRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        let now = Date()
+        let saved = makeSession(
+            id: "agy-example", projectID: "demo", title: "Review workspace changes",
+            status: SessionStatus.completed.rawValue, source: "agy", runtimeProvider: "agy", updatedAt: now
+        )
+        let error = CodexAppServerConnectionError.outcomeUnknown(method: "initialize", id: .int(1), cause: "timeout")
+        guard case .failed(let message) = workspaceSessionLoadFailureDisposition(error, runtimeProvider: "agy") else {
+            return XCTFail("Antigravity handshake failures must be retryable")
+        }
+        for hasRows in [false, true] {
+            var retries = 0
+            let width: CGFloat = hasRows ? 744 : 390
+            let height: CGFloat = 540
+            let view = WorkspaceDetailView(
+                statusLine: EmptyView(), showsStatusLine: false, showsInlineRuntimePicker: false,
+                recentSessions: hasRows ? [saved] : [], unreadHistorySessionIDs: [], sessionLoadState: .failed(message),
+                hasInitialSessionContent: hasRows, canLoadMoreSessions: false, browseScope: .constant(.single(.agy)),
+                confirmedRuntimeProviders: ["agy", "claude"], onRetryUnavailable: { _ in false },
+                currentDate: { now }, onRefreshSessions: { retries += 1 }, onLoadMoreSessions: {},
+                onStartSession: { _ in }, onOpenSession: { _ in }
+            )
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.compactWorkspaceWidth, width)
+            .environment(\.workbenchHasCompactTabBar, width < 600)
+            .environment(\.colorScheme, hasRows ? .dark : .light)
+            .frame(width: width, height: height)
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            func element(_ name: String) -> NSObject? {
+                findAccessibilityElement(identifier: "workspace.\(name)", in: host.view)
+            }
+            let ready = await waitUntil(timeout: .seconds(4)) {
+                window.layoutIfNeeded()
+                host.view.layoutIfNeeded()
+                return element("runtimeRetry")?.accessibilityFrame.isEmpty == false
+                    && (!hasRows || element("session.agy-example")?.accessibilityFrame.isEmpty == false)
+            }
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = hasRows ? "workspace-agy-saved" : "workspace-agy-empty"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            XCTAssertTrue(ready)
+            let retry = try XCTUnwrap(element("runtimeRetry"))
+            XCTAssertEqual(retry.accessibilityLabel, L10n.text("ui.reload"))
+            if hasRows {
+                let firstRow = try XCTUnwrap(element("session.agy-example"))
+                XCTAssertLessThanOrEqual(retry.accessibilityFrame.maxY, firstRow.accessibilityFrame.minY)
+            }
+            XCTAssertTrue(retry.accessibilityActivate())
+            let invoked = await waitUntil(timeout: .seconds(1)) { retries == 1 }
+            XCTAssertTrue(invoked)
+        }
+    }
+
     func testTabletDirectoryScopeAndContinuousRecentSessions() async throws {
         let now = Date(timeIntervalSince1970: 1_785_105_600)
         let sessions = [("整理项目笔记", 2), ("检查界面布局", 14), ("更新工作区设置", 16)].map { title, hours in

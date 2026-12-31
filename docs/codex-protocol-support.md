@@ -45,14 +45,14 @@ WebSocket 的修订窗口、共享 fixtures 和更新命令见
 
 ## 当前开放能力
 
-Go Gateway 当前开放 31 个 client frame method，其中 `initialized` 是 notification，其余是 request：
+Go Gateway 当前开放 32 个 client frame method，其中 `initialized` 是 notification，其余是 request。
 
 | 能力 | 方法 |
 | --- | --- |
 | 初始化 | `initialize`、`initialized` |
 | 会话列表、搜索与生命周期 | `thread/list`、`thread/search`、`thread/start`、`thread/resume`、`thread/fork`、`thread/archive`、`thread/unarchive` |
 | 分页历史 | `thread/read`、`thread/turns/list`、`thread/items/list` |
-| 官方队列 | `thread/queue/add`、`thread/queue/list` |
+| 官方队列 | `thread/queue/add`、`thread/queue/list`、`thread/queue/start`（仅限指定消息） |
 | 会话管理 | `thread/name/set`、`thread/compact/start`、`thread/unsubscribe`、`thread/settings/update` |
 | 目标任务 | `thread/goal/get`、`thread/goal/set`、`thread/goal/clear` |
 | Review | `review/start` |
@@ -102,6 +102,23 @@ Claude bridge 必须通过标准 `--version` 门禁才会被标记为可用；�
 - 只允许 `inline`，不允许创建未进入授权缓存的 detached review thread；
 - 允许未提交改动、base branch、commit 三类 target；
 - 不允许 custom target，避免自由提示词绕过 `turn/start` 的沙盒和审批策略改写。
+
+### 本机 Codex 会话在手机上继续
+
+同一会话只能有一个写入方。电脑端持有当前任务时，Mimi 可以用 `thread/queue/add` 排队。排队成功不会转移控制权。只有 Mimi 持有当前回合、本地消息仍在等待且没有跨越权限变更时，才能点「引导」调用 `turn/steer`。已入服务端队列的消息保留原回执，不能靠删除后重发来插入当前回合。
+
+- **新开会话**。手机用 `thread/turns/list` 按时间倒序找到最近一个 `completed` 回合，把它的 ID 作为 `thread/fork.lastTurnId`。没有完整回合就保留草稿并提示等待。只对新会话调用 `thread/name/set`，默认标题为「mimi · 原标题」。原会话继续运行，队列和后续回复留在原会话。默认共用工作目录，两个任务都可能修改相同文件。用户可选独立 Git 工作树，未提交的修改不会一起带过去。
+- **接回原会话**。在电脑输入区点「…」后选择「接回原会话」。预览和检查只读。远程退出默认关闭，需用户在 Mimi Remote Mac 的「设置 → 高级」允许已配对设备退出 ChatGPT。手机另行确认后，Mac 才请求正常退出。退出影响该应用的所有窗口，包括 Mimi 无权列出的任务。保存提示、拒绝、重启和超时都不会触发强制退出。旧版主机或未开启权限时可手动退出再检查，也可以留在原会话排队。
+- **选择恢复范围**。手机优先核对当前会话、已知运行中的会话和最近列表，单次最多检查 64 个授权会话。无法完整核对时显示提示。退出前再次检查。只有同一工作目录、同一回合从未结束变成带结束时间的 `interrupted` 且目标状态允许继续，才默认勾选。此前已中断的当前会话须手动选中。预览中不会调用 `thread/resume`。待恢复列表保存在本次主机连接的内存中，切换主机后失效。
+- **确认后执行**。手机逐项复核并恢复原 ID。普通任务发送一条核对进度后继续的指令，活跃目标由服务端恢复，不重复发指令。若选择「先处理排队消息」，要求已开放 `thread/queue/start`，恢复前后核对队首，再仅发送 `threadId` 和已确认的 `queuedSubmissionId`。不允许省略消息 ID 或附带模型、审批、沙箱覆盖。遇到队首变化、其他写入方或结果未知时，不自动重发。多个任务启动后可并行执行，共用目录时界面会提示。
+
+接回前的预览要求 Codex 通道声明 `app_server_only_reads_v1`。手机对预览和新开会话所需的 `thread/list`、`thread/read` 标记 `mimiAppServerOnly: true`。网关仍执行身份、工作区和写入权限检查，转发前移除标记。这些读取不额外查询本机的占用信息或桌面设置，也不注册或替换原有会话监听。旧网关仍可排队，已打开且已获授权的会话可直接用 `thread/turns/list` 选择新会话边界。需要批量预览时提示更新电脑端。
+
+远程退出走 Mimi 自有的 `POST /api/app-server/desktop-handoff`，仅在 Mac 应用托管、本地 Codex 通道声明 `desktop_handoff_v1` 时使用。请求必须携带正式 Bearer 认证，且属于已登记的可写工作区。查询参数认证、开发免认证、SSH 和自定义共享主目录均不可用。`prepare` 返回的确认凭据 90 秒内有效，一次性绑定当前安装、授权范围、会话和应用实例。`quit` 需要显式确认并重新校验。Mac 助手核实父进程、登录用户、应用位置、签名、本机开关和实例。手机不能选择进程、路径或命令。该通道不连接 ChatGPT 的内部服务。
+
+退出回执为 `waiting`、`unknown` 或丢失时，手机携带本次 `confirmation_id` 和 `confirmed: false`，最多自动查询 3 次 `status`。网关只接受最近一次已消费且未过期的确认，核对原会话和授权范围，只查询应用状态，不再次请求退出，也不替换其他设备的确认。原实例仍在时返回 `waiting`，检测到新实例时返回 `changed` 并停止复查。确认已退出后直接检查中断会话，启动任务仍需用户确认。旧网关不支持复查或始终无法确认时保留手动检查。
+
+2026-12-20 的隔离验证用本机模拟模型、独立测试目录和两个 App Server。桌面侧由测试宿主运行内置 CLI，Mimi 侧分别使用 0.162.0、0.171.0 和 0.179.0-alpha.5.1。新开会话后，原持有端仍报告原回合为 `inProgress`，原队列保留。接回原会话后，另一个服务读取进行中的回合可能得到 `interrupted` 且 `completedAt` 为空，不能据此判断任务已停止。测试中 Mimi 完成后退订，0.162.0 在第 50 秒仍占用，第 65 秒复查时已可接回，另外两版在首次约 0.1 秒复查时已可接回。这些观测不承诺固定释放时间，也没有验证真实 ChatGPT 窗口的显示或退出行为。
 
 ## 反向 Server Request
 
@@ -153,7 +170,7 @@ Gateway 保持 Notification 透明转发，移动客户端第一批明确消费�
 - 账号登录、退出和 token 刷新；
 - Skill 配置写入、Plugin 安装和 Marketplace；
 - realtime voice、remote control；
-- `thread/queue/delete`、`thread/queue/reorder`、`thread/queue/start`、`thread/queue/update`；
+- `thread/queue/delete`、`thread/queue/reorder`、`thread/queue/update`；
 - 已从上游删除的 `thread/rollback`。
 
 这些能力不是“漏做”，而是当前远程安全边界的一部分。需要新增时，必须同时补 Go 参数清洗、thread/cwd 授权、客户端类型化处理和协议测试。

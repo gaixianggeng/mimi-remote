@@ -503,9 +503,96 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
     }
 }
 
+/// 只按存盘顺序和切换菜单使用的连接方式编号。编号不写进档案，也不能作为改名初值。
+struct ConnectionProfileDisplayNames {
+    private var names: [String: String] = [:]
+    private var qualifiers: [String: String] = [:]
+    private var methods: [String: HostSwitchConnectionMethod] = [:]
+    private var reserved = Set<String>()
+
+    init(_ profiles: [ConnectionProfile]) {
+        let groups = Dictionary(grouping: profiles, by: \.displayName)
+        for (name, group) in groups {
+            var counts: [HostSwitchConnectionMethod: Int] = [:]
+            for profile in group {
+                guard group.count > 1 else {
+                    names[profile.id] = name
+                    continue
+                }
+                let method = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+                var ordinal = counts[method, default: 0] + 1
+                // 同一路线先保留所有原名，即使带编号的名字排在后面。
+                while ordinal > 1, let reserved = groups["\(name) (\(ordinal))"],
+                      reserved.contains(where: { HostSwitchConnectionMethod.forHostSwitch(profile: $0) == method }) {
+                    ordinal += 1
+                }
+                counts[method] = ordinal
+                names[profile.id] = ordinal == 1 ? name : "\(name) (\(ordinal))"
+                methods[profile.id] = method
+            }
+        }
+
+        // 不同线路分别编号后，自动编号仍可能和另一条线路的原名重合。
+        var ambiguousNames = Set<String>()
+        for name in names.values where !reserved.insert(name).inserted {
+            ambiguousNames.insert(name)
+        }
+        // 拼接线路后也可能撞上用户自己取的完整名字。保留所有现有名称，只给生成的提示补号。
+        for profile in profiles {
+            guard let name = names[profile.id], ambiguousNames.contains(name) else { continue }
+            let method = methods[profile.id] ?? HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+            methods[profile.id] = method
+            let qualifier = availableQualifier(method.displayTitle, after: name)
+            reserved.insert("\(name) · \(qualifier)")
+            qualifiers[profile.id] = qualifier
+        }
+    }
+
+    private func availableQualifier(_ route: String, after name: String) -> String {
+        var qualifier = route
+        var ordinal = 2
+        while reserved.contains("\(name) · \(qualifier)") {
+            qualifier = "\(route) (\(ordinal))"
+            ordinal += 1
+        }
+        return qualifier
+    }
+
+    /// 没有独立线路标签的提示和确认框，只有在最终显示名相同时才需要补上线路。
+    func standaloneName(for id: String?) -> String? {
+        guard let id, let name = names[id] else { return nil }
+        guard let qualifier = qualifiers[id] else { return name }
+        return "\(name) · \(qualifier)"
+    }
+
+    /// 同行已展示存档线路时用短名。实际线路不同时才需要额外读出存档线路和编号。
+    func spokenNameIfAmbiguous(for id: String, alongside method: HostSwitchConnectionMethod) -> String? {
+        guard methods[id] != method, let name = names[id], let qualifier = qualifiers[id] else { return nil }
+        return L10n.format("ui.host_switch_a11y_name_and_route", name, qualifier)
+    }
+
+    subscript(id: String?) -> String? { id.flatMap { names[$0] } }
+
+    func methodTitle(for id: String) -> String? {
+        qualifiers[id] ?? methods[id]?.displayTitle
+    }
+
+    /// “之前”一行既要保留临时回退所用的线路，也不能在拼接后变成另一台电脑的完整名称。
+    func previousMethodTitle(for id: String, name: String, method: HostSwitchConnectionMethod) -> String {
+        if methods[id] == method, let qualifier = qualifiers[id] { return qualifier }
+        let route = method.displayTitle
+        if qualifiers[id] == nil, !reserved.contains("\(name) · \(route)") { return route }
+        let via = method == .unknown ? route : L10n.format("ui.host_switch_effective_method", route)
+        return availableQualifier(via, after: name)
+    }
+}
+
 struct ConnectionProfileSettingsItem: Identifiable, Equatable {
     let profile: ConnectionProfile
     let isCurrent: Bool
+    let displayName: String
+    let standaloneName: String
+    let methodTitle: String?
 
     var id: String { profile.id }
     var canSwitch: Bool { !isCurrent }
@@ -518,6 +605,7 @@ struct ConnectionProfileSettingsModel: Equatable {
     let savedCount: Int
 
     init(profiles: [ConnectionProfile], activeProfileID: String?) {
+        let names = ConnectionProfileDisplayNames(profiles)
         let items = profiles
             .sorted { lhs, rhs in
                 let lhsDate = lhs.lastSuccessfulAt ?? .distantPast
@@ -525,7 +613,15 @@ struct ConnectionProfileSettingsModel: Equatable {
                 if lhsDate != rhsDate { return lhsDate > rhsDate }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            .map { ConnectionProfileSettingsItem(profile: $0, isCurrent: $0.id == activeProfileID) }
+            .map { profile in
+                ConnectionProfileSettingsItem(
+                    profile: profile,
+                    isCurrent: profile.id == activeProfileID,
+                    displayName: names[profile.id] ?? profile.displayName,
+                    standaloneName: names.standaloneName(for: profile.id) ?? profile.displayName,
+                    methodTitle: names.methodTitle(for: profile.id)
+                )
+            }
         current = items.first(where: \.isCurrent)
         others = items.filter { !$0.isCurrent }
         // 设置概览展示所有已保存设备；当前仍只有一个激活连接。
@@ -589,17 +685,17 @@ struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
     let target: Target
     let displayName: String?
 
-    static func forgettingCurrent(_ profile: ConnectionProfile?) -> Self {
+    static func forgettingCurrent(_ profile: ConnectionProfile?, displayName: String? = nil) -> Self {
         Self(
             target: .current(profileID: profile?.id),
-            displayName: profile?.displayName
+            displayName: displayName ?? profile?.displayName
         )
     }
 
-    static func deletingSavedProfile(_ profile: ConnectionProfile) -> Self {
+    static func deletingSavedProfile(_ profile: ConnectionProfile, displayName: String? = nil) -> Self {
         Self(
             target: .savedProfile(profileID: profile.id),
-            displayName: profile.displayName
+            displayName: displayName ?? profile.displayName
         )
     }
 

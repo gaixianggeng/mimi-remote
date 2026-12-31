@@ -103,7 +103,7 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
         self.assertIn("-skip-testing:MimiRemoteTests/Fixture/testQuarantined", invocations[0]["args"])
         self.assertEqual(invocations[1]["scheme"], "MimiRemotePhysicalUITests")
         self.assertIn(
-            "-only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests",
+            "-only-testing:MimiRemoteUITests/DesktopQueueUITests",
             invocations[1]["args"],
         )
         self.assertIn("已清理", result.stdout)
@@ -114,6 +114,18 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
         self.assertTrue((self.bundle() / "marker").exists())
         self.assertIn("fixture failure summary", result.stdout)
         self.assertIn(str(self.bundle().parent), result.stdout)
+
+    def test_only_split_ui_out_when_requested(self):
+        for code in [0, 65]:
+            with self.subTest(code=code):
+                if self.args_file.exists():
+                    self.args_file.unlink()
+                result = self.run_runner("--core-only", FAKE_STATUS=str(code))
+                self.assertEqual(result.returncode, code, result.stdout)
+                self.assertEqual(len(self.invocations()), 1)
+                self.assertEqual(self.bundle().name, "core.xcresult")
+                self.assertIn("-skip-testing:MimiRemoteTests/Fixture/testQuarantined",
+                              self.invocations()[0]["args"])
 
     def test_ui_failure_keeps_summary_and_original_exit(self):
         result = self.run_runner(FAKE_STATUS="0", FAKE_UI_STATUS="66")

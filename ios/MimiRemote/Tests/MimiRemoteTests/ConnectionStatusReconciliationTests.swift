@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -5,6 +6,66 @@ import XCTest
 /// 会话通道连上就是「已连接」，首页线路行只写直连/中转和延迟。
 @MainActor
 final class ConnectionStatusReconciliationTests: XCTestCase {
+    func testComputerVersionOnlyDisplaysMatchingHostAndNonemptyVersion() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        func displayed(_ version: String, host: String?) async -> String? {
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: version, installationID: host)
+            }
+            return draft.displayedComputerVersion(in: store)
+        }
+
+        let reported = await displayed(" 1.1.20+mac.53 ", host: "HOST-A")
+        XCTAssertEqual(reported, "1.1.20+mac.53")
+        for (version, host) in [("1.1.19", "host-b"), ("1.1.19", nil), ("  ", "host-a")] {
+            let ignored = await displayed(version, host: host)
+            XCTAssertNil(ignored)
+        }
+        await draft.refreshComputerVersion(in: store) {
+            try JSONDecoder().decode(VersionResponse.self, from: Data(#"{"name":"agentd","installation_id":"host-a"}"#.utf8))
+        }
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+    }
+
+    func testComputerVersionDropsPreviousHostAndItsLateResponse() async throws {
+        let store = makeIsolatedAppStore()
+        let draft = ConnectionSettingsDraft()
+        try await connectComputer("host-a", port: 8787, in: store)
+        let first = VersionResponse(name: "agentd", version: "1.0", installationID: "host-a")
+        await draft.refreshComputerVersion(in: store) { first }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "1.0")
+
+        // 在 A 的版本请求返回前切到 B，并先收到 B 的响应。
+        await draft.refreshComputerVersion(in: store) {
+            try await self.connectComputer("host-b", port: 8788, in: store)
+            XCTAssertNil(draft.displayedComputerVersion(in: store))
+            await draft.refreshComputerVersion(in: store) {
+                VersionResponse(name: "agentd", version: "2.0", installationID: "host-b")
+            }
+            return first
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "2.0")
+        try await connectComputer("host-c", port: 8789, in: store)
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+        await draft.refreshComputerVersion(in: store) {
+            VersionResponse(name: "agentd", version: "3.0", installationID: "host-c")
+        }
+        XCTAssertEqual(draft.displayedComputerVersion(in: store), "3.0")
+        store.markCredentialsInvalid()
+        XCTAssertNil(draft.displayedComputerVersion(in: store))
+    }
+
+    private func connectComputer(_ id: String, port: Int, in store: AppStore) async throws {
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:\(port)", token: UUID().uuidString,
+            profileTarget: .newProfile(id: id, displayName: id), installationID: id
+        ))
+    }
+
     func testDeviceStatusTracksStartupAndForegroundWithoutADeadline() throws {
         let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -34,6 +95,18 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.settled).status, .testing, "只要实际的启动重试还在运行，就继续显示连接中")
         XCTAssertNotNil(card(.settled).pendingRouteTitle)
         app.markLiveConnectionEstablished()
+        let tokens = ThemeStore(defaults: defaults).tokens(for: .light)
+        for phase in [DeviceConnectionPhase.startup, .settled, .restoringRoute] {
+            let presentation = card(phase)
+            let summary = CompactMeHeroStatusSummary.resolve(
+                sessionStore: store, presentation: presentation, probeDetail: "51 ms"
+            )
+            XCTAssertEqual(summary.isConnecting, phase == .restoringRoute)
+            XCTAssertEqual(presentation.dotColor(tokens: tokens), phase == .restoringRoute ? tokens.warning : tokens.success)
+            if phase != .restoringRoute {
+                XCTAssertEqual(summary.text, "\(L10n.text("ui.connected")) · 51 ms")
+            }
+        }
         XCTAssertTrue(card(.startup).status.isConnected, "首屏数据加载中也立即显示已验证的成功")
         XCTAssertNil(card(.startup).pendingRouteTitle)
         XCTAssertEqual(card(.restoringRoute).status, .testing, "回前台选路期间不采用后台前的连接结论")
@@ -50,6 +123,46 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(card(.startup).title, ConnectionTerminationStatus.credentialsInvalid.title)
         XCTAssertEqual(card(.startup).terminalExplanation, ConnectionTerminationStatus.credentialsInvalid.message)
         XCTAssertEqual(card(.startup).blockingDiagnosis?.steps, [])
+    }
+
+    func testFailedSwitchCannotRestoreTestingOverCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        let original = app.activeHostScope
+        for finishesDuringSwitch in [true, false] {
+            app.connectionStatus = .testing
+            let revision = app.connectionStatusRevision
+            do {
+                _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                    if finishesDuringSwitch { app.markLiveConnectionEstablished() }
+                    throw URLError(.cannotConnectToHost)
+                }
+                XCTFail("意外切换到不可达的电脑")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .cannotConnectToHost)
+            }
+            XCTAssertNil(store.connectionSwitchTargetProfileID)
+            XCTAssertEqual(app.activeHostScope, original)
+            XCTAssertEqual(app.connectionStatus.isConnected, finishesDuringSwitch)
+            XCTAssertEqual(app.connectionStatusRevision, revision + (finishesDuringSwitch ? 1 : 0))
+        }
+    }
+
+    func testFailedSwitchKeepsNewFailureFromCurrentComputer() async throws {
+        let (app, store) = try makeLANDeviceStores()
+        app.markLiveConnectionEstablished()
+        let rejection = AgentAPIError.credentialsInvalid(status: 401).localizedDescription
+        do {
+            _ = try await store.performPreparedConnectionChange(switchTargetProfileID: "other") {
+                app.connectionStatus = .failed(rejection)
+                app.lastError = rejection
+                throw URLError(.timedOut)
+            }
+            XCTFail("意外切换到不可达的电脑")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(app.connectionStatus, .failed(rejection))
+        XCTAssertEqual(app.lastError, rejection)
     }
 
     func testLiveConnectionCannotOverrideFailedInstallationVerification() async throws {
@@ -138,6 +251,61 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(draft.isProbingRoute)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
+    }
+
+    func testMissingTailcatEndpointOverridesStaleConnectedStatusAfterWarmUp() throws {
+        let (app, store) = try makeLANDeviceStores()
+        let suite = "TailcatStatusTheme.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let colors = ThemeStore(defaults: defaults).tokens(for: .light)
+        let connected = app.connectionStatus
+        let warmUp = store.beginConnectionWarmUp()
+        app.setTailcatExperimentModeEnabled(true)
+        func presentation() -> DeviceConnectionPresentation {
+            DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled)
+        }
+        func summary() -> CompactMeHeroStatusSummary {
+            .resolve(sessionStore: store, presentation: presentation(), probeDetail: "14 ms")
+        }
+        func showsWarningDot() -> Bool {
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: app.hasNoConfiguredHost,
+                connectionStatus: app.connectionStatus,
+                isEstablishingConnection: store.isEstablishingConnection,
+                isNetworkUnavailable: store.isNetworkUnavailable,
+                hasConnectionTermination: app.connectionTermination != nil || store.connectionTermination != nil,
+                requiresRePairing: app.requiresRePairing,
+                isMissingTailcatEndpoint: store.isMissingTailcatEndpoint
+            )
+        }
+
+        XCTAssertTrue(store.isMissingTailcatEndpoint)
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+
+        store.endConnectionWarmUp(warmUp)
+        XCTAssertTrue(connected.isConnected)
+        XCTAssertEqual(app.connectionStatus, connected)
+        XCTAssertTrue(showsWarningDot())
+        XCTAssertTrue(store.isHostDisconnectedForSending)
+        XCTAssertEqual(summary().text, L10n.text("ui.connection_interrupted"))
+        XCTAssertTrue(summary().isWarning)
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.warning)
+        XCTAssertFalse(DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: .settled).status.isConnected)
+
+        app.connectionStatus = .testing
+        XCTAssertTrue(summary().isConnecting)
+        XCTAssertFalse(showsWarningDot())
+
+        app.setTailcatExperimentEndpoint("http://localhost:8787")
+        app.connectionStatus = connected
+        XCTAssertFalse(showsWarningDot())
+        XCTAssertFalse(store.isHostDisconnectedForSending)
+        XCTAssertFalse(summary().isWarning)
+        XCTAssertEqual(summary().text, "\(L10n.text("ui.connected")) · 14 ms")
+        XCTAssertEqual(presentation().dotColor(tokens: colors), colors.success)
     }
 
     func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {
@@ -695,6 +863,42 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertNil(appStore.lastError)
     }
 
+    func testForegroundSameCredentialKeepsRejectedGatewayUntilNewHandshake() async throws {
+        let fixture = try makeConfiguredDNSPreflight(
+            versionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "test-installation")
+            },
+            probe: { _, _, _ in }
+        )
+        let app = fixture.store
+        app.setTailcatExperimentModeEnabled(true)
+        app.setTailcatExperimentEndpoint(Self.optionalLoopbackEndpoint)
+        let initial = await app.preflightConnection(force: true)
+        XCTAssertTrue(initial)
+        let oldScope = ConnectionProbeScope(app)
+        let rejection = CodexAppServerConnectionError.transport(
+            AgentAPIError.server(status: 426, message: "upgrade")
+        )
+        XCTAssertFalse(app.finishConnectionPreflight(with: rejection, usesTailcatExperiment: true))
+        let failed = app.connectionStatus
+
+        app.suspendCredentialsForBackground()
+        try await app.restoreCredentialsForForeground()
+        XCTAssertFalse(oldScope.canVerify(app), "旧任务必须退役")
+        XCTAssertEqual(oldScope.host, app.activeHostScope)
+        XCTAssertEqual(oldScope.routeGeneration, app.connectionGeneration)
+        app.reconcileStaleFailedConnectionStatusIfLive(expectedHostScope: app.activeHostScope)
+        app.markLiveConnectionEstablished()
+        XCTAssertEqual(app.connectionStatus, failed, "同一凭据恢复后，业务回包不能替代握手")
+        XCTAssertFalse(app.hasVerifiedActiveTailcatRoute)
+
+        let rechecked = await app.preflightConnection()
+        let attempts = await fixture.recorder.endpoints()
+        XCTAssertTrue(rechecked)
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertTrue(app.hasVerifiedActiveTailcatRoute)
+    }
+
     func testLiveConnectionDoesNotOverrideCredentialTermination() {
         let store = makeIsolatedAppStore()
         store.markCredentialsInvalid()
@@ -907,6 +1111,139 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(
             ConnectionRouteFormatting.briefSummary(failed),
             L10n.text("ui.route_probe_failed")
+        )
+    }
+
+    func testConnectionRouteSummaryMergesMethodAndCompactProbeDetail() {
+        let lanTitle = L10n.text("ui.local_network")
+        let builtInTitle = L10n.text("ui.relay_builtin")
+        let mimiTitle = L10n.text("ui.managed_subscription_title")
+
+        // 未探测时仅展示连接方式本身。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(methodTitle: "Tailscale"),
+            "Tailscale"
+        )
+        // 连接中拼接等待文案，不展示过期的探测明细。
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                pendingTitle: L10n.text("ui.waiting"),
+                probeDetail: "\(L10n.text("ui.route_path_direct")) 14 ms"
+            ),
+            "Tailscale · \(L10n.text("ui.waiting"))"
+        )
+
+        let directTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .direct,
+            relayRegion: nil,
+            httpMillis: 14,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(directTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_direct")) 14 ms"
+        )
+
+        let relayTailscale = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: .derp,
+            relayRegion: "sha",
+            httpMillis: 61,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: "Tailscale",
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(relayTailscale)
+            ),
+            "Tailscale · \(L10n.text("ui.route_path_relay")) 61 ms"
+        )
+
+        let lanProbe = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: 12,
+            succeeded: true
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(lanProbe)
+            ),
+            "\(lanTitle) · 12 ms"
+        )
+
+        let emptySuccessLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: true
+        )
+        XCTAssertNil(ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN))
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(emptySuccessLAN)
+            ),
+            lanTitle
+        )
+
+        let failedLAN = FallbackRouteProbe(
+            checkedAt: Date(),
+            pathKind: nil,
+            relayRegion: nil,
+            httpMillis: nil,
+            succeeded: false
+        )
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: lanTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(failedLAN)
+            ),
+            "\(lanTitle) · \(L10n.text("ui.route_probe_failed"))"
+        )
+
+        let tailcatDirect = makeDiagnostic(path: "direct", latencyMillis: 8, requestLatencyMillis: 40)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatDirect)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) 8 ms"
+        )
+
+        let mimiRelay = makeDiagnostic(path: "derp", latencyMillis: 42, derpRegionCode: "sha", requestLatencyMillis: 180)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: mimiTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(mimiRelay)
+            ),
+            "\(mimiTitle) · \(L10n.text("ui.route_path_relay")) 42 ms"
+        )
+
+        let tailcatHTTPFailed = makeDiagnostic(path: "direct", latencyMillis: 8, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatHTTPFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_path_direct")) · \(L10n.text("ui.tailcat_request_failed"))"
+        )
+
+        let tailcatFailed = makeDiagnostic(path: "failed", succeeded: false, requestSucceeded: false)
+        XCTAssertEqual(
+            ConnectionRouteFormatting.connectionRouteSummary(
+                methodTitle: builtInTitle,
+                probeDetail: ConnectionRouteFormatting.inlineProbeDetail(tailcatFailed)
+            ),
+            "\(builtInTitle) · \(L10n.text("ui.route_probe_failed"))"
         )
     }
 

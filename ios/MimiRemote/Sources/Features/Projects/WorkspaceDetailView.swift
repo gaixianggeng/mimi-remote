@@ -9,6 +9,7 @@ extension EnvironmentValues {
     /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
     @Entry var compactWorkspaceWidth: CGFloat? = nil
     @Entry var workspaceSessionRowsCovered = false
+    @Entry var workspaceSessionPageSelected = true
 
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
@@ -24,6 +25,26 @@ enum WorkspaceSessionLoadState: Equatable {
 
     var isLoading: Bool {
         self == .loading
+    }
+}
+
+/// 电脑在线不代表当前助手可用。有上次加载的会话时保留列表，把同一条诊断放到行首。
+struct WorkspaceRuntimeListNotice: Equatable {
+    let title: String
+    let message: String
+
+    static func resolve(
+        scope: WorkspaceSessionBrowseScope,
+        state: WorkspaceSessionLoadState,
+        diagnostic: RuntimeChannelDiagnostic?
+    ) -> Self? {
+        guard let runtime = scope.singleRuntimeChoice else { return nil }
+        if runtime == .agy, state.isLoading { return nil }
+        if let diagnostic {
+            return Self(title: diagnostic.localizedTitle, message: diagnostic.localizedMessage)
+        }
+        guard runtime == .agy, case .failed(let message) = state else { return nil }
+        return Self(title: L10n.text("ui.workspace_agy_refresh_failed_title"), message: message)
     }
 }
 
@@ -71,6 +92,7 @@ struct WorkspaceDetailGroupingSnapshot {
     let revision = UUID()
     let sections: [SessionFamilySection<WorkspaceSessionGroup>]
     let sectionCountsByGroup: [WorkspaceSessionGroup: Int]
+    let cachedPreviewTitles: [SessionID: String]
     let identityFallback: SessionIndexRowIdentityFallback
     let recentFirstStaleIndex: Int?
     let nextAttentionExpiry: Date?
@@ -126,6 +148,7 @@ final class WorkspaceDetailGroupingCache {
         let sessionsBaseAddress: UnsafeRawPointer?
         let members: MemberActivityGroups
         let pinnedSessionIDs: Set<SessionID>
+        let cachedPreviewSessionIDs: Set<SessionID>
         let unreadHistorySessionIDs: Set<SessionID>
         let attentionTimeBucket: WorkspaceDetailTimeBucket
         let boundaryTimeBucket: WorkspaceDetailTimeBucket
@@ -168,7 +191,8 @@ final class WorkspaceDetailGroupingCache {
         boundaryNow: Date,
         calendar: Calendar,
         timeZone: TimeZone,
-        members: MemberActivityGroups = .init()
+        members: MemberActivityGroups = .init(),
+        cachedPreviewSessionIDs: Set<SessionID> = []
     ) -> WorkspaceDetailGroupingSnapshot {
         let attentionBucket = WorkspaceDetailTimeBucket(
             date: attentionNow,
@@ -189,6 +213,7 @@ final class WorkspaceDetailGroupingCache {
            entry.attentionValidityWindow.contains(attentionNow),
            entry.boundaryValidityWindow.contains(boundaryNow),
            entry.pinnedSessionIDs == pinnedSessionIDs,
+           entry.cachedPreviewSessionIDs == cachedPreviewSessionIDs,
            entry.unreadHistorySessionIDs == unreadHistorySessionIDs,
            Self.sessionsMatch(
                current: recentSessions,
@@ -243,6 +268,9 @@ final class WorkspaceDetailGroupingCache {
         let snapshot = WorkspaceDetailGroupingSnapshot(
             sections: sections,
             sectionCountsByGroup: sectionCountsByGroup,
+            cachedPreviewTitles: SessionListPresentation.cachedPreviewTitles(
+                in: recentSessions, previewIDs: cachedPreviewSessionIDs
+            ),
             identityFallback: identityFallback,
             recentFirstStaleIndex: recentFirstStaleIndex,
             nextAttentionExpiry: nextAttentionExpiry
@@ -253,6 +281,7 @@ final class WorkspaceDetailGroupingCache {
             sessionsBaseAddress: Self.bufferAddress(of: retainedSessions),
             members: members,
             pinnedSessionIDs: pinnedSessionIDs,
+            cachedPreviewSessionIDs: cachedPreviewSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionTimeBucket: attentionBucket,
             boundaryTimeBucket: boundaryBucket,
@@ -344,7 +373,9 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workspaceSessionRowsCovered) private var workspaceSessionRowsCovered
+    @Environment(\.workspaceSessionPageSelected) private var workspaceSessionPageSelected
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
+    @Environment(\.compactSingleCanvasEmbedded) private var isCompactSingleCanvasEmbedded
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
@@ -394,15 +425,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             dynamicTypeSize: dynamicTypeSize
         )
 
+        // 方案 B 紧凑单画布由底部三段浮栏统一承载新建入口，彻底隐藏旧右下角浮起 `+` 按钮。
+        let showsFloatingNewSessionButton = !hasBottomTabBar && !isCompactSingleCanvasEmbedded
         let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
-            isFloating: !hasBottomTabBar, density: rowDensity, insets: fabInsets
+            isFloating: showsFloatingNewSessionButton,
+            density: rowDensity,
+            insets: fabInsets
         )
         let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
             explicitMargin: bottomContentMargin,
             hasCompactTabBar: hasCompactTabBar,
             hasBottomTabBar: hasBottomTabBar,
             environmentClearance: bottomChromeClearance,
-            includesFloatingActionButtonAllowance: fabClearance == 0
+            includesFloatingActionButtonAllowance: showsFloatingNewSessionButton && fabClearance == 0
         )
 
         ScrollView {
@@ -423,13 +458,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     ? WorkbenchPageLayout.compactPadding
                     : WorkbenchPageLayout.regularPadding
             )
-            // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
+            // 手机顶部项目条与 Runtime 筛选器属于同一组，紧凑单画布在移除旧顶栏后留出 10pt 呼吸间距确保零裁切。
             // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
-            .padding(.top, hasCompactTabBar ? 8 : 16)
+            .padding(.top, isCompactSingleCanvasEmbedded ? 10 : (hasCompactTabBar ? 8 : 16))
             .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
+        .modifier(SessionListScrollModifier(
+            store: sessionStore,
+            isCompact: isCompactSingleCanvasEmbedded,
+            isVisible: workspaceSessionPageSelected && !workspaceSessionRowsCovered
+        ))
         .onGeometryChange(for: Bool?.self) { proxy in
             WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
         } action: { newPrefersTable in
@@ -437,21 +478,22 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             measuredPrefersTableDensity = newPrefersTable
         }
         // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
-        // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
+        // 紧凑单画布由外层 `.safeAreaInset(edge: .bottom)` 承接三段浮栏，此处只留常规呼吸边距。
         .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
         .scrollIndicators(.hidden)
         .padding(.bottom, fabClearance)
-        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-        // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
-        // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
-        .workbenchClearBottomScrollEdge()
+        .background(
+            tokens.workbenchCanvasBackground.ignoresSafeArea(
+                edges: isCompactSingleCanvasEmbedded ? .bottom : .all
+            )
+        )
+        // 底部浮起的按钮与三段玻璃浮栏自己就是玻璃，关掉全宽柔化边缘避免雾带；
+        // 紧凑单画布同步关掉顶部自动 edge effect，防止首行助手筛选条顶部被遮挡裁切。
+        .workbenchCompactSingleCanvasScrollEdges(isEmbedded: isCompactSingleCanvasEmbedded)
         // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
-        // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-        // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
-        //
-        // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
+        // 宽屏 iPad 保留右下角浮起新建按钮；紧凑单画布已收拢到底部三段浮栏。
         .overlay(alignment: .bottomTrailing) {
-            if !hasBottomTabBar {
+            if showsFloatingNewSessionButton {
                 newSessionButton(tokens: tokens)
                     .padding(fabInsets)
             }
@@ -459,6 +501,14 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         .onReceive(listActions) { action in
             switch action {
             case .open(let session):
+                if isCompactSingleCanvasEmbedded {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil,
+                        from: nil,
+                        for: nil
+                    )
+                }
                 onOpenSession(session)
             case .loadMore:
                 guard !isLoadingMoreSessions else { return }
@@ -489,7 +539,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         )
         .map { [$0.addingTimeInterval(1)] } ?? []
         return TimelineView(.explicit(refreshDates)) { _ in
-            recentSessionsSectionContent(rowDensity: rowDensity, tokens: tokens, now: Date())
+            recentSessionsSectionContent(
+                rowDensity: rowDensity,
+                tokens: tokens,
+                now: Date()
+            )
         }
     }
 
@@ -509,10 +563,16 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             boundaryNow: currentDate(),
             calendar: calendar,
             timeZone: timeZone,
-            members: sessionStore.appStore.memberIndex.groups
+            members: sessionStore.appStore.memberIndex.groups,
+            cachedPreviewSessionIDs: sessionStore.cachedPreviewSessionIDs
         )
         let sections = grouping.sections
         WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
+        let runtimeNotice = WorkspaceRuntimeListNotice.resolve(
+            scope: browseScope, state: sessionLoadState, diagnostic: runtimeDiagnostic
+        )
+        let loadingAgy = browseScope.singleRuntimeChoice == .agy && sessionLoadState.isLoading
+        let needsPlaceholders = loadingAgy ? recentSessions.isEmpty : !hasInitialSessionContent
 
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
@@ -527,18 +587,26 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(.bottom, 2)
             }
 
-            if browseScope.singleRuntimeChoice == .codex, let openAllSessions {
+            if CompactSingleCanvasPolicy.showsDirectoryScopeRow(
+                isCodexSingleRuntime: browseScope.singleRuntimeChoice == .codex,
+                hasOpenAllSessionsAction: openAllSessions != nil,
+                isCompactSingleCanvasEmbedded: isCompactSingleCanvasEmbedded
+            ), let openAllSessions {
                 WorkspaceDirectoryScopeRow(isPad: isPad, openAllSessions: openAllSessions)
                     .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
                 mergedPartialNoticeBanner(mergedPartialNotice, tokens: tokens)
-            } else if !browseScope.isAll, let runtimeDiagnostic, !recentSessions.isEmpty {
-                runtimeDiagnosticBanner(runtimeDiagnostic, tokens: tokens)
+            } else if let runtimeNotice, !recentSessions.isEmpty {
+                runtimeDiagnosticBanner(runtimeNotice, tokens: tokens)
+            } else if loadingAgy, !recentSessions.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel(L10n.text("ui.loading_recent_conversations"))
             }
 
-            if sessionLoadState.isLoading, !hasInitialSessionContent {
+            if sessionLoadState.isLoading, needsPlaceholders {
                 // 首屏窗口还没凑满：稳定显示骨架屏，避免切换时先渲染欠填的半截列表再逐批变多。
                 recentSessionPlaceholders(rowDensity: rowDensity, tokens: tokens)
             } else if browseScope.isAll, recentSessions.isEmpty, mergedCompleteness == .allUnavailable {
@@ -587,15 +655,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
                 .accessibilityIdentifier("workspace.mergedPartialEmpty")
-            } else if !browseScope.isAll, recentSessions.isEmpty, let runtimeDiagnostic {
+            } else if recentSessions.isEmpty, let runtimeNotice {
                 ContentUnavailableView {
-                    Label(runtimeDiagnostic.localizedTitle, systemImage: "exclamationmark.triangle")
+                    Label(runtimeNotice.title, systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(runtimeDiagnostic.localizedMessage)
+                    Text(runtimeNotice.message)
                 } actions: {
                     Button(L10n.text("ui.reload"), action: onRefreshSessions)
+                        .accessibilityIdentifier("workspace.runtimeRetry")
                 }
                 .frame(maxWidth: .infinity, minHeight: 150)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace.runtimeDiagnostic")
             } else if recentSessions.isEmpty, case .failed(let message) = sessionLoadState {
                 ContentUnavailableView {
@@ -630,7 +700,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         isLoadingMore: isLoadingMoreSessions
                     )
                 ) {
-                    groupedSessionSections(grouping: grouping, rowDensity: rowDensity, tokens: tokens)
+                    groupedSessionSections(
+                        grouping: grouping,
+                        rowDensity: rowDensity,
+                        tokens: tokens
+                    )
                 }
                 .equatable()
             }
@@ -667,6 +741,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 sessionGroupBody(
                     group,
                     families: section.families,
+                    cachedPreviewTitles: grouping.cachedPreviewTitles,
                     firstStaleIndex: group == .recent ? grouping.recentFirstStaleIndex : nil,
                     identityFallback: identityFallback,
                     showsLoadMore: group == lastSectionKey,
@@ -687,7 +762,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(WorkspaceSessionRowMetrics.sectionHeaderInsets(
                 rowDensity: rowDensity,
-                showsRuntime: browseScope.isAll,
+                showsRuntime: true,
                 isPhone: UIDevice.current.userInterfaceIdiom == .phone,
                 isFirst: isFirst
             ))
@@ -698,6 +773,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private func sessionGroupBody(
         _ group: WorkspaceSessionGroup,
         families: [SessionFamily],
+        cachedPreviewTitles: [SessionID: String],
         firstStaleIndex: Int?,
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
@@ -719,6 +795,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             if !currentFamilies.isEmpty {
                 sessionRowsContent(
                     families: currentFamilies,
+                    cachedPreviewTitles: cachedPreviewTitles,
                     identityFallback: identityFallback,
                     showsLoadMore: false,
                     rowDensity: rowDensity,
@@ -730,6 +807,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
             sessionRowsContent(
                 families: staleFamilies,
+                cachedPreviewTitles: cachedPreviewTitles,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
                 rowDensity: rowDensity,
@@ -738,6 +816,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         } else {
             sessionRowsContent(
                 families: families,
+                cachedPreviewTitles: cachedPreviewTitles,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
                 rowDensity: rowDensity,
@@ -753,18 +832,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ViewBuilder
     private func sessionRowsContent(
         families: [SessionFamily],
+        cachedPreviewTitles: [SessionID: String],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let hierarchyGuideX = browseScope.isAll
-            ? rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2
-            : rowDensity.horizontalPadding + 4
-        let hierarchyContentInset = browseScope.isAll
-            ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-            : rowDensity.horizontalPadding
-
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
@@ -776,10 +849,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             Button {
                 listActions.send(.open(session))
             } label: {
-                // 单运行时筛选时隐藏重复的来源图标，「全部」视图保留每条会话的来源。
+                // 每条会话统一显示专属数学几何线框图标；单助手筛选时隐藏尾部重复的助手标签，给标题留出更多宽度。
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
+                    isCachedPreview: actionState.isCachedPreview,
                     isSelected: session.id == sessionStore.selectedSessionID,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
@@ -787,8 +861,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
+                    preparedTitle: cachedPreviewTitles[session.id],
                     identityFallback: identityFallback,
-                    leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
+                    leadingSlot: .geometricGlyph,
+                    showsRuntimeBadge: browseScope.isAll,
                     showsSessionPreview: isPad && rowDensity == .table,
                     showsWorkspacePin: true,
                     currentDate: currentDate,
@@ -804,7 +880,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(
                 sessionAccessibilityValue(
-                    for: session,
+                    for: actionState,
                     foregroundActivity: foregroundActivity,
                     isUnread: isUnread,
                     identityFallback: identityFallback
@@ -816,12 +892,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 onAction: handleSessionRowAction
             )
             .accessibilityIdentifier("workspace.session.\(session.id)")
-            .sessionHierarchyRow(
-                row,
-                expansion: sessionStore.sessionHierarchyExpansion,
-                guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset - (isUnread && !browseScope.isAll ? SessionIndexRowDensity.unreadInset : 0)
-            )
+            .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, density: rowDensity)
         }
 
         // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
@@ -894,16 +965,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func sessionAccessibilityValue(
-        for session: AgentSession,
+        for actionState: SessionRowActionState,
         foregroundActivity: SessionForegroundActivity?,
         isUnread: Bool,
         identityFallback: SessionIndexRowIdentityFallback
     ) -> String {
+        let session = actionState.session
         let identity: String? = SessionListPresentation.normalizedBranch(session.gitBranchName).map {
             "\(L10n.text("ui.branch")) \($0)"
         } ?? SessionIndexRow.identityFallbackAccessibilityLabel(for: session, fallback: identityFallback)
         return SessionIndexRow.accessibilityValue(
-            status: session.displayStatus(foregroundActivity: foregroundActivity),
+            status: actionState.displayStatus(foregroundActivity: foregroundActivity),
             sessionStatus: session.status,
             isUnread: isUnread,
             showsNeutralHistoryStatus: false,
@@ -1098,7 +1170,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func runtimeDiagnosticBanner(
-        _ diagnostic: RuntimeChannelDiagnostic,
+        _ notice: WorkspaceRuntimeListNotice,
         tokens: ThemeTokens
     ) -> some View {
         HStack(alignment: .top, spacing: 10) {
@@ -1107,17 +1179,23 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .foregroundStyle(tokens.warning)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
-                Text(diagnostic.localizedTitle)
+                Text(notice.title)
                     .font(themeStore.uiFont(.footnote, weight: .semibold))
                     .foregroundStyle(tokens.primaryText)
-                Text(diagnostic.localizedMessage)
+                Text(notice.message)
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(L10n.text("ui.reload"), action: onRefreshSessions)
-                .font(themeStore.uiFont(.caption, weight: .semibold))
+            Button(action: onRefreshSessions) {
+                Text(L10n.text("ui.reload"))
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .fixedSize()
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("workspace.runtimeRetry")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -1126,6 +1204,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(tokens.warning.opacity(0.35), lineWidth: 1)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workspace.runtimeDiagnosticBanner")
     }
 }
@@ -1266,12 +1345,8 @@ struct WorkspaceMergedDetailPageView: View {
             currentDate: currentDate,
             onRefreshSessions: {
                 Task {
-                    await mergedCoordinator.refresh(
-                        project: project,
-                        key: mergedKey,
-                        sessionStore: sessionStore,
-                        restartFromFirst: true,
-                        reason: .manual
+                    await mergedCoordinator.reloadAfterFailure(
+                        project: project, key: mergedKey, sessionStore: sessionStore
                     )
                 }
             },

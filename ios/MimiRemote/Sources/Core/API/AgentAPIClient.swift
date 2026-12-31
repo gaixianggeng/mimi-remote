@@ -592,6 +592,13 @@ struct AgentAPIClient {
         return response
     }
 
+    func desktopHandoff(_ input: DesktopHandoffRequest) async throws -> DesktopHandoffResponse {
+        try await request(
+            path: "/api/app-server/desktop-handoff", method: "POST",
+            body: JSONEncoder().encode(input), timeout: input.action == "status" ? 3 : 16
+        )
+    }
+
     func appServerConfig(
         timeout: TimeInterval = 20,
         preferCodex: Bool = false
@@ -760,6 +767,18 @@ struct AgentAPIClient {
     func readFile(path: String) async throws -> FileReadResponse {
         let body = try JSONEncoder().encode(FileReadRequest(path: path))
         return try await request(path: "/api/files/read", method: "POST", body: body)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        guard let maxBytes, maxBytes > 0 else { return try await readFile(path: path) }
+        let body = try JSONEncoder().encode(FileReadRequest(path: path))
+        let maxEnvelopeBytes = (maxBytes + 2) / 3 * 4 + 16_384
+        return try await request(
+            path: "/api/files/read?max_bytes=\(maxBytes)",
+            method: "POST",
+            body: body,
+            maxResponseBytes: maxEnvelopeBytes
+        )
     }
 
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
@@ -1013,18 +1032,72 @@ struct AgentAPIClient {
         )
 	}
 
+    // 只有已核验的来源能拿到自己的原票，不把原票拼到定位或状态查询 URL。
+    private static func pushHeaders(_ ticket: String?) -> [String: String] {
+        ticket.map { ["X-Mimi-Push-Ticket": $0] } ?? [:]
+    }
+
+    func pushRegistration(deviceID: String, ticket: String?) async throws -> PushDeviceSummary {
+        let result: PushDeviceSummary = try await request(
+            path: "/api/push/v2/registration?device_id=\(deviceID)", method: "GET",
+            headers: Self.pushHeaders(ticket), body: nil, timeout: 8
+        )
+        guard result.deviceID == deviceID, result.registrationVersion != nil,
+              ["active", "paused", "missing", "retired"].contains(result.status ?? "")
+        else { throw AgentAPIError.invalidResponse }
+        return result
+    }
+
+    func updatePushRegistration(
+        deviceID: String, previous: String?, ticket: String, expiresAt: Date,
+        platform: String, version: Int64, operation: String
+    ) async throws -> PushDeviceSummary {
+        let body: [String: Any] = [
+            "device_id": deviceID, "ticket": ticket,
+            "expires_at": ISO8601DateFormatter().string(from: expiresAt),
+            "terminal_only": true, "supports_deepseek_messages": true,
+            "platform": platform, "registration_version": version, "operation_id": operation
+        ]
+        let result: PushDeviceSummary = try await request(
+            path: "/api/push/v2/registration", method: "PUT",
+            headers: Self.pushHeaders(previous), body: JSONSerialization.data(withJSONObject: body), timeout: 10
+        )
+        guard result.deviceID == deviceID, result.operationID == operation,
+              result.registrationVersion.map({ $0 > version }) == true,
+              result.status == "active", result.terminalOnly == true else { throw AgentAPIError.invalidResponse }
+        return result
+    }
+
+    func removePushRegistration(
+        deviceID: String, ticket: String, version: Int64, operation: String
+    ) async throws {
+        struct Response: Decodable { let removed: Bool }
+        let body: [String: Any] = [
+            "device_id": deviceID, "registration_version": version, "operation_id": operation
+        ]
+        let _: Response = try await request(
+            path: "/api/push/v2/registration", method: "DELETE",
+            headers: Self.pushHeaders(ticket), body: JSONSerialization.data(withJSONObject: body), timeout: 8
+        )
+    }
+
 	func pushActionRoute(
 		actionID: String,
 		deviceID: String,
+        ticket: String? = nil,
+        includeResult: Bool = false,
 		timeout: TimeInterval = 10
 	) async throws -> PushActionRouteResponse {
 		let action = actionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? actionID
 		let device = deviceID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? deviceID
+        let result = includeResult && ticket != nil ? "&include_result=1" : ""
 		return try await request(
-			path: "/api/push/actions/route?action_id=\(action)&device_id=\(device)",
+			path: "/api/push/actions/route?action_id=\(action)&device_id=\(device)\(result)",
 			method: "GET",
+            headers: Self.pushHeaders(ticket),
 			body: Optional<Data>.none,
-			timeout: timeout
+			timeout: timeout,
+            maxResponseBytes: result.isEmpty ? nil : 256 * 1024
 		)
 	}
 
@@ -1036,6 +1109,7 @@ struct AgentAPIClient {
         body: Data?,
         timeout: TimeInterval = 20,
         rejectedSuccessStatuses: Set<Int> = [],
+        maxResponseBytes: Int? = nil,
         onRequestStart: (@MainActor () throws -> Void)? = nil
     ) async throws -> T {
         // ATS 为兼容 Tailscale 裸 IP 需要允许 HTTP；每次真正发请求前仍由应用层策略重新校验，避免未来调用点绕过设置页。
@@ -1062,9 +1136,37 @@ struct AgentAPIClient {
         }
 
         if let onRequestStart { try await onRequestStart() }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AgentAPIError.invalidResponse
+        let delegate: URLSessionTaskDelegate? = path.hasPrefix("/api/push/") ? PushRedirectPolicy.shared : nil
+        let data: Data
+        let http: HTTPURLResponse
+        if let maxResponseBytes {
+            let (stream, response) = try await session.bytes(for: request, delegate: delegate)
+            defer { stream.task.cancel() }
+            guard let response = response as? HTTPURLResponse else {
+                throw AgentAPIError.invalidResponse
+            }
+            http = response
+            let isSuccess = (200..<300).contains(http.statusCode)
+            let byteLimit = isSuccess ? maxResponseBytes : min(maxResponseBytes, 65_536)
+            if isSuccess, http.expectedContentLength > Int64(byteLimit) {
+                throw AgentAPIError.server(status: 413, message: "")
+            }
+            var streamed = Data(capacity: min(byteLimit, Int(max(0, http.expectedContentLength))))
+            for try await byte in stream {
+                if streamed.count >= byteLimit {
+                    if isSuccess { throw AgentAPIError.server(status: 413, message: "") }
+                    break
+                }
+                streamed.append(byte)
+            }
+            data = streamed
+        } else {
+            let (loaded, response) = try await session.data(for: request, delegate: delegate)
+            guard let response = response as? HTTPURLResponse else {
+                throw AgentAPIError.invalidResponse
+            }
+            data = loaded
+            http = response
         }
         guard (200..<300).contains(http.statusCode) else {
             if PairingErrorMapper.isNegotiatedPath(path),

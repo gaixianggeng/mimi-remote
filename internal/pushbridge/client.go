@@ -23,6 +23,16 @@ const (
 // Ticket 已被撤销；两种情况下本机注册都不可能再投递成功，调用方应删除本地设备。
 var ErrDeviceUnregistered = errors.New("设备 Token 已失效")
 
+var (
+	ErrInvalidTicket    = errors.New("invalid_ticket")
+	errTicketRevoked    = fmt.Errorf("%w: ticket_revoked", ErrDeviceUnregistered)
+	errProviderLimited  = errors.New("provider 限流")
+	errProviderRejected = errors.New("provider 拒绝")
+	errAPNsTransient    = errors.New("APNs 临时拒绝")
+	errAPNsRejected     = errors.New("APNs 拒绝")
+	errUnknownReceipt   = errors.New("无法确认推送回执")
+)
+
 type Notification struct {
 	Version      int    `json:"version"`
 	Event        string `json:"event"`
@@ -65,17 +75,26 @@ func (c *Client) Notify(ctx context.Context, notification Notification) error {
 	}
 	notification.Version = 1
 	var response struct {
-		Delivered  bool   `json:"delivered"`
-		Reason     string `json:"reason"`
-		APNsStatus int    `json:"apns_status"`
+		Delivered  *bool `json:"delivered"`
+		APNsStatus int   `json:"apns_status"`
 	}
 	if err := c.post(ctx, "/v1/notify", notification, &response); err != nil {
 		return err
 	}
-	if !response.Delivered {
+	if response.Delivered == nil {
+		return errUnknownReceipt
+	}
+	if !*response.Delivered {
 		// Provider 用 200 + delivered:false 回报 APNs 的协议级拒绝，避免托管 CDN
 		// 替换 5xx 响应体时丢掉 reason。这里必须当成失败，不能默认成功。
-		return fmt.Errorf("APNs 拒绝投递（status=%d reason=%s）", response.APNsStatus, response.Reason)
+		switch {
+		case response.APNsStatus == 429 || (response.APNsStatus >= 500 && response.APNsStatus < 600):
+			return errAPNsTransient
+		case response.APNsStatus >= 400 && response.APNsStatus < 500:
+			return errAPNsRejected
+		default:
+			return errUnknownReceipt
+		}
 	}
 	return nil
 }
@@ -100,15 +119,23 @@ func (c *Client) post(ctx context.Context, path string, body any, target any) er
 	if resp.StatusCode == http.StatusGone {
 		return ErrDeviceUnregistered
 	}
+	if resp.StatusCode == http.StatusUnauthorized && providerReason(raw) == "invalid_ticket" {
+		return ErrInvalidTicket
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return errProviderLimited
+	}
 	if resp.StatusCode == http.StatusForbidden && providerReason(raw) == providerReasonTicketRevoked {
 		// 手机把消息提醒换绑到另一台电脑时，旧 Ticket 在 Provider 被撤销，而这台电脑
 		// 可能根本没被联系到。Provider 以 ticket_revoked 拒绝后按设备失效处理，
 		// 避免之后每次审批都拿同一张死 Ticket 重试。
-		return ErrDeviceUnregistered
+		return errTicketRevoked
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		return errProviderRejected
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// 只回状态码与 Provider 的固定错误枚举，绝不把响应体原样带进日志。
-		return fmt.Errorf("push provider %s 返回 %d (%s)", path, resp.StatusCode, providerReason(raw))
+		return errUnknownReceipt
 	}
 	if target == nil {
 		return nil

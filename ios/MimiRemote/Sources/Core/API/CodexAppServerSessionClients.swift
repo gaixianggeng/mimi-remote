@@ -8,6 +8,28 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         self.runtime = runtime
     }
 
+    func desktopQueue(for sessionID: SessionID) -> (any DesktopQueueClient)? { runtime }
+
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        try await runtime.readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        try await runtime.readA2UIArtifact(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            knownContentVersion: knownContentVersion,
+            allowHistoryRefresh: allowHistoryRefresh
+        )
+    }
+
     func projects() async throws -> [AgentProject] {
         try await runtime.projects()
     }
@@ -78,6 +100,10 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
 
     func readFile(path: String) async throws -> FileReadResponse {
         try await runtime.readFile(path: path)
+    }
+
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await runtime.readFile(path: path, maxBytes: maxBytes)
     }
 
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
@@ -318,10 +344,38 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         try await bundle.prepareForegroundRuntime()
     }
 
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? {
+        try bundle.runtime(forSessionID: sessionID)
+    }
+
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        try await bundle.runtime(forSessionID: sessionID).readHTMLVisualization(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        try await bundle.runtime(forSessionID: sessionID).readA2UIArtifact(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            knownContentVersion: knownContentVersion,
+            allowHistoryRefresh: allowHistoryRefresh
+        )
+    }
+
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         try await codexClient.capabilities(path: path, forceReload: forceReload)
     }
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
+        try await bundle.runtime(for: "claude").claudeSkills(workspace: workspace, forceReload: forceReload)
+    }
+
     func resolveWorkspace(path: String) async throws -> AgentWorkspace { try await codexClient.resolveWorkspace(path: path) }
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse { try await codexClient.createWorktree(path: path, name: name, base: base, branch: branch) }
     func worktreeBranches(path: String) async throws -> WorktreeBranchListResponse { try await codexClient.worktreeBranches(path: path) }
@@ -332,6 +386,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse { try await codexClient.executeWorktreeCleanup(paths: paths, planID: planID) }
     func listDirectories(path: String) async throws -> DirectoryListResponse { try await codexClient.listDirectories(path: path) }
     func readFile(path: String) async throws -> FileReadResponse { try await codexClient.readFile(path: path) }
+    func readFile(path: String, maxBytes: Int?) async throws -> FileReadResponse {
+        try await codexClient.readFile(path: path, maxBytes: maxBytes)
+    }
     func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
         try await codexClient.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
     }
@@ -1004,7 +1061,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
             } catch {
                 activeClient?.disconnect()
                 activeClient = nil
-                onStatus?(.failed(error.localizedDescription))
+                onStatus?(.appServerFailure(error))
                 return
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
@@ -1128,11 +1185,13 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
     }
 
     private func rememberRoute(from event: AgentEvent) {
+        guard event.partialSession == nil else { return }
         switch event {
         case .session(let session):
             bundle.routes.remember(session)
         case .sessionRow(let row, _):
             bundle.routes.remember(runtimeProvider: row.runtimeProvider, source: row.source, for: row.id)
+            bundle.routes.remember(cwd: row.projectPath, for: row.id)
         default:
             break
         }
@@ -1263,7 +1322,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
                     if isCredentialInvalidatingError(error) {
                         statusHandler?(.terminated(.credentialsInvalid))
                     } else {
-                        statusHandler?(.failed(error.localizedDescription))
+                        statusHandler?(.appServerFailure(error))
                     }
                 }
             }
@@ -1391,7 +1450,7 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
 
     private static func metadata(for event: AgentEvent) -> AgentEventMetadata? {
         switch event {
-        case .session, .unknown:
+        case .session, .piBranchChanged, .unknown:
             return nil
         case .sessionRow(_, let metadata),
              .sessionStatus(_, let metadata),
@@ -1675,7 +1734,7 @@ extension CodexAppServerSessionRuntime {
         lastLiveSignalAtBySessionID.removeValue(forKey: sessionID)
 
         let status = closesSession ? "closed" : SessionStatus.completed.rawValue
-        _ = withUpdatedSession(sessionID) { session in
+        _ = withUpdatedSession(sessionID, emitting: .snapshot) { session in
             session.activeTurnID = nil
             session.status = status
             session.pendingApproval = nil
@@ -1718,5 +1777,22 @@ extension CodexAppServerSessionWebSocketClient {
             }
         }
         return true
+    }
+}
+
+extension CodexAppServerConnectionError {
+    /// 只接受网关明确归属于 AGY 的适配器错误，不将鉴权失败、断网或其他通道的错误降级。
+    static func isAgyAdapterFailure(_ error: Error) -> Bool {
+        guard case CodexAppServerConnectionError.appServer(let rpc) = error,
+              rpc.code == -32081, let code = rpc.data?.objectValue?["code"]?.stringValue else { return false }
+        return code == "AGY_ADAPTER_START_FAILED" || code == "AGY_ADAPTER_LIMIT_EXCEEDED"
+            || code == "AGY_ADAPTER_UNAVAILABLE"
+    }
+}
+
+private extension WebSocketStatus {
+    static func appServerFailure(_ error: Error) -> Self {
+        CodexAppServerConnectionError.isAgyAdapterFailure(error)
+            ? .agyAdapterFailed(UserFacingError(error).message) : .failed(error.localizedDescription)
     }
 }

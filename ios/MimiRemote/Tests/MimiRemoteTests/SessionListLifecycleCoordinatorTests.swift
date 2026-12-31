@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -376,6 +377,67 @@ final class SessionListLifecycleCoordinatorTests: XCTestCase {
             membership: .empty,
             observations: [observation("session", .completion)]
         )))
+    }
+
+    func testScrollPhasesOnlyPublishWhenMembershipChanges() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = membership(active: ["row"], history: [])
+        _ = coordinator.observe(input(membership: initial))
+        var changes = 0
+        let subscription = coordinator.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+
+        coordinator.setScrollPhase(.tracking, latestMembership: initial)
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        coordinator.setScrollPhase(.decelerating, latestMembership: initial)
+        coordinator.setScrollPhase(.idle, latestMembership: initial)
+        XCTAssertEqual(changes, 0)
+
+        let updated = membership(active: [], history: ["row"])
+        coordinator.setScrollPhase(.interacting, latestMembership: initial)
+        _ = coordinator.observe(input(membership: updated))
+        XCTAssertEqual(changes, 0)
+        coordinator.setScrollPhase(.idle, latestMembership: updated)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(coordinator.membership, updated)
+    }
+
+    func testScrollingFreezesAttentionMembershipAndAppliesPendingOnIdle() {
+        let coordinator = SessionListLifecycleCoordinator()
+        let initial = SessionListMembership(
+            attentionIDs: ["waiting-a", "vanishing"],
+            activeIDs: ["running-b"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: initial))
+        coordinator.setUserScrolling(true, latestMembership: initial)
+
+        // 滚动期间：waiting-a 处理完转回运行，running-b 进入待处理，vanishing 被删除。
+        let updated = SessionListMembership(
+            attentionIDs: ["running-b"],
+            activeIDs: ["waiting-a"],
+            historyIDs: ["history-c"]
+        )
+        _ = coordinator.observe(input(membership: updated))
+
+        // 已消失的 ID 立即移除，但其余会话在滚动停止前不跨区跳动。
+        XCTAssertEqual(
+            coordinator.membership,
+            SessionListMembership(
+                attentionIDs: ["waiting-a"],
+                activeIDs: ["running-b"],
+                historyIDs: ["history-c"]
+            )
+        )
+        XCTAssertEqual(coordinator.pendingMembership, updated)
+
+        coordinator.setUserScrolling(false, latestMembership: updated)
+        XCTAssertEqual(coordinator.membership, updated)
+        XCTAssertNil(coordinator.pendingMembership)
+
+        let previousTick = coordinator.attentionExpiryTick
+        coordinator.bumpAttentionExpiryTick()
+        XCTAssertEqual(coordinator.attentionExpiryTick, previousTick + 1)
     }
 
     private func observation(

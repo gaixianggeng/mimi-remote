@@ -70,8 +70,12 @@ if (-not $AdapterBinary) {
 }
 
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root $OutputDirectory }
-$iconSource = Join-Path $root 'packaging\windows\mimi-remote.ico'
-if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Windows icon not found: $iconSource" }
+$iconSources = @('mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico') | ForEach-Object {
+    Join-Path $root "packaging\windows\$_"
+}
+foreach ($iconSource in $iconSources) {
+    if (-not (Test-Path -LiteralPath $iconSource -PathType Leaf)) { throw "Windows icon not found: $iconSource" }
+}
 # 安装包随附的 Go、Tailcat、Claude 适配器许可正文以仓库内受门禁校验的这一份为准，不另维护副本。
 $noticesSource = Join-Path $root 'THIRD_PARTY_NOTICES.md'
 if (-not (Test-Path -LiteralPath $noticesSource -PathType Leaf) -or (Get-Item -LiteralPath $noticesSource).Length -eq 0) {
@@ -82,7 +86,9 @@ $stage = Join-Path $work 'stage'
 New-Item -ItemType Directory -Force -Path $stage, $output | Out-Null
 Push-Location $root
 try {
-    Copy-Item -LiteralPath $iconSource -Destination (Join-Path $stage 'mimi-remote.ico')
+    foreach ($iconSource in $iconSources) {
+        Copy-Item -LiteralPath $iconSource -Destination $stage
+    }
     Copy-Item -LiteralPath $noticesSource -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.md')
     Copy-Item -LiteralPath (Join-Path $root 'packaging/windows/stop-desktop.ps1') -Destination $stage
     $env:CGO_ENABLED = '0'; $env:GOOS = 'windows'; $env:GOARCH = 'amd64'
@@ -160,7 +166,13 @@ try {
     Copy-Item -LiteralPath $hostBinary -Destination $stage
     & (Join-Path $root 'scripts\check-windows-host-subsystem.ps1') -Path (Join-Path $stage 'mimi-agent-host.exe') -Expected GUI
     $clientDirectory = Join-Path $stage 'app'
-    & (Join-Path $PSScriptRoot 'publish-windows-client.ps1') -PayloadDirectory $clientDirectory -Version $Version
+    # Publish and sign the in-app payload through the same path as the standalone client.
+    $clientSigning = if ($PfxPath) {
+        @{ PfxPath = $PfxPath; PfxPassword = $PfxPassword }
+    } else {
+        @{ AllowUnsignedRelease = $true }
+    }
+    & (Join-Path $PSScriptRoot 'publish-windows-client.ps1') -PayloadDirectory $clientDirectory -Version $Version @clientSigning
     $clientBinary = Join-Path $clientDirectory 'MimiRemote.exe'
     # Tailcat 辅助程序是独立 Go module，要求比根 module 更新的工具链。与 .goreleaser.yml 的
     # linux-tailcat 一样只对它允许自动选择工具链，其余组件的构建环境不变。
@@ -212,7 +224,7 @@ try {
     & $adapterPath --version
     if ($LASTEXITCODE -ne 0) { throw 'The Claude adapter failed its version probe.' }
     if ($PfxPath) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $stage -Filter '*.exe' | Where-Object Name -ne $maintenanceName) + @(Get-Item -LiteralPath $clientBinary)) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $stage -Filter '*.exe' | Where-Object Name -ne $maintenanceName)) {
             & $signtool sign /fd SHA256 /f $PfxPath /p $PfxPassword /tr http://timestamp.digicert.com /td SHA256 $file.FullName
             if ($LASTEXITCODE -ne 0) { throw "Signing failed: $($file.Name)" }
         }
@@ -282,7 +294,7 @@ try {
         $payloadName = [IO.Path]::GetRelativePath($stage, $file.FullName).Replace('\', '/')
         $payloadHashes[$payloadName] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-    $assets = @('mimi-remote.ico', 'THIRD_PARTY_NOTICES.md', 'stop-desktop.ps1')
+    $assets = @('mimi-remote.ico', 'mimi-remote-tray-white.ico', 'mimi-remote-tray-black.ico', 'THIRD_PARTY_NOTICES.md', 'stop-desktop.ps1')
     if ($PfxPath) {
         $assets += 'maintenance-identity.p7m'
     }

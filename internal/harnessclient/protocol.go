@@ -29,13 +29,16 @@ import (
 // 也是 `internal/httpapi` 授权策略 `harnessNativeCWDScopedMethods` 等处的依据；
 // 新增方法必须同时改这两处，否则要么移动端拿不到能力，要么声明了用不了的方法。
 const (
-	MethodSessionList         = "session/list"
-	MethodSessionSearch       = "session/search"
-	MethodSessionCreate       = "session/create"
-	MethodSessionPage         = "session/page"
-	MethodSessionFollow       = "session/follow"
-	MethodSessionPrompt       = "session/prompt"
-	MethodSessionCancel       = "session/cancel"
+	MethodSessionList   = "session/list"
+	MethodSessionSearch = "session/search"
+	MethodSessionCreate = "session/create"
+	MethodSessionPage   = "session/page"
+	MethodSessionFollow = "session/follow"
+	MethodSessionPrompt = "session/prompt"
+	MethodSessionCancel = "session/cancel"
+	// DeepSeek Harness 0.3 把模型目录从 session/modelCatalog 改为 models/catalog。
+	// MethodSessionModelCatalog 只用于旧版本回退，不是移动端中继的动作名。
+	MethodModelsCatalog       = "models/catalog"
 	MethodSessionModelCatalog = "session/modelCatalog"
 	MethodSessionSelectModel  = "session/selectModel"
 )

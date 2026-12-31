@@ -70,6 +70,7 @@ extension ComposerView {
                     usage: usage,
                     tint: usage.isLow ? tokens.warning : tokens.conversationSecondaryText
                 )
+                .composerCircle()
                 .frame(
                     width: ConversationMetrics.hitTarget,
                     height: ConversationMetrics.hitTarget

@@ -64,12 +64,14 @@ fi
 
 # macOS 系统 Bash 仍常见 3.2 版本；在 set -u 下直接展开空数组会报
 # "unbound variable"。先组装成非空命令数组，避免没有签名参数时脚本提前退出。
+# a2ui 的构建期 schema 生成插件在无头真机构建中同样需要跳过交互确认（依赖已按 commit 锁定）。
 XCODEBUILD_ARGS=(
   -project "$PROJECT_PATH"
   -scheme "$SCHEME"
   -configuration "$CONFIGURATION"
   -destination "$DESTINATION"
   -derivedDataPath "$DERIVED_DATA_PATH"
+  -skipPackagePluginValidation
 )
 if [[ ${#PROVISIONING_ARGS[@]} -gt 0 ]]; then
   XCODEBUILD_ARGS+=("${PROVISIONING_ARGS[@]}")

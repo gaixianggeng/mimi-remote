@@ -40,6 +40,12 @@ else
   cache_parent="${XDG_CACHE_HOME:-$HOME/.cache}/mimi-remote/development"
 fi
 
+# Tailcat 成品按完整构建指纹寻址，可跨 Mimi Remote 克隆复用。工具和可变数据库仍按仓库隔离。
+if [[ "$COMPONENT" == "go/tailcat-mobile/artifacts" ]]; then
+  printf '%s/mimi-remote-shared/%s\n' "$cache_parent" "$COMPONENT"
+  exit 0
+fi
+
 # Git common-dir 在同一仓库的所有 Worktree 中相同。路径哈希让这些 Worktree
 # 复用缓存，同时避免另一份 clone 意外写入同一个构建数据库。
 printf '%s/%s-%s/%s\n' \

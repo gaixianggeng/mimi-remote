@@ -296,6 +296,8 @@ fi
 bash ./scripts/check-brand-identity.sh
 # 原先只写在 Agent 文档里的可机检约定（XcodeBuildMCP 默认值、真机 UDID、行数例外、文档链接、DerivedData 位置）。
 bash ./scripts/check-agent-rules.sh
+# Enforce limits even for a change to the size checker alone.
+bash ./scripts/check-source-size.sh
 if [[ "$third_party" == true ]]; then
   bash ./scripts/check-third-party-notices.sh
 else

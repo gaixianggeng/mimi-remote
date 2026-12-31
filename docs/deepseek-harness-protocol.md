@@ -18,6 +18,12 @@
 
 证据分级沿用 #492：**实测** 高于 **源码**。凡是只有源码支持、尚未实跑的结论都单独标注。
 
+> **0.3 的方法改名（2026-12-20，在 `0.3.0-rc.4` 上实测）：** 模型目录从
+> `session/modelCatalog` 改名为 `models/catalog`，参数与结果的 wire 形状不变。
+> `harnessclient.ModelCatalogRaw` 先调用新名字，只有上游明确返回 HTTP 404
+> （`harnessclient.ErrMethodNotFound`）才回退旧名字。`/api/harness/rpc` 面向移动端的
+> 动作名仍是 `session/modelCatalog`；agentd 在上游完成这次改名，不把新名字暴露给旧 App。
+
 ## 一、agentd → Harness（出海方向）
 
 ### 1.1 认证与载体

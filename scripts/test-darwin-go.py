@@ -50,7 +50,9 @@ def main():
                 targets.add(package)
                 if not testdata and not path.endswith("_test.go"):
                     changed.add(package)
-        elif path.startswith((".github/workflows/", ".github/actions/")) or path in {
+        elif path.startswith((
+            ".github/workflows/", ".github/actions/", "scripts/ci-apple-", "scripts/test-ci-apple-"
+        )) or path in {
             "scripts/check-pr-gate.sh", "scripts/ci-pr-scope.sh", "scripts/test-darwin-go.py"
         }:
             # 共享 Go 文件中的 runtime.GOOS 分支也需要在 macOS 验证。

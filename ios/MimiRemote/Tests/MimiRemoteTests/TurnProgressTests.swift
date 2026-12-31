@@ -418,7 +418,12 @@ extension TurnProgressTests {
                 renderer.scale = 2
                 let image = try XCTUnwrap(renderer.uiImage)
                 XCTAssertEqual(image.size.width, width, accuracy: 1)
-                XCTAssertGreaterThan(image.size.height, 85)
+                if label == "complete" {
+                    XCTAssertGreaterThan(image.size.height, 50)
+                    XCTAssertLessThan(image.size.height, 96, "A completed turn should collapse into a single-line strip by default")
+                } else {
+                    XCTAssertGreaterThan(image.size.height, 85)
+                }
                 if label == "failure-batch" {
                     XCTAssertLessThan(image.size.height, 650, "A collapsed card must not render the entire failure list")
                 }
@@ -1967,6 +1972,262 @@ extension TurnProgressTests {
             sample.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
             sample.lifetime = .keepAlways
             add(sample)
+        }
+    }
+
+    func testPrepareRelatedSessionSurvivesParentHistoryRefreshWithoutFlickeringToLocalDetails() async throws {
+        let project = makeProject(id: "project-subagent-refresh")
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "completed", source: "codex")
+        var child = makeSession(
+            id: "worker", projectID: project.id, title: "Release delta review",
+            status: "completed", source: "codex"
+        )
+        child.parentThreadID = parent.id
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [parent],
+            sessionHandler: { id, _ in
+                if id == parent.id { return try makeSessionResponse(session: parent, recentOutput: nil) }
+                return try makeSessionResponse(session: child, recentOutput: nil)
+            },
+            messagesResult: []
+        )
+        let store = SessionStore(
+            appStore: app,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(parent)
+
+        // Simulate a subagent populated by asynchronous history item enrichment or an earlier page.
+        var enrichedMember = SessionContextSubagent(
+            id: child.id, parentThreadID: parent.id,
+            status: "completed", agentPath: "/root/release_delta_review"
+        )
+        enrichedMember.isHistory = true
+        enrichedMember.historyPosition = MemberHistoryPosition(page: 0, turn: 2, offset: 1)
+        var enrichedDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [enrichedMember])
+        enrichedDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-enriched", members: [enrichedMember], isHistory: true)
+        ]
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+
+        var selected = enrichedMember
+        selected.displayedTurn = "turn-enriched"
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Refreshing parent first-page history without this member (still awaiting enrichment / on earlier page)
+        // must not wipe ownership or flip usesLocalMemberDetails to true and abort prepareRelatedSession.
+        let opened = await store.prepareRelatedSession(selected, parentSessionID: parent.id)
+        XCTAssertEqual(opened?.id, child.id)
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+        XCTAssertTrue(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+
+        // Re-ingesting the same turn from background enrichment keeps ownership stable.
+        store.contextStore.upsert(enrichedDelta, fallbackSessionID: parent.id)
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Connection retirement invalidates live ownership (for live questions) without falsely marking
+        // the viewed turn as a superseded prior run.
+        store.contextStore.clearLiveApprovals(parent: parent.id)
+        XCTAssertFalse(store.contextStore.ownsDisplayedTurn(selected, parent: parent.id))
+        XCTAssertFalse(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertFalse(store.usesLocalMemberDetails(selected, parent: parent.id))
+
+        // Only a newer turn taking ownership marks the older displayedTurn as superseded.
+        var newerMember = enrichedMember
+        newerMember.historyPosition = MemberHistoryPosition(page: 0, turn: 5, offset: 0)
+        var newerDelta = SessionContextSnapshot(sessionID: parent.id, subagents: [newerMember])
+        newerDelta.progressChanges = [
+            TurnProgressUpdate(turnID: "turn-newer", members: [newerMember], isHistory: true)
+        ]
+        store.contextStore.upsert(newerDelta, fallbackSessionID: parent.id)
+        XCTAssertTrue(store.contextStore.isDisplayedTurnSuperseded(selected, parent: parent.id))
+        XCTAssertTrue(store.usesLocalMemberDetails(selected, parent: parent.id))
+    }
+
+    func testQuietHistoryRefreshDoesNotBlacklistRetainedOwnerWhenOlderTurnReplaysFirst() throws {
+        let store = store()
+        func historyMember(status: String, turn: Int) -> SessionContextSubagent {
+            var member = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: status)
+            member.isHistory = true
+            member.historyPosition = MemberHistoryPosition(page: 0, turn: turn, offset: 0)
+            return member
+        }
+
+        // Start with only turn-b known from history enrichment (turn-a has not been seen yet).
+        let memberB = historyMember(status: "running", turn: 5)
+        var initialB = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberB])
+        initialB.progressChanges = [.init(turnID: "turn-b", members: [memberB], isHistory: true)]
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        // Quiet refresh clears turn-b's position and replays older turn-a before turn-b's enrichment arrives.
+        let memberA = historyMember(status: "completed", turn: 1)
+        var replayA = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [memberA])
+        replayA.progressChanges = [.init(turnID: "turn-a", members: [memberA], isHistory: true)]
+        let preparedA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(preparedA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-a", in: scope))
+
+        // A subsequent live update for turn-b must NOT be blacklisted by provisional replay of turn-a.
+        var liveB = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running", startsExecution: true)
+        liveB.liveInputCount = 1
+        let liveChange = TurnProgressUpdate(turnID: "turn-b", members: [liveB], sequence: 20)
+        XCTAssertTrue(store.turnProgress.mayUpdateDirectory("worker", change: liveChange, in: scope))
+        var liveSnapshot = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [liveB])
+        liveSnapshot.progressChanges = [liveChange]
+        store.upsert(liveSnapshot, fallbackSessionID: nil)
+
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "running")
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.liveInputCount, 1)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "turn-b")?.content.members.first?.status, .awaitingInput)
+
+        // When turn-b already proved turn-a is earlier, a subsequent quiet refresh replaying turn-a first
+        // keeps turn-b as owner without temporarily flipping ownership back to turn-a.
+        store.clearLiveApprovals(parent: scope.sessionID)
+        store.upsert(replayA, fallbackSessionID: nil)
+        store.upsert(initialB, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+
+        let secondReplayA = try XCTUnwrap(store.prepareHistory(replayA, parent: scope.sessionID, earlier: false))
+        store.upsert(secondReplayA, fallbackSessionID: nil)
+        XCTAssertTrue(store.turnProgress.owns("worker", turn: "turn-b", in: scope))
+        XCTAssertFalse(store.turnProgress.isSuperseded("worker", turn: "turn-b", in: scope))
+    }
+
+    func testCompletedProgressCollapsesToCompactStripAndHumanizesCodexAgentPaths() throws {
+        let darwin = SessionContextSubagent(
+            id: "ci-1", parentThreadID: scope.sessionID,
+            role: "default", status: "completed",
+            agentPath: "/root/darwin_ci_check",
+            assignment: "Check Darwin CI workflow failures"
+        )
+        let windows = SessionContextSubagent(
+            id: "ci-2", parentThreadID: scope.sessionID,
+            role: "worker", status: "completed",
+            statusMessage: "Lifecycle cleanup race isolated",
+            agentPath: "/root/windows_test_lifecycle"
+        )
+        let doctor = SessionContextSubagent(
+            id: "ci-3", parentThreadID: scope.sessionID,
+            nickname: "/root/doctor_check_failure",
+            status: "completed",
+            agentPath: "/root/doctor_check_failure"
+        )
+        let review = SessionContextSubagent(
+            id: "ci-4", parentThreadID: scope.sessionID,
+            status: "running",
+            agentPath: "crew/review"
+        )
+        let rootOnly = SessionContextSubagent(
+            id: "ci-5", parentThreadID: scope.sessionID,
+            role: "explorer", status: "completed",
+            agentPath: "/root"
+        )
+        let named = SessionContextSubagent(
+            id: "ci-6", parentThreadID: scope.sessionID,
+            nickname: "Noether", status: "completed",
+            agentPath: "/root/ignored_path"
+        )
+
+        XCTAssertEqual(darwin.displayName, "Darwin CI check")
+        XCTAssertEqual(darwin.agentPath, "/root/darwin_ci_check")
+        XCTAssertEqual(windows.displayName, "Windows test lifecycle")
+        XCTAssertEqual(doctor.displayName, "Doctor check failure")
+        XCTAssertEqual(review.displayName, "Review")
+        XCTAssertEqual(rootOnly.displayName, "explorer")
+        XCTAssertEqual(named.displayName, "Noether")
+
+        let store = store()
+        apply(.init(turnID: "done", members: [darwin, windows, doctor]), to: store)
+        let doneSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "done"))
+        XCTAssertTrue(doneSlot.content.isAllCompleted)
+        XCTAssertFalse(doneSlot.content.defaultExpanded)
+
+        let partialPlan = TurnPlanSnapshot(steps: [.init(title: "Done", status: "completed")], isCompleteList: false)
+        apply(.init(turnID: "partial-plan", plan: partialPlan, members: [darwin]), to: store)
+        let partialPlanSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "partial-plan"))
+        XCTAssertFalse(partialPlanSlot.content.isAllCompleted)
+
+        let frozenTeam = TurnPlanSnapshot(steps: [], isCompleteList: false)
+        apply(.init(turnID: "frozen-team", harnessReplacement: true, team: frozenTeam), to: store)
+        let frozenTeamSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "frozen-team"))
+        XCTAssertFalse(frozenTeamSlot.content.isAllCompleted)
+        XCTAssertEqual(doneSlot.content.summary, L10n.plural("ui.turn_progress_subtasks_completed", count: 3))
+        XCTAssertFalse(doneSlot.content.summary.contains(L10n.format("ui.turn_progress_loaded_members", 3)))
+        XCTAssertFalse(try XCTUnwrap(doneSlot.content.members.first).needsStatusPill)
+        XCTAssertEqual(doneSlot.content.members[0].primaryDetail(skippingAssignment: false), "Check Darwin CI workflow failures")
+        XCTAssertNil(doneSlot.content.members[0].primaryDetail(skippingAssignment: true))
+        XCTAssertEqual(doneSlot.content.members[1].primaryDetail(skippingAssignment: false), "Lifecycle cleanup race isolated")
+
+        var runningWorker = windows
+        runningWorker.status = "running"
+        runningWorker.statusMessage = "Inspecting Windows lifecycle tests"
+        apply(.init(turnID: "active", members: [runningWorker, darwin, doctor]), to: store)
+        let activeSlot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "active"))
+        XCTAssertFalse(activeSlot.content.isAllCompleted)
+        XCTAssertTrue(try XCTUnwrap(activeSlot.content.members.first).needsStatusPill)
+        XCTAssertFalse(activeSlot.content.summary.contains(L10n.format("ui.turn_progress_loaded_members", 3)))
+
+        let suite = "progress-scheme-a-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+
+        func render(_ slot: TurnProgressSlot, scheme: ColorScheme) throws -> UIImage {
+            let view = ConversationTurnProgressCard(slot: slot, canNavigate: true)
+                .padding(16)
+                .frame(width: 390)
+                .background(theme.tokens(for: scheme).conversationCanvasBackground)
+                .environmentObject(theme)
+                .environment(\.colorScheme, scheme)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            return try XCTUnwrap(renderer.uiImage)
+        }
+
+        let collapsedLight = try render(doneSlot, scheme: .light)
+        let collapsedDark = try render(doneSlot, scheme: .dark)
+        XCTAssertLessThan(collapsedLight.size.height, 96)
+
+        doneSlot.disclosure.expansionOverride = true
+        let expandedLight = try render(doneSlot, scheme: .light)
+        let expandedDark = try render(doneSlot, scheme: .dark)
+        XCTAssertGreaterThan(expandedLight.size.height, collapsedLight.size.height + 120)
+
+        let activeFoldedLight = try render(activeSlot, scheme: .light)
+        let activeFoldedDark = try render(activeSlot, scheme: .dark)
+        XCTAssertGreaterThan(activeFoldedLight.size.height, 140)
+
+        activeSlot.disclosure.expansionOverride = true
+        activeSlot.disclosure.showsCompletedMembers = true
+        let activeExpandedLight = try render(activeSlot, scheme: .light)
+        XCTAssertGreaterThan(activeExpandedLight.size.height, activeFoldedLight.size.height + 70)
+
+        let attachments: [(String, UIImage)] = [
+            ("scheme-a-completed-collapsed-light", collapsedLight),
+            ("scheme-a-completed-collapsed-dark", collapsedDark),
+            ("scheme-a-completed-expanded-light", expandedLight),
+            ("scheme-a-completed-expanded-dark", expandedDark),
+            ("scheme-a-active-folded-light", activeFoldedLight),
+            ("scheme-a-active-folded-dark", activeFoldedDark),
+            ("scheme-a-active-expanded-light", activeExpandedLight)
+        ]
+        for (name, image) in attachments {
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
         }
     }
 }

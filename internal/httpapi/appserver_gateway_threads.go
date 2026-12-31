@@ -305,10 +305,15 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 	if messageType != websocket.TextMessage {
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
-	var frame appServerGatewayFrame
-	if err := json.Unmarshal(payload, &frame); err != nil {
+	return p.observeDecodedUpstreamFrame(messageType, decodeGatewayUpstreamFrame(payload))
+}
+
+func (p *appServerGatewayPolicy) observeDecodedUpstreamFrame(messageType int, inbound decodedGatewayFrame) upstreamFrameDecision {
+	payload := inbound.payload
+	if messageType != websocket.TextMessage || inbound.rpc == nil {
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
+	frame := *inbound.rpc
 	if strings.TrimSpace(frame.Method) != "" && frame.ID != nil {
 		if !appServerServerRequestAllowed(p.runtimeID, frame.Method) {
 			// 共享 App Server 可能产生 Desktop 私有反向请求。Mimi 不是该
@@ -378,6 +383,8 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		p.clearPendingServerRequestsForNotification(&frame)
 		if filtered, changed := p.sanitizeReplayedServerRequests(payload, &frame); changed {
 			payload = filtered
+			// 不复用原信封的 RawMessage 底层切片。
+			frame = appServerGatewayFrame{Method: frame.Method}
 			_ = json.Unmarshal(payload, &frame)
 		}
 		if err := p.rememberReplayedServerRequests(&frame); errors.Is(err, errGatewayAmbiguousRPC) {
@@ -395,9 +402,14 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		return upstreamFrameDecision{forwardPayload: payload, forward: true}
 	}
 	var forwardedHistory *appServerGatewayPendingHistoryRequest
+	var notificationRequest appServerGatewayPendingClientRequest
 	if strings.TrimSpace(frame.Method) == "" && frame.ID != nil {
-		claim := p.claimUpstreamResponse(payload, &frame)
+		claim := p.claimUpstreamResponse(inbound)
+		notificationRequest = claim.clientRequest
 		if claim.dropReason != "" {
+			if claim.dropReason == "late" && (notificationRequest.method == "turn/start" || notificationRequest.method == "thread/queue/add") {
+				p.observeCodexReceipt(notificationRequest, &frame)
+			}
 			logGatewayDroppedResponse(p.runtimeID, claim.dropReason, frame.ID, claim.clientRequest.method, claim.droppedPending)
 			return upstreamFrameDecision{forwardPayload: payload, forward: false}
 		}
@@ -438,23 +450,21 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 			if claim.hasPendingHistory {
 				pending := claim.pendingHistory
 				if len(frame.Error) == 0 && len(frame.Result) > 0 {
-					if redacted, changed := p.router.redactInlineHistoryImagesInGatewayResponse(payload); changed {
-						payload = redacted
-					}
-					overHardCap := appServerGatewayHistoryResponseCapBytes > 0 && len(payload) > appServerGatewayHistoryResponseCapBytes
-					if !pending.redactOnly && (overHardCap || len(payload) > appServerHistoryInlinePageBytes) {
-						// 按回合分页仍会携带很大的工具输出；在耗尽网络与手机解析预算前，
-						// 复用按需读取。问答正文保持完整，不等到 5 MiB 硬上限才减负。
-						minimumItemBytes := appServerHistoryInlineOutputBytes
-						if overHardCap {
-							minimumItemBytes = appServerHistoryOutputMinItemBytes
-						}
-						if dehydrated, changed := p.router.dehydrateHistoryOutputs(payload, minimumItemBytes); changed {
-							payload = dehydrated
+					if upstreamHistoryPageHasManifest(pending.method, frame.Result) {
+						p.forgetPending(frame.ID)
+						return upstreamFrameDecision{
+							policyErr:     &appServerGatewayPolicyError{id: frame.ID, message: "上游历史页包含保留字段", target: "client"},
+							targetSinkGen: pending.artifactSinkGen,
 						}
 					}
+					payload = p.router.rewriteHistoryResponse(payload, pending.redactOnly)
 				}
 				blocked := !pending.redactOnly && len(frame.Error) == 0 && len(frame.Result) > 0 && appServerGatewayHistoryResponseCapBytes > 0 && len(payload) > appServerGatewayHistoryResponseCapBytes
+				if blocked && pending.limit == 1 {
+					if decision, handled := p.chunkSingleHistoryPage(payload, frame, claim); handled {
+						return decision
+					}
+				}
 				p.recordHistoryResponseMetrics(pending.method, len(payload), blocked)
 				if !pending.redactOnly {
 					if blocked {
@@ -494,18 +504,24 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		}
 	}
 	forwardPayload, forward, policyErr := p.finishUpstreamThreadResponse(payload, frame)
+	if forward && policyErr == nil && notificationRequest.notificationThread != "" {
+		p.observeCodexReceipt(notificationRequest, &frame)
+	}
 	// 会话引用授权只能来自最终真正转发给客户端的历史：thread/read 作用域校验、
 	// list/search 裁剪都通过之后才登记，被拒绝或阻断的响应不能留下文件授权。
 	var releasePins func(time.Duration)
 	if forwardedHistory != nil && forward && policyErr == nil {
 		forwardPayload, releasePins = p.restoreHistoryScreenshots(forwardPayload, *forwardedHistory)
 		p.router.observeAgentProducedFiles(forwardPayload)
+		p.recordHistoryTurnOutcomes(forwardPayload, *forwardedHistory)
+		p.prepareForkHTMLProof(forwardPayload, forwardedHistory)
 	}
 	return upstreamFrameDecision{
-		forwardPayload: forwardPayload,
-		releasePins:    releasePins,
-		forward:        forward,
-		policyErr:      policyErr,
+		forwardPayload:  forwardPayload,
+		releasePins:     releasePins,
+		artifactHistory: forwardedHistory,
+		forward:         forward,
+		policyErr:       policyErr,
 	}
 }
 
@@ -564,6 +580,12 @@ func (p *appServerGatewayPolicy) finishUpstreamThreadResponse(payload []byte, fr
 		}
 		return decision.forwardPayload, decision.forward, decision.policyErr
 	}
+	if pending.statusProbe {
+		if !p.completePendingThreadResponse(key, pending, nil) {
+			return nil, false, nil
+		}
+		return p.desktopProbeResponse(frame, pending)
+	}
 	if pending.method == "thread/turns/list" || pending.method == "thread/items/list" {
 		p.completePendingThreadResponse(key, pending, p.relatedThreadsFromResult(frame.Result, pending))
 		return payload, true, nil
@@ -594,8 +616,10 @@ func (p *appServerGatewayPolicy) finishUpstreamThreadResponse(payload []byte, fr
 		// 先按本次最新响应更新授权缓存（含目录恢复后解除 cwdMissing/readOnly 状态），
 		// 再按最新缓存决定是否强制只读，避免目录恢复后详情仍被旧缺失缓存卡在只读（C14）。
 		p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
-		payload = p.enforceReadOnlyThreadResponse(payload, pending.threadID)
-		payload = p.observeCodexThreadReadWriterHolder(payload, pending.threadID)
+		payload = p.enforceReadOnlyThreadResponse(payload, pending)
+		if !pending.appServerOnly {
+			payload = p.observeCodexThreadReadWriterHolder(payload, pending.threadID)
+		}
 		return payload, true, nil
 	}
 	p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
@@ -609,6 +633,7 @@ func (p *appServerGatewayPolicy) trackUpstreamTurnLifecycle(frame *appServerGate
 	if p == nil || frame == nil || gatewayErrorWillRetry(frame) {
 		return
 	}
+	p.observeTurnOutcomeNotification(frame)
 	method := strings.TrimSpace(frame.Method)
 	if method != "turn/started" && method != "turn/completed" && method != "thread/closed" && method != "error" {
 		return
@@ -712,7 +737,7 @@ func sanitizeThreadForkResponse(payload []byte) ([]byte, json.RawMessage, error)
 // 应当显式纳入这里，而不是靠这个函数悄悄改变语义。
 func (p *appServerGatewayPolicy) enforcesInboundThreadAuthorization() bool {
 	switch normalizeAppServerRuntimeID(p.runtimeID) {
-	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID:
+	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID:
 		return true
 	default:
 		return false
@@ -736,6 +761,17 @@ func (p *appServerGatewayPolicy) inboundServerRequestAllowed(rawParams json.RawM
 
 func (p *appServerGatewayPolicy) inboundNotificationAllowed(frame *appServerGatewayFrame) bool {
 	method := strings.TrimSpace(frame.Method)
+	if method == "_mimi/pi/threadListChanged" {
+		// 只允许提示已授权目录重新拉取列表。新会话仍须经 thread/list 响应授权。
+		params, err := decodeGatewayParams(frame.Params)
+		cwd, _ := params["cwd"].(string)
+		if normalizeAppServerRuntimeID(p.runtimeID) != appServerRuntimePiID || p.router == nil ||
+			err != nil || len(params) != 1 || !filepath.IsAbs(cwd) {
+			return false
+		}
+		scope, ok := p.router.gatewayReadOnlyScopeForHistoryPath(cwd)
+		return ok && scope.realPath == cwd
+	}
 	if _, ok := inboundGlobalNotificationMethods[method]; ok {
 		return true
 	}
@@ -749,6 +785,9 @@ func (p *appServerGatewayPolicy) inboundNotificationAllowed(frame *appServerGate
 		return p.inboundResolvedNotificationAllowed(frame.Params)
 	}
 	threadID := appServerGatewayThreadIDFromParams(frame.Params)
+	if method == "thread/readState/changed" {
+		return p.allowReadStateNotification(frame.Params)
+	}
 	if method == "thread/started" {
 		return p.allowInboundStartedThread(frame.Params, threadID)
 	}
@@ -847,10 +886,11 @@ func gatewayResolutionRequestKeys(rawParams json.RawMessage) []string {
 	return nil
 }
 
-func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, threadID string) []byte {
+func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, pending appServerGatewayPendingThreadRequest) []byte {
+	threadID := pending.threadID
 	allowed, ok := p.allowedThread(threadID)
 	denyDirectInput := ok && (allowed.readOnly || allowed.explicitDirectInputDenied || (allowed.directInputKnown && !allowed.canAcceptDirectInput))
-	if !denyDirectInput {
+	if !denyDirectInput && !pending.appServerOnly {
 		return payload
 	}
 	var response map[string]any
@@ -874,7 +914,12 @@ func (p *appServerGatewayPolicy) enforceReadOnlyThreadResponse(payload []byte, t
 	if actualID != "" && actualID != strings.TrimSpace(threadID) {
 		return payload
 	}
-	thread["canAcceptDirectInput"] = false
+	if pending.appServerOnly {
+		clearGatewayDesktopAnnotations(thread)
+	}
+	if denyDirectInput {
+		thread["canAcceptDirectInput"] = false
+	}
 	if allowed.readOnly {
 		annotation, _ := thread["mimiRemote"].(map[string]any)
 		if annotation == nil {
@@ -1080,7 +1125,7 @@ func appServerServerRequestAllowed(runtimeID string, method string) bool {
 // runtime 仍保持原样透传，不改既有语义。
 func appServerRuntimeRedactsInlineImages(runtimeID string) bool {
 	switch normalizeAppServerRuntimeID(runtimeID) {
-	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID:
+	case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID:
 		return true
 	default:
 		return false
@@ -1105,7 +1150,7 @@ func gatewayFrameIsResponse(frame *appServerGatewayFrame) bool {
 
 // rememberPendingClientRequest 登记一条即将转发给上游的请求。成功响应要由这张表、
 // pendingThreads 或 pendingHistory 认领，都对不上就丢弃（见 unroutableResponseReason）。
-func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessage, method string) {
+func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessage, method string, params map[string]any) {
 	key := gatewayRequestIDKey(id)
 	if key == "" {
 		return
@@ -1118,7 +1163,15 @@ func (p *appServerGatewayPolicy) rememberPendingClientRequest(id *json.RawMessag
 		p.pendingClientRequests = map[string]appServerGatewayPendingClientRequest{}
 	}
 	// 容量与 id 复用已在 admitClientRequest 把关；这里不再淘汰任何条目。
-	p.pendingClientRequests[key] = appServerGatewayPendingClientRequest{method: method, createdAt: now}
+	request := appServerGatewayPendingClientRequest{method: method, createdAt: now}
+	if p.runtimeID == appServerRuntimeCodexID && p.router != nil && p.router.codexNotifications != nil {
+		switch method {
+		case "turn/start", "thread/queue/add", "thread/resume", "thread/read":
+			request.notificationThread, _ = gatewayStringParam(params, "threadId")
+			request.notificationClient, _ = gatewayStringParam(params, "clientUserMessageId")
+		}
+	}
+	p.pendingClientRequests[key] = request
 }
 
 func (p *appServerGatewayPolicy) consumePendingClientRequest(id *json.RawMessage) (appServerGatewayPendingClientRequest, bool) {
@@ -1465,6 +1518,7 @@ func (p *appServerGatewayPolicy) pendingServerRequest(id *json.RawMessage) (appS
 // 可能改写注册表。projectID 优先取作用域 id —— iOS 用 /api/workspaces/resolve
 // 的 ws_… 标识 worktree 与子目录会话，退回根项目 id 会让它认不出这条路由。
 type threadRouteFacts struct {
+	subagent  bool
 	runtime   string
 	cwd       string
 	scopeID   string
@@ -1481,6 +1535,7 @@ func (p *appServerGatewayPolicy) threadRouteFacts(threadID string) threadRouteFa
 		return threadRouteFacts{}
 	}
 	facts := threadRouteFacts{
+		subagent: thread.readOnlySubagent,
 		runtime:  normalizeAppServerRuntimeID(thread.runtimeID),
 		cwd:      thread.cwd,
 		scopeID:  thread.scopeID,
@@ -1684,6 +1739,12 @@ func (p *appServerGatewayPolicy) relatedThreadsFromResult(
 ) []appServerGatewayAllowedThread {
 	parent, ok := p.allowedThread(pending.threadID)
 	if !ok {
+		return nil
+	}
+	// Claude 子任务必须单独授权。其他运行时只在可能包含关系项时解析整页，
+	// JSON 转义可能隐藏类型名，遇到 Unicode 转义仍交给完整解析器。
+	if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID ||
+		(!bytes.Contains(raw, []byte("collabAgentToolCall")) && !bytes.Contains(raw, []byte("subAgentActivity")) && !bytes.Contains(raw, []byte(`\u`))) {
 		return nil
 	}
 	var ids []string
