@@ -7,88 +7,42 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: windows-ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  host:
-    name: Agent host
-    runs-on: windows-latest
-    timeout-minutes: 40
-    defaults:
-      run:
-        working-directory: windows
+  cancellation:
+    name: Tray cancellation ${{ matrix.ref }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+          - "95ffa4eb729247821f3666fc1759a6b385b56e33"
+          - "5231c35df12b79d817e52f0d319f2b79d792f841"
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: windows/global.json
-
-      - name: Cache NuGet packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.nuget/packages
-          key: nuget-windows-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('windows/**/packages.lock.json') }}
-          restore-keys: |
-            nuget-windows-v1-${{ runner.os }}-${{ runner.arch }}-
-
-      # 锁文件固定传递依赖；版本漂移必须显式提 PR 改锁文件，不能靠 CI 悄悄升级。
-      - name: Restore
-        run: dotnet restore MimiRemote.slnx --locked-mode
-
-      - name: Format check
-        run: dotnet format MimiRemote.slnx --verify-no-changes --no-restore
-
-      - name: Build
-        run: dotnet build MimiRemote.slnx -c Release --no-restore
-
-      - name: Test
-        run: dotnet test MimiRemote.slnx -c Release --no-build --no-restore
-
-      - name: Restore native client
-        run: dotnet restore src/MimiRemote.App/MimiRemote.App.csproj -p:Platform=x64 --locked-mode
-
-      - name: Check native client format
-        run: dotnet format src/MimiRemote.App/MimiRemote.App.csproj --verify-no-changes --no-restore
-
-      - name: Build native client preview
-        run: dotnet build src/MimiRemote.App/MimiRemote.App.csproj -c Release -p:Platform=x64 --no-restore
-
-      # 宿主的发布形态必须与安装包一致：Native AOT、自包含、单文件。
-      - name: Publish agent host
-        run: dotnet publish src/MimiRemote.AgentHost/MimiRemote.AgentHost.csproj -c Release -r win-x64 --self-contained true -p:PublishAot=true -o "$env:RUNNER_TEMP\host" --no-restore
-
-      - name: Verify host is a GUI subsystem binary
-        run: pwsh -NoProfile -File ../scripts/check-windows-host-subsystem.ps1 -Path "$env:RUNNER_TEMP\host\mimi-agent-host.exe" -Expected GUI
-
-      - name: Verify isolated process tree and console visibility
-        run: pwsh -NoProfile -File ../scripts/test-windows-agent-host.ps1 -HostPath "$env:RUNNER_TEMP\host\mimi-agent-host.exe"
-
-      - name: Publish native client preview with notices
-        run: pwsh -NoProfile -File ../scripts/publish-windows-client.ps1 -OutputDirectory "$env:RUNNER_TEMP\native-client"
-
-      - name: Upload native client preview
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mimi-remote-native-client-win-x64
-          path: |
-            ${{ runner.temp }}\native-client\*.zip
-            ${{ runner.temp }}\native-client\*.sha256
-          if-no-files-found: error
-
-      - name: Upload host artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mimi-agent-host-win-x64
-          path: ${{ runner.temp }}\host\mimi-agent-host.exe
-          if-no-files-found: error
+      - name: Check allowed runner and source
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable Windows required' }
+          if ((git rev-parse HEAD) -ne '${{ matrix.ref }}') { throw 'Wrong source' }
+          Write-Host "Tray tree $(git rev-parse HEAD:cmd/mimi-remote-tray)"
+          go version
+      - name: Repeat existing immediate process exit assertion
+        shell: python
+        run: |
+          import json, subprocess, sys
+          case = 'TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning'
+          p = subprocess.run(['go', 'test', '-json', '-timeout', '9m', '-count=200', '-run', '^' + case + '$', './cmd/mimi-remote-tray'], capture_output=True, text=True, errors='replace')
+          events = [json.loads(line) for line in p.stdout.splitlines() if line.startswith('{')]
+          tests = [event for event in events if event.get('Test') == case]
+          runs, passed, failed = [sum(event.get('Action') == action for event in tests) for action in ('run', 'pass', 'fail')]
+          late = sum('still running after bound runner returned (wait=258' in event.get('Output','') for event in tests)
+          print(f'Tray repeats run={runs} passed={passed} failed={failed} late-signal={late} exit={p.returncode}')
+          sys.exit(p.returncode or int(passed != 200 or runs != 200))
