@@ -96,41 +96,6 @@ jobs:
           path: ${{ runner.temp }}\host\mimi-agent-host.exe
           if-no-files-found: error
 
-  native:
-    name: Native desktop checks
-    runs-on: windows-2025
-    if: github.repository == 'gaixianggeng/mimi-remote' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gh-1154-windows-validation-6997221-04'
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 699722129d9426ca02ebceb9c46bbb7b6006f7d7
-      - name: Verify disposable host and product tree
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable Windows desktop required' }
-          if ((git rev-parse HEAD) -ne '699722129d9426ca02ebceb9c46bbb7b6006f7d7') { throw 'Unexpected product revision' }
-          Write-Host "Product under test: $(git rev-parse HEAD)"
-          "MIMI_DOTNET_ARTIFACTS=$env:RUNNER_TEMP\dotnet-build" >> $env:GITHUB_ENV
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        with:
-          global-json-file: windows/global.json
-      - name: Install Inno Setup on the ephemeral runner
-        run: |
-          choco install innosetup --yes --no-progress --limit-output
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup unavailable' }
-      - name: Windows host, client, packaging and isolated process tree
-        run: |
-          ./scripts/test-windows-app.ps1
-      - name: Windows Go packages
-        if: ${{ !cancelled() }}
-        run: |
-          go test ./cmd/agentd ./cmd/mimi-remote-tray ./internal/windowslan ./internal/doctor ./internal/setup -count=1 -timeout 15m
-          if ($LASTEXITCODE -ne 0) { throw 'Windows package tests failed' }
   desktop:
     name: Isolated desktop
     runs-on: windows-2025
@@ -185,42 +150,3 @@ jobs:
           path: ${{ runner.temp }}/qa-views/*.png
           if-no-files-found: error
           retention-days: 1
-  installer:
-    name: Build unsigned installer offline payload
-    runs-on: windows-2025
-    if: github.repository == 'gaixianggeng/mimi-remote' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gh-1154-windows-validation-6997221-04'
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: 699722129d9426ca02ebceb9c46bbb7b6006f7d7
-      - name: Verify disposable host and product tree
-        run: |
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable Windows desktop required' }
-          if ((git rev-parse HEAD) -ne '699722129d9426ca02ebceb9c46bbb7b6006f7d7') { throw 'Unexpected product revision' }
-          Write-Host "Product under test: $(git rev-parse HEAD)"
-          "MIMI_DOTNET_ARTIFACTS=$env:RUNNER_TEMP\dotnet-build" >> $env:GITHUB_ENV
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
-        with:
-          global-json-file: windows/global.json
-      - name: Read Bun version
-        id: bun-version
-        run: '"version=$((Get-Content bridges/claude-sdk/.bun-version -Raw).Trim())" >> $env:GITHUB_OUTPUT'
-      - name: Setup Bun (baseline)
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-        with:
-          bun-download-url: https://github.com/oven-sh/bun/releases/download/bun-v${{ steps.bun-version.outputs.version }}/bun-windows-x64-baseline.zip
-      - name: Install Inno Setup on the ephemeral runner
-        run: |
-          choco install innosetup --yes --no-progress --limit-output
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup unavailable' }
-      - name: Build candidate using the unsigned compatibility path
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'offline'
-          ./scripts/build-windows-installer.ps1 -Version 1.3.1-acceptance -OutputDirectory $out -AllowUnsignedRelease
-          ./scripts/check-windows-installer.ps1 -InstallerPath (Join-Path $out 'Mimi-Remote-Setup-1.3.1-acceptance-unsigned.exe') -ExpectedVersion 1.3.1-acceptance

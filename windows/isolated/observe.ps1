@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable desktop only' }
 Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase, System.Windows.Forms
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class TestDesktop {
@@ -9,6 +9,14 @@ public static class TestDesktop {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr wnd,int x,int y,int w,int h,bool redraw);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,UIntPtr extra);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(System.Drawing.Point target);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr win,out uint pid);
+    public static int At(int x,int y) {
+        uint id;
+        GetWindowThreadProcessId(WindowFromPoint(new System.Drawing.Point(x,y)),out id);
+        return (int)id;
+    }
 }
 '@
 [void][TestDesktop]::SetProcessDPIAware()
@@ -20,6 +28,11 @@ $descendants = [Windows.Automation.TreeScope]::Descendants
 
 function Get-AppWindows($app) {
     if ($app.HasExited) { throw "Application exited (code $($app.ExitCode))" }
+    $top = [TestDesktop]::GetForegroundWindow()
+    if ($top -ne [IntPtr]::Zero) {
+        $focused = [Windows.Automation.AutomationElement]::FromHandle($top)
+        if ($focused.Current.ProcessId -eq $app.Id -and !$focused.Current.IsOffscreen) { $focused }
+    }
     $match = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$app.Id)
     foreach ($item in $desktop.FindAll([Windows.Automation.TreeScope]::Children, $match)) {
         if ($item.Current.BoundingRectangle.Width -gt 150 -and !$item.Current.IsOffscreen) { $item }
@@ -52,8 +65,37 @@ function Wait-AppControl($app, [string]$text, [int]$seconds = 45) {
 
 function Invoke-AppControl($match) {
     if (!$match.Control.Current.IsEnabled -or $match.Control.Current.IsOffscreen) { throw 'Control not actionable' }
-    $p = $match.Control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-    $p.Invoke()
+    $handle = [IntPtr]$match.Window.Current.NativeWindowHandle
+    [void][TestDesktop]::SetForegroundWindow($handle)
+    Start-Sleep -Milliseconds 350
+    $r = $match.Control.Current.BoundingRectangle
+    $x = [int]($r.X + $r.Width / 2)
+    $y = [int]($r.Y + $r.Height / 2)
+    if ($r.Width -le 0 -or $r.Height -le 0 -or [TestDesktop]::GetForegroundWindow() -ne $handle -or
+        [TestDesktop]::At($x,$y) -ne $match.Window.Current.ProcessId) { throw 'Unexpected foreground window' }
+    [Windows.Forms.Cursor]::Position = New-Object Drawing.Point($x,$y)
+    Start-Sleep -Milliseconds 180
+    if ([TestDesktop]::At($x,$y) -ne $match.Window.Current.ProcessId) { throw 'Window changed' }
+    [TestDesktop]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [TestDesktop]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    Write-Host "Clicked visible control ($x,$y)"
+    Start-Sleep -Milliseconds 850
+}
+function Wait-ClientStable($app) {
+    $end = [datetime]::UtcNow.AddSeconds(60)
+    $ready = 0
+    do {
+        Start-Sleep -Seconds 1
+        $bars = 0
+        foreach ($view in @(Get-AppWindows $app)) {
+            foreach ($entry in $view.FindAll($descendants,$all)) {
+                if (!$entry.Current.IsOffscreen -and $entry.Current.ControlType -eq [Windows.Automation.ControlType]::ProgressBar) { $bars++ }
+            }
+        }
+        if ($bars -eq 0) { $ready++ } else { $ready = 0 }
+        if ($ready -ge 4) { Write-Host 'No visible progress indicators'; return }
+    } while ([datetime]::UtcNow -lt $end)
+    throw 'Progress did not settle'
 }
 
 function Save-WindowView($match, [string]$label) {
@@ -151,13 +193,18 @@ function Observe-MissingComponent {
 function Observe-WinUI {
     $app = Start-Process -FilePath $exe -PassThru
     try {
+        $null = Wait-AppControl $app '^通过安装维护向导确认目录'
+        Wait-ClientStable $app
         $button = Wait-AppControl $app '^通过安装维护向导确认目录'
         Save-WindowView $button 'winui-pending'
         Invoke-AppControl $button
-        $download = Wait-AppControl $app '^下载正式安装包$'
+        Start-Sleep -Seconds 2
+        $visible = @(Get-AppWindows $app)
+        if ($visible.Count) { Save-WindowView ([PSCustomObject]@{Window=$visible[0]}) 'winui-response' }
+        $download = Wait-AppControl $app '^下载正式安装包$' 12
         Save-WindowView $download 'winui-unsigned'
         Invoke-AppControl (Wait-AppControl $app '^重新检查$')
-        Start-Sleep -Seconds 2
+        Wait-ClientStable $app
         Invoke-AppControl (Wait-AppControl $app '^通过安装维护向导确认目录')
         $null = Wait-AppControl $app '^下载正式安装包$'
         Write-Host 'Unsigned WinUI recovery repeated'
@@ -169,6 +216,9 @@ function Observe-Tray {
         $button = Wait-AppControl $app '^完成首次设置'
         Save-WindowView $button 'tray-pending'
         Invoke-AppControl $button
+        Start-Sleep -Seconds 1
+        $visible = @(Get-AppWindows $app)
+        if ($visible.Count) { Save-WindowView ([PSCustomObject]@{Window=$visible[0]}) 'tray-response' }
         $notice = Wait-AppControl $app '(官方下载页面|未签名|普通桌面用户|普通用户身份|开发构建|管理员身份)'
         Save-WindowView $notice 'tray-unsigned'
         $decline = Wait-AppControl $app '^(No|否|OK|确定)($|\()'
