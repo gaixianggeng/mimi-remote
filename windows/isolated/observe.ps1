@@ -143,7 +143,26 @@ function Get-ReviewWindow($app) {
     $deadline = [datetime]::UtcNow.AddSeconds(25)
     do {
         $windows = @(Get-AppWindows $app)
-        if ($windows.Count -gt 0) { return $windows[0] }
+        $chosen = $null
+        $best = 0
+        foreach ($w in $windows) {
+            try {
+                $bounds = $w.Current.BoundingRectangle
+                if ($bounds.Width -lt 150 -or $bounds.Height -lt 60 -or $w.Current.IsOffscreen) { continue }
+                $items = $w.FindAll($descendants,$all)
+                if (!$items.Count) { continue }
+                $count = 0
+                foreach ($el in $items) {
+                    if ($el.Current.IsOffscreen) { continue }
+                    if ($el.Current.Name -match '^(No|否|Cancel|取消)($|\()' -and $el.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $w.Current.NativeWindowHandle -eq [TestDesktop]::GetForegroundWindow().ToInt32()) {
+                        return $w
+                    }
+                    if ($el.Current.Name -match '^(设置|首次设置|连接|重新检查|连接手机|刷新状态|下载正式安装包…?|完成首次设置…|启动服务|配对设备…?)$') { $count++ }
+                }
+                if ($count -gt $best) { $chosen = $w; $best = $count }
+            } catch [Windows.Automation.ElementNotAvailableException] {}
+        }
+        if ($chosen) { return $chosen }
         Start-Sleep -Milliseconds 500
     } while ([datetime]::UtcNow -lt $deadline)
     throw 'Application window unavailable'
@@ -390,6 +409,7 @@ Invoke-ReviewStep tray {
         Start-Sleep -Seconds 1
         Try-ReviewButton $app refresh '^刷新状态$'
         Show-ReviewState $app 'tray-return'
+        $app.Refresh()
         if (!$app.CloseMainWindow()) { Write-Host 'Close not available' }
         Start-Sleep -Seconds 2
         if ($app.HasExited) { throw 'Tray exited when closing its panel' }
