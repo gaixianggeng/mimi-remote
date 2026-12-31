@@ -171,8 +171,22 @@ func TestDotEventsProbe(t *testing.T) {
 	}
 	lab := &dotLab{port: *dotLocalPort, ready: make(chan struct{}), reply: make(chan string, 1)}
 	samples := []dotSample{{dotQuestion, "CHECK-1591"}}
+	if *dotActiveLabel != "" && !*dotDialog {
+		t.Fatal("active task verification requires a dialog")
+	}
+	if *dotTitleLabel != "" {
+		if *dotDialog {
+			t.Fatal("choose either a single status lookup or a dialog")
+		}
+		samples = []dotSample{dotStatusSample(t, *dotTitleLabel)}
+		lab.stopped = make(chan struct{})
+	}
 	if *dotDialog {
-		samples = dotDialogSamples(t)
+		if *dotActiveLabel != "" {
+			samples = dotReadOnlySamples(t, *dotActiveLabel)
+		} else {
+			samples = dotDialogSamples(t)
+		}
 		lab.dialog = true
 		lab.stopped = make(chan struct{})
 	}
@@ -202,7 +216,9 @@ func TestDotEventsProbe(t *testing.T) {
 	}
 	// Allow the subscription response to reach the client before sending.
 	time.Sleep(2 * time.Second)
+	round := 0
 	dotConversation(t, samples, func(text string) string {
+		round++
 		status := lab.publish(text)
 		fmt.Println("one webhook HTTP status", status)
 		if status < 200 || status >= 300 {
@@ -210,6 +226,9 @@ func TestDotEventsProbe(t *testing.T) {
 		}
 		select {
 		case answer := <-lab.reply:
+			if *dotTitleLabel != "" || *dotActiveLabel != "" && round == 2 {
+				t.Log("active observation", dotActiveObservation(samples[round-1].want, answer))
+			}
 			return answer
 		case <-lab.stopped:
 			select {
@@ -223,7 +242,7 @@ func TestDotEventsProbe(t *testing.T) {
 		}
 		return ""
 	})
-	if lab.dialog {
+	if lab.stopped != nil {
 		select {
 		case <-lab.stopped:
 			t.Log("subscription ended after dialog")
@@ -231,7 +250,9 @@ func TestDotEventsProbe(t *testing.T) {
 			t.Log("no unsubscribe observed during grace period")
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// A proxy can preconnect while the final RPC drains. Allow the entire
+	// header timeout for a connection with no request before declaring failure.
+	ctx, cancel := context.WithTimeout(context.Background(), srv.ReadHeaderTimeout+5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		t.Fatal("reply transport did not finish")
