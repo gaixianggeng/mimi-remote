@@ -1,24 +1,40 @@
-# Windows 只读会话首页
+# Windows 主窗口与会话接续
 
-Refs #1021 #974 #975 #977 #978 #991。
+Refs #1021 #974 #975 #977 #978 #991 #1048 #1470 #1504。
 
 ## 用户结果
 
-完成首次设置后，进入现有 WinUI 窗口的“会话”页。沿用用户确认的 Fluent/Mica 方向：右侧内容列居中，宽度最多 1120 DIP；其他设置页最多 906 DIP。窗口缩小时项目筛选换行，列表独立滚动。
+完成首次设置后默认打开概览。侧栏依次为概览、会话、连接、AI 助手和诊断，底部是服务状态与设置。未确认工作目录时仍进入首次设置，完成后可从设置重新查看。使用 WinUI NavigationView、Mica 和系统主题。概览内容宽度最多 960 DIP，会话、连接和助手页最多 1120 DIP。可用内容区小于 680 DIP 时，详情替换列表，关闭后回到原列表。
 
-每行展示标题、渠道、项目和更新时间，右侧用图标与文字表达真实状态。按今天、昨天、最近 7 天、更早分组；缺失状态或时间明确显示未知。可按渠道、授权项目筛选，搜索仅限已加载记录。列表不提供点击打开、聊天、恢复、接管或审批操作。
+概览提供服务菜单、配对、在线设备、最近三条会话和四个助手入口。配对从概览、连接或托盘打开，关闭后恢复原页。转到连接详情时清除配对票据，返回时沿用通道选择并重新预检。Ctrl+1 至 Ctrl+5 切换主页面，Ctrl+R 刷新，Esc 关闭配对或详情，Ctrl+I 收起或重新打开上次查看的详情。
+
+每行展示标题、渠道、项目和更新时间，右侧用图标与文字表达真实状态。按今天、昨天、最近 7 天、更早分组；缺失状态或时间明确显示未知。可按渠道、授权项目筛选，搜索仅限已加载记录。点击会话可查看项目信息、状态、占用情况和更新时间。Codex 和 Claude 可交给本机程序继续，Antigravity 和 DeepSeek 保留只读详情。WinUI 本身不写入对话、不抢占写入权，也不代为审批。
+
+## 在本机继续
+
+- 点击行内打开按钮，或进入详情选择打开方式。发送请求前需用户确认，成功交给系统后只记住 Codex 打开方式，不保存会话 ID、目录或启动命令。样例预览禁用所有外部启动。
+- Codex 桌面版使用 `codex://threads/<id>`，只请求已注册的 OpenAI Codex 包。提示用户桌面端与手机可能使用不同服务，桌面版自行处理占用。不会修改 SSH 或桌面端私有配置。
+- 终端只接受空闲或失败且没有外部占用的会话。Claude 由 `agentd handoff-command` 生成 `claude.exe --resume <id>`。Codex 通过新增的 `--windows-local` 显式选择本机历史记录，生成 `codex.exe resume <id>`，仅支持 Windows 已确认目录、已启用的本机受管 WebSocket 服务。原来的共享服务命令保持不变，Windows 不会使用 Mac 的 Unix socket。独立终端不能保证多端并发写入。
+- 准备完成后重新检查服务、当前助手范围和目录，从网关重新读取选定会话。会话切换、页面停用、目录失效或当前回合不符合条件时停止启动。未更新的电脑服务可能不支持 Windows 的 Codex 本机模式，需同步更新 agentd。
+- 只执行对应助手的本机原生 exe，使用 Windows 默认终端。程序路径、参数和工作目录分别传递，不生成 shell 脚本。额外的环境覆盖仅接受对应助手的 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR`。仅有命令脚本的安装需要另行选择原生可执行文件。
+
+## 在线设备和浏览范围
+
+与 [Mac 会话范围](../architecture/mac-session-scope.md) 共用后台契约。在前台的概览、会话和连接页每 5 秒通过 `agentd diagnostics clients --json` 读取匿名快照。单列未识别连接，不计入在线设备数。首次查询失败时使用本机范围，短暂失败保留上次偏好并提示，15 秒后重试。空快照恢复本机范围。
+
+在线 App 的勾选取并集，与本机启用渠道取交集。选择一致时默认跟随，否则展示范围内全部会话。手动筛选只对本窗口生效，支持恢复跟随。概览和会话页共用项目和助手筛选，搜索词只影响会话页。不会写回手机或启停助手。范围收窄时立即撤下越界会话和对应详情，旧请求无法回填。
 
 ## 数据与授权
 
 - 只访问 `127.0.0.1` 上已有服务的端口；禁用代理和 HTTP 重定向。本机配对请求带 `X-Mimi-Local-Pairing: 1`，不带 Origin。凭据仅存在内存中，401 后清除，下次刷新重新获取。
 - 从 `/api/app-server/config` 读取启用渠道，从 `/api/projects` 读取授权项目。项目选择向服务传递 cwd，客户端不扩大授权边界。
-- Codex/Claude 使用已有 WebSocket 网关，只发送 initialize、initialized 和 thread/list；连接只带 runtime，不带具名 session。目录连接不会替换手机连接。
+- Codex、Claude 和 Antigravity 使用已有 WebSocket 网关，只发送 initialize、initialized 和 thread/list；连接只带 runtime，不带具名 session。目录连接不会替换手机连接。
 - DeepSeek 使用 `/api/harness/rpc` 的原生 session/list，参数为 `_request: {}`，解析原生 items/projections，不伪装成 Codex 协议。
 - 身份由渠道和会话 ID 组成。过滤结构性子代理，保留正常 fork；不从标题猜测子代理。
 
 ## 分页与生命周期
 
-Codex/Claude 首轮各读取最多 4 页，每页 50 条。加载更多将预算增加 4 页，使用新连接从头重放；不跨连接复用 opaque cursor。Harness 返回完整快照，不制造分页。
+Codex、Claude 和 Antigravity 首轮各读取最多 4 页，每页 50 条。加载更多将预算增加 4 页，使用新连接从头重放；不跨连接复用 opaque cursor。Antigravity 返回 `same_page_retry` 时仅在原连接重试一次，列表不完整时保留旧记录并提示。Harness 返回完整快照，不制造分页。
 
 定时刷新只取各渠道第一页并合并已有记录，不增加“加载更多”预算；手动刷新才重放当前预算。所有项目和指定项目使用相同的 cli、vscode、appServer 来源范围，过滤结构性子代理不再浪费分页额度。
 
@@ -28,7 +44,7 @@ Codex/Claude 首轮各读取最多 4 页，每页 50 条。加载更多将预算
 
 ## WinUI 页面与状态
 
-NavigationView 只负责路由，由 Frame 承载缓存的独立 XAML Page，保留返回栈。每页通过 x:Bind 绑定 CommunityToolkit.Mvvm 的可观察视图模型与异步命令；页面、连接卡片、助手卡片各自持有忙碌与提示状态。共享 ClientContext 只提供服务命令、串行修改和短期读缓存，不承担页面布局。
+NavigationView 只负责路由，由 Frame 承载缓存的独立 XAML Page，保留返回栈。每页通过 x:Bind 绑定 CommunityToolkit.Mvvm 的可观察视图模型与异步命令；页面、连接卡片、助手卡片各自持有忙碌与提示状态。ClientContext 提供服务命令、串行修改和短期读缓存，并持有窗口级 WorkspaceViewModel。后者管理在线快照和会话目录，按渠道返回顺序更新列表。
 
 会话使用 CollectionViewSource 的真实分组和吸顶标题，AutoSuggestBox 搜索已加载记录；状态同时显示主题颜色、图标和文字。设置页采用 SettingsCard / SettingsExpander。标题栏使用 TitleBar，窗口最小尺寸 640 × 560 DIP，内容列在可用区域内居中。托盘使用 H.NotifyIcon 的 WinUI SecondWindow 菜单。
 
@@ -36,6 +52,6 @@ NavigationView 只负责路由，由 Frame 承载缓存的独立 XAML Page，保
 
 ## 验收边界
 
-单元测试使用协议夹具和可控目录源验证授权请求、分页、失败、取消与竞态。仅 Debug 构建编入 `--debug-seed-ui`，使用虚构记录，可额外带 `--debug-dark` 或 `--debug-light` 检查主题，不修改系统主题或真实配置；Release 不编入这些入口或数据。
+单元测试使用协议夹具和可控目录源验证授权请求、分页、失败、取消与竞态。仅 Debug 构建编入 `--debug-seed-ui`，使用虚构记录，可额外带 `--debug-dark` 或 `--debug-light` 检查主题，带 `--debug-compact` 可检查 640 × 560 DIP 布局。预览不修改系统主题或真实配置；Release 不编入这些入口或数据。
 
 预览和单元测试不能代替真实手机并行连接、多屏 DPI、Narrator、Windows 10、签名更新以及安装器升级/回滚验收。正式安装与签名继续由 #979/#980 处理。

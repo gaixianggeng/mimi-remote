@@ -125,7 +125,7 @@ public sealed class AgentClient(string executable, MaintenanceRejectionLatch? re
         return null;
     }
 
-    private static string? FindInstallDirectory()
+    public static string? FindInstallDirectory()
     {
         if (!OperatingSystem.IsWindows())
         {

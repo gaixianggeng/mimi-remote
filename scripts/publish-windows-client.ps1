@@ -1,6 +1,9 @@
-﻿[CmdletBinding()]
+﻿[CmdletBinding(DefaultParameterSetName = 'Archive')]
 param(
-    [string]$OutputDirectory,
+    [Parameter(ParameterSetName = 'Archive')][string]$OutputDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Installer')][string]$PayloadDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Installer')]
+    [Parameter(ParameterSetName = 'Archive')]
     [ValidatePattern('^$|^v?\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$')]
     [string]$Version,
     [string]$PfxPath,
@@ -62,12 +65,17 @@ try {
         $env:MIMI_DOTNET_ARTIFACTS = (& $bash -c 'cygpath -w "$(bash ./scripts/development-cache-path.sh dotnet)"').Trim()
         if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve shared .NET cache.' }
     }
-    $output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $env:MIMI_DOTNET_ARTIFACTS 'previews' }
-    New-Item -ItemType Directory -Path $output -Force | Out-Null
-    $stage = Join-Path $output ('stage-' + [guid]::NewGuid().ToString('N'))
-    $commit = (& git rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve source commit.' }
-    $dirty = [bool](& git status --porcelain)
+    if ($PayloadDirectory) {
+        $stage = [IO.Path]::GetFullPath($PayloadDirectory)
+        if (Test-Path -LiteralPath $stage) { throw 'Installer client staging requires a new directory.' }
+    } else {
+        $output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $env:MIMI_DOTNET_ARTIFACTS 'previews' }
+        New-Item -ItemType Directory -Path $output -Force | Out-Null
+        $stage = Join-Path $output ('stage-' + [guid]::NewGuid().ToString('N'))
+        $commit = (& git rev-parse HEAD).Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve source commit.' }
+        $dirty = [bool](& git status --porcelain)
+    }
     $project = 'src/MimiRemote.App/MimiRemote.App.csproj'
     Push-Location (Join-Path $root 'windows')
     try {
@@ -93,19 +101,23 @@ try {
         $assets = (& $dotnet msbuild $project -p:Platform=x64 -getProperty:ProjectAssetsFile -verbosity:quiet).Trim()
         if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve NuGet assets.' }
     } finally { Pop-Location }
-    $goVersion = [regex]::Match((Get-Content -LiteralPath (Join-Path $root 'go.mod') -Raw), '(?m)^go ([0-9.]+)\s*$').Groups[1].Value
-    if (-not $goVersion) { throw 'go.mod does not declare a toolchain version.' }
-    $agentVersion = if ($releaseVersion) { $releaseVersion } else { "devel-$($commit.Substring(0, 8))" }
-    $previousToolchain = $env:GOTOOLCHAIN
-    try {
-        $env:GOTOOLCHAIN = "go$goVersion"
-        & go build -trimpath -ldflags "-s -w -X main.version=$agentVersion" -o (Join-Path $stage 'agentd.exe') ./cmd/agentd
-        if ($LASTEXITCODE -ne 0) { throw 'Client companion CLI build failed.' }
-    } finally { $env:GOTOOLCHAIN = $previousToolchain }
     $clientExe = Join-Path $stage 'MimiRemote.exe'
     $clientDll = Join-Path $stage 'MimiRemote.dll'
     & (Join-Path $PSScriptRoot 'check-windows-host-subsystem.ps1') -Path $clientExe -Expected GUI
-    & (Join-Path $PSScriptRoot 'check-windows-host-subsystem.ps1') -Path (Join-Path $stage 'agentd.exe') -Expected Console
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'MimiRemote.pri') -PathType Leaf)) { throw 'Native client resources were not published.' }
+    # The installer supplies one service CLI in its root. Only the ZIP needs its own copy.
+    if (-not $PayloadDirectory) {
+        $goVersion = [regex]::Match((Get-Content -LiteralPath (Join-Path $root 'go.mod') -Raw), '(?m)^go ([0-9.]+)\s*$').Groups[1].Value
+        if (-not $goVersion) { throw 'go.mod does not declare a toolchain version.' }
+        $agentVersion = if ($releaseVersion) { $releaseVersion } else { "devel-$($commit.Substring(0, 8))" }
+        $previousToolchain = $env:GOTOOLCHAIN
+        try {
+            $env:GOTOOLCHAIN = "go$goVersion"
+            & go build -trimpath -ldflags "-s -w -X main.version=$agentVersion" -o (Join-Path $stage 'agentd.exe') ./cmd/agentd
+            if ($LASTEXITCODE -ne 0) { throw 'Client companion CLI build failed.' }
+        } finally { $env:GOTOOLCHAIN = $previousToolchain }
+        & (Join-Path $PSScriptRoot 'check-windows-host-subsystem.ps1') -Path (Join-Path $stage 'agentd.exe') -Expected Console
+    }
     if ($releaseVersion) {
         $dllVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($clientDll).ProductVersion
         if ($dllVersion -ne $releaseVersion) {
@@ -117,7 +129,9 @@ try {
         if (-not $dllText.Contains('MimiReleasePublisherSha256') -or -not $dllText.Contains($publisher)) {
             throw 'Published WinUI client assembly is missing the embedded MimiReleasePublisherSha256 publisher pin.'
         }
-        foreach ($signTarget in @($clientExe, $clientDll, (Join-Path $stage 'MimiRemote.Core.dll'), (Join-Path $stage 'agentd.exe'))) {
+        $signTargets = @($clientExe, $clientDll, (Join-Path $stage 'MimiRemote.Core.dll'))
+        if (-not $PayloadDirectory) { $signTargets += (Join-Path $stage 'agentd.exe') }
+        foreach ($signTarget in $signTargets) {
             if (-not (Test-Path -LiteralPath $signTarget -PathType Leaf)) {
                 throw "Expected signed client artifact missing: $signTarget"
             }
@@ -139,6 +153,13 @@ try {
         }
     }
     & (Join-Path $PSScriptRoot 'copy-windows-client-notices.ps1') -AssetsPath $assets -Destination $stage
+    if ($PayloadDirectory) {
+        if ((Get-Item -LiteralPath $clientExe).VersionInfo.ProductVersion -cne $releaseVersion) {
+            throw 'Native client product version differs from the installer version.'
+        }
+        if (Test-Path -LiteralPath (Join-Path $stage 'agentd.exe')) { throw 'Unexpected duplicate CLI inside installer client.' }
+        return
+    }
     $signingMode = if (-not $releaseVersion) { 'unsigned-preview' } elseif ($PfxPath) { 'authenticode-pfx' } else { 'unsigned-release' }
     if ($releaseVersion) {
         $signingSummary = if ($PfxPath) {

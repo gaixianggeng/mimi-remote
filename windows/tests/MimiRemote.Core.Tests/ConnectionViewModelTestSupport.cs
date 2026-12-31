@@ -38,6 +38,10 @@ namespace MimiRemote.App
         private readonly ClientGateRefresh gateRefresh = new();
         private OnboardingGateState gateState;
 
+        private ViewModels.WorkspaceViewModel? workspace;
+        public ViewModels.WorkspaceViewModel Workspace => workspace ??= new(this, CreateSource);
+        public Func<int, IDesktopSessionSource>? CreateSource { get; set; }
+
         public ClientContext(string? installDirectory = TestInstallDirectory)
         {
             this.installDirectory = installDirectory;
@@ -162,9 +166,11 @@ namespace MimiRemote.App
         public Func<string[], CancellationToken, Task<string>>? RunHandler { get; set; }
         public Func<OnboardingPreflightOptions, Action<OnboardingCheck>?, CancellationToken, Task<OnboardingPreflightReport>>? PreflightHandler { get; set; }
 
+        public Func<CancellationToken, Task<ClientSnapshot>> ReadClients { get; set; } = _ => Task.FromResult(new ClientSnapshot([]));
         public async Task<T> ReadAsync<T>(string[] arguments, CancellationToken token = default)
         {
             rejectionLatch?.ThrowIfRejected();
+            if (arguments is ["diagnostics", "clients", "--json"]) { return (T)(object)await ReadClients(token); }
             return (T)(object)await ReadTailcat(token);
         }
 

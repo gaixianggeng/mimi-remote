@@ -53,7 +53,7 @@ func TestTrayBoundProcessHelper(t *testing.T) {
 			os.Exit(3)
 		}
 		os.Exit(0)
-	case "spawn-descendant":
+	case "spawn-descendant", "spawn-and-exit":
 		if len(args) != 1 {
 			os.Exit(2)
 		}
@@ -64,6 +64,16 @@ func TestTrayBoundProcessHelper(t *testing.T) {
 		}
 		child := exec.Command(selfExe, "-test.run=^TestTrayBoundProcessHelper$", "--", "tray-bound-helper", "descendant", args[0])
 		child.Stderr = os.Stderr
+		if mode == "spawn-and-exit" {
+			if err := writeMarkerAtomically(args[0]+".broker", strconv.Itoa(os.Getpid())); err != nil {
+				os.Exit(3)
+			}
+			if err := child.Start(); err != nil {
+				os.Exit(4)
+			}
+			_ = child.Process.Release()
+			os.Exit(0)
+		}
 		if err := child.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "run descendant helper: %v\n", err)
 			os.Exit(4)
@@ -216,6 +226,15 @@ func TestBoundTrayBrokerVerifiesImageIdentityBeforeResume(t *testing.T) {
 }
 
 func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing.T) {
+	checkTrayBrokerCancellation(t, "spawn-descendant")
+}
+
+func TestBoundTrayCancellationAfterBrokerExitWaitsForDescendant(t *testing.T) {
+	checkTrayBrokerCancellation(t, "spawn-and-exit")
+}
+
+func checkTrayBrokerCancellation(t *testing.T, mode string) {
+	t.Helper()
 	selfExe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +257,7 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 		_, stderr, code, runErr := runBoundTrayProcess(
 			ctx,
 			valid,
-			[]string{"-test.run=^TestTrayBoundProcessHelper$", "--", "tray-bound-helper", "spawn-descendant", pidFile},
+			[]string{"-test.run=^TestTrayBoundProcessHelper$", "--", "tray-bound-helper", mode, pidFile},
 			tempDir,
 			4096,
 			4096,
@@ -267,6 +286,31 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 		t.Fatalf("timed out waiting for descendant PID file: code=%d err=%v stderr=%q", res.exitCode, res.err, res.stderr)
 	}
 
+	if mode == "spawn-and-exit" {
+		// Prove the broker has exited before cancellation. Its process object
+		// stays referenced by the bound runner until the job is drained.
+		raw, readErr := os.ReadFile(pidFile + ".broker")
+		brokerPID, parseErr := strconv.ParseUint(string(raw), 10, 32)
+		if readErr != nil || parseErr != nil || brokerPID == 0 {
+			cancel()
+			<-done
+			t.Fatal("invalid broker handshake")
+		}
+		broker, openErr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(brokerPID))
+		if openErr != nil {
+			cancel()
+			<-done
+			t.Fatalf("open broker: %v", openErr)
+		}
+		wait, waitErr := windows.WaitForSingleObject(broker, 5000)
+		windows.CloseHandle(broker)
+		if waitErr != nil || wait != windows.WAIT_OBJECT_0 {
+			cancel()
+			<-done
+			t.Fatalf("broker did not exit first: wait=%d err=%v", wait, waitErr)
+		}
+	}
+
 	// Open a handle to the live descendant BEFORE cancelling so Windows cannot
 	// recycle the PID and we can assert it has already exited upon return.
 	descendantHandle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, uint32(descendantPID))
@@ -292,6 +336,9 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 	res := <-done
 	if !errors.Is(res.err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", res.err)
+	}
+	if res.err != context.Canceled {
+		t.Fatalf("unexpected cleanup error alongside cancellation: %v", res.err)
 	}
 	if elapsed := time.Since(cancelStart); elapsed > 10*time.Second {
 		t.Fatalf("job tree cancellation took too long: %v", elapsed)
@@ -374,5 +421,43 @@ func TestBoundTrayModifyModeCompletesDespiteContextCancellation(t *testing.T) {
 	}
 	if _, statErr := os.Stat(finishedMarker); statErr != nil {
 		t.Fatalf("modify mode process did not write finished marker: %v", statErr)
+	}
+}
+
+func TestTrayJobMemberWaitRequiresEverySignal(t *testing.T) {
+	var handles []windows.Handle
+	for _, signaled := range []uint32{1, 0} {
+		h, err := windows.CreateEvent(nil, 1, signaled, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer windows.CloseHandle(h)
+		handles = append(handles, h)
+	}
+	deadline := time.Now()
+	if err := waitForTrayJobMembers(handles, deadline); err == nil {
+		t.Fatal("a signaled broker must not hide an unsignaled child")
+	}
+	if err := windows.SetEvent(handles[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForTrayJobMembers(handles, deadline); err != nil {
+		t.Fatalf("all signals are visible even at the deadline: %v", err)
+	}
+}
+
+func TestTrayJobMemberRejectsProcessOutsideJob(t *testing.T) {
+	empty, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(empty)
+	h, err := openTrayJobMember(empty, uint32(os.Getpid()))
+	if h != 0 {
+		windows.CloseHandle(h)
+		t.Fatal("unrelated process should never be waited on")
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }
