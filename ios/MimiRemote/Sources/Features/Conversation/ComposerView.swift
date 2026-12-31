@@ -214,10 +214,6 @@ struct ComposerView: View {
         .task {
             await prepareComposer()
         }
-        .task(id: composerSkillRequest) {
-            guard let request = composerSkillRequest else { return }
-            await refreshComposerSkillCatalog(request)
-        }
         .onDisappear {
             sessionStore.invalidateNativePromptSuggestion()
             if sessionStore.activeComposerInstanceID == composerInstanceID {
