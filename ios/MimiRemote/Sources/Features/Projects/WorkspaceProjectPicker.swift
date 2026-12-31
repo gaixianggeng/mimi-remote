@@ -243,6 +243,7 @@ struct WorkspaceProjectPicker: View {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(tokens.secondaryText)
                         .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.clear_search"))
@@ -370,6 +371,7 @@ struct WorkspaceBrowseRoots: View {
                                 .padding(.vertical, 7)
                                 .background(selected ? tokens.accentSoft : tokens.sidebarHoverFill, in: Capsule())
                                 .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(model.isOpening)
