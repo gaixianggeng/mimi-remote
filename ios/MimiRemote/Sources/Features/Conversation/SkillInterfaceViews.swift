@@ -27,6 +27,22 @@ struct SkillVisualMetadata: Hashable {
         brandColor = capability?.brandColor
     }
 
+    init(name: String, path: String, skills: [SkillCapability], allowsNameFallback: Bool) {
+        let capability = skills.first {
+            $0.matchesAttachment(name: name, path: path, requiresExactName: !allowsNameFallback)
+        } ?? (allowsNameFallback ? skills.first { $0.name == name } : nil)
+        self.init(name: name, path: path, capability: capability)
+    }
+
+    // 消息只记录随附的技能，发送成功也不能证明运行时调用了每一项。
+    var messageDetail: String {
+        description ?? L10n.text("ui.skill_attachment")
+    }
+
+    var messageAccessibilityLabel: String {
+        L10n.format("ui.skill_attachment_value", displayName)
+    }
+
     var scopeTitle: String? {
         switch scope?.lowercased() {
         case "repo": return L10n.text("ui.project")
@@ -93,8 +109,17 @@ struct SkillSelectionContent: View {
         VStack(alignment: .leading, spacing: 14) {
             header(tokens: tokens)
 
-            if skills.count > 7 {
+            if Self.showsSearchField(skillCount: skills.count, searchText: searchText) {
                 searchField(tokens: tokens)
+            }
+
+            if !skills.isEmpty, !isRefreshing,
+               let errorMessage, !errorMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(L10n.text("ui.capabilities_last_result"))
+                    .font(themeStore.uiFont(.caption))
+                    .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("composer.skillPicker.cachedResult")
             }
 
             Group {
@@ -186,7 +211,7 @@ struct SkillSelectionContent: View {
             Text(L10n.text("ui.once_selected_it_will_be_sent_with_the"))
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(tokens.secondaryText)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -248,7 +273,16 @@ struct SkillSelectionContent: View {
         .background(tokens.selectionFill.opacity(0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    static func showsSearchField(skillCount: Int, searchText: String) -> Bool {
+        // 刷新后技能数量可能下降，仍需保留清除当前筛选的入口。
+        skillCount > 7 || !searchText.isEmpty
+    }
+
     private var filteredSkills: [SkillCapability] {
+        Self.filteredSkills(skills, searchText: searchText)
+    }
+
+    static func filteredSkills(_ skills: [SkillCapability], searchText: String) -> [SkillCapability] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return skills }
         return skills.filter { skill in
@@ -464,6 +498,7 @@ struct SkillAttachmentToken: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let metadata: SkillVisualMetadata
+    var isUnlisted = false
     let onOpen: (() -> Void)?
     let onRemove: () -> Void
 
@@ -483,10 +518,16 @@ struct SkillAttachmentToken: View {
                             .font(themeStore.uiFont(.caption, weight: .semibold))
                             .foregroundStyle(tokens.primaryText)
                             .lineLimit(1)
-                        Text("SKILL")
-                            .font(themeStore.uiFont(size: 9, weight: .bold))
-                            .tracking(0.8)
-                            .foregroundStyle(tint)
+                        if isUnlisted {
+                            Text(L10n.text("ui.skill_not_listed"))
+                                .font(themeStore.uiFont(.caption2, weight: .medium))
+                                .foregroundStyle(tokens.secondaryText)
+                        } else {
+                            Text("SKILL")
+                                .font(themeStore.uiFont(size: 9, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundStyle(tint)
+                        }
                     }
                 }
             }
@@ -540,16 +581,10 @@ struct SkillInvocationCard: View {
                         .lineLimit(1)
                     statusSymbol(tint: statusTint)
                 }
-                if let description = metadata.description {
-                    Text(description)
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(secondary)
-                        .lineLimit(2)
-                } else {
-                    Text(L10n.text("ui.has_been_called_with_this_round"))
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(secondary)
-                }
+                Text(metadata.messageDetail)
+                    .font(themeStore.uiFont(.caption))
+                    .foregroundStyle(secondary)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Text("SKILL")
@@ -583,7 +618,7 @@ struct SkillInvocationCard: View {
             )
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(L10n.format("ui.skill_value_has_been_called", metadata.displayName))
+        .accessibilityLabel(metadata.messageAccessibilityLabel)
     }
 
     @ViewBuilder

@@ -1,7 +1,7 @@
 // 以 agentd 的方式启动适配器进程：--socket（Windows 上 --tcp-listen）常驻，先 attach 再收发 JSON-RPC。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -99,9 +99,62 @@ describe("socket server", () => {
     const declared = JSON.parse(result.stdout);
     expect(declared).toMatchObject({ name: "mimi-claude-adapter", fullAccess: true, claudeCode: { minimumVersion: "2.1.294" } });
     expect(declared.methods).toEqual(
-      expect.arrayContaining(["initialized", "thread/list", "turn/start", "turn/steer", "turn/interrupt", "model/list", "account/rateLimits/read", "thread/name/set"]),
+      expect.arrayContaining(["initialized", "thread/list", "turn/start", "turn/steer", "turn/interrupt", "model/list", "skills/list", "account/rateLimits/read", "thread/name/set"]),
     );
     expect(declared.methods).not.toContain("review/start");
+  });
+
+  test("skills/list exposes only path-backed Claude skills for the authorized CWD before the first turn", async () => {
+    const parent = path.join(sandbox, "skill-parent");
+    const cwd = path.join(parent, "skill-workspace");
+    const projectSkills = path.join(cwd, ".claude", "skills");
+    const userSkills = path.join(env.CLAUDE_CONFIG_DIR, "skills");
+    function writeSkill(root: string, name: string): string {
+      const file = path.join(root, name, "SKILL.md");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `---\nname: ${name}\ndescription: "Synthetic ${name}"\n---\nFixture body\n`);
+      return file;
+    }
+    function writeCommand(root: string, name: string): string {
+      const file = path.join(root, `${name}.md`);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(file, "Synthetic command");
+      return file;
+    }
+    const claude = writeSkill(projectSkills, "claude-only");
+    const user = writeSkill(userSkills, "user-only");
+    const maskedProjectSkill = writeSkill(projectSkills, "masked-project");
+    const maskedUserSkill = writeSkill(userSkills, "masked-user");
+    const userCommand = writeCommand(path.join(env.CLAUDE_CONFIG_DIR, "commands"), "masked-project");
+    const projectCommand = writeCommand(path.join(cwd, ".claude", "commands"), "masked-user");
+    writeCommand(path.join(parent, ".claude", "commands"), "claude-only");
+    const outside = writeSkill(path.join(parent, ".claude", "skills"), "outside");
+    writeSkill(path.join(cwd, ".codex", "skills"), "codex-only");
+    writeSkill(projectSkills, "ambiguous");
+    writeSkill(userSkills, "ambiguous");
+    symlinkSync(path.dirname(outside), path.join(projectSkills, "escaped"), process.platform === "win32" ? "junction" : "dir");
+    const client = await Client.connect();
+    try {
+      client.send({ jsonrpc: "2.0", id: "skills", method: "skills/list", params: {
+        cwds: [cwd], forceReload: true, perCwdExtraUserRoots: [{ cwd, extraUserRoots: [path.dirname(outside)] }],
+      } });
+      expect((await client.response("skills")).result).toEqual({ data: [{ cwd, skills: [
+        { name: "claude-only", description: "Synthetic claude-only", path: claude, scope: "repo", enabled: true },
+        { name: "user-only", description: "Synthetic user-only", path: user, scope: "user", enabled: true },
+      ], errors: [] }] });
+
+      client.send({ jsonrpc: "2.0", id: "invalid", method: "skills/list", params: { cwds: [cwd, parent] } });
+      expect((await client.response("invalid")).error.code).toBe(-32602);
+
+      const added = writeSkill(projectSkills, "added");
+      rmSync(userCommand);
+      rmSync(projectCommand);
+      client.send({ jsonrpc: "2.0", id: "refreshed", method: "skills/list", params: { cwds: [cwd], forceReload: true } });
+      expect((await client.response("refreshed")).result.data[0].skills.map((skill: { path: string }) => skill.path))
+        .toEqual([added, claude, maskedProjectSkill, maskedUserSkill, user]);
+    } finally {
+      client.close();
+    }
   });
 
   test("attach acknowledges, leaves responses unsequenced and resumes by key", async () => {

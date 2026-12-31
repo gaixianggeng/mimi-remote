@@ -116,6 +116,7 @@ struct MessageRow: View, Equatable {
     let previewFile: (String) async throws -> URL
     var htmlProvider: ConversationTimelineProvider?
     var suppressesDocumentFileReferences = false
+    var allowsSkillNameFallback = true
 
     // 只有内容 fingerprint / 状态变化时才重绘；长消息内容本身不参与这里的逐行比较。
     static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
@@ -139,6 +140,7 @@ struct MessageRow: View, Equatable {
             && lhs.skills == rhs.skills
             && lhs.htmlProvider == rhs.htmlProvider
             && lhs.suppressesDocumentFileReferences == rhs.suppressesDocumentFileReferences
+            && lhs.allowsSkillNameFallback == rhs.allowsSkillNameFallback
     }
 
     var body: some View {
@@ -168,7 +170,8 @@ struct MessageRow: View, Equatable {
                     skills: skills,
                     retry: retry,
                     stop: stop,
-                    previewFile: previewFile
+                    previewFile: previewFile,
+                    allowsSkillNameFallback: allowsSkillNameFallback
                 )
                 userFooterCaption
                     .padding(.trailing, 3)

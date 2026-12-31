@@ -56,14 +56,15 @@
 | `thread/name/set` | agentd 自动标题 | 实现（#659）。与 CLI `/rename` 相同，往 transcript 追加 custom-title，CLI 与桌面端看到同一个名字（旧 bridge 只写自己的索引）；不支持清除名称 |
 | `thread/archive`、`thread/unarchive` | 无（网关未开放） | 不实现。旧 bridge 的归档标记在首次启动时只读导入，列表照常过滤 |
 | `thread/fork`、`thread/compact/start`、`thread/rollback` | 无（网关未开放） | 不实现。需要时可用 SDK 的 `forkSession` 与 CLI 的 `/compact` |
-| `skills/list`、`skills/config/write`、`skills/remote/list`、`skills/remote/export` | 无（网关未开放） | 不实现 |
+| `skills/list` | iOS 技能选择器 | 只读当前授权目录的 `.claude/skills` 和 Claude 用户技能目录。返回实际的 `SKILL.md` 路径，首次发送前也可查询 |
+| `skills/config/write`、`skills/remote/list`、`skills/remote/export` | 无（网关未开放） | 不实现 |
 | `review/start`、`thread/backgroundTerminals/clean` | 无（网关未开放） | 不实现 |
 | `command/exec`、`command/exec/write`、`command/exec/resize`、`command/exec/terminate` | 无（网关未开放） | 不实现 |
 | `config/read`、`config/value/write`、`config/batchWrite`、`configRequirements/read`、`config/mcpServer/reload`、`mcpServerStatus/list`、`mcpServer/oauth/login` | 无（网关未开放） | 不实现 |
 | `account/read`、`account/login/start`、`account/login/cancel`、`account/logout` | 无（agentd 只对 Codex 调用 `account/read`） | 不实现 |
 | `feedback/upload`、`experimentalFeature/list`、`collaborationMode/list`、`mock/experimentalMethod` | 无（网关未开放） | 不实现 |
 
-未实现的方法返回 `-32601`。旧 bridge 对 iPad 同样不开放这些方法，iPad 上 Claude 会话的改名、归档、分叉、压缩与技能列表在新旧实现下表现一致（都不提供）。
+未实现的方法返回 `-32601`。旧 bridge 的技能条目只有名称，网关只向客户端声明 SDK 适配器提供的带路径技能目录。
 
 非公开依赖只有一处：占用登记（#658）。额度不再查询 OAuth usage 接口（#660）；SDK 的额度接口仍标为实验性，且要另起 Claude 进程，稳定后再评估。
 
