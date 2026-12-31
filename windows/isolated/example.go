@@ -1,4 +1,4 @@
-﻿// Synthetic state files for disposable Windows runner tests only.
+// Synthetic state files for disposable Windows runner tests only.
 package main
 
 import (
