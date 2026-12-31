@@ -1,4 +1,4 @@
-﻿param([int]$ExpectedApp, [switch]$ReturnOnly)
+﻿param([int]$ExpectedApp, [switch]$ReturnOnly, [switch]$AfterWizard)
 [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable desktop only' }
@@ -252,12 +252,18 @@ function Scroll-Review($app,[int]$percent) {
 }
 
 
+function Write-DesktopObservation([string]$message) {
+    if ($message -match '^(Observed focus |Visible controls |Send Enter to |Focus outside application)' -and $message -match '^[\u4e00-\u9fffA-Za-z0-9_ ,;:()./=-]{1,810}$') {
+        $target = Join-Path $env:RUNNER_TEMP 'offline\desktop-visible.txt'
+        [IO.File]::AppendAllText($target,($message + [Environment]::NewLine),(New-Object Text.UTF8Encoding($false)))
+    }
+}
 function Read-Focus($app) {
     $info = [Windows.Automation.AutomationElement]::FocusedElement.Current
     if ($info.ProcessId -ne $app.Id) { Write-Host 'Focus outside application'; return }
     $name = 'other'
     if ($info.Name -match '^(概览|会话|连接|AI 助手|诊断|设置|刷新|查看会话|配对设备|关闭配对|返回配对|打开连接详情|刷新状态|查看连接|返回|Back|Navigation|Mimi Remote|最近会话|所有项目|全部渠道|取消|关闭|展开导航|管理助手)$') { $name = $info.Name }
-    Write-Host "Observed focus $name kind=$($info.ControlType.ProgrammaticName)"
+    Write-DesktopObservation "Observed focus $name kind=$($info.ControlType.ProgrammaticName)"
 }
 function Check-Page($app,[string]$label,[switch]$ControlsOnly) {
     Start-Sleep -Milliseconds 1250
@@ -276,7 +282,7 @@ function Check-Page($app,[string]$label,[switch]$ControlsOnly) {
             $data += ("{0}={1}" -f $i.Name,$i.IsEnabled)
         }
     }
-    Write-Host "Visible controls $label ($hits edit boxes) $($data -join ',')"
+    Write-DesktopObservation "Visible controls $label ($hits edit boxes) $($data -join ',')"
     if (!$ControlsOnly) {
         foreach ($e in $view.FindAll($descendants,$all)) {
             if (!$e.Current.IsOffscreen -and $e.Current.Name -match '(关闭配对|打开连接详情|复制配对链接|配对码|二维码|配对链接)') {
@@ -307,7 +313,7 @@ function Read-ExtraControls($app,[string]$tag) {
         }
     }
     $unique = @($observed | Sort-Object -Unique)
-    Write-Host "Visible controls $tag $($unique -join ',')"
+    Write-DesktopObservation "Visible controls $tag $($unique -join ',')"
 }
 function Check-ExpandedReview($app,[string]$prefix) {
     Send-ReviewKey $app '^5'
@@ -354,7 +360,11 @@ function Check-ExpandedReview($app,[string]$prefix) {
     Set-ReviewSize $app 800 600
     Send-ReviewKey $app '^3'
     Start-Sleep -Seconds 4
+    if (Try-Step $app dismiss '^关闭详情$') { Start-Sleep -Seconds 2 }
     Scroll-Review $app 100
+    Start-Sleep -Seconds 2
+    if (Find-ReviewControl $app '^同一局域网$') { Write-Host 'Action LAN visible without enabling' }
+    else { Write-Host 'Action LAN not visible' }
     Read-ExtraControls $app bottom
     Check-Page $app "$prefix-scroll"
     Send-ReviewKey $app '^2'
@@ -399,7 +409,7 @@ function Do-Review($app,[string]$prefix) {
         Read-Focus $app
         $at = [Windows.Automation.AutomationElement]::FocusedElement.Current
         if ($at.ProcessId -eq $app.Id -and $at.Name -match '^(查看连接|查看会话|会话|概览|连接|刷新|刷新状态|AI 助手|诊断|管理助手|设置)$' -and $at.IsEnabled) {
-            Write-Host "Send Enter to $($at.Name)"
+            Write-DesktopObservation "Send Enter to $($at.Name)"
             Send-ReviewKey $app '{ENTER}'
             Check-Page $app "$prefix-key"
             break
@@ -417,7 +427,14 @@ if ($who.User.Value -ne $env:MIMI_QA_EXPECTED_USER -or $principal.IsInRole([Secu
 $app = Get-Process -Id $ExpectedApp
 if ($app.Path -ne (Join-Path $env:LOCALAPPDATA 'Programs\Mimi Remote\app\MimiRemote.exe') -or
     $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Wrong application' }
-if ($ReturnOnly) { Check-Page $app 'app-reopened' }
+if ($AfterWizard) {
+    $null = Wait-AppControl $app '^关闭配对$' 35
+    Start-Sleep -Seconds 3
+    Check-Page $app 'wizard-pair' -ControlsOnly
+    Write-Host 'Action postinstall pairing opened'
+    Send-ReviewKey $app '{ESC}'
+    Check-Page $app 'wizard-return'
+} elseif ($ReturnOnly) { Check-Page $app 'app-reopened' }
 else {
     Invoke-ReviewStep standard { Do-Review $app 'app' }
     Invoke-ReviewStep navigation { Set-ReviewSize $app 976 672; Check-ExpandedReview $app 'review' }

@@ -268,11 +268,12 @@ function Await-NativeWindow([uint32]$ProcessId, [bool]$Visible) {
     }
 }
 
-function Invoke-ObservedDesktop([int]$AppNumber,[switch]$ReturnOnly) {
+function Invoke-ObservedDesktop([int]$AppNumber,[switch]$ReturnOnly,[switch]$AfterWizard) {
     $read = Join-Path $PSScriptRoot 'window.ps1'
     $reader = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $options = @('-NoLogo','-NoProfile','-NonInteractive','-File',$read,'-ExpectedApp',$AppNumber)
     if ($ReturnOnly) { $options += '-ReturnOnly' }
+    if ($AfterWizard) { $options += '-AfterWizard' }
     $notes = & $reader @options 2>$null
     $ok = $LASTEXITCODE -eq 0
     $done = $false
@@ -281,7 +282,7 @@ function Invoke-ObservedDesktop([int]$AppNumber,[switch]$ReturnOnly) {
         if ($item -match '^(Review stage |Clicked visible control |Window captured: |Action |Review scenario complete|Pairing panel capture skipped|Scrolled to |Review observation incomplete)' -and $item -match '^[A-Za-z0-9_ ,;:()./-]{1,135}$') { Report "UI $item" }
         if ($item -match '^(Observed focus |Visible controls |Send Enter to |Focus outside application)' -and $item -match '^[\u4e00-\u9fffA-Za-z0-9_ ,;:()./=-]{1,810}$') { Add-Content (Join-Path $out 'desktop-visible.txt') -Value $item -Encoding utf8 }
     }
-    if (!$ok -or !$done) { Report 'Independent UI observation incomplete' }
+    if (!$ok -or !$done) { Report 'Independent UI observation incomplete'; throw 'Desktop incomplete' }
 }
 
 function Assert-NativeTray([switch]$Walk) {
@@ -397,6 +398,7 @@ $launched = Await 'post-install app visible' { Get-DesktopIds $native }
 $null = Await-NativeWindow $launched $true
 if (@(Get-DesktopIds $native).Count -ne 1) { throw 'Extra desktop processes' }
 Report 'Post-install app opened and stayed unique'
+Invoke-ObservedDesktop $launched -AfterWizard
 Assert-Shortcut $menuLink $native ''
 $unins = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe')
 if ($unins.Count -ne 1) { throw 'Unexpected removal count' }

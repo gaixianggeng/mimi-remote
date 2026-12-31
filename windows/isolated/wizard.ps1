@@ -90,45 +90,114 @@ $principal = [Security.Principal.WindowsPrincipal]::new($who)
 if ($who.User.Value -ne $env:MIMI_QA_EXPECTED_USER -or $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Wrong context' }
 $setup = Get-Process -Id $Installer
 if ($setup.Path -ne (Join-Path $env:RUNNER_TEMP 'offline\Mimi-Remote-Setup-1.3.1-acceptance-unsigned.exe') -or $setup.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Unexpected installer' }
+
+function Confirm-WizardForeground($win) {
+    $handle = [IntPtr]$win.Current.NativeWindowHandle
+    if ($handle -eq [IntPtr]::Zero -or $win.Current.ClassName -ne 'TWizardForm') { return $false }
+    if ([TestDesktop]::GetForegroundWindow() -ne $handle) {
+        [void][TestDesktop]::SetForegroundWindow($handle)
+        Start-Sleep -Milliseconds 350
+    }
+    return [TestDesktop]::GetForegroundWindow() -eq $handle
+}
+function Trace-Buttons($win,[int]$number) {
+    if (!(Confirm-WizardForeground $win)) { return }
+    $r = $win.Current.BoundingRectangle
+    $w = [Math]::Min([int]$r.Width-36,410)
+    $x = [int]$r.Right-$w-15
+    $y = [int]$r.Bottom-53
+    if ($w -lt 150 -or $y -lt 0 -or $x -lt 0 -or [TestDesktop]::At($x,$y) -ne $win.Current.ProcessId -or
+        [TestDesktop]::At(($x+$w-1),($y+37)) -ne $win.Current.ProcessId) { return }
+    $views = Join-Path $env:RUNNER_TEMP 'installed-review'
+    New-Item -ItemType Directory -Path $views -Force | Out-Null
+    $bmp = New-Object Drawing.Bitmap($w,38)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.CopyFromScreen((New-Object Drawing.Point($x,$y)), [Drawing.Point]::Empty, $bmp.Size)
+        if ([TestDesktop]::GetForegroundWindow() -ne [IntPtr]$win.Current.NativeWindowHandle) { return }
+        $bmp.Save((Join-Path $views "wizard-actions-$number.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $g.Dispose(); $bmp.Dispose() }
+}
 $end = [DateTime]::UtcNow.AddMinutes(4)
 $clicks = 0
 $progress = @{}
+$lastStep = ''
 while (!$setup.HasExited -and [DateTime]::UtcNow -lt $end) {
     $children = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $Installer" | Where-Object { $_.Name -like '*.tmp' -and $_.SessionId -eq $setup.SessionId } | Select-Object -ExpandProperty ProcessId)
     $pids = @($Installer) + $children
-    $active = $null
+    $pressed = $false
     foreach ($proc in $pids) {
         $item = Get-Process -Id $proc -ErrorAction SilentlyContinue
         if (!$item -or $item.HasExited) { continue }
         foreach ($win in @(Get-AppWindows $item)) {
-            if ($win.Current.ClassName -ne 'TWizardForm' -or $win.Current.Name -notmatch 'Mimi Remote') { continue }
+            if ($win.Current.ClassName -ne 'TWizardForm' -or $win.Current.Name -notmatch 'Mimi Remote' -or !$win.Current.IsEnabled) { continue }
+            if (!(Confirm-WizardForeground $win)) { continue }
+            $active = $null
+            $step = ''
+            $heading = ''
+            $forbidden = $false
+            $busy = $false
+            $available = @()
+            $r = $win.Current.BoundingRectangle
             foreach ($e in $win.FindAll($descendants,$all)) {
                 $properties = $e.Current
                 if ($properties.IsOffscreen) { continue }
                 $label = ($properties.Name -replace '&','').Trim()
-                foreach ($word in @('Select Additional Tasks','Ready to Install','Select Destination Location','Installing','Preparing to Install','Completing the Mimi Remote Setup Wizard','Launch Mimi Remote','automatically close','restart the computer','confirm your workspace','restart is required','Mimi Remote is running')) {
-                    if ($label -match [regex]::Escape($word) -and !$progress.ContainsKey($word)) { Write-Host "Observed setup $word"; $progress[$word]=$true }
+                if ($label -match '^(Select Additional Tasks|Ready to Install|Welcome to the Mimi Remote Setup Wizard|Select Destination Location|Completing the Mimi Remote Setup Wizard|Installing|Preparing to Install|Select Start Menu Folder|Setup has finished installing Mimi Remote.*)$') {
+                    $heading = $Matches[1] -replace 'Setup has finished installing Mimi Remote.*','Setup Complete'
+                    if ($heading -in @('Installing','Preparing to Install')) { $busy = $true }
                 }
-                if (!$properties.IsEnabled -or $properties.ControlType -ne [Windows.Automation.ControlType]::Button) { continue }
-                if ($label -match '^(Next\s*>|Install|Finish)$') {
-                    $active = [PSCustomObject]@{ Window=$win; Control=$e; Label=$label }
-                    break
+                if ($label -match 'restart (?:the|your) computer|restart is required|^Confirm your workspace$|must be closed manually|^Yes, restart|^Yes, reboot') { $forbidden = $true }
+                if ($label -match '^(Launch Mimi Remote|Automatically close the applications|Do not close the applications|Back|Cancel|Browse|Next|Install|Finish)') {
+                    $known = $Matches[1] -replace '[^a-zA-Z ]',''
+                    if ($known -ne 'Install' -or $label -eq 'Install') { $available += $known }
+                }
+                if (!$properties.IsEnabled -or $properties.BoundingRectangle.Width -lt 12) { continue }
+                if ($label -match '^(Next|Install|Finish)(?:\s*[>\u00bb\u203a\u2192])?$') {
+                    $name = $Matches[1]
+                    if ($properties.BoundingRectangle.Top -gt $r.Bottom-95) {
+                        $active = [PSCustomObject]@{ Window=$win; Control=$e; Label=$name }
+                    }
                 }
             }
-            if ($active) { break }
+            if ($forbidden) { Write-Host 'Observed setup unexpected confirmation'; throw 'Unexpected confirmation' }
+            if ($busy -and !$active) { if (!$progress['busy']) { Write-Host 'Observed setup installation in progress'; $progress['busy']=$true }; continue }
+            if ($active) { $step = $active.Label }
+            elseif ($heading -in @('Select Additional Tasks','Select Destination Location','Select Start Menu Folder','Welcome to the Mimi Remote Setup Wizard')) { $step = 'Next' }
+            elseif ($heading -eq 'Ready to Install') { $step = 'Install' }
+            elseif ($heading -in @('Completing the Mimi Remote Setup Wizard','Setup Complete')) { $step = 'Finish' }
+            $state = "$heading $step".Trim()
+            if (!$progress.ContainsKey($state)) {
+                $progress[$state]=$true
+                $listed = (($available | Sort-Object -Unique) -join ',')
+                Write-Host "Observed setup page $heading"
+                Write-Host "Observed setup visible $listed"
+                try { Trace-Buttons $win $clicks } catch { Write-Host 'Observed setup buttons not captured' }
+            }
+            if (!$step -or $state -eq $lastStep -or $lastStep -match 'Finish$') { continue }
+            if ($step -eq 'Install' -and $progress['clicked-install']) { continue }
+            if ($step -eq 'Finish' -and !$progress['clicked-install'] -and !$progress['busy']) { throw 'No installation step' }
+            if ($clicks -ge 7) { throw 'Too many wizard steps' }
+            Start-Sleep -Milliseconds 620
+            if (!(Confirm-WizardForeground $win)) { continue }
+            if ($active) {
+                Write-Host "Observed setup click $step"
+                Invoke-AppControl $active
+            } else {
+                if ([TestDesktop]::GetForegroundWindow() -ne [IntPtr]$win.Current.NativeWindowHandle) { throw 'Wrong window' }
+                Write-Host "Observed setup Enter $step"
+                [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+                Start-Sleep -Milliseconds 900
+            }
+            if ($step -eq 'Install') { $progress['clicked-install']=$true }
+            $lastStep = $state
+            $clicks++
+            $pressed = $true
+            break
         }
-        if ($active) { break }
+        if ($pressed) { break }
     }
-    if ($active) {
-        $clicks++
-        if ($clicks -gt 7 -or $progress['restart the computer'] -or $progress['restart is required'] -or $progress['confirm your workspace']) { throw 'Unexpected prompt' }
-        if (($active.Label -eq 'Install') -and $progress['clicked-install']) { throw 'Repeated install confirmation' }
-        if ($active.Label -eq 'Install') { $progress['clicked-install']=$true }
-        $safe = $active.Label -replace '[^a-zA-Z]',''
-        Write-Host "Observed setup action $safe"
-        Invoke-AppControl $active
-    }
-    Start-Sleep -Milliseconds 750
+    Start-Sleep -Milliseconds 660
 }
-if (!$setup.HasExited) { throw 'Setup did not finish' }
+if (!$setup.HasExited -or $clicks -lt 2 -or $lastStep -notmatch 'Finish$') { throw 'Setup did not finish' }
 Write-Host 'Observed setup complete'
