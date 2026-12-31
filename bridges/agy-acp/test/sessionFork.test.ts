@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { appendFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { routerFixture } from "./support/router-fixture.ts";
@@ -59,6 +60,42 @@ test("the fork response and first read expose the confirmed model before continu
     expect(f.world.sessions.get(thread.id)?.thoughtLevel).toBe("high");
   } finally { await f.close(); }
 });
+
+for (const selection of [
+  { model: "gemini-4-carbon", effort: "low" },
+  { model: "gemini-4-hydrogen", effort: "high" },
+]) {
+  test(`a paged database-only fork can start directly with ${selection.model} ${selection.effort}`, async () => {
+    let copyDb: string | undefined;
+    const f = await routerFixture({
+      sessionCapabilities: () => ({ ...sessionCapabilities(), resume: {} }),
+      onConfigSet: () => {
+        if (copyDb) appendFileSync(copyDb, "saved selection");
+      },
+    });
+    try {
+      const source = await f.start();
+      await f.prompt(source, { model: "gemini-4-carbon", effort: "high" });
+      await f.waitFor("turn/completed");
+      const { thread } = await f.rpc<{ thread: { id: string } }>("thread/fork", { threadId: source, cwd: f.cwd });
+      const threadId = thread.id;
+      copyDb = path.join(f.home, ".gemini", "antigravity-cli", "conversations", `${threadId}.db`);
+      await writeFile(copyDb, "fixture");
+      const page = () => f.rpc<{ data: unknown[] }>("thread/turns/list", { threadId, limit: 10 });
+      expect((await page()).data).toHaveLength(1);
+      await f.prompt(threadId, selection);
+      await f.waitFor("turn/completed", 2);
+      const calls = f.world.calls.filter((c) => c.params.sessionId === threadId);
+      expect(calls.filter((c) => c.method === "session/prompt")).toHaveLength(1);
+      expect(calls.some((c) => c.method === "session/resume")).toBe(false);
+      expect((await page()).data).toHaveLength(2);
+      expect(await f.rpc("thread/read", { threadId, includeTurns: false })).toMatchObject({
+        thread: { agyModel: { model: selection.model, reasoningEffort: selection.effort } },
+      });
+      expect(f.world.sessions.get(source)).toMatchObject({ model: "gemini-4-carbon", thoughtLevel: "high" });
+    } finally { await f.close(); }
+  });
+}
 
 test("rejects desktop sources, unknown points, different workspaces and active sessions before forking", async () => {
   const pause = Promise.withResolvers<void>();

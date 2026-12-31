@@ -295,6 +295,8 @@ export class ThreadRuntime {
   private liveOrigins: CursorOrigins = new Map();
   // ACP 回放中的原生数量加随后成功的回合，不受合成失败项或终态回填影响。
   private historyNativeCount = 0;
+  // 失败会清空目录缓存。重试也要核对上一次完整回放的原生回合数。
+  private pendingReplayFloor = 0;
   private availableCommands: AcpAvailableCommand[] | undefined;
   readonly createdAt: number;
   updatedAt: number;
@@ -389,19 +391,34 @@ export class ThreadRuntime {
   }
 
   private async restoreForTurn(client: AcpClient, roster?: SwarmSnapshot) {
-    if (client.supportsSessionResume && roster) {
+    if (client.supportsSessionResume && roster && this.pendingReplayFloor === 0) {
       const history = await this.host.historyForResume?.(this.threadId, this.cwd, this.appDataDirName, roster)
         .catch(() => undefined);
       if (history && history.nativeTurnCount >= this.historyNativeCount) {
-        const result = await client.sessionResume(this.threadId, this.cwd);
-        if (result) return { result, history, resumed: true as const };
+        const { model, effort } = this.settings;
+        const changingSelection = (model !== undefined && model !== this.sessionModels.model)
+          || (effort !== undefined && effort !== this.sessionModels.effort);
+        if (history.replayOnly && changingSelection) {
+          // 切换模型或档位可能改写数据库，使 resume 依赖的版本失效。用一次 load 取回完整历史再设置。
+          this.pendingReplayFloor = history.nativeTurnCount;
+        } else {
+          const result = await client.sessionResume(this.threadId, this.cwd);
+          if (result) return { result, history, resumed: true as const };
+        }
       }
     }
 
     // 没有独立的完整历史时，一次 load 同时负责回放和恢复。断连或鉴权失败不能在这里重试。
     const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
     const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
+    if (nativeTurns.length < this.pendingReplayFloor) {
+      await client.sessionClose(this.threadId).catch(() => {});
+      throw new RpcError(ErrorCode.internalError, "Incomplete history after session/load. Refresh and retry.", {
+        accepted: false, retryable: true,
+      });
+    }
     const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
+    this.pendingReplayFloor = 0;
     const history = {
       turns: projected?.turns ?? nativeTurns,
       origins: projected?.origins ?? new Map(),

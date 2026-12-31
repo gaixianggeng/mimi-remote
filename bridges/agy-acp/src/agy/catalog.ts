@@ -902,6 +902,8 @@ const HISTORY_CACHE_LIMIT = 8;
 
 export interface ResumeHistory {
   revision: string;
+  /** 只有上一次 ACP 回放可用，数据库一旦变化就没有独立的本地转写可供复核。 */
+  replayOnly?: true;
   turns: Turn[];
   origins: CursorOrigins;
   nativeTurnCount: number;
@@ -975,7 +977,7 @@ export class AgyHistoryStore {
     if (!cached || cached.running || cached.holderActive || cached.revision !== revision || cached.rosterRevision !== rosterRevision) {
       return undefined;
     }
-    return { ...cached, origins: new Map(cached.origins) };
+    return { ...cached, replayOnly: true, origins: new Map(cached.origins) };
   }
 
   /**
