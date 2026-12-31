@@ -21,7 +21,10 @@ jobs:
         working-directory: windows
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5231c35df12b79d817e52f0d319f2b79d792f841
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -92,3 +95,159 @@ jobs:
           name: mimi-agent-host-win-x64
           path: ${{ runner.temp }}\host\mimi-agent-host.exe
           if-no-files-found: error
+
+  native:
+    name: Native desktop checks
+    runs-on: windows-2025
+    if: github.repository == 'gaixianggeng/mimi-remote' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gh-979-windows-validation-5231c35-01'
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5231c35df12b79d817e52f0d319f2b79d792f841
+      - name: Verify disposable host and product tree
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable Windows desktop required' }
+          if ((git rev-parse HEAD) -ne '5231c35df12b79d817e52f0d319f2b79d792f841') { throw 'Unexpected product revision' }
+          Write-Host "Product under test: $(git rev-parse HEAD)"
+          "MIMI_DOTNET_ARTIFACTS=$env:RUNNER_TEMP\dotnet-build" >> $env:GITHUB_ENV
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: windows/global.json
+      - name: Install Inno Setup on the ephemeral runner
+        run: |
+          choco install innosetup --yes --no-progress --limit-output
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup unavailable' }
+      - name: Windows host, client, packaging and isolated process tree
+        run: |
+          ./scripts/test-windows-app.ps1
+      - name: Windows Go packages
+        if: ${{ !cancelled() }}
+        run: |
+          go test ./cmd/agentd ./cmd/mimi-remote-tray ./internal/windowslan ./internal/doctor ./internal/setup -count=1 -timeout 15m
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package tests failed' }
+
+
+  desktop:
+    name: Isolated desktop
+    runs-on: windows-2025
+    if: github.repository == 'gaixianggeng/mimi-remote' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gh-979-windows-validation-5231c35-01'
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5231c35df12b79d817e52f0d319f2b79d792f841
+      - name: Verify disposable host and product tree
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable Windows desktop required' }
+          if ((git rev-parse HEAD) -ne '5231c35df12b79d817e52f0d319f2b79d792f841') { throw 'Unexpected product revision' }
+          Write-Host "Product under test: $(git rev-parse HEAD)"
+          "MIMI_DOTNET_ARTIFACTS=$env:RUNNER_TEMP\dotnet-build" >> $env:GITHUB_ENV
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: windows/global.json
+      - name: Build and verify the release-format unsigned client
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'client'
+          ./scripts/publish-windows-client.ps1 -Version 1.3.1-acceptance -OutputDirectory $out -AllowUnsignedRelease
+          $zip = Get-Item "$out/Mimi-Remote-Client-*-unsigned.zip"
+          if ((Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash -ne (Get-Content "$($zip.FullName).sha256" -Raw).Split(' ')[0].Trim()) { throw 'Client checksum mismatch' }
+          $client = Join-Path $env:RUNNER_TEMP 'test-app'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $client
+          if (-not (Test-Path "$client/MimiRemote.exe")) { throw 'Client entry point not found' }
+          if (!(Test-Path "$client/agentd.exe" -PathType Leaf)) { throw 'Client CLI not found' }
+          $manifest = Get-Content "$client/manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.source_commit -ne (git rev-parse HEAD)) { throw 'Unexpected source revision' }
+          foreach ($f in $manifest.files) {
+            if ($f.path -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') { throw 'Unexpected archive path' }
+            if ((Get-FileHash -LiteralPath (Join-Path $client $f.path)).Hash -ne $f.sha256) { throw 'Archive content mismatch' }
+          }
+          Write-Host "Client archive contents verified: $($manifest.files.Count) entries"
+      - name: Load desktop inspection script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: desktop-checks
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /windows/isolated/
+      - name: Desktop inspection on disposable machine
+        shell: powershell
+        run: |
+          & ./desktop-checks/windows/isolated/observe.ps1
+      - name: Save redacted application windows
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reviewed-app-windows
+          path: ${{ runner.temp }}/qa-views/*.png
+          if-no-files-found: error
+          retention-days: 1
+
+
+  installer:
+    name: Verify offline installer and desktop transitions
+    runs-on: windows-2025
+    if: github.repository == 'gaixianggeng/mimi-remote' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/gh-979-windows-validation-5231c35-01'
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 5231c35df12b79d817e52f0d319f2b79d792f841
+      - name: Verify disposable host and product tree
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) { throw 'Disposable Windows desktop required' }
+          if ((git rev-parse HEAD) -ne '5231c35df12b79d817e52f0d319f2b79d792f841') { throw 'Unexpected product revision' }
+          Write-Host "Product under test: $(git rev-parse HEAD)"
+          "MIMI_DOTNET_ARTIFACTS=$env:RUNNER_TEMP\dotnet-build" >> $env:GITHUB_ENV
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: windows/global.json
+      - name: Read Bun version
+        id: bun-version
+        run: '"version=$((Get-Content bridges/claude-sdk/.bun-version-windows -Raw).Trim())" >> $env:GITHUB_OUTPUT'
+      - name: Setup Bun (baseline)
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-download-url: https://github.com/oven-sh/bun/releases/download/bun-v${{ steps.bun-version.outputs.version }}/bun-windows-x64-baseline.zip
+      - name: Install Inno Setup on the ephemeral runner
+        run: |
+          choco install innosetup --yes --no-progress --limit-output
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup unavailable' }
+      - name: Build candidate using the unsigned compatibility path
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'offline'
+          ./scripts/build-windows-installer.ps1 -Version 1.3.1-acceptance -OutputDirectory $out -AllowUnsignedRelease
+          ./scripts/check-windows-installer.ps1 -InstallerPath (Join-Path $out 'Mimi-Remote-Setup-1.3.1-acceptance-unsigned.exe') -ExpectedVersion 1.3.1-acceptance
+
+      - name: Build local setup CLI for the synthetic profile
+        run: |
+          go build -trimpath -o "$env:RUNNER_TEMP/offline/fixture-agentd.exe" ./cmd/agentd
+          if ($LASTEXITCODE -ne 0) { throw 'Fixture CLI unavailable' }
+      - name: Load desktop inspection script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: desktop-checks
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /windows/isolated/
+      - name: Desktop inspection on disposable machine
+        shell: pwsh
+        run: |
+          & ./desktop-checks/windows/isolated/start.ps1
