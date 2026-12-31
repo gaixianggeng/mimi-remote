@@ -66,7 +66,7 @@ struct ComposerView: View {
     @State var isGoalStatusExpanded = false
     @State var isClaudeTakeoverConfirmationPresented = false
     @State var attachmentErrorMessage: String?
-    @State var deepSeekPermissionAlertLease: SessionSelectionLease?
+    @State var permissionAlert: (lease: SessionSelectionLease, message: String)?
     @State var isVoicePressActive = false
     @State var isVoiceTranscribing = false
     @State var voiceTranscriptionTask: Task<Void, Never>?
@@ -566,14 +566,14 @@ struct ComposerView: View {
     @discardableResult
     func submitDraft() -> Bool {
         let runtimeProvider = selectedSessionRuntimeProviderForModelMenu ?? composerState.turnOptions.runtimeProvider
-        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
+        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) || RuntimeFeatureSupport.isPi(runtimeProvider),
            activeComposerDraftScope == currentComposerDraftScope,
            canSubmitDraft {
             // Match the store's runtime lock and normalization before taking the draft.
             var options = preparedTurnOptionsForSubmit()
             options.runtimeProvider = runtimeProvider
-            if RuntimeFeatureSupport.requiresDeepSeekFullAccess(options.sanitizedForRuntimePolicy()) {
-                deepSeekPermissionAlertLease = sessionStore.currentSelectionLease()
+            if let error = RuntimeFeatureSupport.fullAccessError(options.sanitizedForRuntimePolicy()) {
+                permissionAlert = (sessionStore.currentSelectionLease(), error)
                 return false
             }
         }
@@ -621,6 +621,9 @@ struct ComposerView: View {
             )
             guard submissionContext.hostScope == sessionStore.appStore.activeHostScope else { return }
             if !accepted {
+                // Pi 已创建真实线程时，原气泡保留重试身份。恢复成新草稿会绕过防重。
+                if RuntimeFeatureSupport.isPi(runtimeProvider),
+                   isOptimisticSessionHandoff(from: submittedDraftScope, to: currentComposerDraftScope) { return }
                 restoreSubmittedDraft(submitted, originalScope: submittedDraftScope)
             } else {
                 restoreTransientSelectionsAfterSubmit(selectionCheckpoint)
@@ -1184,7 +1187,7 @@ struct ComposerView: View {
             voiceReviewNotice
         }
         // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
-        .padding(.horizontal, singleLine ? 2 : 10)
+        .padding(.horizontal, singleLine ? 2 : PhoneComposerPresentation.expandedTextInset)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
@@ -1259,9 +1262,10 @@ struct ComposerView: View {
         // 只约束显示高度，继续按原上限测量正文。键盘收起时不需要再等一次输入事件。
         let editorHeight = singleLine ? singleLinePhoneEditorHeight
             : min(composerTextHeight, max(composerMinHeight, padEditorLimit ?? .infinity))
-        let topInset = singleLine
-            ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
-            : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
+        // 多行时仍用第一行的高度，避免文本随编辑器增高而下移。
+        let firstLineHeight = usesIntegratedPhoneComposer ? singleLinePhoneEditorHeight : ConversationMetrics.hitTarget
+        let topInset = usesNarrowComposerLayout && !usesIntegratedPhoneComposer
+            ? 8 : max(0, (firstLineHeight - composerUIFont.lineHeight) / 2)
         return ZStack(alignment: .topLeading) {
             ComposerTextView(
                 text: composerDraftBinding,
@@ -1559,7 +1563,7 @@ struct ComposerView: View {
         return values.joined(separator: " · ")
     }
 
-    var voiceMicControl: some View {
+    func voiceMicControl(standaloneDiameter: CGFloat? = nil) -> some View {
         VoiceMicButton(
             isPreparing: voiceInput.isPreparing || (isVoicePressActive && !voiceInput.isRecording),
             isRecording: voiceInput.isRecording,
@@ -1568,7 +1572,8 @@ struct ComposerView: View {
             onTap: {
                 toggleVoiceInput()
             },
-            usesPhoneStyle: usesIntegratedPhoneComposer
+            usesPhoneStyle: usesIntegratedPhoneComposer,
+            standaloneDiameter: standaloneDiameter
         )
         .layoutPriority(0)
         .accessibilityIdentifier("composer.voice")

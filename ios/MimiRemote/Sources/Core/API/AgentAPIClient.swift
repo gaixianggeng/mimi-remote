@@ -1141,6 +1141,7 @@ struct AgentAPIClient {
         let http: HTTPURLResponse
         if let maxResponseBytes {
             let (stream, response) = try await session.bytes(for: request, delegate: delegate)
+            defer { stream.task.cancel() }
             guard let response = response as? HTTPURLResponse else {
                 throw AgentAPIError.invalidResponse
             }
@@ -1150,7 +1151,7 @@ struct AgentAPIClient {
             if isSuccess, http.expectedContentLength > Int64(byteLimit) {
                 throw AgentAPIError.server(status: 413, message: "")
             }
-            var streamed = Data()
+            var streamed = Data(capacity: min(byteLimit, Int(max(0, http.expectedContentLength))))
             for try await byte in stream {
                 if streamed.count >= byteLimit {
                     if isSuccess { throw AgentAPIError.server(status: 413, message: "") }

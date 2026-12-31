@@ -136,6 +136,7 @@ struct RootView: View {
     @State private var lastResumeFailureIntent: UUID?
     @State private var workbenchPresentation = RootWorkbenchPresentation()
     @StateObject private var initialSetupQRScannerPresentation = ConnectionQRCodeScannerPresentation()
+    @StateObject private var connectionAutoRecovery = SessionConnectionAutoRecovery()
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -219,6 +220,7 @@ struct RootView: View {
             migrateLegacyWorkspaceAppearance()
         }
         .modifier(MimiRelayConnectionLifecycle())
+        .modifier(SessionConnectionAutoRecoveryLifecycle(coordinator: connectionAutoRecovery))
         .task {
             AppDiagnostics.record(stage: .lifecycle, result: .started, reason: .startup)
             AppDiagnostics.maintain()
@@ -421,6 +423,8 @@ struct RootView: View {
         }
         .environment(\.desktopStatusRows, sessionStore.desktopStatusRows)
         .environment(\.deviceConnectionPhase, deviceConnectionPhase)
+        .environment(\.sessionConnectionAutoRecovery, connectionAutoRecovery)
+        .environment(\.hasActiveMimiEntitlement, managedConnectionEntitlementStore.hasActiveEntitlement)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)
         .tint(tokens.accent)

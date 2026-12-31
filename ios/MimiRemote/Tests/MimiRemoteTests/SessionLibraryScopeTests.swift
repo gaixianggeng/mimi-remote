@@ -3,7 +3,7 @@ import SwiftUI
 @testable import MimiRemote
 
 @MainActor
-final class SessionLibraryScopeTests: XCTestCase {
+final class SessionLibraryScopeTests: XCTestCase, HostedAccessibilityQuerying {
     func testOpenedLibraryProjectionAcrossManyDirectories() {
         let projects = (0..<12).map { makeProject(id: "scope-\($0)") }
         let workspaces = projects.map { AgentWorkspace(project: $0) }
@@ -481,7 +481,7 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(snapshot(makeWideContext(project: second)).visibleSessions.map(\.id), [other.id])
     }
 
-    private func wideDirectoryFixture() throws -> (
+    private func wideDirectoryFixture(olderStatus: SessionStatus = .history) throws -> (
         project: AgentProject, first: [AgentSession], older: AgentSession, client: MockSessionStoreClient,
         store: SessionStore, key: WorkspaceMergedPresentationKey, pages: WideWorkspaceSessionPages
     ) {
@@ -489,7 +489,8 @@ final class SessionLibraryScopeTests: XCTestCase {
         let first = (0..<SessionStore.initialSessionPageLimit).map {
             session("first-\($0)", project: project, dir: project.path)
         }
-        let older = session("older", project: project, dir: project.path)
+        var older = session("older", project: project, dir: project.path)
+        older.status = olderStatus.rawValue
         let client = MockSessionStoreClient(
             projects: [project],
             sessions: [],
@@ -511,6 +512,147 @@ final class SessionLibraryScopeTests: XCTestCase {
         return (project, first, older, client, store, key, pages)
     }
 
+    func testWideWorkspaceHostRetryReplacesDirectoryFailureWithoutHidingLoadMore() async throws {
+        let app = makeIsolatedAppStore()
+        let profileID = UUID().uuidString
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://wide-retry.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: profileID, displayName: "Wide"),
+            installationID: "wide-retry"
+        ))
+        let project = makeProject(id: "wide-retry")
+        let row = session("wide-row", project: project, dir: project.path)
+        // 首屏会重新探测通道。两路均已启用，目录请求超时不能变成主机未启用 Claude。
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [], runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        // 一路首屏成功，自动补页中断后仍有游标。另一路目录超时，保留独立重载入口。
+        client.workspacePageHandler = { [weak client] _, runtime in
+            guard runtime == "codex" else { throw URLError(.timedOut) }
+            if client?.requestedWorkspaceCursors.contains("older") == true { throw CancellationError() }
+            return SessionsPage(sessions: [row], nextCursor: "older", hasMore: true)
+        }
+        let suite = "WideListRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: RecentWorkspaceStore(defaults: defaults), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.sidebarProjects = [project]
+        store.availableRuntimeProviders = ["codex", "claude"]
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+        let context = makeWideContext(project: project)
+        let root = NavigationStack {
+            SessionListView(prefersTableDensity: true, wideContext: context)
+        }
+        .defaultAppStorage(defaults)
+        .environmentObject(app)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(store.workspaceAppearanceStore)
+        .environment(\.accessibilityEnabled, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root)
+        window.frame = CGRect(x: 0, y: 0, width: 1024, height: 900)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        func visibleCells(in view: UIView) -> [UICollectionViewCell] {
+            guard !view.isHidden, view.alpha > 0.01 else { return [] }
+            if let collection = view as? UICollectionView {
+                return collection.visibleCells.filter { !$0.isHidden && $0.alpha > 0.01 }
+            }
+            return view.subviews.flatMap { visibleCells(in: $0) }
+        }
+        func check(hostRetry: Bool, line: UInt = #line) async {
+            var observed = ""
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                window.layoutIfNeeded()
+                let cells = visibleCells(in: host.view)
+                func shows(_ id: String) -> Bool {
+                    cells.contains { self.findAccessibilityElement(identifier: id, in: $0) != nil }
+                }
+                let reload = cells.contains { cell in
+                    self.findAccessibilityElement(in: cell) {
+                        $0.accessibilityLabel == L10n.text("ui.reload") && $0.accessibilityTraits.contains(.button)
+                    } != nil
+                }
+                let retry = shows("sessions.banner.retry")
+                let more = shows("workspace.sessions.loadMore")
+                let visible = shows("sessions.row.\(row.id)")
+                observed = "row=\(visible) retry=\(retry) reload=\(reload) more=\(more)"
+                if visible && more && retry == hostRetry && reload != hostRetry { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            } while ContinuousClock.now < deadline
+            XCTFail(observed, line: line)
+        }
+
+        await check(hostRetry: false)
+        XCTAssertTrue(client.requestedWorkspaceRuntimes.contains("claude"))
+        XCTAssertTrue(client.requestedWorkspaceCursors.contains("older"))
+        app.connectionStatus = .failed(URLError(.timedOut).localizedDescription)
+        await check(hostRetry: true)
+        app.connectionStatus = .connected("LAN")
+        await check(hostRetry: false)
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        await check(hostRetry: true)
+    }
+
+    func testPiTerminalActivityCanOutrankEarlierPhoneMessagesOnLiveAndReload() throws {
+        let (project, _, _, _, store, _, _) = try wideDirectoryFixture()
+        let second = Date(timeIntervalSince1970: 1_790_000_000)
+        var first = disambiguationSession(id: "pi-a", project: project, title: "First", runtime: "pi")
+        first.updatedAt = second
+        first.recencyAt = second
+        var other = disambiguationSession(id: "pi-z", project: project, title: "Other", runtime: "pi")
+        other.updatedAt = second.addingTimeInterval(0.54)
+        other.recencyAt = other.updatedAt
+        store.upsert(first)
+        store.upsert(other)
+        XCTAssertEqual(SessionIndexStore.sortedSessions([first, other]).first?.id, other.id)
+
+        var terminal = first
+        terminal.recencyAt = nil
+        terminal.updatedAt = second.addingTimeInterval(0.78)
+        let reloaded = store.sessionPreparedForStorage(terminal)
+        XCTAssertEqual(SessionIndexStore.sortedSessions([reloaded, other]).first?.id, first.id)
+        store.applyLiveSessionIndexUpdate(terminal)
+        let live = try XCTUnwrap(store.sessionsByID[first.id])
+        XCTAssertEqual(SessionIndexStore.sortedSessions([live, other]).first?.id, first.id)
+        XCTAssertEqual(SessionIndexStore.orderingDate(for: live), terminal.updatedAt)
+        XCTAssertEqual(SessionIndexStore.orderingDate(for: store.sessionPreparedForStorage(first)), terminal.updatedAt)
+    }
+
+    func testPiDiscoveryAddsTerminalRowsToBothScopesWithoutReplacingLoadedPages() async throws {
+        let (project, _, older, client, store, key, pages) = try wideDirectoryFixture()
+        await pages.select(key, in: store)
+        await pages.loadMore(key, in: store)
+        store.selectedSessionID = older.id
+        let host = store.appStore.activeHostScope
+        for scope in [project.id, "all"] {
+            let row = disambiguationSession(id: "pi-\(scope)", project: project, title: "Pi", runtime: "pi")
+            client.workspacePageHandler = { _, _ in SessionsPage(sessions: [row]) }
+            await store.refreshDiscoveredPiSessions(cwd: project.path, workspaceID: "other", host: host)
+            XCTAssertNil(store.sessionsByID[row.id])
+            await store.refreshDiscoveredPiSessions(cwd: project.path, workspaceID: scope, host: host)
+            XCTAssertTrue(store.sessionLibrarySessions(workspaceID: scope).contains { $0.id == row.id })
+        }
+        let visible = Set(store.sessionLibrarySessions(workspaceID: project.id).map(\.id))
+        XCTAssertTrue(visible.isSuperset(of: [older.id, "pi-\(project.id)", "pi-all"]))
+        XCTAssertEqual(store.selectedSessionID, older.id)
+    }
+
     func testWideWorkspaceLoadsDirectoryPageResumesCursorAndKeepsEarlierRows() async throws {
         let (project, first, older, client, store, key, pages) = try wideDirectoryFixture()
         await pages.select(key, in: store)
@@ -528,6 +670,38 @@ final class SessionLibraryScopeTests: XCTestCase {
         XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex", "codex"])
         let visible = store.sessionLibrarySessions(workspaceID: project.id)
         XCTAssertEqual(Set(visible.map(\.id)), Set((first + [older]).map(\.id)))
+    }
+
+    func testWideWorkspaceKeepsLoadMoreWhenOnlyNextPageMatchesStatusFilter() async throws {
+        let (project, _, older, client, store, key, pages) = try wideDirectoryFixture(olderStatus: .running)
+        let cache = SessionListProjectionCache()
+        func matchingSessions() -> [AgentSession] {
+            cache.snapshot(
+                sessionStore: store, selectedWorkspaceID: project.id, selectedStatus: .active,
+                runtimeFilter: .single(.codex), directoryRuntimes: [.codex], usesWideIPadRow: true,
+                visibleSessionID: nil, coordinatorMembership: nil, now: Date(), calendar: .current
+            ).visibleSessions
+        }
+
+        await pages.select(key, in: store)
+        let status = pages.status(for: key)
+        XCTAssertTrue(status.hasMore)
+        XCTAssertFalse(status.isBusy)
+        let state = SessionListPresentationState.resolve(
+            hasVisibleSessions: !matchingSessions().isEmpty, hasOpenedWorkspace: true,
+            isLoading: status.isBusy, isSearching: false, isFiltering: true, isNetworkUnavailable: false,
+            errorMessage: store.userFacingErrorMessage, connectionStatus: .connected("LAN")
+        )
+        XCTAssertEqual(state, .noMatches)
+        XCTAssertTrue(
+            state.showsWideWorkspacePageFooter(hasMore: status.hasMore, hasFailure: pages.failure(for: key, in: store) != nil),
+            "首屏无匹配项时仍要允许用户继续翻页"
+        )
+
+        await pages.loadMore(key, in: store)
+        XCTAssertEqual(client.requestedWorkspaceCursors, [nil, "older"])
+        XCTAssertEqual(matchingSessions().map(\.id), [older.id])
+        XCTAssertFalse(pages.status(for: key).hasMore)
     }
 
     func testWideWorkspaceRestoresPaginationAfterAuthoritativeRefreshDuringSearch() async throws {
@@ -707,5 +881,149 @@ final class SessionLibraryScopeTests: XCTestCase {
             status: "history", source: "codex", resumeID: id,
             createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 2)
         )
+    }
+}
+
+extension SessionLibraryScopeTests {
+    func testDeferredPiPageKeepsLiveActivityAndAcceptsFreshRows() async throws {
+        let app = makeIsolatedAppStore()
+        let workspace = AgentWorkspace(id: "work", name: "Example", path: "/work/example")
+        let runtime = CodexAppServerSessionRuntime(endpoint: "", token: "", runtimeProvider: "pi")
+        let time: Double = 1_790_000_000
+        let id = "pi-" + String(repeating: "a", count: 32)
+        let other = "pi-" + String(repeating: "b", count: 32)
+        func thread(_ id: String, _ updated: Double) -> CodexAppServerJSONValue {
+            .object([
+                "id": .string(id), "cwd": .string(workspace.path), "preview": .string("From Pi"),
+                "createdAt": .double(time - 30), "updatedAt": .double(updated), "recencyAt": .null,
+                "canAcceptDirectInput": .bool(true), "status": .object(["type": .string("idle")]),
+                "piModel": .object(["id": .string("example-model"), "source": .string("live")])
+            ])
+        }
+        let page = await runtime.threadListPage(
+            from: .object(["data": .array([thread(other, time + 0.5), thread(id, time)])]),
+            projects: [workspace.project], fallbackProject: workspace.project
+        )
+        let row = try XCTUnwrap(page.sessions.first { $0.id == id })
+        let store = makeStore(workspace: workspace, sessions: page.sessions, appStore: app)
+        store.recordWorkspaceDirectorySessionPage(page.sessions, in: workspace, runtimeProvider: "pi", replacing: true)
+        let markerID = "pi-" + String(repeating: "c", count: 32)
+        let markerPage = await runtime.threadListPage(
+            from: .object(["data": .array([thread(markerID, time - 10)])]),
+            projects: [workspace.project], fallbackProject: workspace.project
+        )
+        let marker = try XCTUnwrap(markerPage.sessions.first)
+        func scoped() -> [AgentSession] {
+            store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "pi")
+        }
+        XCTAssertEqual(scoped().first?.id, other)
+        XCTAssertNil(store.recentActivityProjectionBySessionID[id])
+        await runtime.rememberForkedSession(row)
+        let before = store.sessionListNow().addingTimeInterval(-1)
+        let lineage = store.currentSessionListRequestLineage(
+            workspace: workspace, hostScope: app.activeHostScope, runtimeProvider: "pi"
+        )
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi", page: SessionsPage(sessions: page.sessions + [marker], requestedAt: before),
+            requestedCursor: nil, requestLineage: lineage
+        )
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: app.activeHostScope, generation: app.connectionGeneration,
+            consistency: .fastIndexed, restartsFromFirst: false, settlement: .firstUsablePage
+        )
+        XCTAssertNil(store.sessionsByID[markerID])
+        let (events, sink) = AsyncStream<AgentSession>.makeStream()
+        await runtime.setSessionIndexObserver { sink.yield($0) }
+        await runtime.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+            "threadId": .string(id), "status": .object(["type": .string("active"), "activeFlags": .array([])]),
+            "updatedAt": .double(time + 0.75)
+        ])))
+        sink.finish()
+        for await session in events { store.applyLiveSessionIndexUpdate(session) }
+        func checkLiveRow() throws {
+            let live = try XCTUnwrap(scoped().first { $0.id == id })
+            XCTAssertEqual(live.title, "From Pi")
+            XCTAssertEqual(live.preview, "From Pi")
+            XCTAssertEqual(live.piModel?.id, "example-model")
+            XCTAssertTrue(live.isRunning)
+            XCTAssertEqual(scoped().first?.id, id)
+            XCTAssertEqual(SessionIndexStore.orderingDate(for: live), Date(timeIntervalSince1970: time + 0.75))
+        }
+        try checkLiveRow()
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNotNil(store.sessionsByID[markerID])
+        try checkLiveRow()
+
+        // 同一毫秒的旧快照也不能回滚。时间确实更新的行和后发的整页则能校准状态。
+        var sameTick = row
+        sameTick.updatedAt = Date(timeIntervalSince1970: time + 0.75)
+        var newer = row
+        newer.updatedAt = Date(timeIntervalSince1970: time + 1)
+        func projected(_ item: AgentSession, at started: Date) throws -> AgentSession {
+            let single = SessionsPage(sessions: [item], requestedAt: started)
+            return try XCTUnwrap(store.sessions(single, in: workspace).first)
+        }
+        XCTAssertTrue(try projected(sameTick, at: before).isRunning)
+        XCTAssertFalse(try projected(newer, at: before).isRunning)
+        let after = store.sessionListNow().addingTimeInterval(1)
+        XCTAssertFalse(try projected(row, at: after).isRunning)
+
+        let running = try XCTUnwrap(store.sessionsByID[id])
+        var stopped = row
+        stopped.updatedAt = newer.updatedAt
+        store.applyLiveSessionIndexUpdate(stopped)
+        XCTAssertFalse(try projected(running, at: before).isRunning)
+        XCTAssertTrue(try projected(running, at: after).isRunning)
+
+        // 另一台主机可出现相同 ID。清空连接后旧主机的观察时间不能参与判断。
+        store.clearConnectionData()
+        store.sessions = [running]
+        XCTAssertFalse(try projected(row, at: before).isRunning)
+        await runtime.shutdownForHostSwitch()
+    }
+}
+
+extension SessionLibraryScopeTests {
+    func testPiSubscribedStatusSurvivesDeferredPageAfterSelectionChanges() async throws {
+        let workspace = AgentWorkspace(id: "work", name: "Example", path: "/work/example")
+        let app = makeIsolatedAppStore()
+        var old = disambiguationSession(id: "pi-first", project: workspace.project, title: "First", runtime: "pi")
+        old.recencyAt = nil
+        let other = disambiguationSession(id: "pi-second", project: workspace.project, title: "Second", runtime: "pi")
+        let marker = disambiguationSession(id: "pi-third", project: workspace.project, title: "Third", runtime: "pi")
+        let store = makeStore(workspace: workspace, sessions: [old, other], appStore: app)
+        store.recordWorkspaceDirectorySessionPage([old, other], in: workspace, runtimeProvider: "pi", replacing: true)
+        let host = app.activeHostScope
+        store.setSelectedSessionID(old.id)
+        store.webSocket = MockWebSocketClient()
+        store.connectedSessionID = old.id
+        store.connectedHostScope = host
+        store.setWebSocketStatus(.connected)
+        let entry = SessionLibraryDirectoryBatchEntry(
+            workspace: workspace, runtimeProvider: "pi",
+            page: SessionsPage(sessions: [old, other, marker], requestedAt: store.sessionListNow().addingTimeInterval(-1)),
+            requestedCursor: nil, requestLineage: store.currentSessionListRequestLineage(
+                workspace: workspace, hostScope: host, runtimeProvider: "pi"
+            )
+        )
+        store.setWorkspaceHorizontalScrollActive(true)
+        store.commitOrDeferSessionLibraryDirectoryBatch(
+            [entry], hostScope: host, generation: app.connectionGeneration,
+            consistency: .fastIndexed, restartsFromFirst: false, settlement: .firstUsablePage
+        )
+        XCTAssertNil(store.sessionsByID[marker.id])
+        var live = old
+        live.status = SessionStatus.running.rawValue
+        live.updatedAt = Date(timeIntervalSince1970: 5)
+        await store.applyRuntimeEvent(.session(live), lease: HostSessionLease(hostScope: host, sessionID: old.id))
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true)
+        store.disconnectWebSocket()
+        store.setSelectedSessionID(other.id)
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true)
+        store.setWorkspaceHorizontalScrollActive(false)
+        XCTAssertNotNil(store.sessionsByID[marker.id])
+        XCTAssertEqual(store.sessionsByID[old.id]?.isRunning, true, "切走后延迟的目录页不能撤销终端运行态")
+        XCTAssertEqual(store.sessionsByID[old.id]?.updatedAt, live.updatedAt)
     }
 }

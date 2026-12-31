@@ -555,6 +555,9 @@ func (c onboardingContract) check(row, context wireObject) error {
 	id, state := row["id"].(string), row["state"].(string)
 	code, _ := row["code"].(string)
 	check := c.checks[id]
+	if row["pi_ready"] == true && (context["stage"] != "pair" || context["configured"] != true || context["platform"] == "windows") {
+		return fmt.Errorf("unexpected Pi pairing evidence")
+	}
 	if context["surface"] == "native" {
 		permission := check.Group == "permission"
 		approval := id == "service_daemon" && code == "service_requires_approval"
@@ -669,6 +672,8 @@ func (c onboardingContract) report(report wireObject, observation wireObject) er
 			if group == "network" && recommended == nil && row["available"] == true {
 				recommended = strings.TrimPrefix(id, "network_")
 			}
+		case "assistant_any":
+			eligible[group] = eligible[group] || row["pi_ready"] == true
 		}
 		if id == "assistant_any" || id == "network_any" {
 			if (row["state"] == "ok") != eligible[group] || row["blocking"] != (stage == "pair" && !eligible[group]) {

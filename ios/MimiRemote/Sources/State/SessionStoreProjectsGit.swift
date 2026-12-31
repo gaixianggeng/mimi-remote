@@ -26,7 +26,7 @@ private final class PendingSessionLibraryPages {
         for (index, entry) in directory.enumerated() where entry.runtimeProvider == "codex" {
             guard let position = row(in: entry.page), store.isCurrentWorkspaceIdentity(entry.workspace) else { continue }
             if let lineage = entry.requestLineage,
-               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace) { continue }
+               !store.isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, page: entry.page) { continue }
             append((index, position, value))
             return
         }
@@ -542,6 +542,7 @@ extension SessionStore {
             $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
+        removeWorkspaceFromSessionIndexDiskCache(projectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
         if selectedProjectID == project.id {
@@ -571,6 +572,7 @@ extension SessionStore {
         }
         saveSessionListPreferences()
         rebuildSessionIndexes(trigger: "pin_toggle")
+        scheduleSessionIndexDiskCachePersist()
     }
 
     func toggleSessionArchived(_ session: AgentSession) {
@@ -665,6 +667,11 @@ extension SessionStore {
             // 同步写入指定 Profile 后 defer 才释放 pending；这样任何通用偏好保存都仍会
             // 过滤其他未确认事务，同时旧 Profile 的成功不会污染当前 Profile 内存。
             persistSessionArchivePreferenceState(target, key: key)
+            if shouldArchive {
+                removeArchivedSessionFromDiskCache(sessionID: session.id, profileID: hostScope.profileID)
+            } else {
+                scheduleSessionIndexDiskCachePersist()
+            }
             // 归档/取消归档成功后立即失效该 Profile 对应工作区的 2s 首屏短缓存，避免短时间内切回看到归档前旧页。
             sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { entry in
                 guard entry.key.profileID == hostScope.profileID else { return true }
@@ -723,6 +730,11 @@ extension SessionStore {
             return
         }
         applySessionArchivePreferenceState(target, sessionID: session.id)
+        if archived {
+            removeArchivedSessionFromDiskCache(sessionID: session.id)
+        } else {
+            scheduleSessionIndexDiskCachePersist()
+        }
         if archived && clearProjections {
             listProjectionBySessionID.removeValue(forKey: session.id)
             recentActivityProjectionBySessionID.removeValue(forKey: session.id)
@@ -1136,6 +1148,8 @@ extension SessionStore {
             return
         }
         projectID = workspace.id
+        let generation = appStore.connectionGeneration
+        prepareSessionListForCurrentRoute()
         guard let cursor = sessionPageCursorByProjectID[projectID],
               canLoadMoreSessions(projectID: projectID),
               sessionPageLoadingTokenByProjectID[projectID] == nil
@@ -1152,7 +1166,11 @@ extension SessionStore {
         var requestToken: Int?
         do {
             let runtimeProvider = try await primarySessionRuntimeProvider(client: lease.client)
+            guard generation == appStore.connectionGeneration else { return }
             requestToken = beginSessionPageRequest(projectID: projectID)
+            let continuationRead = beginIndependentSessionListRequest(
+                for: workspace, hostScope: lease.scope, runtimeProvider: runtimeProvider
+            )
             defer {
                 if isProjectsGitHostCurrent(lease) {
                     finishSessionPageRequest(projectID: projectID, token: requestToken ?? 0)
@@ -1171,11 +1189,13 @@ extension SessionStore {
                 excludingListableSessionIDs: Set(sessions(forProjectID: projectID).map(\.id)),
                 // 新的刷新/分页 token 取代旧请求后，旧 cursor 链必须在下一页前停止。
                 isRequestCurrent: { [weak self] in
-                    guard let self, let requestToken else { return false }
+                    guard let self, let requestToken, continuationRead.workspaceIsValid else {
+                        return false
+                    }
                     return self.isCurrentSessionPageRequest(projectID: projectID, token: requestToken)
                 }
             )
-            guard canApplyProjectsGitResult(lease),
+            guard generation == appStore.connectionGeneration, canApplyProjectsGitResult(lease), continuationRead.accepts(page),
                   isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return
             }
@@ -1195,7 +1215,7 @@ extension SessionStore {
             clearWorkspaceUnavailable(projectID)
             setErrorMessage(nil)
         } catch {
-            guard canApplyProjectsGitResult(lease), !isCancellationError(error) else { return }
+            guard generation == appStore.connectionGeneration, canApplyProjectsGitResult(lease), !isCancellationError(error) else { return }
             if let requestToken,
                !isCurrentSessionPageRequest(projectID: projectID, token: requestToken) {
                 return
@@ -1229,11 +1249,13 @@ extension SessionStore {
     }
 
     /// 为单一全局侧栏加载跨工作区轻量索引。只取 thread/list 首屏，不读取任何消息历史。
-    func refreshSessionLibraryIndex(authoritative: Bool = false) async {
+    func refreshSessionLibraryIndex(authoritative: Bool = false, onlyRuntime: String? = nil) async {
         let hostScope = appStore.activeHostScope
-        while !Task.isCancelled {
+        let generation = appStore.connectionGeneration
+        while !Task.isCancelled, generation == appStore.connectionGeneration {
             if let existing = sessionLibraryIndexRefreshJob {
-                guard existing.hostScope == hostScope else {
+                // 同一电脑重建隧道也要发起新一轮，不能把已退役任务的退出当作刷新完成。
+                guard existing.hostScope == hostScope, existing.routeGeneration == generation else {
                     existing.task.cancel()
                     retireSessionLibraryIndexRefreshJob(id: existing.id)
                     continue
@@ -1242,7 +1264,7 @@ extension SessionStore {
                 await existing.task.value
                 retireSessionLibraryIndexRefreshJob(id: existing.id)
                 guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return }
-                if authoritative, !existing.authoritative {
+                if existing.onlyRuntime != onlyRuntime || (authoritative && !existing.authoritative) {
                     // 手动权威刷新可以等待正在执行的弱刷新，但不能被它冒充完成。
                     continue
                 }
@@ -1251,9 +1273,10 @@ extension SessionStore {
 
             let jobID = UUID()
             let task = Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled, self.appStore.connectionGeneration == generation else { return }
                 await self.performSessionLibraryIndexRefresh(
                     jobID: jobID,
+                    onlyRuntime: onlyRuntime,
                     authoritative: authoritative,
                     hostScope: hostScope
                 )
@@ -1261,7 +1284,9 @@ extension SessionStore {
             sessionLibraryIndexRefreshJob = SessionLibraryIndexRefreshJob(
                 id: jobID,
                 hostScope: hostScope,
+                routeGeneration: generation,
                 authoritative: authoritative,
+                onlyRuntime: onlyRuntime,
                 task: task
             )
             await task.value
@@ -1277,6 +1302,7 @@ extension SessionStore {
 
     private func performSessionLibraryIndexRefresh(
         jobID: UUID,
+        onlyRuntime: String?,
         authoritative: Bool,
         hostScope: HostScope
     ) async {
@@ -1289,7 +1315,8 @@ extension SessionStore {
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
         defer {
-            if appStore.activeHostScope == hostScope, !Task.isCancelled, succeededRequestCount > 0 {
+            if onlyRuntime == nil, appStore.activeHostScope == hostScope, appStore.connectionGeneration == generation,
+               !Task.isCancelled, succeededRequestCount > 0 {
                 lastSessionLibraryIndexRefreshAt = sessionListNow()
             }
         }
@@ -1301,8 +1328,11 @@ extension SessionStore {
             return
         }
 
-        scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
-        let primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        var primaryRuntimeProvider: String?
+        if onlyRuntime == nil {
+            scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
+            primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+        }
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, sessionLibraryIndexRefreshJob?.id == jobID else { return }
         // 复用补页监听，入口已限定当前连接；旧任务退出时只撤下自己的监听。
@@ -1325,14 +1355,18 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
-        var needsFirstLibraryContent = !sessions.contains(where: isListableSession)
+        var needsFirstLibraryContent = !sessions.contains(where: isListableLiveSession)
         let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
             !directoryScopedSessionsUnsorted(
                 workspaceID: workspace.id,
                 runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-            ).contains(where: isListableSession)
+            ).contains(where: isListableLiveSession)
         } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
+        // 只在同一轮后台索引内合并握手失败。下一轮、手动重试和其他助手不共用此状态。
+        var skippedRuntimes = Set(RuntimeFeatureSupport.runtimeProviders.filter {
+            onlyRuntime != nil && $0 != onlyRuntime
+        })
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
@@ -1346,19 +1380,20 @@ extension SessionStore {
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                skippingRuntimes: skippedRuntimes
             ) { entry in
                 pages.addDirectoryEntry(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
-                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableLiveSession) {
                     needsFirstLibraryContent = false
                 }
                 if needsPriorityContent, self.directoryScopedSessionsUnsorted(
                     workspaceID: workspace.id,
                     runtimeProviders: RuntimeFeatureSupport.runtimeProviders
-                ).contains(where: self.isListableSession) {
+                ).contains(where: self.isListableLiveSession) {
                     needsPriorityContent = false
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }
@@ -1368,12 +1403,13 @@ extension SessionStore {
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: authoritative,
-                    settlement: .firstUsablePage
+                    settlement: onlyRuntime == nil ? .firstUsablePage : nil
                 )
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
+            skippedRuntimes.formUnion(outcome.failedHandshakeRuntimes)
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
@@ -1386,7 +1422,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: authoritative,
-            settlement: succeededRequestCount > 0 ? .completedDirectoryPhase : nil
+            settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
         )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
@@ -1398,6 +1434,7 @@ extension SessionStore {
         // 的排序状态机。撤权按已完整遍历的 runtime 结算，不能把其他通道刚发现的
         // 会话当成“已不存在”删掉。
         do {
+            let discoveryRead = beginWorkspaceTrackingRead()
             let controlledIDsBeforeTraversal = controlledGlobalSessionIDs
             var discoveredSessionIDs: Set<SessionID> = []
             // 撤权按 runtime 独立结算：Claude bridge 未启用或不健康是常态，
@@ -1416,7 +1453,7 @@ extension SessionStore {
             var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
-                $0 != "codex" || !controlledGlobalDiscoveryUnavailable
+                !skippedRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
             }
             var round = 0
             while !pendingRuntimes.isEmpty {
@@ -1449,8 +1486,10 @@ extension SessionStore {
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }
-                        reconcileArchivedSessions(page.sessions, snapshot: archiveSnapshot)
+                        let currentRows = page.sessions.filter { canApplyDiscoveredSession($0, from: discoveryRead) }
+                        reconcileArchivedSessions(currentRows, snapshot: archiveSnapshot)
                         recordCarStatusHostObservation(at: sessionListNow())
+                        reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
                         let pageSessionIDs = Set(page.sessions.map(\.id))
                         discoveredSessionIDs.formUnion(pageSessionIDs)
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
@@ -1518,7 +1557,8 @@ extension SessionStore {
                         settledControlledGlobalIDs: nil,
                         hostScope: hostScope,
                         generation: generation,
-                        authoritative: authoritative
+                        authoritative: authoritative,
+                        discoveryRead: discoveryRead
                     )
                 }
                 round += 1
@@ -1559,7 +1599,8 @@ extension SessionStore {
                 settledControlledGlobalIDs: settledIDs,
                 hostScope: hostScope,
                 generation: generation,
-                authoritative: authoritative
+                authoritative: authoritative,
+                discoveryRead: discoveryRead
             )
         }
 
@@ -1584,10 +1625,34 @@ extension SessionStore {
         }
         lastAppliedNetworkPathSequence = update.sequence
         let status = update.status
-        guard status != networkReachabilityStatus else {
+        let previousStatus = networkReachabilityStatus
+        let previousSignature = lastNetworkPathSignature
+        if let signature = update.pathSignature {
+            lastNetworkPathSignature = signature
+        } else if status == .unsatisfied {
+            lastNetworkPathSignature = nil
+        }
+
+        if status == previousStatus {
+            guard status == .satisfied,
+                  let previousSignature,
+                  let nextSignature = update.pathSignature,
+                  previousSignature.hasMeaningfulRouteChange(to: nextSignature) else {
+                return
+            }
+            networkPathGeneration += 1
+            networkRecoveryTask?.cancel()
+            networkRecoveryTask = nil
+            guard !isAppInBackground,
+                  connectionTermination == nil,
+                  !appStore.requiresRePairing,
+                  appStore.isConfigured else {
+                return
+            }
+            scheduleNetworkPathChangeRecovery()
             return
         }
-        let previousStatus = networkReachabilityStatus
+
         networkReachabilityStatus = status
         networkPathGeneration += 1
         networkRecoveryTask?.cancel()
@@ -1596,13 +1661,14 @@ extension SessionStore {
         if status == .unsatisfied {
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
-            cancelWebSocketReconnect(resetAttempts: false)
-            stopAllExternalLiveSync()
+            suspendExternalLiveSync()
             // 访问码失效是更高优先级的确定性终态，离线提示不能覆盖重新配对指引。
             guard connectionTermination == nil, !appStore.requiresRePairing else {
+                cancelWebSocketReconnect(resetAttempts: false)
                 return
             }
             stopAllQueuedSessionMonitoring(preservingReconnectBudget: true)
+            // 重连退避中的空闲会话没有活动 socket，先接管它的订阅意图，再由挂起逻辑取消定时器。
             suspendWebSocketForNetworkLoss()
             setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
             return
@@ -1641,6 +1707,134 @@ extension SessionStore {
         }
     }
 
+    func scheduleNetworkPathChangeRecovery() {
+        networkRecoveryTask?.cancel()
+        let generation = networkPathGeneration
+        let hostScope = appStore.activeHostScope
+        networkRecoveryTask = Task { [weak self] in
+            await self?.recoverAfterNetworkPathChange(
+                pathGeneration: generation,
+                hostScope: hostScope
+            )
+        }
+    }
+
+    /// 在 `status` 持续 `.satisfied` 但发生网卡/VPN/网关切换时执行防抖轻恢复：
+    /// 验证或重建 Tailcat 隧道、主动探活淘汰半开 WebSocket，并补刷当前工作区会话列表。
+    func recoverAfterNetworkPathChange(
+        pathGeneration: Int,
+        hostScope: HostScope
+    ) async {
+        await recoverNetworkTraffic(pathGeneration: pathGeneration, hostScope: hostScope, changedPath: true)
+    }
+
+    func recoverAfterNetworkBecameAvailable(
+        pathGeneration: Int,
+        hostScope: HostScope
+    ) async {
+        await recoverNetworkTraffic(pathGeneration: pathGeneration, hostScope: hostScope, changedPath: false)
+    }
+
+    private func recoverNetworkTraffic(pathGeneration: Int, hostScope: HostScope, changedPath: Bool) async {
+        let initialRoute = ConnectionProbeScope(appStore)
+        let usesTunnel = appStore.isTailcatExperimentModeEnabled
+        let observed = appStore.runningPreflight
+        let selection = currentSelectionLease()
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pathGeneration == networkPathGeneration
+                && hostScope == appStore.activeHostScope && networkReachabilityStatus == .satisfied
+                && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
+                && (!changedPath || appStore.isConfigured)
+                && (!usesTunnel || (inFlightConnectionChangeGeneration == nil
+                    && appStore.isTailcatExperimentModeEnabled && isSelectionLeaseCurrent(selection)))
+        }
+        if changedPath, networkPathChangeDebounceNanoseconds > 0 {
+            do {
+                try await networkPathChangeSleep(networkPathChangeDebounceNanoseconds)
+            } catch {
+                return
+            }
+        }
+        guard isCurrent(), initialRoute.canVerify(appStore) else { return }
+        if !changedPath {
+            markResumingTurnWaitStarted(
+                for: networkSuspendedSessionID ?? appLifecycleSuspendedSessionID,
+                overwrite: true
+            )
+        }
+
+        if usesTunnel, let controller = tailcatExperimentController,
+           changedPath || appStore.tailcatExperimentEndpoint == nil {
+            guard await controller.recoverRouteAfterNetworkPathChange(appStore: appStore),
+                  isCurrent(), initialRoute.canVerifyAfterRouteChange(appStore) else { return }
+        }
+
+        // 两种网络恢复都先确认当前隧道的网关和安装身份，再探活、恢复订阅和发送业务请求。
+        let route = ConnectionProbeScope(appStore)
+        let rebuiltTailcatRoute = usesTunnel && route.routeGeneration != initialRoute.routeGeneration
+        func mayResumeTraffic() -> Bool {
+            isCurrent() && route.canVerify(appStore)
+                && (!usesTunnel || (appStore.runningPreflight?.scope != route && appStore.hasVerifiedActiveTailcatRoute))
+        }
+        if usesTunnel {
+            guard await appStore.verifyTailcatForNetworkRecovery(route, observed: observed, isCurrent: isCurrent),
+                  mayResumeTraffic() else { return }
+        }
+        if changedPath {
+            await appStore.probeActiveRuntimeConnections(timeout: 3)
+            guard mayResumeTraffic() else { return }
+        }
+
+        resumeNativeHarnessHostEvents()
+        let isConnectionFailed: Bool
+        if case .failed = appStore.connectionStatus {
+            isConnectionFailed = true
+        } else {
+            isConnectionFailed = false
+        }
+        async let verified: Void = verifyRecoveredDirectRoute(
+            ifNeeded: changedPath && !usesTunnel && isConnectionFailed
+        )
+        if !changedPath || networkSuspendedSessionID != nil || appLifecycleSuspendedSessionID != nil {
+            await resumeNetworkTraffic(reloadWorkspaceCatalog: rebuiltTailcatRoute) { mayResumeTraffic() }
+        } else {
+            if let session = selectedSession,
+               !session.isLocalDraft,
+               canControlSession(session),
+               session.isRunning,
+               !hasRejectedSessionConnection(sessionID: session.id),
+               webSocketStatus != .connected || webSocketReconnectTask != nil {
+                cancelWebSocketReconnect(resetAttempts: false)
+                connectWebSocket(
+                    session,
+                    isReconnectAttempt: true,
+                    replayBufferedEvents: true,
+                    allowNonRunning: false
+                )
+            }
+            await reconcilePersistedQueuedTurns()
+            guard mayResumeTraffic() else { return }
+            ensureAllQueuedSessionMonitoring()
+            if loadedWorkspaceCatalogScope != appStore.activeHostScope {
+                await refreshUntilLoaded(maxWait: 10, autoAttach: true)
+            } else if let selectedProjectID {
+                await refreshSessions(
+                    forProjectID: selectedProjectID,
+                    showLoading: false,
+                    reuseRecent: false,
+                    consistency: .fastIndexed,
+                    foregroundLease: currentSelectionLease()
+                )
+            } else {
+                await refreshSessionLibraryIndex()
+            }
+        }
+        await verified
+        if mayResumeTraffic() {
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
+    }
+
     func suspendWebSocketForNetworkLoss(sessionID: SessionID? = nil) {
         let reconnectSessionID = sessionID
             ?? connectedSessionID
@@ -1669,37 +1863,7 @@ extension SessionStore {
         setWebSocketStatus(.disconnected)
     }
 
-    func recoverAfterNetworkBecameAvailable(
-        pathGeneration: Int,
-        hostScope: HostScope
-    ) async {
-        func isCurrent() -> Bool {
-            !Task.isCancelled && pathGeneration == networkPathGeneration
-                && hostScope == appStore.activeHostScope && networkReachabilityStatus == .satisfied
-                && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
-        }
-        guard isCurrent() else { return }
-        markResumingTurnWaitStarted(
-            for: networkSuspendedSessionID ?? appLifecycleSuspendedSessionID,
-            overwrite: true
-        )
-
-        let repairedTailcat = needsTailcatRouteForNetworkRecovery
-        if repairedTailcat, let controller = tailcatExperimentController {
-            let ready = await controller.recoverMissingRouteAfterNetworkChange(appStore: appStore)
-            guard ready, isCurrent() else { return }
-        }
-
-        resumeNativeHarnessHostEvents()
-        async let verified = verifyRecoveredTailcatRoute(ifNeeded: repairedTailcat)
-        await resumeNetworkTraffic(reloadWorkspaceCatalog: repairedTailcat) { isCurrent() }
-        await verified
-        if isCurrent() {
-            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
-        }
-    }
-
-    private func verifyRecoveredTailcatRoute(ifNeeded: Bool) async {
+    private func verifyRecoveredDirectRoute(ifNeeded: Bool) async {
         if ifNeeded {
             _ = await appStore.preflightConnection()
         }
@@ -1717,7 +1881,31 @@ extension SessionStore {
         return true
     }
 
-    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+    /// 回前台时若隧道重建失败，路径可能一直在线，不会再有联网回调消费挂起的订阅。
+    /// 只补本次预检前的选择。路径恢复已有任务时先让它完成，避免重复读取历史和建连。
+    func resumeSuspendedSessionAfterPreflight(
+        selection: SessionSelectionLease,
+        pathGeneration: Int,
+        isCurrent: () -> Bool
+    ) async {
+        guard let sessionID = selection.sessionID, networkSuspendedSessionID == sessionID else { return }
+        let routeGeneration = appStore.connectionGeneration
+        func canResume() -> Bool {
+            isCurrent() && isSelectionLeaseCurrent(selection)
+                && pathGeneration == networkPathGeneration && !isNetworkUnavailable
+                && routeGeneration == appStore.connectionGeneration
+                && appStore.connectionStatus.isConnected && !isMissingTailcatEndpoint
+        }
+        guard canResume() else { return }
+        await networkRecoveryTask?.value
+        guard canResume(), networkSuspendedSessionID == sessionID, connectedSessionID == nil else { return }
+        resumeNativeHarnessHostEvents()
+        if await resumeNetworkSessions(isCurrent: canResume) {
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
+    }
+
+    private func resumeNetworkSessions(isCurrent: () -> Bool) async -> Bool {
         let selection = currentSelectionLease()
         let reconnectSessionID = networkSuspendedSessionID ?? appLifecycleSuspendedSessionID
         let recoveryGeneration = beginRecoveryHistoryGeneration()
@@ -1728,7 +1916,7 @@ extension SessionStore {
                 sessionID: reconnectSessionID,
                 generation: recoveryGeneration
             )
-            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
+            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return false }
             if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
                 let latest = sessionsByID[reconnectSessionID] ?? session
                 if !enterDesktopHeldModeWithoutWriterAttachIfNeeded(for: latest, refreshInBackground: true) {
@@ -1744,9 +1932,13 @@ extension SessionStore {
         }
 
         await reconcilePersistedQueuedTurns()
-        guard isCurrent() else { return }
+        guard isCurrent() else { return false }
         ensureAllQueuedSessionMonitoring()
+        return true
+    }
 
+    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+        guard await resumeNetworkSessions(isCurrent: isCurrent) else { return }
         if reloadWorkspaceCatalog, loadedWorkspaceCatalogScope != appStore.activeHostScope {
             // 离线启动尚未加载工作区。连接恢复后补齐首屏和会话库。
             await refreshUntilLoaded(maxWait: 10, autoAttach: true)
@@ -1755,171 +1947,5 @@ extension SessionStore {
         guard selectedProjectID != nil else { return }
         // 可见轮询在离线期间不会发 REST；恢复后补一次轻量刷新，不等待原轮询 sleep 到期。
         await refreshSelectedProjectSessions(showLoading: false)
-    }
-
-    func pollSelectedProjectSessionsWhileVisible() async {
-        while !Task.isCancelled {
-            if connectionTermination != nil || appStore.requiresRePairing {
-                return
-            }
-            await sessionListSleep(sessionListPollingDelayNanoseconds())
-            if Task.isCancelled {
-                return
-            }
-#if DEBUG
-            guard !isDebugWorkbenchUISeedActive else {
-                continue
-            }
-#endif
-            guard !isNetworkUnavailable,
-                  appStore.isConfigured else {
-                continue
-            }
-            if let selectedProjectID {
-                await refreshSessions(forProjectID: selectedProjectID, showLoading: false, isBackgroundPoll: true)
-            }
-            // 「会话」页允许没有当前工作区。另一端创建的 Harness 会话只能从全局目录
-            // 被发现，因此全局兜底不能被 selectedProjectID 这项页面局部状态挡住。
-            await refreshSessionLibraryIndexIfStale()
-        }
-    }
-
-    func refreshSessionLibraryIndexIfStale() async {
-        if let lastSessionLibraryIndexRefreshAt,
-           sessionListNow().timeIntervalSince(lastSessionLibraryIndexRefreshAt) < sessionLibraryIndexPollingInterval {
-            return
-        }
-        await refreshSessionLibraryIndex()
-    }
-
-    func sessionListPollingDelayNanoseconds() -> UInt64 {
-        // 快档只补偿「本该有前台事件流却断开」的选中会话：断开期间它的输出与状态只能靠轮询。
-        // 停在列表页、看电脑端持有或其他只读会话时本来就没有可写事件流，行状态另有运行时
-        // 推送（#683）；这时也用快档，常驻轮询会把列表翻页压进 gateway 的次数预算（#716）。
-        guard webSocketStatus != .connected,
-              let session = selectedSession,
-              !session.isLocalDraft,
-              canControlSession(session) else {
-            return sessionListConnectedPollingDelayNanoseconds
-        }
-        return sessionListDisconnectedPollingDelayNanoseconds
-    }
-
-}
-
-extension SessionStore {
-    // thread/list 局部预算按实际 cwd 区分。无 cwd 的跨目录发现有自己的预算。
-    func sessionListBudgetKey(for workspace: AgentWorkspace?, runtime: String = "codex") -> SessionListBudgetKey {
-        SessionListBudgetKey(
-            scope: appStore.activeHostScope,
-            runtime: Self.normalizedRuntimeProvider(runtime),
-            cwd: workspace.map { standardizedSessionListPath($0.path) }
-        )
-    }
-
-    private var globalHistoryBudgetKey: SessionListBudgetKey {
-        SessionListBudgetKey(scope: appStore.activeHostScope, runtime: "", cwd: nil)
-    }
-
-    func sessionListCooldownDelayNanoseconds(for workspace: AgentWorkspace?, runtime: String = "codex") -> UInt64? {
-        let key = sessionListBudgetKey(for: workspace, runtime: runtime)
-        let now = sessionListNow()
-        var maximum: TimeInterval = 0
-        // 除网关渠道外，其他原生目录请求不消费历史下行预算。
-        let keys = RuntimeFeatureSupport.appServerRuntimeProviders.contains(key.runtime) ? [key, globalHistoryBudgetKey] : [key]
-        for budget in keys {
-            guard let until = sessionListCooldownUntilByBudgetKey[budget] else { continue }
-            if until <= now {
-                sessionListCooldownUntilByBudgetKey.removeValue(forKey: budget)
-            } else {
-                maximum = max(maximum, until.timeIntervalSince(now))
-            }
-        }
-        return maximum > 0 ? UInt64(ceil(maximum * 1_000_000_000)) : nil
-    }
-
-    @discardableResult
-    func recordGlobalHistoryCooldown(_ error: Error, delay: UInt64) -> Bool {
-        let underlying = (error as? HistoryFirstPageFetchFailure)?.underlying ?? error
-        guard case CodexAppServerConnectionError.appServer(let rpc) = underlying,
-              rpc.code == -32080, let data = rpc.data?.objectValue,
-              data["reason"]?.stringValue == "history_budget_limited",
-              data["scope"]?.stringValue == "global" else { return false }
-        recordSessionListCooldown(globalHistoryBudgetKey, delay: delay)
-        return true
-    }
-
-    private func recordSessionListCooldown(_ key: SessionListBudgetKey, delay: UInt64) {
-        let until = sessionListNow().addingTimeInterval(Double(delay) / 1_000_000_000)
-        sessionListCooldownUntilByBudgetKey[key] = max(sessionListCooldownUntilByBudgetKey[key] ?? .distantPast, until)
-    }
-
-    func requestSessionListPage(
-        scope: HostScope,
-        workspace: AgentWorkspace?,
-        runtime: String,
-        request: () async throws -> SessionsPage
-    ) async throws -> SessionsPage {
-        // 目录扫描和续页也会经过此处。窗口内不发额外探测，也不能把跳过的通道结算为空页。
-        guard scope == appStore.activeHostScope, !Task.isCancelled,
-              sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtime) == nil else {
-            throw CancellationError()
-        }
-        do {
-            return try await request()
-        } catch {
-            if scope == appStore.activeHostScope, let failure = sessionListPolicyFailure(from: error),
-               !recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds) {
-                recordSessionListCooldown(
-                    sessionListBudgetKey(for: workspace, runtime: runtime),
-                    delay: failure.retryAfterNanoseconds
-                )
-            }
-            throw error
-        }
-    }
-
-    func scheduleSessionListRecovery(
-        workspace: AgentWorkspace, runtime: String, consistency: SessionListConsistency,
-        message: String, failure: SessionListPolicyFailure, remainingRetries: Int = 1
-    ) {
-        guard selectedProjectID == workspace.id else { return }
-        sessionListRecovery?.task.cancel()
-        let scope = appStore.activeHostScope
-        let id = UUID()
-        let sleep = sessionListSleep
-        let deadline = sessionListNow().addingTimeInterval(Double(failure.retryAfterNanoseconds) / 1_000_000_000)
-        let task = Task { @MainActor [weak self] in
-            await sleep(failure.retryAfterNanoseconds)
-            guard let self, self.sessionListRecovery?.id == id else { return }
-            defer {
-                if !Task.isCancelled, self.sessionListRecovery?.id == id { self.sessionListRecovery = nil }
-            }
-            guard !Task.isCancelled, self.sessionListNow() >= deadline,
-                  !self.isAppInBackground, self.selectedProjectID == workspace.id,
-                  self.isCurrentWorkspaceIdentity(workspace, hostScope: scope) else { return }
-            // 已有列表继续可用。恢复只刷新当前目录，不改变选择或吞掉发送等新错误。
-            await self.refreshSessions(
-                forProjectID: workspace.id, showLoading: false, clearErrorOnSuccess: false,
-                updateStatusMessage: false, reportErrorOnFailure: false, reuseRecent: false,
-                consistency: consistency, activatesProject: false,
-                recoveryRuntime: runtime, remainingListRecoveryRetries: remainingRetries
-            )
-        }
-        sessionListRecovery = (id, workspace.id, runtime, message, task)
-    }
-
-    func finishSessionListRecovery(projectID: String, runtime: String) {
-        guard let recovery = sessionListRecovery, recovery.projectID == projectID,
-              recovery.runtime == runtime else { return }
-        sessionListRecovery = nil
-        recovery.task.cancel()
-        if statusMessage == recovery.message { statusMessage = nil }
-        if operationFeedback?.kind == .info, operationFeedback?.message == recovery.message {
-            operationFeedback = nil
-        }
-        if errorMessageOrigin == .connectionProbe, errorMessage == recovery.message {
-            setErrorMessage(nil)
-        }
     }
 }

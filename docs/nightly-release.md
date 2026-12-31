@@ -52,7 +52,7 @@ launchctl bootstrap "$domain" "$agent"
 - 同一 SHA 已有成功 Nightly 时，手动入口默认跳过。只有明确需要重发时才选择 `force_publish`。
 - 确定需要发布后，先在轻量 Ubuntu job 中只检查 ASC、主 App / Widget / 通知服务扩展 profile、分发证书与临时 Keychain Secrets 是否齐全；缺失配置会在启动 macOS Simulator 回归前失败。profile 内容、App Group、Team、Bundle ID、证书和签名身份仍由后续发布 job 完整校验。
 - 手动接管的 Nightly 保留原工作流名称以识别历史上传记录。只有官方主线的 Nightly 手动任务在内测成功后按同一版本和构建号提交外测。若外测失败，任务告警并在摘要中提示恢复，仍保存 `nightly-testflight-<SHA>` 上传证据 30 天。此时工作流成功只证明内部上传，请核对摘要与原构建，使用原 `TESTFLIGHT_WHATS_NEW` 及受信配置执行 `ruby scripts/ios_testflight_external.rb --submit VERSION BUILD` 恢复。不要强制重发。普通手动 iOS 发布和本地内测不自动外发。
-- 正式 iOS 候选通过 iOS CI 的 `workflow_dispatch` 和 `publish_app_store` 手工触发。正式 Mac、Windows 与 agentd 由维护者从已经进入 `main` 的 commit 创建并推送 `vX.Y.Z` tag，再发送 `repository_dispatch:release` 并传入该 tag；tag push 本身不读取发布 Secret。GitHub 固定从默认分支加载 Release workflow，workflow 再在不读取 Secret 的轻量 job 中核对官方仓库、受信 main SHA、目标 tag 与 `origin/main` 可达性，最后才允许签名和发布 job 进入 `production-release` Environment。
+- 正式 iOS 候选通过 iOS CI 的 `workflow_dispatch` 和 `publish_app_store` 手工触发。桌面端按 [Studio 正式发布流程](operations/studio-release.md)从已合入主线的标签构建。Studio 签名并公证，维护者工作站暂存草稿并发送带签名回执的 `repository_dispatch:release`。GitHub 从受信主线加载工作流，核对来源后进入 `production-release`，验证 Windows、Linux 实包和全部附件再公开。标签推送本身不会触发签名。
 
 ## 实现
 

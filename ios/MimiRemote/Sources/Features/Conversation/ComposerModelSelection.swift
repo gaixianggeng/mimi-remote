@@ -143,10 +143,23 @@ extension ComposerView {
 
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
+        let isPi = RuntimeFeatureSupport.isPi(composerRuntimeProvider)
+        let piModel = isPi ? piComposerModel : nil
+        let piTitle = piModel?.name ?? piModel?.id ?? L10n.text("ui.pi_model_unknown")
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            if showsTitle || usesIntegratedPhoneComposer {
+            if isPi && (showsTitle || usesIntegratedPhoneComposer) {
+                Text(piTitle)
+                    .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .truncationMode(.middle)
+                    .composerCapsule()
+                    .frame(minWidth: 44, maxWidth: usesCompactTitle ? nil : modelCapsuleWidth, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            } else if showsTitle || usesIntegratedPhoneComposer {
                 ComposerModelCapsule(
                     title: selectedModelOption?.title ?? selectedModelSummaryTitle,
                     effort: modelCapsuleEffort,
@@ -164,16 +177,50 @@ extension ComposerView {
             }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
-        .accessibilityValue(modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
-        .accessibilityHint(L10n.text("ui.select_the_model_to_use_in_the_next"))
+        .accessibilityLabel(L10n.text(isPi ? "ui.model" : "ui.switch_model_and_inference_strength"))
+        .accessibilityValue(isPi ? piTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
+        .accessibilityHint(L10n.text(isPi ? "ui.pi_model_managed" : "ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
         #if DEBUG
         .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
         #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            modelGridPickerPopoverContent
+            if isPi {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal")
+                        Text("Pi")
+                        switch piModel?.source {
+                        case .live: Text(L10n.text("ui.pi_model_live"))
+                        case .history: Text(L10n.text("ui.pi_model_history"))
+                        case .default: Text(L10n.text("ui.default_model"))
+                        case nil: EmptyView()
+                        }
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    Text(piTitle).font(.headline)
+                    if let piModel, piModel.provider != nil || piModel.id != piTitle {
+                        Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
+                            .font(.callout).textSelection(.enabled)
+                    }
+                    Text(L10n.text("ui.pi_model_managed"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(18)
+                .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
+                .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
+                .accessibilityIdentifier("composer.piModel")
+            } else {
+                modelGridPickerPopoverContent
+            }
         }
+    }
+
+    private var piComposerModel: PiSessionModel? {
+        if let session = sessionStore.selectedSession, !session.isLocalDraft { return session.piModel }
+        return PiSessionModel(draftDefault: CodexAppServerModelOption.catalogDefault(in: modelOptionsForMenu))
     }
 
     private var modelCapsuleWidth: CGFloat {
@@ -861,10 +908,25 @@ private struct ComposerModelEntryTriggerRegistration: ViewModifier {
 }
 #endif
 
+/// 模型文字在 3× 屏幕上可能占用非整数点宽度。给候选标题向上取整，
+/// 避免 ViewThatFits 在嵌套布局时因不足一个像素的差异连续退到图标。
+private struct ModelTitleLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let size = label.sizeThatFits(.unspecified)
+        return CGSize(width: ceil(size.width), height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: .unspecified)
+    }
+}
+
 /// 普通会话和发到电脑共用。只收缩可见文字，按钮上的读屏值和模型矩阵始终保留完整设置。
 struct ComposerModelCapsule: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @ScaledMetric(relativeTo: .subheadline) private var labelSize: CGFloat = ConversationMetrics.metadataSize
 
     let title: String
@@ -917,8 +979,9 @@ struct ComposerModelCapsule: View {
         .contentShape(Rectangle())
     }
 
+    @ViewBuilder
     private func modelName(_ name: String, strength: String?) -> some View {
-        HStack(spacing: 4) {
+        let label = HStack(spacing: 4) {
             Text(name).font(themeStore.uiFont(size: labelSize, weight: .medium))
             if let strength {
                 Text(strength)
@@ -927,6 +990,11 @@ struct ComposerModelCapsule: View {
             }
         }
         .lineLimit(1)
-        .fixedSize()
+        // 2× 屏保留半点宽度，避免把紧邻标题的加速图标推移一个像素。
+        if displayScale > 2 {
+            ModelTitleLayout { label }
+        } else {
+            label.fixedSize()
+        }
     }
 }

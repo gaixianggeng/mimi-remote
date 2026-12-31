@@ -278,6 +278,13 @@ struct ConversationTimelineView: View {
                 )
                 .ignoresSafeArea(.container, edges: allowsTopUnderlap ? [.top, .bottom] : [.bottom])
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                // The collection extends underneath the composer. Its parent
+                // already proposes just the space above it.
+                floor(proxy.size.height)
+            } action: { height in
+                conversationHTMLContext?.previews.timelineHeight = max(0, height)
+            }
             .allowsHitTesting(isTimelineReadable)
             .accessibilityHidden(!isTimelineReadable)
             .background(tokens.conversationCanvasBackground)
@@ -865,6 +872,7 @@ struct ConversationTimelineView: View {
         guard let latest, isEnabled, scenePhase == .active, !scrollController.visibleTailRows.isEmpty,
               !scrollController.isInteracting, scrollController.mode == .followingTail, !historyFailureIsShownInStatusStrip,
               let id = displayedSessionID, id == sessionStore.selectedSessionID,
+              !sessionStore.isCachedPreviewSession(id),
               let session = sessionStore.sessionsByID[id], sessionStore.isHistorySessionUnread(session),
               !sessionStore.isShowingHistoryLoading(sessionID: id) else { return nil }
         let lease = sessionStore.currentSelectionLease()

@@ -28,12 +28,12 @@ type clientSessionScope struct {
 }
 
 func (s *clientSessionScope) valid() bool {
-	if s.Revision <= 0 || len(s.Enabled) == 0 || len(s.Enabled) > 4 {
+	if s.Revision <= 0 || len(s.Enabled) == 0 || len(s.Enabled) > 5 {
 		return false
 	}
 	for i, id := range s.Enabled {
 		switch id {
-		case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, connectedHarnessRuntime:
+		case appServerRuntimeCodexID, appServerRuntimeClaudeID, appServerRuntimeAgyID, appServerRuntimePiID, connectedHarnessRuntime:
 		default:
 			return false
 		}

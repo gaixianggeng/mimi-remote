@@ -12583,6 +12583,118 @@
         }
       }
     },
+    "ui.pi_create_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a new Pi session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Pi 会话"
+          }
+        }
+      }
+    },
+    "ui.pi_model_live": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_history": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last recorded model"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话上次记录的模型"
+          }
+        }
+      }
+    },
+    "ui.pi_model_unknown": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model unknown"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模型未确认"
+          }
+        }
+      }
+    },
+    "ui.pi_model_managed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use /model in Pi on your computer to view or switch models."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在电脑端 Pi 输入 /model 查看或切换模型。"
+          }
+        }
+      }
+    },
+    "ui.pi_requires_full_access": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi runs tools on your computer without a Mimi sandbox or approval prompts. If you trust this session, select Turbo in the permissions menu and send again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 直接在电脑上执行工具，Mimi 不提供沙盒或逐次审批。确认信任此会话后，请在权限菜单选择 Turbo，再重新发送。"
+          }
+        }
+      }
+    },
+    "ui.pi_text_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi currently supports text input only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pi 当前仅支持文本输入。"
+          }
+        }
+      }
+    },
     "ui.deepseek_requires_full_access": {
       "localizations": {
         "en": {
@@ -21451,6 +21563,22 @@
         }
       }
     },
+    "ui.html_expand": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放大"
+          }
+        }
+      }
+    },
     "ui.html_feedback": {
       "localizations": {
         "en": {
@@ -21479,6 +21607,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "预览截图"
+          }
+        }
+      }
+    },
+    "ui.html_hide_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收起工具栏"
           }
         }
       }
@@ -21691,6 +21835,22 @@
         }
       }
     },
+    "ui.html_show_tools": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show toolbar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示工具栏"
+          }
+        }
+      }
+    },
     "ui.html_system_preview": {
       "localizations": {
         "en": {
@@ -21739,18 +21899,34 @@
         }
       }
     },
-    "ui.html_too_large": {
+    "ui.html_host_size_limit": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This interactive preview exceeds 1 MB. Open it on your computer."
+            "value": "This file exceeds your computer’s preview limit. Older versions support up to 1 MiB. Update Mimi on your computer or open the file there."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "交互预览超过 1 MB，请在电脑上打开。"
+            "value": "文件超过电脑端的预览上限。旧版最多支持 1 MiB，请更新电脑端 Mimi 或在电脑上打开。"
+          }
+        }
+      }
+    },
+    "ui.html_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interactive previews support files up to 2 MiB. Ask the agent to reduce the file size or open it on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交互预览最多支持 2 MiB。请让助手缩小文件，或在电脑上打开。"
           }
         }
       }
@@ -43939,6 +44115,60 @@
         }
       }
     },
+    "ui.session_cache_last_synced_at": {
+      "comment": "Subtle banner shown when displaying the cached session index after sync finished or timed out. %@ is a short formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Last synced %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 上次同步于 %@"
+          }
+        }
+      }
+    },
+    "ui.session_cache_showing": {
+      "comment": "Fallback subtle banner shown when displaying the cached session index without a formatted timestamp.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存"
+          }
+        }
+      }
+    },
+    "ui.session_cache_syncing": {
+      "comment": "Subtle banner shown when displaying the cached session index while background sync is running.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing cached list · Syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示上次缓存 · 正在同步"
+          }
+        }
+      }
+    },
     "ui.session_completed": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -43952,6 +44182,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "会话已完成"
+          }
+        }
+      }
+    },
+    "ui.session_connection_check": {
+      "comment": "Secondary button on session list failure view and diagnostics action label to open Devices and connection diagnostics.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查连接"
           }
         }
       }
@@ -44436,6 +44683,125 @@
           "stringUnit": {
             "state": "translated",
             "value": "任务运行中追加消息时，「排队」会等本轮结束后发送，「引导」会尝试影响本轮回复。"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_diagnostics_hint": {
+      "comment": "Accessibility hint for tapping the top session list reconnect banner to view connection diagnostics.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View connection diagnostics"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看连接诊断"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_host_service_unavailable": {
+      "comment": "Concise banner message on session list when the computer was reached but Mimi Remote host service is unavailable.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer service unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端服务暂时不可用"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_offline": {
+      "comment": "Concise banner message on session list when cached sessions are visible while the device is offline.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No internet connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前无网络连接"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_peer_unreachable": {
+      "comment": "Concise banner message on session list when the relay is reachable but the computer is not responding.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer not responding"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑暂无响应"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_relay_unreachable": {
+      "comment": "Concise banner message on session list when the relay service cannot be reached.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot reach relay service"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法连上中转服务"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_relay_unreachable_vpn_proxy": {
+      "comment": "Concise banner message on session list when the relay cannot be reached while a VPN or proxy is active.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay unreachable · VPN or proxy active"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中转不可达 · 已开启 VPN/代理"
+          }
+        }
+      }
+    },
+    "ui.session_reconnect_banner_retry": {
+      "comment": "Compact one-tap retry button label on the top reconnect banner when sessions are visible.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
           }
         }
       }
@@ -57972,6 +58338,114 @@
         }
       }
     },
+    "ui.workspace_agy_adapter_start_failed": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The computer was reached, but its Antigravity adapter could not start. Check Antigravity on the computer and retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑已连接，但 Antigravity 适配器启动失败。请检查电脑上的 Antigravity 后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_limit": {
+      "comment": "The computer has no free Antigravity connection slots.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity has reached its connection limit. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 连接数已达上限，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_retry": {
+      "comment": "Wide session list when only the Antigravity channel needs to recover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Antigravity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试 Antigravity"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_connection_failed": {
+      "comment": "Workspace failure while establishing the Antigravity connection.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t connect to Antigravity. Check that it’s available on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时连不上 Antigravity，请检查它在电脑上是否可用。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_list_failed": {
+      "comment": "Workspace failure reading the latest Antigravity session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t read the latest session list. Try again shortly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能读取最新会话列表，请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_agy_refresh_failed_title": {
+      "comment": "Title for a failed Antigravity list refresh, with or without saved rows.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t refresh Antigravity sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 会话未更新"
+          }
+        }
+      }
+    },
     "ui.workspace_album_21": {
       "comment": "Built-in Classic Albums workspace icon.",
       "extractionState": "manual",
@@ -62811,18 +63285,34 @@
         }
       }
     },
-    "ui.a2ui_generate_prompt": {
+    "ui.a2ui_generate_form_and_delivery": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use the format I request. Otherwise choose one primary result that meets all my requirements:\n• For explanations or comparisons without interaction, reply in Markdown.\n• For progress rings, countdowns, undo, custom animation, linked calculations, or anything native P0 controls cannot express, create one self-contained offline .html file with inline CSS and JavaScript. Use no external resources or host APIs.\n• For reviewable choices, checklists, or numeric sliders that native controls can handle, use A2UI 1.0 (.a2ui.jsonl, one self-contained createSurface JSONL line). Use only Column, Row, Text (body or caption variants only), Divider, ChoicePicker, and Slider; use camelCase for surfaceId and all component IDs; put initial values in dataModel; bind every input with @path; give each input a unique label; and do not set sendDataModel or any actions/function calls.\nSave files as UTF-8 inside the current workspace, and include a workspace-relative Markdown link to the actual file in your final reply prose (not only inside a code block), e.g. [Open](./result.html) or [Open](./result.a2ui.jsonl).\nA2UI 1.0 syntax example only, not the task:"
+            "value": "• For reviewable choices, checklists, or numeric sliders that native controls can handle, use A2UI 1.0 (.a2ui.jsonl, one self-contained createSurface JSONL line). Use only Column, Row, Text (body or caption variants only), Divider, ChoicePicker, and Slider; use camelCase for surfaceId and all component IDs; put initial values in dataModel; bind every input with @path; give each input a unique label; and do not set sendDataModel or any actions/function calls.\nSave files as UTF-8 inside the current workspace, and include a workspace-relative Markdown link to the actual file in your final reply prose (not only inside a code block), e.g. [Open](./result.html) or [Open](./result.a2ui.jsonl).\nA2UI 1.0 syntax example only, not the task:"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请按我指定的格式交付。未指定时，只选一种能完整满足需求的主结果：\n• 只需解释或对比、不需要交互时，直接用 Markdown 回复。\n• 涉及进度环、倒计时、撤销、自定义动效、联动计算，或原生 P0 控件无法完整表达的交互时，生成单文件离线网页 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。\n• 可核对的选项、清单或数值调节，用 A2UI 1.0（.a2ui.jsonl，单行自包含 createSurface JSONL，仅使用 Column、Row、Text（variant 仅用 body 或 caption）、Divider、ChoicePicker 与 Slider；surfaceId 与所有组件 ID 均使用 camelCase；初始值写在 dataModel 中，所有输入控件通过 @path 绑定，每个输入项使用唯一标签，不得启用 sendDataModel 或任何 action/函数调用）。\n文件用 UTF-8 保存到当前工作区，并在最终回复正文中给出指向实际文件的工作区相对路径 Markdown 链接（不要只放在代码块中），如 [打开](./result.html) 或 [打开](./result.a2ui.jsonl)。\n以下仅示范 A2UI 1.0 格式，不是本次需求："
+            "value": "• 可核对的选项、清单或数值调节，用 A2UI 1.0（.a2ui.jsonl，单行自包含 createSurface JSONL，仅使用 Column、Row、Text（variant 仅用 body 或 caption）、Divider、ChoicePicker 与 Slider；surfaceId 与所有组件 ID 均使用 camelCase；初始值写在 dataModel 中，所有输入控件通过 @path 绑定，每个输入项使用唯一标签，不得启用 sendDataModel 或任何 action/函数调用）。\n文件用 UTF-8 保存到当前工作区，并在最终回复正文中给出指向实际文件的工作区相对路径 Markdown 链接（不要只放在代码块中），如 [打开](./result.html) 或 [打开](./result.a2ui.jsonl)。\n以下仅示范 A2UI 1.0 格式，不是本次需求："
+          }
+        }
+      }
+    },
+    "ui.a2ui_generate_prompt": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the format I request. Otherwise choose one primary result that meets all my requirements:\n• For explanations or comparisons without interaction, reply in Markdown.\n• For progress rings, countdowns, undo, custom animation, linked calculations, or anything native P0 controls cannot express, create one self-contained offline .html file with inline CSS and JavaScript. Use no external resources or host APIs."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请按我指定的格式交付。未指定时，只选一种能完整满足需求的主结果：\n• 只需解释或对比、不需要交互时，直接用 Markdown 回复。\n• 涉及进度环、倒计时、撤销、自定义动效、联动计算，或原生 P0 控件无法完整表达的交互时，生成单文件离线网页 .html，内联 CSS 和 JavaScript，不依赖外部资源或宿主功能。"
           }
         }
       }
@@ -62839,6 +63329,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "自动选择 Markdown、原生表单或离线网页"
+          }
+        }
+      }
+    },
+    "ui.a2ui_html_guidance": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For HTML, follow my feature, platform, design and color choices first. Match prototypes as requested.\nBy default, use a device-width viewport for phones (360–430 px) with light and dark modes. Show the key takeaway and main action before scrolling. Use readable text and easy-to-tap buttons. Avoid horizontal overflow, nested scrolling, duplicate navigation and decorative cards.\nCompress embedded images or use lightweight SVG. Aim for under 1 MiB total for compatibility."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页优先满足我指定的功能、平台、设计和配色，按要求还原原型。\n默认用 device-width 视口，适配 360–430 px 宽的手机和深浅色模式。首屏突出主要结论和操作，文字易读，按钮易点。避免横向溢出、嵌套滚动、重复导航和装饰性卡片。\n压缩内嵌图片或用轻量 SVG。为兼容不同版本，整个文件尽量小于 1 MiB。"
           }
         }
       }

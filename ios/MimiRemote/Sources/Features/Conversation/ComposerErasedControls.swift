@@ -27,13 +27,13 @@ extension ComposerView {
             presented.alert(
                 L10n.text("ui.sending_failed"),
                 isPresented: Binding(
-                    get: { deepSeekPermissionAlertLease.map(sessionStore.isSelectionLeaseCurrent) == true },
-                    set: { if !$0 { deepSeekPermissionAlertLease = nil } }
+                    get: { permissionAlert.map { sessionStore.isSelectionLeaseCurrent($0.lease) } == true },
+                    set: { if !$0 { permissionAlert = nil } }
                 )
             ) {
                 Button(L10n.text("ui.got_it"), role: .cancel) {}
             } message: {
-                Text(L10n.text("ui.deepseek_requires_full_access"))
+                Text(permissionAlert?.message ?? "")
             }
         )
     }
@@ -109,6 +109,11 @@ extension ComposerView {
     }
 
     @inline(never)
+    func expandedPhoneToolbarBox() -> AnyView {
+        AnyView(expandedPhoneToolbar)
+    }
+
+    @inline(never)
     func phoneEditorAccessoriesBox() -> AnyView {
         AnyView(
             HStack(spacing: 0) {
@@ -137,8 +142,8 @@ extension ComposerView {
     }
 
     @inline(never)
-    func phoneTrailingActionBox() -> AnyView {
-        AnyView(phoneTrailingActionControl)
+    func phoneTrailingActionBox(standalone: Bool = false) -> AnyView {
+        AnyView(phoneTrailingActionControl(standalone: standalone))
     }
 
     @inline(never)
@@ -166,8 +171,13 @@ extension ComposerView {
     }
 
     @inline(never)
-    func microphoneControlBox() -> AnyView {
-        AnyView(voiceMicControl)
+    func microphoneControlBox(standalone: Bool = false) -> AnyView {
+        guard standalone else { return AnyView(voiceMicControl()) }
+        let tokens = themeStore.tokens(for: colorScheme)
+        return AnyView(
+            voiceMicControl(standaloneDiameter: collapsedPhoneCardHeight)
+                .modifier(composerCardSurfaceModifier(shape: Circle(), tokens: tokens))
+        )
     }
 
     @inline(never)

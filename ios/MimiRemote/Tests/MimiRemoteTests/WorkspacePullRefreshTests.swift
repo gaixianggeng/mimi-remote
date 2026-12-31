@@ -5,6 +5,132 @@ import XCTest
 
 @MainActor
 final class WorkspacePullRefreshTests: XCTestCase {
+    func testPiDiscoveryPreservesLastPageDuringTransientFailureAndReplacesItAfterRecovery() async throws {
+        let project = makeProject(id: "pi-discovery")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["pi": true, "claude": true]
+        )
+        client.workspacePageHandler = { _, runtime in
+            let provider = try XCTUnwrap(runtime)
+            let seconds = provider == "pi" ? 12 : 9
+            let date = Date(timeIntervalSince1970: Double(seconds))
+            let row = makeSession(
+                id: provider, projectID: project.id, title: provider, status: SessionStatus.history.rawValue,
+                source: provider, runtimeProvider: provider, resumeID: provider, updatedAt: date, recencyAt: date
+            )
+            return SessionsPage(
+                sessions: [row], nextCursor: nil, hasMore: false,
+                rawSortEvidenceBySessionID: [row.id: .epochMs(Int64(seconds * 1_000))]
+            )
+        }
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["claude", "pi"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: app.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.claude, .pi]
+        )
+        func ids() -> [SessionID] {
+            coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id)
+        }
+
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(ids(), ["pi", "claude"])
+        let outcomes: [Error?] = [CancellationError(), URLError(.timedOut), URLError(.timedOut), nil]
+        for error in outcomes {
+            let gate = PullRefreshRequestGate()
+            defer { gate.release() }
+            client.workspacePageHandler = { _, runtime in
+                XCTAssertEqual(runtime, "pi")
+                await gate.wait()
+                if let error { throw error }
+                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+            }
+            let reload = Task {
+                await coordinator.refreshRuntime(.pi, project: project, key: key, sessionStore: store)
+            }
+            try await waitForRefreshUI("Pi 刷新尚未开始") { gate.hasStarted }
+            let pending = coordinator.projection(for: key, sessionStore: store)
+            XCTAssertEqual(pending.visibleSessions.map(\.id), ["pi", "claude"], "等待发现新会话时不能移除旧行")
+            XCTAssertEqual(pending.totalLoadedListableCount, 1, "旧 Pi 行不能算作已加载的新页")
+            gate.release()
+            await reload.value
+            XCTAssertEqual(ids(), error == nil ? ["claude"] : ["pi", "claude"])
+        }
+        XCTAssertEqual(client.requestedWorkspaceRuntimes.filter { $0 == "claude" }.count, 1)
+    }
+
+    func testPiListChangeDuringAgyRetryPreservesBothStreams() async throws {
+        try await exercisePiDuringRetry(leavingWorkspace: false)
+    }
+
+    func testLeavingWorkspaceDiscardsPiListChangeWaitingForAgyRetry() async throws {
+        try await exercisePiDuringRetry(leavingWorkspace: true)
+    }
+
+    private func exercisePiDuringRetry(leavingWorkspace: Bool) async throws {
+        let project = makeProject(id: "pi-during-retry")
+        let workspace = AgentWorkspace(project: project)
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["pi": true, "agy": true]
+        )
+        client.workspacePageHandler = { _, _ in SessionsPage(sessions: []) }
+        let app = makeIsolatedAppStore()
+        app.endpoint = "http://localhost:8787"
+        app.token = UUID().uuidString
+        app.connectionStatus = .connected("test")
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(), clientFactory: { client }
+        )
+        store.projects = [project]
+        store.sidebarProjects = [project]
+        store.recentWorkspaces = [workspace]
+        store.availableRuntimeProviders = ["pi", "agy"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: app.activeHostScope, workspaceID: project.id, workspacePath: project.path,
+            enabledRuntimes: [.pi, .agy]
+        )
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        let gate = PullRefreshRequestGate()
+        defer { gate.release() }
+        let rows = ["pi", "agy"].map { runtime in
+            makeSession(
+                id: runtime, projectID: project.id, title: runtime, status: SessionStatus.history.rawValue,
+                source: runtime, runtimeProvider: runtime, resumeID: runtime
+            )
+        }
+        let initial = client.requestedWorkspaceRuntimes.count
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" { await gate.wait() }
+            return SessionsPage(sessions: rows.filter { $0.id == runtime })
+        }
+        let retry = Task { await coordinator.retryUnavailable(runtime: .agy, project: project, key: key, sessionStore: store) }
+        try await waitForRefreshUI("AGY retry did not start") { gate.hasStarted }
+        // A desktop turn arrives while the user is still reloading another assistant.
+        Task { @MainActor in
+            if leavingWorkspace { coordinator.cancelActiveRefresh(for: key) }
+            gate.release()
+        }
+        await coordinator.refreshRuntime(.pi, project: project, key: key, sessionStore: store)
+        let success = await retry.value
+        if leavingWorkspace {
+            XCTAssertFalse(success)
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(initial)), ["agy"])
+            return
+        }
+        XCTAssertTrue(success)
+        XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(initial)), ["agy", "pi"])
+        let result = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(Set(result.visibleSessions.map(\.id)), ["agy", "pi"])
+    }
+
     /// 下拉只服务会话列表：指示器只等会话请求，目录同步退到后台，
     /// 全程不请求任何工作区 Git 摘要。
     ///
@@ -17,6 +143,61 @@ final class WorkspacePullRefreshTests: XCTestCase {
 
     func testClaudePullRefreshPublishesSessionsWithoutRequestingWorkspaceGitSummaries() async throws {
         try await assertPullRefresh(runtimeProvider: "claude")
+    }
+
+    func testAgyPullRefreshPublishesSessionsWithoutRequestingWorkspaceGitSummaries() async throws {
+        try await assertPullRefresh(runtimeProvider: "agy")
+    }
+
+    func testAgyWorkspaceReadFailuresDistinguishHandshakeFromListAndPreserveKnownReasons() {
+        let handshake = CodexAppServerConnectionError.outcomeUnknown(
+            method: "initialize", id: .int(1), cause: "transport closed"
+        )
+        let list = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/list", id: .int(2), cause: "transport closed"
+        )
+        let signedOut = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32081, message: "AGY_ADAPTER_UNAVAILABLE",
+            data: .object(["bridgeStatus": .string("agy_signed_out")])
+        ))
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(handshake, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.workspace_agy_connection_failed"))
+        )
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(list, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.workspace_agy_list_failed"))
+        )
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(signedOut, runtimeProvider: "agy"),
+            .failed(L10n.text("ui.runtime_diagnostic_agy_signed_out_message"))
+        )
+        XCTAssertEqual(workspaceSessionLoadFailureDisposition(CancellationError(), runtimeProvider: "agy"), .cancelled)
+        XCTAssertEqual(
+            workspaceSessionLoadFailureDisposition(handshake, runtimeProvider: "claude"),
+            .failed(UserFacingError(handshake).message)
+        )
+    }
+
+    func testAgyListFailureNoticeSurvivesWithSavedRowsAndClearsOnRetry() throws {
+        let scope = WorkspaceSessionBrowseScope.single(.agy)
+        let message = L10n.text("ui.workspace_agy_connection_failed")
+        let failure = WorkspaceSessionLoadState.failed(message)
+        let notice = try XCTUnwrap(WorkspaceRuntimeListNotice.resolve(scope: scope, state: failure, diagnostic: nil))
+        XCTAssertEqual(notice.title, L10n.text("ui.workspace_agy_refresh_failed_title"))
+        XCTAssertEqual(notice.message, message)
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: .single(.claude), state: failure, diagnostic: nil))
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: .all, state: failure, diagnostic: nil))
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: scope, state: .loaded, diagnostic: nil))
+        let diagnostic = RuntimeChannelDiagnostic(
+            provider: "agy", status: "agy_signed_out", cliVersion: nil, minimumCLIVersion: nil,
+            lastProbeError: nil, fix: nil
+        )
+        XCTAssertEqual(
+            WorkspaceRuntimeListNotice.resolve(scope: scope, state: failure, diagnostic: diagnostic)?.message,
+            diagnostic.localizedMessage
+        )
+        XCTAssertNil(WorkspaceRuntimeListNotice.resolve(scope: scope, state: .loading, diagnostic: diagnostic))
     }
 
     func testRefreshOwnerSurvivesWaiterCancellationForBothRuntimes() async throws {
@@ -746,7 +927,7 @@ final class WorkspacePullRefreshTests: XCTestCase {
         defer { themeDefaults.removePersistentDomain(forName: themeSuite) }
         let catalogProbe = PullRefreshCatalogProbe()
         let view = WorkspaceRootView(
-            selectedSessionRuntime: .constant(runtimeProvider == "claude" ? .claude : .codex), onStartSession: { _, _ in },
+            selectedSessionRuntime: .constant(.stored(runtimeProvider)), onStartSession: { _, _ in },
             embedsNavigationStack: false, initialWorkspaceID: project.id,
             onCatalogRefreshEvent: catalogProbe.record
         )
@@ -1063,6 +1244,7 @@ private final class PullRefreshClient: SessionStoreAPIClient {
             throw URLError(.cannotConnectToHost)
         }
         return runtimeProvider == "codex" || runtimeProvider == "claude"
+            || (runtimeProvider == "agy" && lock.withLock { currentPageStorage.sessions.first?.runtimeProvider == "agy" })
     }
 
     func projects() async throws -> [AgentProject] {
@@ -1157,5 +1339,227 @@ private func waitForRefreshUI(
             throw URLError(.timedOut)
         }
         try await Task.sleep(nanoseconds: 20_000_000)
+    }
+}
+
+extension WorkspacePullRefreshTests: HostedAccessibilityQuerying {
+    func testReturningToCachedAgyAfterMixedRecoveryReplacesTheOldError() async throws {
+        try await checkAgyFilterRecovery(.uncachedMixed)
+    }
+
+    func testFailureOnSingleAgyIsVisibleWhenReturningToCachedMixedPage() async throws {
+        try await checkAgyFilterRecovery(.failInSingle)
+    }
+
+    func testFailureOnMixedPageIsVisibleWhenReturningToCachedAgy() async throws {
+        try await checkAgyFilterRecovery(.failInMixed)
+    }
+
+    // 下拉回调在切换前后读取同一个绑定，与实际点击筛选时一致。
+    private final class AgyListFilter: ObservableObject {
+        @Published var scope = WorkspaceSessionBrowseScope.single(.agy)
+    }
+
+    private struct AgyFilterWorkspace: View {
+        @ObservedObject var filter: AgyListFilter
+        let projectID: String
+
+        var body: some View {
+            WorkspaceRootView(
+                browseScope: $filter.scope, preferredRuntime: .agy, onStartSession: { _, _ in },
+                embedsNavigationStack: false, initialWorkspaceID: projectID
+            )
+        }
+    }
+
+    private enum CachedFilterScenario { case uncachedMixed, failInSingle, failInMixed }
+
+    private func checkAgyFilterRecovery(_ scenario: CachedFilterScenario) async throws {
+        let app = makeIsolatedAppStore()
+        _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://desktop.invalid", token: UUID().uuidString
+        ))
+        let project = AgentProject(id: "mixed", name: "Mixed", path: "/workspace/mixed")
+        func row(_ name: String, runtime: String = "agy") -> AgentSession {
+            AgentSession(
+                id: name, projectID: project.id, project: project.name, dir: project.path, title: name,
+                status: "history", source: runtime, runtimeProvider: runtime, resumeID: nil,
+                createdAt: Date(), updatedAt: Date()
+            )
+        }
+        let first = row("cached")
+        let recovered = row("fresh")
+        let verified = row("verified")
+        let other = row("other", runtime: "claude")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            runtimeChannelAvailability: ["claude": true, "agy": true]
+        )
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? first : other]) }
+        let recent = makeRecentWorkspaceStore(workspaces: [], endpoint: app.endpoint)
+        recent.save([AgentWorkspace(project: project, lastOpenedAt: Date())], profileID: app.notificationRoutingProfileID)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { client }
+        )
+        store.reloadRecentWorkspaces()
+        try await store.refreshWorkspaceCatalog()
+        XCTAssertEqual(store.sidebarProjects.map(\.id), [project.id])
+        store.availableRuntimeProviders = ["agy", "claude"]
+        let suite = "AgyMixedRecovery.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(
+            WorkspaceSessionRuntimeChoice.encodeEnabledRuntimes([.agy, .claude]),
+            forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey
+        )
+        let theme = ThemeStore(defaults: defaults)
+        let filter = AgyListFilter()
+        let host = UIHostingController(rootView: AgyFilterWorkspace(filter: filter, projectID: project.id)
+            // 这些断言读取 SwiftUI 行标识，不能依赖模拟器是否已有辅助功能客户端连接。
+            .environment(\.accessibilityEnabled, true)
+            .environmentObject(app)
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.compactWorkspaceWidth, 744)
+            .transaction { $0.disablesAnimations = true }
+            .defaultAppStorage(defaults))
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previous = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let bounds = CGRect(x: 0, y: 0, width: 744, height: 1_133)
+        window.frame = bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        host.view.frame = bounds
+        func shows(_ identifier: String) -> Bool {
+            findAccessibilityElement(identifier: identifier, in: host.view) != nil
+        }
+        // 筛选会切换两棵懒加载列表。先让窗口和列表完成布局，再连续核对同一幅画面，
+        // 避免上一帧的行刚出现就切走，此时刷新回调可能还未挂到新列表。
+        func waitForFilter(
+            _ context: @autoclosure () -> String,
+            file: StaticString = #filePath, line: UInt = #line,
+            _ condition: () -> Bool
+        ) async throws {
+            let start = ContinuousClock.now
+            var stableSince: ContinuousClock.Instant?
+            var reflowUntil: ContinuousClock.Instant?
+            try await waitForRefreshUI(context(), file: file, line: line) {
+                let reflow = reflowUntil.map { ContinuousClock.now < $0 } ?? false
+                let frame = reflow ? bounds.insetBy(dx: 8, dy: 0) : bounds
+                if window.frame != frame { window.frame = frame }
+                if host.view.frame != frame { host.view.frame = frame }
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                guard !reflow else { return false }
+                guard condition() else {
+                    stableSince = nil
+                    // 未连接辅助功能客户端时，回到缓存页的内层滚动视图可能已经显示行，
+                    // 却没有发布对应节点。仅让宿主重排一次，恢复原尺寸后再按原条件检查。
+                    if reflowUntil == nil, ContinuousClock.now - start >= .milliseconds(500) {
+                        reflowUntil = ContinuousClock.now.advanced(by: .milliseconds(150))
+                    }
+                    return false
+                }
+                let now = ContinuousClock.now
+                guard let start = stableSince else {
+                    stableSince = now
+                    return false
+                }
+                return now - start >= .milliseconds(150)
+            }
+        }
+        let banner = "workspace.runtimeDiagnosticBanner"
+        func detail(_ stage: String) -> String {
+            let reads = client.requestedWorkspaceRuntimes
+            let title = ["cached", "fresh", "other", "verified"].map { store.sessionsByID[$0] != nil }
+            let rows = ["cached", "fresh", "other", "verified"].map { shows("workspace.session.\($0)") }
+            return "\(stage) · 配置 \(app.isConfigured) · 目录 \(store.sidebarProjects.count) "
+                + "请求 AGY \(reads.filter { $0 == "agy" }.count) 其他 \(reads.filter { $0 != "agy" }.count) "
+                + "索引 \(title) 可见 \(rows) 提示 \(shows(banner)) 诊断 \(app.currentAgyListError != nil) 控件 \(findRefreshControl(in: host.view) != nil)"
+        }
+        try await waitForFilter(detail("AGY 首屏未完成")) {
+            store.sessionsByID[first.id] != nil && findRefreshControl(in: host.view) != nil && shows("workspace.session.cached")
+        }
+        let partial = "workspace.mergedPartialNoticeBanner"
+        if scenario == .failInSingle {
+            filter.scope = .all
+            try await waitForFilter(detail("预热全部页")) {
+                shows("workspace.session.cached") && shows("workspace.session.other") && !shows(partial)
+            }
+            filter.scope = .single(.agy)
+            try await waitForFilter(detail("回到 AGY 首屏")) {
+                shows("workspace.session.cached") && !shows("workspace.session.other")
+                    && !shows(banner) && findRefreshControl(in: host.view) != nil
+            }
+        }
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "agy" {
+                throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                    code: -32081, message: "adapter error", data: .object(["code": .string("AGY_ADAPTER_START_FAILED")])
+                ))
+            }
+            return SessionsPage(sessions: [other])
+        }
+        if scenario == .failInMixed {
+            filter.scope = .all
+            try await waitForFilter(detail("全部页首次加载失败后显示局部诊断")) {
+                shows("workspace.session.other") && shows(partial) && app.currentAgyListError != nil
+            }
+            let before = client.requestedWorkspaceRuntimes.count
+            filter.scope = .single(.agy)
+            try await waitForFilter(detail("切回已有缓存的 AGY 时仍应显示当前故障")) {
+                shows("workspace.session.cached") && shows(banner) && !shows("workspace.session.other")
+            }
+            XCTAssertEqual(client.requestedWorkspaceRuntimes.count, before)
+            return
+        }
+        try triggerPullRefresh(try XCTUnwrap(findRefreshControl(in: host.view)))
+        try await waitForFilter(detail("手动刷新失败后应保留首屏和诊断")) { shows(banner) && shows("workspace.session.cached") }
+        if scenario == .failInSingle {
+            let before = client.requestedWorkspaceRuntimes.count
+            filter.scope = .all
+            try await waitForFilter(detail("全部页缓存掩盖了 AGY 的连接错误")) {
+                shows("workspace.session.cached") && shows("workspace.session.other") && shows(partial)
+            }
+            XCTAssertEqual(client.requestedWorkspaceRuntimes.count, before)
+            filter.scope = .single(.agy)
+            try await waitForFilter(detail("回到仍不可用的 AGY")) {
+                shows(banner) && !shows("workspace.session.other") && findRefreshControl(in: host.view) != nil
+            }
+            client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? verified : other]) }
+            try triggerPullRefresh(try XCTUnwrap(findRefreshControl(in: host.view)))
+            try await waitForFilter(detail("单助手手动恢复")) {
+                shows("workspace.session.verified") && !shows(banner)
+            }
+            filter.scope = .all
+            try await waitForFilter(detail("单助手成功后全部页未恢复")) {
+                shows("workspace.session.verified") && shows("workspace.session.other") && !shows(partial)
+            }
+            XCTAssertEqual(Array(client.requestedWorkspaceRuntimes.dropFirst(before)), ["agy"])
+            return
+        }
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? recovered : other]) }
+        filter.scope = .all
+        try await waitForFilter(detail("全部列表应恢复两组会话")) {
+            shows("workspace.session.fresh") && shows("workspace.session.other")
+        }
+        let before = client.requestedWorkspaceRuntimes.count
+        client.workspacePageHandler = { _, runtime in SessionsPage(sessions: [runtime == "agy" ? verified : other]) }
+        filter.scope = .single(.agy)
+        try await waitForFilter(detail("回到单助手仍残留旧错误或未显示最新内容")) {
+            shows("workspace.session.verified") && !shows(banner) && !shows("workspace.session.other")
+        }
+        let rereads = client.requestedWorkspaceRuntimes.dropFirst(before)
+        XCTAssertEqual(Array(rereads), ["agy"])
     }
 }

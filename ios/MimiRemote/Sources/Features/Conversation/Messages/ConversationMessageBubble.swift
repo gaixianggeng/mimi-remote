@@ -379,7 +379,8 @@ struct ConversationMessageContent: View {
                 ForEach(chunks) { chunk in
                     switch chunk {
                     case .artifact(let artifact, let index):
-                        artifactCard(artifact, ordinal: index, preferred: artifact == preferredHTML)
+                        artifactCard(artifact, ordinal: index, preferred: artifact == preferredHTML,
+                                     hasFollowingContent: chunk.id != chunks.last?.id)
                     case .standard(let startIndex, let runBlocks):
                         MessageMarkdownBody(
                             blocks: runBlocks,
@@ -721,16 +722,18 @@ struct ConversationMessageContent: View {
     private var htmlMessageID: String { message.stableID ?? message.id.uuidString }
 
     @ViewBuilder
-    private func artifactCard(_ artifact: HTMLArtifact, ordinal: Int, preferred: Bool) -> some View {
+    private func artifactCard(
+        _ artifact: HTMLArtifact, ordinal: Int, preferred: Bool, hasFollowingContent: Bool
+    ) -> some View {
         let key = HTMLPreviewKey(messageID: htmlMessageID, artifact: artifact, ordinal: ordinal)
         if case .file(let reference, false) = artifact {
-            HTMLInlineCard(key: key, preferred: preferred) { Task { await preview(reference) } }
+            HTMLInlineCard(key: key, preferred: preferred, hasFollowingContent: hasFollowingContent) { Task { await preview(reference) } }
                 .disabled(previewingPath != nil)
             if let previewError {
                 Text(previewError).foregroundStyle(.red).font(.caption)
             }
         } else {
-            HTMLInlineCard(key: key, preferred: preferred)
+            HTMLInlineCard(key: key, preferred: preferred, hasFollowingContent: hasFollowingContent)
         }
     }
 

@@ -27,8 +27,22 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         ]
         var heights: [CGFloat] = []
         for editing in [false, true] {
-            let image = try await render(width: 402, scheme: .light, padding: 8) {
+            let image = try await render(width: 402, scheme: .light, padding: 8, inspect: { window in
+                let controls = self.findAccessibilityElements(
+                    identifiers: ["composer.addContent", "composer.voice", "composer.permission"], in: window
+                )
+                let add = try XCTUnwrap(controls["composer.addContent"]).accessibilityFrame
+                let voice = try XCTUnwrap(controls["composer.voice"]).accessibilityFrame
+                let permission = try XCTUnwrap(controls["composer.permission"]).accessibilityFrame
+                XCTAssertEqual(add.midY, voice.midY, accuracy: 1)
+                XCTAssertEqual(add.width, voice.width, accuracy: 1)
+                XCTAssertEqual(voice.height, editing ? 44 : 48, accuracy: 1)
+                let bounds = window.convert(window.bounds, to: window.screen.coordinateSpace)
+                XCTAssertEqual(add.minX - bounds.minX, bounds.maxX - voice.maxX, accuracy: 1)
+                XCTAssertLessThanOrEqual(permission.maxX, voice.minX)
+            }) {
                 ComposerView(availableWidth: 386)
+                    .environment(\.accessibilityEnabled, true)
                     .environmentObject(store)
                     .environmentObject(store.conversationStore)
                     .environment(\.horizontalSizeClass, .compact)
@@ -296,7 +310,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
 
-    func testControlledReplyWithDraftOnPhone() async throws {
+    private func controlledPhoneStore() -> SessionStore {
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
             clientFactory: { throw MockError.unimplemented }, webSocketFactory: { MockWebSocketClient() }
@@ -316,7 +330,12 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         store.connectedHostScope = store.appStore.activeHostScope
         store.webSocketStatus = .connected
         XCTAssertTrue(store.canSendInSelectedSession)
-        store.appendComposerDraftText("也检查一下深色模式", to: .session(session.id))
+        return store
+    }
+
+    func testControlledReplyWithDraftOnPhone() async throws {
+        let store = controlledPhoneStore()
+        store.appendComposerDraftText("也检查一下深色模式", to: .session(try XCTUnwrap(store.selectedSessionID)))
         let image = try await render(width: 390, scheme: .light) {
             ComposerView(availableWidth: 358)
                 .environmentObject(store)
@@ -325,6 +344,68 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 .environment(\.horizontalSizeClass, .compact)
         }
         assertSnapshot(of: image, as: .image(precision: 0.98))
+    }
+
+    func testPhoneComposerActionPlacement() async throws {
+        let suite = "PhoneComposer.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(RunningTurnDelivery.guided.rawValue, forKey: RunningTurnDelivery.defaultStorageKey)
+        let store = controlledPhoneStore()
+        let id = try XCTUnwrap(store.selectedSessionID)
+        store.appServerModelOptions = [
+            CodexAppServerModelOption(
+                id: "gpt-6.3-astra", title: "GPT-6.3-Astra", isDefault: true,
+                supportedReasoningEfforts: ["ultra"], defaultReasoningEffort: "ultra"
+            )
+        ]
+        store.activePermissionProfileBySessionID[id] = .init(id: ":danger-full-access")
+        let usage = AppServerTokenUsageSample.Breakdown(inputTokens: 56_000, outputTokens: 0, totalTokens: 56_000)
+        store.recordContextWindowUsage(.init(total: usage, last: usage, modelContextWindow: 100_000), sessionID: id)
+        for width: CGFloat in [402, 368, 320] {
+            let image = try await render(width: width, scheme: .dark, padding: 8, inspect: { window in
+                let keys = [
+                    "addContent", "model", "permission", "stopCurrentReply", "options",
+                    "contextWindow", "textInput", "controllable"
+                ]
+                let controls = self.findAccessibilityElements(identifiers: Set(keys.map { "composer.\($0)" }), in: window)
+                func frame(_ name: String) throws -> CGRect {
+                    let node = try XCTUnwrap(controls["composer.\(name)"], "\(width) pt 缺少 \(name)")
+                    return window.convert(node.accessibilityFrame, from: window.screen.coordinateSpace)
+                }
+                let add = try frame("addContent")
+                let model = try frame("model")
+                let stop = try frame("stopCurrentReply")
+                XCTAssertEqual(model.minX - add.maxX, 4, accuracy: 1)
+                XCTAssertEqual(model.midY, add.midY, accuracy: 1)
+                XCTAssertEqual(stop.midY, add.midY, accuracy: 1)
+                XCTAssertEqual(width - stop.maxX, add.minX, accuracy: 1)
+                let editor = try frame("textInput")
+                let status = try frame("controllable")
+                XCTAssertGreaterThanOrEqual(status.minY - 8, 10)
+                XCTAssertEqual(status.minX, editor.minX, accuracy: 2)
+                XCTAssertEqual(try frame("options").midY, editor.midY, accuracy: 1)
+                if width >= 368 {
+                    let permission = try frame("permission")
+                    XCTAssertEqual(permission.minX - model.maxX, 8, accuracy: 1)
+                    XCTAssertEqual(permission.midY, add.midY, accuracy: 1)
+                    XCTAssertLessThanOrEqual(permission.maxX, stop.minX)
+                    XCTAssertEqual(try frame("contextWindow").midY, editor.midY, accuracy: 1)
+                }
+            }) {
+                ComposerView(availableWidth: width - 16)
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environment(\.horizontalSizeClass, .compact)
+                    .environment(\.phoneConversationKeyboardVisible, true)
+                    .environment(\.accessibilityEnabled, true)
+                    .defaultAppStorage(defaults)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "running-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
     }
 
     func testPausedAndOfflineDraftsOnPhone() async throws {

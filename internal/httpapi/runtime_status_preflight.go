@@ -30,9 +30,12 @@ func (r *Router) preflightHost(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	h := setup.PreflightHost{Generation: r.cfg.SourceGeneration(), AppliedGeneration: &appliedGeneration, Version: r.version, Ready: r.doctor.RunReadiness(req.Context()).OK,
-		Assistants: map[string]bool{"codex": r.cfg.Codex.IsEnabled(), "claude": r.cfg.Claude.Enabled, "agy": r.cfg.Agy.Enabled, "deepseek": r.cfg.DeepSeek.Enabled},
-		Networks:   map[string]bool{"tailscale": r.cfg.TailscaleAccessEnabled(), "lan": r.cfg.LANAccessEnabled(), "tailcat": r.cfg.Tailcat.Enabled},
-		Accounts:   accounts, FolderDenied: r.doctor.CachedFolderDenied()}
+		Assistants: map[string]bool{
+			"codex": r.cfg.Codex.IsEnabled(), "claude": r.cfg.Claude.Enabled, "agy": r.cfg.Agy.Enabled,
+			"deepseek": r.cfg.DeepSeek.Enabled, appServerRuntimePiID: r.cfg.Pi.Enabled,
+		},
+		Networks: map[string]bool{"tailscale": r.cfg.TailscaleAccessEnabled(), "lan": r.cfg.LANAccessEnabled(), "tailcat": r.cfg.Tailcat.Enabled},
+		Accounts: accounts, FolderDenied: r.doctor.CachedFolderDenied()}
 	if r.lanPolicyDiagnostic != nil {
 		code := r.lanPolicyDiagnostic()
 		h.LANPolicyCode = &code
@@ -81,6 +84,10 @@ func (c *runtimeStatusSnapshotCache) preflightAccounts() map[string]string {
 	}
 	for _, s := range c.snapshot.Runtimes {
 		switch {
+		case s.ID == appServerRuntimePiID:
+			if s.Enabled && (s.State == runtimeStateConnected || s.State == runtimeStateAvailable && s.Reason == "ready") {
+				accounts[s.ID] = "connected"
+			}
 		case s.ID == "codex" && s.State == runtimeStateUnavailable && (s.Reason == "upstream_unavailable" || s.Reason == "shared_local_session_unavailable"):
 			accounts[s.ID] = "upstream_unavailable"
 		case s.State == runtimeStateSignedOut:

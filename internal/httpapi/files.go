@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -164,7 +165,14 @@ func (r *Router) fileReadHandler(w http.ResponseWriter, req *http.Request) {
 	if resolved.verifiedFile != nil {
 		data, err = readVerifiedPreviewFile(realPath, resolved, maxBytes)
 	} else {
-		data, err = os.ReadFile(realPath)
+		// The file can grow after Stat. Read one extra byte to reject, never truncate.
+		file, openErr := os.Open(realPath)
+		if openErr != nil {
+			r.writeFileReadError(w, path, openErr)
+			return
+		}
+		data, err = io.ReadAll(io.LimitReader(file, maxBytes+1))
+		file.Close()
 	}
 	if err != nil {
 		r.writeFileReadError(w, path, err)

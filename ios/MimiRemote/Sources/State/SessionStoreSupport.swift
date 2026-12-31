@@ -121,7 +121,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
     /// 权威展示窗口达到单批预算但仍欠填时，保存下一批唯一允许继续的 opaque cursor。
     let continuationCursor: String?
     /// 仅记录当前权威 cursor 链实际扫描过的有序 ID；不能用整个工作区缓存冒充权威种子。
-    let scannedSessionIDs: [SessionID]
+    var scannedSessionIDs: [SessionID]
     let completedAt: Date
     /// 仅观测：当前权威首屏 cursor 链累计实际推进的远端页数（`.samePageRetry` 不计入；不参与业务判等）。
     var observedAdvancedPageCount: Int = 0
@@ -137,10 +137,11 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
 
 struct SessionListFirstPageResult {
     var isStale = false
+    var isFromCache = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
-    let requestLineage: UUID?
+    let requestLineage: SessionListRead?
 }
 
 enum SessionListRequestSource: String {
@@ -213,7 +214,7 @@ struct SessionListFirstPageInFlight {
     let id: UUID
     let task: Task<SessionsPage, Error>
     let traversalControl: SessionListFirstPageTraversalControl
-    let requestLineage: UUID
+    let requestLineage: SessionListRead
     var fillsPresentationWindow: Bool = true
 }
 
@@ -222,10 +223,20 @@ struct SessionListFirstPageCacheEntry {
     let loadedAt: Date
 }
 
+/// 退后台会丢弃 Runtime，即使恢复后仍是同一个地址和凭据，旧请求也不能跨代复用。
+struct SessionListGeneration: Hashable {
+    let route: Int
+    let credentials: UInt64
+    let foreground: UInt64
+}
+
+// 刷新工作区会话列表，协调首屏请求、分页、缓存与游标。
 struct SessionLibraryIndexRefreshJob {
     let id: UUID
     let hostScope: HostScope
+    let routeGeneration: Int
     let authoritative: Bool
+    let onlyRuntime: String?
     let task: Task<Void, Never>
 }
 
@@ -338,6 +349,8 @@ struct HistoryLoadJob {
     var requiresForegroundReporting: Bool
     var foregroundSuccessStatusMessage: String?
     var foregroundSelectionLease: SessionSelectionLease?
+    // 静默回退也要保留原始读取者，不能借用后续加入请求的页面身份。
+    var agyHistoryOwner: AgyHistoryReadOwner?
     /// 在途期间发生过连接级 A2UI 失效时置位：保留传输重试完成机会，但不写回已加载签名，
     /// 避免旧连接断线前已返回的响应阻止后续重连补拉。
     var invalidatedA2UIReuse: Bool = false
@@ -576,84 +589,6 @@ struct SessionHistoryReadState: Codable, Equatable {
             return true
         }
         return !readCompletion.representsSameCompletion(as: latestCompletion)
-    }
-}
-
-/// 已读水位按连接 Profile 隔离，避免不同 Mac 上碰巧相同的 thread ID 串读。
-/// UserDefaults 只保存每个会话的几个标量水位，不引入数据库或服务端协议。
-struct SessionHistoryReadStateStore {
-    typealias Storage = ProfileScopedStorage<[SessionID: SessionHistoryReadState]>
-
-    let defaults: UserDefaults
-    let key: String
-
-    init(defaults: UserDefaults = .standard, key: String = "agentd.sessionHistoryReadStates") {
-        self.defaults = defaults
-        self.key = key
-    }
-
-    func load(
-        profileID: String,
-        legacyEndpoint: String,
-        profiles: [ConnectionProfile]
-    ) -> [SessionID: SessionHistoryReadState] {
-        var storage = storage()
-        let didMigrate = storage.migrateLegacyValueIfUnique(
-            profileID: profileID,
-            endpoint: legacyEndpoint,
-            profiles: profiles
-        )
-        if didMigrate {
-            persist(storage)
-        }
-        guard let profileKey = ProfileScopedPersistence.normalizedProfileID(profileID) else {
-            return profiles.isEmpty
-                ? storage.byEndpoint[AgentAPIClient.normalizedEndpoint(legacyEndpoint)] ?? [:]
-                : [:]
-        }
-        if let value = storage.byProfileID[profileKey] {
-            return value
-        }
-        if profiles.isEmpty {
-            return storage.byEndpoint[AgentAPIClient.normalizedEndpoint(legacyEndpoint)] ?? [:]
-        }
-        return [:]
-    }
-
-    func save(_ states: [SessionID: SessionHistoryReadState], profileID: String) {
-        guard let profileKey = ProfileScopedPersistence.normalizedProfileID(profileID) else {
-            return
-        }
-        var storage = storage()
-        storage.byProfileID[profileKey] = states
-        persist(storage)
-    }
-
-    func remove(profileID: String) {
-        guard let profileKey = ProfileScopedPersistence.normalizedProfileID(profileID) else {
-            return
-        }
-        var storage = storage()
-        guard storage.byProfileID.removeValue(forKey: profileKey) != nil else {
-            return
-        }
-        persist(storage)
-    }
-
-    private func storage() -> Storage {
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(Storage.self, from: data)
-        else {
-            return Storage()
-        }
-        return decoded
-    }
-
-    private func persist(_ storage: Storage) {
-        guard let data = try? JSONEncoder().encode(storage) else {
-            return
-        }
-        defaults.set(data, forKey: key)
     }
 }
 
@@ -1393,8 +1328,32 @@ struct QueuedTurnEntry: Codable, Equatable, Identifiable {
     let sessionID: SessionID
     let projectID: String?
     var payload: CodexAppServerTurnPayload
-    let clientMessageID: ClientMessageID
+    private(set) var clientMessageID: ClientMessageID
     var intent: QueuedTurnIntent
+
+    // A retry of the same payload can still receive proof of the first attempt.
+    // An edited draft keeps its UI identity until the user confirms sending it.
+    enum RetryState: String, Codable {
+        case confirmed, edited
+    }
+    var retryState: RetryState?
+
+    var acceptsDeliveryProof: Bool {
+        switch dispatchState {
+        case .needsConfirmation: retryState != .edited
+        case .waiting: retryState == .confirmed || lastAttemptAt != nil
+        case .dispatching: serverSubmissionID != nil
+        }
+    }
+
+    mutating func renewDeliveryIdentity() {
+        clientMessageID = UUID().uuidString
+        retryState = nil
+        lastAttemptAt = nil
+        serverSubmissionID = nil
+        serverStartedTurnID = nil
+    }
+
     let createdAt: Date
     var dispatchState: QueuedTurnDispatchState
     var expectedTurnID: TurnID?
@@ -1461,209 +1420,37 @@ struct QueuedTurnEntry: Codable, Equatable, Identifiable {
     }
 }
 
-struct QueuedTurnProfileSnapshot: Codable, Equatable {
-    static let schemaVersion = 1
-
-    var version = Self.schemaVersion
-    let profileID: String
-    var queuesBySessionID: [SessionID: [QueuedTurnEntry]]
-    var pendingPermissionTurnBoundariesBySessionID: [SessionID: [PendingPermissionTurnBoundary]]
-    /// 明确拒绝的权限消息已离开队列，但重试时仍必须恢复 fresh-turn 约束。
-    var permissionTurnRetryRequirementsByClientMessageID: [ClientMessageID: PendingPermissionTurnBoundary]
-
-    init(
-        version: Int = Self.schemaVersion,
-        profileID: String,
-        queuesBySessionID: [SessionID: [QueuedTurnEntry]],
-        pendingPermissionTurnBoundariesBySessionID: [SessionID: [PendingPermissionTurnBoundary]] = [:],
-        permissionTurnRetryRequirementsByClientMessageID: [ClientMessageID: PendingPermissionTurnBoundary] = [:]
-    ) {
-        self.version = version
-        self.profileID = profileID
-        self.queuesBySessionID = queuesBySessionID
-        self.pendingPermissionTurnBoundariesBySessionID = pendingPermissionTurnBoundariesBySessionID
-        self.permissionTurnRetryRequirementsByClientMessageID = permissionTurnRetryRequirementsByClientMessageID
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case version
-        case profileID
-        case queuesBySessionID
-        case pendingPermissionTurnBoundariesBySessionID
-        case permissionTurnRetryRequirementsByClientMessageID
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        version = try container.decode(Int.self, forKey: .version)
-        profileID = try container.decode(String.self, forKey: .profileID)
-        queuesBySessionID = try container.decode(
-            [SessionID: [QueuedTurnEntry]].self,
-            forKey: .queuesBySessionID
-        )
-        // 已发布的 v1 文件没有这些字段。早期 MIM-189 开发版还把每个 Session 编码成单条边界。
-        if let boundaries = try? container.decode(
-            [SessionID: [PendingPermissionTurnBoundary]].self,
-            forKey: .pendingPermissionTurnBoundariesBySessionID
-        ) {
-            pendingPermissionTurnBoundariesBySessionID = boundaries
-        } else if let legacyBoundaries = try? container.decode(
-            [SessionID: PendingPermissionTurnBoundary].self,
-            forKey: .pendingPermissionTurnBoundariesBySessionID
-        ) {
-            pendingPermissionTurnBoundariesBySessionID = legacyBoundaries.mapValues { [$0] }
-        } else {
-            pendingPermissionTurnBoundariesBySessionID = [:]
-        }
-        permissionTurnRetryRequirementsByClientMessageID = try container.decodeIfPresent(
-            [ClientMessageID: PendingPermissionTurnBoundary].self,
-            forKey: .permissionTurnRetryRequirementsByClientMessageID
-        ) ?? [:]
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(version, forKey: .version)
-        try container.encode(profileID, forKey: .profileID)
-        try container.encode(queuesBySessionID, forKey: .queuesBySessionID)
-        try container.encode(
-            pendingPermissionTurnBoundariesBySessionID,
-            forKey: .pendingPermissionTurnBoundariesBySessionID
-        )
-        try container.encode(
-            permissionTurnRetryRequirementsByClientMessageID,
-            forKey: .permissionTurnRetryRequirementsByClientMessageID
-        )
-    }
-}
-
-enum QueuedTurnStoreError: LocalizedError {
-    case invalidProfile
-    case unsupportedVersion(Int)
-    case storageTooLarge(maximumBytes: Int)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidProfile:
-            return L10n.text("ui.the_local_queue_does_not_belong_to_the")
-        case .unsupportedVersion(let version):
-            return L10n.format("ui.the_local_queue_version_is_not_supported_v", version)
-        case .storageTooLarge(let maximumBytes):
-            return L10n.format("ui.the_local_queue_exceeds_value_mb_please_delete", maximumBytes / 1_024 / 1_024)
-        }
-    }
-}
-
-protocol QueuedTurnPersisting {
-    func load(profileID: String) throws -> QueuedTurnProfileSnapshot
-    func save(_ snapshot: QueuedTurnProfileSnapshot) throws
-    func remove(profileID: String) throws
-}
-
-struct FileQueuedTurnStore: QueuedTurnPersisting {
-    static let maximumEncodedByteCount = 64 * 1_024 * 1_024
-
-    let directoryURL: URL
-    let fileManager: FileManager
-    let maximumEncodedByteCount: Int
-
-    init(
-        directoryURL: URL? = nil,
-        fileManager: FileManager = .default,
-        maximumEncodedByteCount: Int = Self.maximumEncodedByteCount
-    ) {
-        self.fileManager = fileManager
-        self.maximumEncodedByteCount = maximumEncodedByteCount
-        if let directoryURL {
-            self.directoryURL = directoryURL
-        } else {
-            let applicationSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? fileManager.temporaryDirectory
-            self.directoryURL = applicationSupport
-                .appendingPathComponent("MimiRemote", isDirectory: true)
-                .appendingPathComponent("QueuedTurns", isDirectory: true)
-                .appendingPathComponent("v1", isDirectory: true)
-        }
-    }
-
-    func load(profileID: String) throws -> QueuedTurnProfileSnapshot {
-        let url = fileURL(profileID: profileID)
-        guard fileManager.fileExists(atPath: url.path) else {
-            return QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
-        }
-        let snapshot = try JSONDecoder().decode(QueuedTurnProfileSnapshot.self, from: Data(contentsOf: url))
-        guard snapshot.version == QueuedTurnProfileSnapshot.schemaVersion else {
-            throw QueuedTurnStoreError.unsupportedVersion(snapshot.version)
-        }
-        guard snapshot.profileID == profileID else {
-            throw QueuedTurnStoreError.invalidProfile
-        }
-        return snapshot
-    }
-
-    func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
-        let data = try JSONEncoder().encode(snapshot)
-        guard data.count <= maximumEncodedByteCount else {
-            throw QueuedTurnStoreError.storageTooLarge(maximumBytes: maximumEncodedByteCount)
-        }
-        try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-        var directoryValues = URLResourceValues()
-        directoryValues.isExcludedFromBackup = true
-        var mutableDirectoryURL = directoryURL
-        try? mutableDirectoryURL.setResourceValues(directoryValues)
-
-        let url = fileURL(profileID: snapshot.profileID)
-        try data.write(to: url, options: [.atomic])
-        var fileValues = URLResourceValues()
-        fileValues.isExcludedFromBackup = true
-        var mutableFileURL = url
-        try? mutableFileURL.setResourceValues(fileValues)
-#if os(iOS)
-        try? fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
-#endif
-    }
-
-    func remove(profileID: String) throws {
-        let url = fileURL(profileID: profileID)
-        guard fileManager.fileExists(atPath: url.path) else {
-            return
-        }
-        try fileManager.removeItem(at: url)
-    }
-
-    func fileURL(profileID: String) -> URL {
-        directoryURL.appendingPathComponent(Self.stableDigest(profileID) + ".json", isDirectory: false)
-    }
-
-    static func stableDigest(_ value: String) -> String {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in value.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return String(hash, radix: 16)
-    }
-}
-
 struct SessionRestoreSnapshot: Codable, Equatable {
     let profileID: String?
     let endpoint: String
     let session: AgentSession
+    /// 预览的来源代次只在进程内有效。跨启动只保留约束，不能把占位内容当作联机详情兜底。
+    let requiresCurrentIndexEntry: Bool?
 
     init(profileID: String, endpoint: String, session: AgentSession) {
         self.profileID = profileID
-        self.endpoint = endpoint
-        self.session = session
+        self.endpoint = session.sessionIndexPreviewOrigin == nil ? endpoint : ""
+        self.session = Self.restoreReference(session)
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
     }
 
     /// 兼容 V1 测试和旧 SceneStorage；新写入一律使用 profileID。
     init(endpoint: String, session: AgentSession) {
         profileID = nil
         self.endpoint = endpoint
-        self.session = session
+        self.session = Self.restoreReference(session)
+        requiresCurrentIndexEntry = session.sessionIndexPreviewOrigin == nil ? nil : true
+    }
+
+    /// 预览只能按身份从当前索引找回。场景存储也不复制工作区名称、目录和显示文案。
+    private static func restoreReference(_ session: AgentSession) -> AgentSession {
+        guard session.sessionIndexPreviewOrigin != nil else { return session }
+        let runtime = session.runtimeProvider ?? session.source
+        return AgentSession(
+            id: session.id, projectID: session.projectID, project: "", dir: "", title: "",
+            status: "idle", source: runtime, runtimeProvider: runtime, resumeID: nil,
+            createdAt: nil, updatedAt: nil, canAcceptDirectInput: false
+        )
     }
 
     func matches(profileID currentProfileID: String?, endpoint currentEndpoint: String) -> Bool {
@@ -1938,18 +1725,6 @@ extension SessionStore {
         // 派生来源不会改变；只带部分字段的快照不能把已知的父会话抹掉。
         result.spawnedFromThreadID = result.spawnedFromThreadID ?? existing.spawnedFromThreadID
         result.sessionOrigin = result.sessionOrigin ?? existing.sessionOrigin
-        return result
-    }
-
-    func sessionPreservingRecencyFloor(_ incoming: AgentSession) -> AgentSession {
-        guard let existing = sessionsByID[incoming.id],
-              let existingRecency = existing.recencyAt,
-              existingRecency > (incoming.recencyAt ?? .distantPast) else {
-            return incoming
-        }
-        var result = incoming
-        // 最近用户活动在单次 App 生命周期内只前进不后退，避免服务端秒级时间或设备时钟差造成回跳。
-        result.recencyAt = existingRecency
         return result
     }
 

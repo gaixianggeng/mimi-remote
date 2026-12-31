@@ -1,0 +1,13 @@
+{
+  "name": "mimi-pi-adapter",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build --target=node src/main.ts --outfile dist/mimi-pi-adapter && chmod +x dist/mimi-pi-adapter && bun build --target=node src/extension.ts --outfile dist/mimi-pi.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/bun": "1.2.22",
+    "typescript": "5.9.3"
+  }
+}

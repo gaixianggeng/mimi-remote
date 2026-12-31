@@ -176,6 +176,9 @@ type Router struct {
 	activeAgySessions   int
 	agyForeground       map[string]*claudeForegroundLease
 	agyAdapter          *claudeBridgeSupervisor
+	piAdapter           *claudeBridgeSupervisor
+	piMu                sync.Mutex
+	piClients           map[string]*websocket.Conn
 	// Harness 原生资源由独立 owner 关闭和限流，Router 只负责入口与组合。
 	// harnessTurnPush 在手机离线后继续观察经 Mimi 提交的 DeepSeek 回合，结束时推送提醒。
 	harnessNative     harnessNativeResources
@@ -313,6 +316,8 @@ func NewRouterWithInstallationIDAndOptions(
 		accountTokenUsageCacheTTL:   defaultAccountTokenUsageCacheTTL,
 		claudeBridge:                newClaudeBridgeSupervisor(),
 		agyAdapter:                  newAgyAdapterSupervisor(),
+		piAdapter:                   newResidentAdapterSupervisor(residentAdapterSupervisorConfig{RuntimeID: appServerRuntimePiID, DisplayName: "Pi adapter"}),
+		piClients:                   make(map[string]*websocket.Conn),
 		tailcat:                     tailcat,
 		managedPairing:              managedPairing,
 		tailcatLocalToken:           tailcatLocalToken,
@@ -508,6 +513,9 @@ func (r *Router) Shutdown() {
 		}
 		if r.agyAdapter != nil {
 			r.agyAdapter.shutdown()
+		}
+		if r.piAdapter != nil {
+			r.piAdapter.shutdown()
 		}
 		if r.tailcat != nil {
 			if r.managedPairing != nil {
