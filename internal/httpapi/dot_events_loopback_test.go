@@ -15,6 +15,12 @@ import (
 
 // Simulate the subscriber only. The production gateway still handles both frames.
 func TestDotGatewayRoundTrip(t *testing.T) {
+	lab, params, references := dotLocalSubscriber(t, false)
+	dotLoopbackExchange(t, lab, params, references)
+}
+
+func dotLocalSubscriber(t *testing.T, dialog bool) (*dotLab, dotParams, <-chan string) {
+	t.Helper()
 	key := make([]byte, 32)
 	_, _ = rand.Read(key)
 	references := make(chan string, 1)
@@ -47,13 +53,18 @@ func TestDotGatewayRoundTrip(t *testing.T) {
 		references <- event.Data["message_id"]
 		w.WriteHeader(http.StatusAccepted)
 	}))
-	defer callback.Close()
-	lab := &dotLab{port: callback.Listener.Addr().(*net.TCPAddr).Port, ready: make(chan struct{}), reply: make(chan string, 1)}
+	t.Cleanup(callback.Close)
+	lab := &dotLab{dialog: dialog, port: callback.Listener.Addr().(*net.TCPAddr).Port, ready: make(chan struct{}), reply: make(chan string, 1)}
 	params := dotParams{Name: "message.created", Arguments: map[string]string{"channel_id": "mimi-lab"},
 		Delivery: dotDelivery{Mode: "webhook", URL: callback.URL + "/events", Secret: "whsec_" + base64.StdEncoding.EncodeToString(key)}}
 	if _, err := lab.subscribe("events/subscribe", params); err != nil {
 		t.Fatal("signed verification failed")
 	}
+	return lab, params, references
+}
+
+func dotLoopbackExchange(t *testing.T, lab *dotLab, params dotParams, references <-chan string) {
+	t.Helper()
 	dotRoundTrip(t, func(text string) string {
 		if lab.publish(text) != http.StatusAccepted || len(lab.reply) != 0 {
 			t.Fatal("expected receipt only")

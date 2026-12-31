@@ -35,6 +35,9 @@ type dotLab struct {
 	ready                   chan struct{}
 	reply                   chan string
 	ended                   bool
+	dialog, read            bool
+	delivered               int
+	stopped                 chan struct{}
 	messageID, text, answer string
 }
 
@@ -129,6 +132,9 @@ func (d *dotLab) subscribe(method string, p dotParams) (dotFields, dotFields) {
 		if d.hook != nil && d.hook.url != p.Delivery.URL {
 			return nil, reject
 		}
+		if d.stopped != nil && !d.ended {
+			close(d.stopped)
+		}
 		d.hook = nil
 		d.ended = true
 		d.messageID = ""
@@ -140,6 +146,9 @@ func (d *dotLab) subscribe(method string, p dotParams) (dotFields, dotFields) {
 	}
 	if d.hook == nil {
 		lifetime := 10 * time.Minute
+		if d.dialog {
+			lifetime = 20 * time.Minute
+		}
 		if p.TTL != nil && *p.TTL < lifetime.Milliseconds() {
 			lifetime = time.Duration(*p.TTL) * time.Millisecond
 		}
@@ -179,12 +188,13 @@ func (d *dotLab) tool(p dotParams) (string, bool) {
 	switch p.Name {
 	case "read_message":
 		if len(p.Arguments) == 1 {
+			d.read = true
 			fmt.Println("MCP read_message accepted")
 			return d.text, true
 		}
 	case "reply":
 		answer := p.Arguments["text"]
-		if len(p.Arguments) != 2 || !dotAnswerPattern.MatchString(answer) {
+		if !d.read || len(p.Arguments) != 2 || !dotAnswerPattern.MatchString(answer) {
 			fmt.Println("tool rejected: reply format")
 			return "", false
 		}
@@ -202,9 +212,13 @@ func (d *dotLab) tool(p dotParams) (string, bool) {
 func (d *dotLab) publish(text string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.hook == nil || d.ended || d.messageID != "" {
+	if d.hook == nil || d.ended || !time.Now().Before(d.hook.expires) ||
+		d.delivered >= 3 || d.delivered > 0 && (!d.dialog || d.answer == "" || len(d.reply) != 0) {
 		return 0
 	}
+	d.delivered++
+	d.read = false
+	d.answer = ""
 	// Short, opaque reference scoped to this one synthetic subscription.
 	d.messageID = "msg_" + dotProbeID()[:12]
 	d.text = text

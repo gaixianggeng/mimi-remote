@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,7 +25,14 @@ const dotQuestion = "MimiEvent1548：在当前已选中的 Mac 上委派一个�
 var dotLocalPort = flag.Int("dot-loopback", 0, "opt in to the local MCP test, pin callback to this loopback port")
 var dotPrivate = flag.Bool("dot-private", false, "opt in to a single private synthetic MCP subscription")
 
+type dotSample struct{ question, want string }
+
 func dotRoundTrip(t *testing.T, exchange func(string) string) {
+	t.Helper()
+	dotConversation(t, []dotSample{{dotQuestion, "CHECK-1591"}}, exchange)
+}
+
+func dotConversation(t *testing.T, samples []dotSample, exchange func(string) string) {
 	t.Helper()
 	up := newBrokerUpstream(t)
 	handler, dir := appServerGatewayRouterFixture(t, up.url)
@@ -53,59 +61,121 @@ func dotRoundTrip(t *testing.T, exchange func(string) string) {
 	if !bytes.Contains(readGatewayRaw(t, client), []byte("thread-1")) {
 		t.Fatal("missing test thread")
 	}
-	send(fmt.Sprintf(`{"id":2,"method":"turn/start","params":{"threadId":"thread-1","cwd":%q,
-		"input":[{"type":"text","text":%q}],"approvalPolicy":"on-request","approvalsReviewer":"user",
-		"sandboxPolicy":{"type":"readOnly","networkAccess":false}}}`, dir, dotQuestion))
-	var request struct {
-		Method string
-		Params struct {
-			ThreadID string
-			Input    []struct{ Type, Text string }
+	// Continuously drain the same socket to respond to pings during cloud runs.
+	if err := client.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal("failed to clear discovery deadline")
+	}
+	frames := make(chan []byte, 32)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		defer close(frames)
+		for {
+			_, frame, err := client.ReadMessage()
+			if err != nil {
+				return
+			}
+			select {
+			case frames <- frame:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	receive := func() []byte {
+		t.Helper()
+		select {
+		case raw, ok := <-frames:
+			if !ok {
+				t.Fatal("original socket closed")
+			}
+			return raw
+		case <-time.After(4 * time.Second):
+			t.Fatal("response missing on original socket")
+		}
+		return nil
+	}
+	for index, sample := range samples {
+		n := index + 1
+		turn := fmt.Sprintf("turn-%d", n)
+		item := fmt.Sprintf("answer-%d", n)
+		send(fmt.Sprintf(`{"id":%d,"method":"turn/start","params":{"threadId":"thread-1","cwd":%q,
+            "input":[{"type":"text","text":%q}],"approvalPolicy":"on-request","approvalsReviewer":"user",
+            "sandboxPolicy":{"type":"readOnly","networkAccess":false}}}`, n+1, dir, sample.question))
+		var req struct {
+			ID     int
+			Method string
+			Params struct {
+				ThreadID string
+				Input    []struct{ Type, Text string }
+			}
+		}
+		if json.Unmarshal(next(), &req) != nil || req.ID != n+1 || req.Method != "turn/start" ||
+			req.Params.ThreadID != "thread-1" || len(req.Params.Input) != 1 ||
+			req.Params.Input[0].Type != "text" || req.Params.Input[0].Text != sample.question {
+			t.Fatal("unexpected gateway input")
+		}
+		up.emit(t, backend, fmt.Sprintf(`{"id":%d,"result":{"turn":{"id":%q,"status":"inProgress","items":[]}}}`, req.ID, turn))
+		up.emit(t, backend, strings.ReplaceAll(brokerTurnStartedFrame, "turn-1", turn))
+		var response struct {
+			ID     int
+			Result struct{ Turn struct{ ID string } }
+		}
+		if json.Unmarshal(receive(), &response) != nil || response.ID != req.ID || response.Result.Turn.ID != turn {
+			t.Fatal("unexpected turn acknowledgement")
+		}
+		expect := func(method string) dotGatewayFrame {
+			t.Helper()
+			var f dotGatewayFrame
+			if json.Unmarshal(receive(), &f) != nil || f.Method != method || f.Params.ThreadID != req.Params.ThreadID || f.Params.TurnID != turn {
+				t.Fatalf("wrong thread, turn or method for %s", method)
+			}
+			return f
+		}
+		expect("turn/started")
+		t.Logf("round %d gateway delivered synthetic turn", n)
+		answer := exchange(req.Params.Input[0].Text)
+		// Only this upstream knows the recipient. No tool accepts thread or turn IDs.
+		up.emit(t, backend, fmt.Sprintf(`{"method":"item/completed","params":{"threadId":"thread-1","turnId":%q,
+            "item":{"type":"agentMessage","phase":"final_answer","id":%q,"text":%q}}}`, turn, item, answer))
+		up.emit(t, backend, strings.ReplaceAll(brokerTurnDoneFrame, "turn-1", turn))
+		got := expect("item/completed").Params.Item
+		if got.ID != item || got.Type != "agentMessage" || got.Text != answer {
+			t.Fatal("reply did not reach its intended turn")
+		}
+		expect("turn/completed")
+		t.Logf("round %d original turn received reply, match=%t, unavailable=%t", n, answer == sample.want, answer == "CHECK-0")
+		if answer != sample.want {
+			t.Errorf("round %d answer mismatch", n)
 		}
 	}
-	if json.Unmarshal(next(), &request) != nil || request.Method != "turn/start" ||
-		request.Params.ThreadID != "thread-1" || len(request.Params.Input) != 1 ||
-		request.Params.Input[0].Type != "text" || request.Params.Input[0].Text != dotQuestion {
-		t.Fatal("unexpected gateway input")
+}
+
+type dotGatewayFrame struct {
+	Method string
+	Params struct {
+		ThreadID, TurnID string
+		Item             struct{ ID, Type, Text string }
 	}
-	up.emit(t, backend, `{"id":2,"result":{"turn":{"id":"turn-1","status":"inProgress","items":[]}}}`)
-	up.emit(t, backend, brokerTurnStartedFrame)
-	readFrameWithMethod(t, client, "turn/started", 3*time.Second)
-	t.Log("Mimi gateway delivered synthetic turn to probe")
-	answer := exchange(request.Params.Input[0].Text)
-	// The upstream owns the destination. No tool accepts an arbitrary thread or turn.
-	up.emit(t, backend, fmt.Sprintf(`{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1",
-		"item":{"type":"agentMessage","phase":"final_answer","id":"answer-1","text":%q}}}`, answer))
-	up.emit(t, backend, brokerTurnDoneFrame)
-	raw := readFrameWithMethod(t, client, "item/completed", 3*time.Second)
-	var item struct {
-		Params struct {
-			ThreadID, TurnID string
-			Item             struct{ Type, Text string }
-		}
-	}
-	if json.Unmarshal(raw, &item) != nil || item.Params.ThreadID != request.Params.ThreadID ||
-		item.Params.TurnID != "turn-1" || item.Params.Item.Type != "agentMessage" || item.Params.Item.Text != answer {
-		t.Fatal("response did not reach the originating turn")
-	}
-	readFrameWithMethod(t, client, "turn/completed", 3*time.Second)
-	if answer != "CHECK-1591" {
-		t.Fatal("unexpected answer received in original thread")
-	}
-	t.Log("original Mimi turn received CHECK-1591")
 }
 
 // TestDotEventsProbe is opt-in. A private run listens only on an owner-private
 // Unix socket. The normal test suite never starts a cloud connection.
 func TestDotEventsProbe(t *testing.T) {
 	if !*dotPrivate && *dotLocalPort == 0 {
-		t.Skip("manual, one-message subscription probe")
+		t.Skip("manual, synthetic subscription probe")
 	}
 	if *dotPrivate && *dotLocalPort != 0 || *dotLocalPort < 0 || *dotLocalPort > 65535 ||
 		*dotProxyPort < 0 || *dotProxyPort > 65535 || !*dotPrivate && *dotProxyPort != 0 {
 		t.Fatal("choose only one callback mode")
 	}
 	lab := &dotLab{port: *dotLocalPort, ready: make(chan struct{}), reply: make(chan string, 1)}
+	samples := []dotSample{{dotQuestion, "CHECK-1591"}}
+	if *dotDialog {
+		samples = dotDialogSamples(t)
+		lab.dialog = true
+		lab.stopped = make(chan struct{})
+	}
 	srv := &http.Server{Handler: lab, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second}
 	var listener net.Listener
 	var err error
@@ -132,7 +202,7 @@ func TestDotEventsProbe(t *testing.T) {
 	}
 	// Allow the subscription response to reach the client before sending.
 	time.Sleep(2 * time.Second)
-	dotRoundTrip(t, func(text string) string {
+	dotConversation(t, samples, func(text string) string {
 		status := lab.publish(text)
 		fmt.Println("one webhook HTTP status", status)
 		if status < 200 || status >= 300 {
@@ -141,11 +211,26 @@ func TestDotEventsProbe(t *testing.T) {
 		select {
 		case answer := <-lab.reply:
 			return answer
+		case <-lab.stopped:
+			select {
+			case answer := <-lab.reply:
+				return answer
+			default:
+				t.Fatal("unsubscribed without a reply")
+			}
 		case <-time.After(9 * time.Minute):
 			t.Fatal("no tool reply")
 		}
 		return ""
 	})
+	if lab.dialog {
+		select {
+		case <-lab.stopped:
+			t.Log("subscription ended after dialog")
+		case <-time.After(90 * time.Second):
+			t.Log("no unsubscribe observed during grace period")
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
