@@ -32,6 +32,7 @@ type dotLab struct {
 	mu                      sync.Mutex
 	port                    int
 	hook                    *dotWebhook
+	alerts                  *dotAlerts
 	ready                   chan struct{}
 	reply                   chan string
 	ended                   bool
@@ -53,6 +54,9 @@ func (d *dotLab) tools() []dotFields {
 	action := "Write the exact CHECK-number answer once to the test message's original Mimi conversation. No other recipient is possible."
 	if d.natural {
 		action = "Send one concise Chinese plain-text answer to the current synthetic Mimi message. No identifiers, links, paths or other recipients."
+	}
+	if d.alerts != nil {
+		action = "Reply to one synthetic Mimi owner message. First send 已接收. Later call again independently for each result on that same message_id. Start text with 完成, 失败, 待确认 or 受阻. One per kind. No other recipients."
 	}
 	return []dotFields{
 		{"name": "read_message", "description": "Read the single synthetic Mimi test message identified by the event.",
@@ -150,7 +154,7 @@ func (d *dotLab) subscribe(method string, p dotParams) (dotFields, dotFields) {
 	}
 	if d.hook == nil {
 		lifetime := 10 * time.Minute
-		if d.dialog {
+		if d.dialog || d.alerts != nil {
 			lifetime = 20 * time.Minute
 		}
 		if p.TTL != nil && *p.TTL < lifetime.Milliseconds() {
@@ -198,7 +202,16 @@ func (d *dotLab) tool(p dotParams) (string, bool) {
 		}
 	case "reply":
 		answer := p.Arguments["text"]
-		valid := dotAnswerPattern.MatchString(answer)
+		if d.alerts != nil {
+			if !d.read || len(p.Arguments) != 2 || !dotPlainReply(answer) {
+				fmt.Println("tool rejected: reply format")
+				return "", false
+			}
+			if answer != "已接收" || d.answer != "" {
+				return d.alerts.record(answer, d.answer)
+			}
+		}
+		valid := dotAnswerPattern.MatchString(answer) || d.alerts != nil
 		if d.natural {
 			valid = dotPlainReply(answer)
 		}

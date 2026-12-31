@@ -34,10 +34,16 @@ func dotRoundTrip(t *testing.T, exchange func(string) string) {
 
 func dotConversation(t *testing.T, samples []dotSample, exchange func(string) string) {
 	t.Helper()
-	dotConversationWithCheck(t, samples, exchange, nil, nil)
+	dotConversationWithCheck(t, samples, exchange, dotFlow{})
 }
 
-func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(string) string, assess func(int, string) bool, beforeSend func(int)) {
+type dotFlow struct {
+	assess     func(int, string) bool
+	beforeSend func(int)
+	alerts     *dotAlerts
+}
+
+func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(string) string, flow dotFlow) {
 	t.Helper()
 	up := newBrokerUpstream(t)
 	handler, dir := appServerGatewayRouterFixture(t, up.url)
@@ -102,8 +108,8 @@ func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(s
 	}
 	for index, sample := range samples {
 		n := index + 1
-		if beforeSend != nil {
-			beforeSend(n)
+		if flow.beforeSend != nil {
+			flow.beforeSend(n)
 		}
 		turn := fmt.Sprintf("turn-%d", n)
 		item := fmt.Sprintf("answer-%d", n)
@@ -143,22 +149,34 @@ func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(s
 		expect("turn/started")
 		t.Logf("round %d gateway delivered synthetic turn", n)
 		answer := exchange(req.Params.Input[0].Text)
-		// Only this upstream knows the recipient. No tool accepts thread or turn IDs.
-		up.emit(t, backend, fmt.Sprintf(`{"method":"item/completed","params":{"threadId":"thread-1","turnId":%q,
+		deliver := func(answer string) {
+			// Only this upstream knows the recipient. No tool accepts thread or turn IDs.
+			up.emit(t, backend, fmt.Sprintf(`{"method":"item/completed","params":{"threadId":"thread-1","turnId":%q,
             "item":{"type":"agentMessage","phase":"final_answer","id":%q,"text":%q}}}`, turn, item, answer))
-		up.emit(t, backend, strings.ReplaceAll(brokerTurnDoneFrame, "turn-1", turn))
-		got := expect("item/completed").Params.Item
-		if got.ID != item || got.Type != "agentMessage" || got.Text != answer {
-			t.Fatal("reply did not reach its intended turn")
+			up.emit(t, backend, strings.ReplaceAll(brokerTurnDoneFrame, "turn-1", turn))
+			got := expect("item/completed").Params.Item
+			if got.ID != item || got.Type != "agentMessage" || got.Text != answer {
+				t.Fatal("reply did not reach its intended turn")
+			}
+			expect("turn/completed")
 		}
-		expect("turn/completed")
+		deliver(answer)
 		matched := answer == sample.want
-		if assess != nil {
-			matched = assess(n, got.Text)
+		if flow.assess != nil {
+			matched = flow.assess(n, answer)
 		}
 		t.Logf("round %d original turn received reply, match=%t, unavailable=%t", n, matched, answer == "CHECK-0")
 		if !matched {
 			t.Errorf("round %d answer mismatch", n)
+		}
+		if flow.alerts != nil {
+			flow.alerts.receive(t, func(seq int, text string) {
+				turn = fmt.Sprintf("notice-turn-%d", seq)
+				item = fmt.Sprintf("notice-item-%d", seq)
+				up.emit(t, backend, strings.ReplaceAll(brokerTurnStartedFrame, "turn-1", turn))
+				expect("turn/started")
+				deliver(text)
+			})
 		}
 	}
 }
@@ -202,15 +220,23 @@ func TestDotEventsProbe(t *testing.T) {
 		lab.dialog = true
 		lab.stopped = make(chan struct{})
 	}
-	var assess func(int, string) bool
-	var beforeSend func(int)
+	var flow dotFlow
+	if *dotNotify != "" {
+		if *dotDialog || *dotTitleLabel != "" || *dotInbox != "" {
+			t.Fatal("choose only one scenario")
+		}
+		samples = dotNotifySamples(t, *dotNotify)
+		lab.stopped = make(chan struct{})
+		lab.alerts = newDotAlerts(lab.stopped)
+		flow.alerts = lab.alerts
+	}
 	if *dotInbox != "" {
 		if *dotDialog || *dotTitleLabel != "" {
 			t.Fatal("choose only one scenario")
 		}
-		samples, assess = dotInboxTest(t, *dotInbox)
+		samples, flow.assess = dotInboxTest(t, *dotInbox)
 		// Do not include operator time in the third WebSocket round trip.
-		beforeSend = func(n int) {
+		flow.beforeSend = func(n int) {
 			if n == 3 {
 				dotWaitForChange(t)
 			}
@@ -270,7 +296,7 @@ func TestDotEventsProbe(t *testing.T) {
 			t.Fatal("no tool reply")
 		}
 		return ""
-	}, assess, beforeSend)
+	}, flow)
 	if lab.stopped != nil {
 		select {
 		case <-lab.stopped:
