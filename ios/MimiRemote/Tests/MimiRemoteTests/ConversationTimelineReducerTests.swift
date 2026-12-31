@@ -109,6 +109,120 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(result.ambiguousAliasCount, 0)
     }
 
+    func testCodexImageHistoryBeforeLiveEchoKeepsOneConfirmedMessage() throws {
+        let store = ConversationStore()
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        let thread = "thread"
+        store.appendLocalUser(payload.previewText, sessionID: thread, clientMessageID: "client", sendStatus: .sending, turnPayload: payload)
+        XCTAssertTrue(store.updateSendStatus(clientMessageID: "client", sessionID: thread, status: .sent))
+        let originalID = try XCTUnwrap(store.messages(for: thread).first?.id)
+        let history = CodexHistoryMessage(
+            id: "appserver:turn:user", role: "user", content: payload.textPrompt, turnPayload: payload,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1),
+            clientMessageID: "client", turnID: "turn", itemID: "user"
+        )
+        store.replaceHistorySnapshot([history], sessionID: thread)
+        XCTAssertEqual(store.messages(for: thread).map(\.id), [originalID])
+        XCTAssertEqual(store.messages(for: thread).first?.sendStatus, .confirmed)
+
+        let event = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"userMessage","id":"user","clientId":"client","content":[{"type":"text","text":"看看图片"},{"type":"image","url":"data:image/png;base64,AA=="}]}}}"#)
+        var projector = CodexAppServerEventProjector()
+        guard case .messageCompleted(let message, let metadata) = try XCTUnwrap(projector.project(event)) else {
+            return XCTFail("Expected a completed user message")
+        }
+        store.completeMessage(message, metadata: metadata, fallbackSessionID: thread)
+        store.setHistory([history], sessionID: thread, timelineMutationKind: .enrichment)
+        XCTAssertEqual(store.messages(for: thread).map(\.id), [originalID])
+        XCTAssertEqual(store.messages(for: thread).first?.turnPayload, payload)
+        XCTAssertEqual(store.messages(for: thread).first?.turnID, "turn")
+    }
+
+    func testHistoryRefreshRepairsAnExistingDuplicateLocalEcho() throws {
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        let local = ConversationMessage(
+            stableID: "client", clientMessageID: "client", role: .user,
+            content: payload.previewText, sendStatus: .sent, turnPayload: payload
+        )
+        let confirmed = ConversationMessage(
+            stableID: "appserver:turn:user", clientMessageID: "client", turnID: "turn", itemID: "user",
+            role: .user, content: payload.textPrompt, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [confirmed], current: [local, confirmed])
+        XCTAssertEqual(result.messages.count, 1)
+        let retained = try XCTUnwrap(result.messages.first)
+        XCTAssertEqual(retained.sendStatus, .confirmed)
+        XCTAssertEqual(retained.turnPayload, payload)
+        XCTAssertEqual(retained.itemID, "user")
+        XCTAssertEqual(result.stableIDAliases["appserver:turn:user"], retained.id)
+    }
+
+    func testConfirmedImageMessageSurvivesLateDraftMigrationAndQueueEcho() throws {
+        let store = ConversationStore()
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        store.appendLocalUser(payload.previewText, sessionID: "draft", clientMessageID: "client", turnPayload: payload)
+        let history = CodexHistoryMessage(
+            role: "user", content: payload.textPrompt, createdAt: Date(),
+            clientMessageID: "client", turnID: "turn", itemID: "user"
+        )
+        store.replaceHistorySnapshot([history], sessionID: "thread")
+        let originalID = try XCTUnwrap(store.messages(for: "thread").first?.id)
+        store.moveLocalEcho(clientMessageID: "client", from: "draft", to: "thread")
+        store.appendLocalUser(payload.previewText, sessionID: "thread", clientMessageID: "client", turnPayload: payload)
+        let messages = store.messages(for: "thread")
+        XCTAssertEqual(messages.map(\.id), [originalID])
+        XCTAssertEqual(messages.first?.content, payload.textPrompt)
+        XCTAssertEqual(messages.first?.sendStatus, .confirmed)
+        XCTAssertEqual(messages.first?.turnPayload, payload)
+        XCTAssertTrue(store.messages(for: "draft").isEmpty)
+    }
+
+    func testUnboundLocalEchoIsPreservedWhenTwoTurnsClaimItsClientID() {
+        let local = ConversationMessage(stableID: "client", clientMessageID: "client", role: .user, content: "继续")
+        let first = ConversationMessage(
+            clientMessageID: "client", turnID: "first", itemID: "one", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let second = ConversationMessage(
+            clientMessageID: "client", turnID: "second", itemID: "two", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [second], current: [local, first])
+        XCTAssertEqual(Set(result.messages.map(\.id)), Set([local.id, first.id, second.id]))
+        XCTAssertNil(result.messages.first { $0.id == local.id }?.turnID)
+    }
+
+    func testBoundDuplicateIsRepairedWithinItsOwnTurn() {
+        let local = ConversationMessage(stableID: "client", clientMessageID: "client", turnID: "first", role: .user, content: "继续")
+        let first = ConversationMessage(
+            clientMessageID: "client", turnID: "first", itemID: "one", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let second = ConversationMessage(
+            clientMessageID: "client", turnID: "second", itemID: "two", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [first], current: [local, first, second])
+        XCTAssertEqual(result.messages.map(\.id), [local.id, second.id])
+        XCTAssertEqual(result.messages.map(\.itemID), ["one", "two"])
+    }
+
+    func testHistoryKeepsAnotherSubmissionWithIdenticalText() {
+        let store = ConversationStore()
+        store.appendLocalUser("同一段内容", sessionID: "thread", clientMessageID: "second", sendStatus: .sent)
+        let image = CodexAppServerTurnPayload(input: [.text("同一段内容"), .image(url: "data:image/png;base64,AA==")])
+        let first = CodexHistoryMessage(
+            role: "user", content: image.textPrompt, turnPayload: image, createdAt: Date(),
+            clientMessageID: "first", turnID: "turn-one", itemID: "one"
+        )
+        store.replaceHistorySnapshot([first], sessionID: "thread")
+        XCTAssertEqual(Set(store.messages(for: "thread").compactMap(\.clientMessageID)), ["first", "second"])
+        let second = CodexHistoryMessage(
+            role: "user", content: image.textPrompt, turnPayload: image, createdAt: Date(),
+            clientMessageID: "second", turnID: "turn-two", itemID: "two"
+        )
+        store.replaceHistorySnapshot([first, second], sessionID: "thread")
+        let messages = store.messages(for: "thread")
+        XCTAssertEqual(messages.map(\.clientMessageID), ["first", "second"])
+        XCTAssertEqual(messages.map(\.sendStatus), [.confirmed, .confirmed])
+        XCTAssertEqual(messages.map(\.turnPayload), [image, image])
+    }
+
     func testCompletedUserProjectionBindsLocalEchoToAuthoritativeTurn() throws {
         var projector = CodexAppServerEventProjector()
         let completedUser = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thr_demo","turnId":"turn_demo","item":{"type":"userMessage","id":"user_1","clientId":"client_1","content":[{"type":"text","text":"继续原请求","text_elements":[]}]}}}"#)
@@ -1310,7 +1424,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(try XCTUnwrap(viewport.correctedOffset(for: anchor)), 400)
     }
 
-    private func mountHistoryViewport(_ scrollView: UIScrollView) throws -> UIWindow {
+    func mountHistoryViewport(_ scrollView: UIScrollView) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let host = UIViewController()
@@ -1359,7 +1473,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(messages.first { $0.itemID == "reasoning_processed" }?.activityPayload?.subtitle, "准备生成最终笑话")
         let historyCommand = try XCTUnwrap(messages.first { $0.itemID == "cmd_processed" })
         XCTAssertEqual(historyCommand.activityPayload?.category, .runCommand)
-        XCTAssertEqual(historyCommand.activityPayload?.displayTitle, "运行 echo joke")
+        XCTAssertEqual(historyCommand.activityPayload?.displayTitle, L10n.format("ui.run_value", "echo joke"))
 
         var projector = CodexAppServerEventProjector()
         let liveCommand = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thr_processed","turnId":"turn_processed","item":{"type":"commandExecution","id":"cmd_processed","command":"echo joke","cwd":"/tmp/processed","processId":null,"source":"exec","status":"completed","commandActions":[],"aggregatedOutput":"ok","exitCode":0,"durationMs":1000}}}"#)
@@ -1373,11 +1487,11 @@ extension ConversationDataFlowTests {
         let conversationStore = ConversationStore()
         conversationStore.setHistory(messages, sessionID: "thr_processed")
         let items = ConversationTimelineItemBuilder.items(from: conversationStore.messages(for: "thr_processed"), showsDetailedTranscript: true)
-        XCTAssertEqual(items.count, 8)
-        guard case .processGroup = items[1], case .processMessage(let commentary) = items[2],
-              case .message(let plan) = items[3],
-              case .processGroup = items[4], case .activity(let reasoning) = items[5],
-              case .activity(let command) = items[6], case .message(let final) = items[7] else {
+        XCTAssertEqual(items.count, 7)
+        guard case .message(let commentary) = items[1],
+              case .message(let plan) = items[2],
+              case .processGroup = items[3], case .activity(let reasoning) = items[4],
+              case .activity(let command) = items[5], case .message(let final) = items[6] else {
             return XCTFail("展开后必须保持历史说明、计划、思考、工具、答复的原始顺序")
         }
         XCTAssertEqual(commentary.itemID, "commentary_processed")
@@ -1548,5 +1662,101 @@ extension ConversationDataFlowTests {
             store.messages(for: sessionID).map(\.content),
             ["已经离开首屏的旧回答", "保留的新首屏回答"]
         )
+    }
+}
+
+@MainActor
+final class ConversationTimelineRebasePerformanceTests: XCTestCase {
+    private func history(_ indices: Range<Int>) -> [ConversationMessage] {
+        indices.map { index in
+            ConversationMessage(
+                stableID: "message-\(index)", turnID: "turn-\(index / 4)", itemID: "entry-\(index)",
+                role: .assistant, content: "历史消息 \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
+                sendStatus: .confirmed, timelineOrdinal: Int64(index)
+            )
+        }
+    }
+
+    func testAuthoritativeSnapshotPreservesOrderAndAliasesAfterDeduplication() {
+        let first = ConversationMessage(stableID: "shared", itemID: "one", role: .assistant, content: "一")
+        let duplicate = ConversationMessage(itemID: "one", role: .assistant, content: "重复")
+        let last = ConversationMessage(stableID: "shared", itemID: "two", role: .assistant, content: "二",
+                                       createdAt: first.createdAt.addingTimeInterval(-1))
+        let result = ConversationTimelineReducer().rebase(snapshot: [first, duplicate, first, last], current: [])
+        XCTAssertEqual(result.messages.map(\.id), [first.id, last.id])
+        XCTAssertEqual(result.stableIDAliases, ["shared": last.id])
+        XCTAssertFalse(result.hadOrderingCycle)
+    }
+
+    func testRebasePrefersCanonicalItemOverLeadingSummaryDuplicateInSameSnapshot() {
+        let turnID = "turn-summary-and-canonical"
+        let userSummary = ConversationMessage(
+            stableID: "appserver:\(turnID):u1", turnID: turnID, itemID: "u1",
+            role: .user, content: "检查状态", createdAt: Date(timeIntervalSince1970: 10),
+            sendStatus: .confirmed, isTimestampFallback: true
+        )
+        let finalSummary = ConversationMessage(
+            stableID: "appserver:\(turnID):f1", turnID: turnID, itemID: "f1",
+            role: .assistant, kind: .message, content: "最终结论", createdAt: Date(timeIntervalSince1970: 40),
+            sendStatus: .confirmed, isTimestampFallback: false
+        )
+        let userCanonical = ConversationMessage(
+            id: userSummary.id, stableID: "appserver:\(turnID):u1", turnID: turnID, itemID: "u1",
+            role: .user, content: "检查状态", createdAt: Date(timeIntervalSince1970: 10),
+            sendStatus: .confirmed, timelineOrdinal: 0, isTimestampFallback: false
+        )
+        let commentary1 = ConversationMessage(
+            stableID: "appserver:\(turnID):c1", turnID: turnID, itemID: "c1",
+            role: .assistant, kind: .commentary, content: "先检查日志", createdAt: Date(timeIntervalSince1970: 20),
+            sendStatus: .confirmed, timelineOrdinal: 1
+        )
+        let tool = ConversationMessage(
+            stableID: "appserver:\(turnID):t1", turnID: turnID, itemID: "t1",
+            role: .system, kind: .commandSummary, content: "执行检查", createdAt: Date(timeIntervalSince1970: 25),
+            sendStatus: .confirmed, timelineOrdinal: 2
+        )
+        let commentary2 = ConversationMessage(
+            stableID: "appserver:\(turnID):c2", turnID: turnID, itemID: "c2",
+            role: .assistant, kind: .commentary, content: "查到了原因", createdAt: Date(timeIntervalSince1970: 30),
+            sendStatus: .confirmed, timelineOrdinal: 3
+        )
+        let finalCanonical = ConversationMessage(
+            id: finalSummary.id, stableID: "appserver:\(turnID):f1", turnID: turnID, itemID: "f1",
+            role: .assistant, kind: .message, content: "最终结论", createdAt: Date(timeIntervalSince1970: 40),
+            sendStatus: .confirmed, timelineOrdinal: 4, isTimestampFallback: false
+        )
+
+        let result = ConversationTimelineReducer().rebase(
+            snapshot: [userSummary, finalSummary, userCanonical, commentary1, tool, commentary2, finalCanonical],
+            current: [],
+            snapshotOrdering: .incrementalFragments
+        )
+
+        XCTAssertFalse(result.hadOrderingCycle)
+        XCTAssertEqual(result.messages.map(\.itemID), ["u1", "c1", "t1", "c2", "f1"])
+        XCTAssertEqual(result.messages.compactMap(\.timelineOrdinal), [0, 1, 2, 3, 4])
+        XCTAssertEqual(result.messages.first?.isTimestampFallback, false)
+    }
+
+    func testFirstAuthoritativeSnapshot() {
+        let page = history(0..<300)
+        let reducer = ConversationTimelineReducer()
+        var result: ConversationTimelineReducer.RebaseResult?
+        measure {
+            result = reducer.rebase(snapshot: page, current: [])
+        }
+        XCTAssertEqual(result?.messages.map(\.id), page.map(\.id))
+        XCTAssertEqual(result?.stableIDAliases.count, page.count)
+    }
+
+    func testPrependingHistoryToConfirmedMessages() {
+        let earlier = history(0..<300)
+        let current = history(300..<600)
+        let reducer = ConversationTimelineReducer()
+        var result: ConversationTimelineReducer.RebaseResult?
+        measure {
+            result = reducer.rebase(snapshot: earlier, current: current)
+        }
+        XCTAssertEqual(result?.messages.map(\.id), (earlier + current).map(\.id))
     }
 }

@@ -1,6 +1,6 @@
 # Mimi Remote 使用条款 / Terms of Use
 
-生效日期 / Effective date：2026-11-13
+生效日期 / Effective date：2026-12-09
 
 ## 中文
 
@@ -12,7 +12,7 @@ Mimi Remote 是连接用户自有或获授权电脑（macOS、Windows 或 Linux�
 
 ### 方案
 
-- Mimi Remote 的 App 与电脑端免费开源，局域网、Tailscale 和自建 Tailcat 连接继续免费。可选付费的「Mimi 中转」提供订阅核验、设备授权及必要时的加密中继。自建 Tailcat 的默认公共中继由 Tailscale 运营；托管连接的中继由 Mimi 运营。中继处理网络元数据，无法读取端到端加密的工作内容，详见[隐私政策](privacy-policy.md)。Mimi Remote 不提供 AI 模型、AI 账号、AI 订阅、云端代码执行或项目托管服务。
+- Mimi Remote 的 App 与电脑端全部本地功能免费开源，局域网、Tailscale 和自建 Tailcat 连接继续免费。本产品仅对可选的「Mimi 中转（Mimi Relay）」托管订阅收费，不设打赏，不提供终身买断、按量流量包或其他任何应用内购买。可选付费的「Mimi 中转」提供订阅核验、设备授权及必要时的加密中继。自建 Tailcat 的默认公共中继由 Tailscale 运营；托管连接的中继由 Mimi 运营。中继处理网络元数据，无法读取端到端加密的工作内容，详见[隐私政策](privacy-policy.md)。Mimi Remote 不提供 AI 模型、AI 账号、AI 订阅、云端代码执行或项目托管服务。
 - 用户自行安装、配置和维护电脑上的 `agentd`（Mimi Remote 宿主）、Codex，以及可选的 Claude Code、DeepSeek Harness 等运行时，并自行承担相关账号、网络和第三方服务费用。第三方运行时的使用须遵守其提供方条款。
 - 用户只能连接自己拥有或已获明确授权访问的设备、项目和账号。
 
@@ -20,9 +20,9 @@ Mimi Remote 是连接用户自有或获授权电脑（macOS、Windows 或 Linux�
 
 #### Mimi 中转订阅
 
-- 「Mimi 中转」（Mimi Relay）通过 App 内购买提供自动续期订阅，仅在中国大陆 App Store 提供。月付期限为 1 个月，¥18；年付期限为 1 年，¥128。实际价格、税费及扣款以 Apple 购买确认页为准。不提供终身买断，不支持家人共享。其他店面仍可使用局域网、Tailscale 和自建 Tailcat 等免费连接。
-- 两个方案均提供 7 天免费试用。每个 Apple ID 在本订阅组内只能享受一次试用，资格由 Apple 判断。试用结束后按所选方案自动转为付费订阅，除非提前取消。为避免扣款，请至少在试用结束前 24 小时取消。
-- Apple 通过你的 Apple 账户处理付款。订阅自动续期，除非在当前周期结束前至少 24 小时关闭自动续费；续期费用会在当前周期结束前 24 小时内扣取。可在系统「设置 → Apple 账户 → 订阅」中管理或取消。卸载 App 或移除设备不会取消订阅；取消续费后，已付费权益通常持续至当前周期结束，以 Apple 显示的到期时间为准。
+- 「Mimi 中转」（Mimi Relay）通过 App 内购买提供自动续期订阅，仅在中国大陆 App Store 提供。月付期限为 1 个月，¥18；年付期限为 1 年，¥128。实际价格、税费及扣款以 Apple 购买确认页为准。不提供终身买断，不支持家人共享，也不设打赏或其他应用内购买。其他店面仍可使用局域网、Tailscale 和自建 Tailcat 等免费连接。
+- 两个方案均提供 7 天免费试用。每个 Apple ID 在本订阅组内只能享受一次试用，资格由 Apple 判断。如未提前取消，免费试用结束后将按所选方案自动转为付费订阅并续费。
+- 付款由 Apple 通过你的 Apple 账户处理。如需避免免费试用转正扣款，请在免费试用期结束前至少 24 小时前往系统「设置 → Apple 账户 → 订阅」取消；已付费订阅如需避免下周期续费，也请在当前周期结束前至少 24 小时在同路径取消。未取消的订阅会按所选方案自动续期，续期扣款通常在新订阅期开始前 24 小时内发生（Apple 可能在此窗口内扣款；若在最后 24 小时内取消，本次是否已扣款以 Apple 账户记录为准）。卸载 App 或移除设备不会取消订阅；关闭后续自动续费后，已付费权益通常持续至当前周期结束，具体以 Apple 账户显示的到期时间为准。如遇续费扣款失败，请前往系统「设置 → Apple 账户 → 付款与配送」更新付款方式，或前往系统「设置 → Apple 账户 → 订阅」取消订阅以停止后续续费或重试。
 - 退款申请由 Apple 按其[退款政策和流程](https://support.apple.com/zh-cn/118223)处理，并受适用的消费者保护法律约束。开发者无法代替 Apple 扣款或批准退款。
 - 每个订阅最多登记 3 台电脑和 5 台手机或平板。可在 App 内移除设备以释放名额；移除会撤销托管授权，不会删除电脑上的项目或会话。请在权益有效期内管理设备。无需 Mimi 账号；使用同一 Apple ID 可恢复订阅权益，但不会同步连接地址、私钥或 `agentd` Token，新手机或平板需要对每台电脑重新接入。
 - 托管连接需要一台运行 Mimi 的电脑和双方可用的网络。维护、网络限制、Apple 服务或设备状态可能导致中断；不承诺始终直连、固定速度、固定延迟或无中断可用。权益到期且无有效宽限期，或权益被撤销后，托管授权停止；免费连接方式仍可使用。
@@ -55,7 +55,7 @@ Mimi Remote is a native client for a development environment on a computer (macO
 
 ### Approach
 
-- The Mimi Remote app and computer software are free and open source. Local-network, Tailscale, and self-hosted Tailcat connections remain free. Optional paid Mimi Relay provides subscription verification, device authorization, and encrypted relaying when needed. The default public relay for self-hosted Tailcat is operated by Tailscale; managed connection relays are operated by Mimi. Relays process network metadata but cannot read end-to-end encrypted work content. See the [Privacy Policy](privacy-policy.md). Mimi Remote does not provide AI models, AI accounts, AI subscriptions, cloud code execution, or project hosting.
+- The Mimi Remote app and computer software and all local features are free and open source. Local-network, Tailscale, and self-hosted Tailcat connections remain free. Only the optional Mimi Relay managed subscription is paid; there is no tip jar, lifetime purchase, metered data pack, or other in-app purchase. Optional paid Mimi Relay provides subscription verification, device authorization, and encrypted relaying when needed. The default public relay for self-hosted Tailcat is operated by Tailscale; managed connection relays are operated by Mimi. Relays process network metadata but cannot read end-to-end encrypted work content. See the [Privacy Policy](privacy-policy.md). Mimi Remote does not provide AI models, AI accounts, AI subscriptions, cloud code execution, or project hosting.
 - You install, configure, and maintain `agentd` (the Mimi Remote host), Codex, and any optional runtimes such as Claude Code or DeepSeek Harness on your computer, and you are responsible for related accounts, networking, and third-party charges. Your use of third-party runtimes is subject to their providers' terms.
 - You may connect only to devices, projects, and accounts that you own or have explicit authorization to access.
 
@@ -63,9 +63,9 @@ Mimi Remote is a native client for a development environment on a computer (macO
 
 #### Mimi Relay subscription
 
-- Mimi Relay is an auto-renewable in-app subscription offered only in the mainland China App Store. The monthly plan lasts 1 month and costs ¥18; the annual plan lasts 1 year and costs ¥128. Apple shows the final price, taxes, and charge before purchase. There is no lifetime purchase or Family Sharing. Free local-network, Tailscale, and self-hosted Tailcat connections remain available in other storefronts.
-- Both plans offer a 7-day free trial. Each Apple ID may use a trial only once within this subscription group; Apple determines eligibility. Unless canceled in advance, the trial converts to a paid subscription at the selected plan's price. Cancel at least 24 hours before the trial ends to avoid being charged.
-- Apple handles payment through your Apple Account. Subscriptions renew automatically unless auto-renewal is turned off at least 24 hours before the current period ends. Renewal is charged within 24 hours before that period ends. Manage or cancel in system Settings → Apple Account → Subscriptions. Uninstalling the app or removing a device does not cancel a subscription. After canceling renewal, paid access normally continues until the current period ends, subject to the expiry shown by Apple.
+- Mimi Relay is an auto-renewable in-app subscription offered only in the mainland China App Store. The monthly plan lasts 1 month and costs ¥18; the annual plan lasts 1 year and costs ¥128. Apple shows the final price, taxes, and charge before purchase. There is no lifetime purchase, Family Sharing, tip jar, or other in-app purchase. Free local-network, Tailscale, and self-hosted Tailcat connections remain available in other storefronts.
+- Both plans offer a 7-day free trial. Each Apple ID may use a trial only once within this subscription group; Apple determines eligibility. Unless canceled in advance, the trial converts automatically to a paid subscription at the selected plan price.
+- Apple handles payment through your Apple Account. To avoid being charged after the free trial, cancel in Settings → Apple Account → Subscriptions at least 24 hours before the free trial ends; for paid subscriptions, also cancel there at least 24 hours before the current period ends to avoid the next renewal charge. Uncanceled subscriptions renew automatically at the selected plan price, and renewal billing typically occurs—and Apple may charge your payment method—within 24 hours before the new period begins (if you cancel within the final 24 hours, check your Apple Account records to confirm whether a charge has already occurred). Uninstalling the app or removing a device does not cancel a subscription. After turning off future auto-renewal, paid access normally continues until the current period ends, subject to the expiry shown by Apple. If a renewal payment fails, update your payment method in Settings → Apple Account → Payment & Shipping, or cancel in Settings → Apple Account → Subscriptions to stop future renewals or retries.
 - Apple handles refund requests under its [refund policies and process](https://support.apple.com/en-us/118223), subject to applicable consumer-protection law. The developer cannot charge you or approve refunds on Apple's behalf.
 - Each subscription supports up to 3 computers and 5 phones or tablets. Remove devices in the app to release slots; removal revokes managed authorization without deleting projects or sessions on your computer. Manage devices while your entitlements remain valid. No Mimi account is required. You can restore subscription entitlements with the same Apple ID, but connection addresses, private keys, and `agentd` tokens do not sync. A new phone or tablet must connect to each computer again.
 - Managed connection requires a computer running Mimi and working networks on both devices. Maintenance, network restrictions, Apple services, or device conditions may interrupt access. There is no guarantee of direct connectivity, fixed speed or latency, or uninterrupted availability. Managed authorization stops when entitlements expire without a valid grace period, or are revoked. Free connection methods remain available.

@@ -4,7 +4,6 @@ extension ConversationStore {
     func projectedHistoryMessages(_ history: [CodexHistoryMessage], sessionID: String) -> [ConversationMessage] {
         let scopedSessionID = scopedSessionID(for: sessionID)
         let keys = history.map { historyProjectionKey(for: $0) }
-        let fallbackCreatedAts = deterministicHistoryCreatedAtFallbacks(for: history)
         // Litter 的 ConversationScreenModel 会缓存“hydrated -> UI item”的投影结果；
         // 这里也把历史 JSON 消息到本地 ConversationMessage 的转换缓存住。这样手动刷新、
         // 前后台恢复拿到同一页历史时，不会因为缺少稳定 id 的历史项而反复生成新 UUID。
@@ -13,6 +12,7 @@ extension ConversationStore {
             return cached.messages
         }
 
+        let fallbackCreatedAts = deterministicHistoryCreatedAtFallbacks(for: history)
         let converted: [ConversationMessage]
         if let cached = historyProjectionCacheBySessionID[scopedSessionID],
            cached.keys.count == cached.messages.count {
@@ -36,6 +36,21 @@ extension ConversationStore {
         }
         historyProjectionCacheBySessionID[scopedSessionID] = HistoryProjectionCache(keys: keys, messages: converted)
         return converted
+    }
+
+    /// 增量投影单个最新轮次（如旁观态自动同步）：复用稳定与不稳定消息 UUID，
+    /// 但不覆写全量历史投影缓存，避免下一次常规刷新误判整段前缀失效。
+    func projectedIncrementalHistoryMessages(_ history: [CodexHistoryMessage], sessionID: String) -> [ConversationMessage] {
+        let fallbackCreatedAts = deterministicHistoryCreatedAtFallbacks(for: history)
+        var unstableReuseBuckets = unstableHistoryReuseBuckets(sessionID: sessionID)
+        return history.indices.map { index in
+            projectHistoryMessage(
+                history[index],
+                sessionID: sessionID,
+                fallbackCreatedAt: fallbackCreatedAts[index],
+                unstableReuseBuckets: &unstableReuseBuckets
+            )
+        }
     }
 
     private func incrementallyProjectedHistoryMessages(
@@ -97,7 +112,7 @@ extension ConversationStore {
         let sendStatus = item.sendStatus ?? .confirmed
         let id: UUID
         if let stableID,
-           let reusedID = messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] {
+           let reusedID = cachedMessageUUID(stableID: stableID, sessionID: sessionID) {
             id = reusedID
         } else if stableID == nil,
                   let reused = popUnstableHistoryMessage(
@@ -143,17 +158,8 @@ extension ConversationStore {
     }
 
     private func deterministicHistoryCreatedAtFallbacks(for history: [CodexHistoryMessage]) -> [Date] {
-        guard !history.isEmpty else {
-            return []
-        }
-        var nextKnown = Array<Date?>(repeating: nil, count: history.count)
-        var upcoming: Date?
-        for index in stride(from: history.count - 1, through: 0, by: -1) {
-            nextKnown[index] = upcoming
-            if let createdAt = history[index].createdAt {
-                upcoming = createdAt
-            }
-        }
+        // 只有最前面连续缺少时间的消息才需要向后看，它们都参考第一个已知时间。
+        let firstKnown = history.lazy.compactMap(\.createdAt).first
 
         var fallbacks: [Date] = []
         fallbacks.reserveCapacity(history.count)
@@ -164,8 +170,8 @@ extension ConversationStore {
                 previousKnown = createdAt
             } else if let previousKnown {
                 fallbacks.append(previousKnown.addingTimeInterval(0.001))
-            } else if let next = nextKnown[index] {
-                fallbacks.append(next.addingTimeInterval(-0.001))
+            } else if let firstKnown {
+                fallbacks.append(firstKnown.addingTimeInterval(-0.001))
             } else {
                 // 历史缺时间时必须使用稳定值，不能用 Date()；否则旧消息会被投影成“刚刚加载”。
                 fallbacks.append(Self.undatedHistoryFallbackDate)
@@ -314,7 +320,7 @@ extension ConversationStore {
         )
     }
 
-    private func historyStableID(for item: CodexHistoryMessage) -> MessageID? {
+    func historyStableID(for item: CodexHistoryMessage) -> MessageID? {
         if let stableID = appServerStableMessageID(turnID: item.turnID, itemID: item.itemID) {
             return stableID
         }

@@ -1,12 +1,15 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
-import { notificationFrame } from "@mimi/appserver-kit/rpc/frames.ts";
+import { notificationFrame, type OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type { AcpAvailableCommand, AcpSessionOpenResult } from "../acp/types.ts";
-import type { PersistedToolMapping } from "../agy/overlay.ts";
+import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
 import { unavailableAgyRateLimits } from "../agy/rateLimits.ts";
-import type { TranscriptActivityInfo, TranscriptSnapshotResult, TranscriptTurnSnapshot } from "../agy/transcript.ts";
+import type { OwnTurnTranscriptWatermark, TranscriptActivityInfo, TranscriptSnapshotResult, TranscriptTurnSnapshot } from "../agy/transcript.ts";
+import { desktopOwnerSummary } from "../handlers/threads.ts";
+import { ExternalActivityWatcher, type ExternalActivityEvent } from "./externalWatcher.ts";
 import type { AgyRunSettings } from "./settings.ts";
 import { ThreadRuntime, type RuntimeHost } from "./threadRuntime.ts";
 
@@ -21,17 +24,28 @@ interface PendingRequest {
 }
 
 export interface ManagerOptions {
-  acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  swarmRoster?: RuntimeHost["swarmRoster"];
+  acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
+  releaseClient(client: AcpClient, appDataDirName?: string): void;
+  retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  steerHandoffTimeoutMs?: number;
   onSessionOpen?: (openResult: AcpSessionOpenResult) => void;
   onAvailableCommands?: (cwd: string, commands: AcpAvailableCommand[]) => void;
+  onOwnTurnWatermark?: (threadId: string, watermark: OwnTurnTranscriptWatermark | null) => void;
   onTurnPersisted?: (
     threadId: string,
     patch: {
       preview?: string;
       updatedAt?: number;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
+      steerIdentityUpdate?: {
+        attemptId: string;
+        turnId: string;
+        afterPersistedTurnCount: number;
+        entry: SteerIdentityRecord;
+      };
       turnAttemptUpdate?: {
         attemptId: string;
         turnId: string;
@@ -47,8 +61,11 @@ export interface ManagerOptions {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
+        steerIdentities?: SteerIdentityRecord[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
+      ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
     },
   ) => void;
   reserveTurnAttempt?: (
@@ -63,11 +80,22 @@ export interface ManagerOptions {
       startedAtMs?: number;
     },
   ) => Promise<{ turnId: string; attemptId: string }>;
-  existingTurnCount?: (threadId: string) => Promise<number>;
-  existingTurnInfo?: (threadId: string) => Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
+  projectReplay?: RuntimeHost["projectReplay"];
+  historyForResume?: RuntimeHost["historyForResume"];
+  existingTurnCount?: RuntimeHost["existingTurnCount"];
+  existingTurnInfo?: RuntimeHost["existingTurnInfo"];
   hasCustomTitle?: (threadId: string) => boolean;
   inspectTranscriptState?: (threadId: string) => Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?: (threadId: string, options?: { bypassProcessCache?: boolean }) => Promise<TranscriptActivityInfo | undefined>;
+  /** 面向全部已附着连接的广播通道（常驻模式下由 main 接到 SessionRegistry.publishAll）。 */
+  broadcast?: (frame: OutboundFrame, subscribers: Iterable<Session>) => void;
+  log?: (message: string) => void;
+  /** 外部占用与 transcript 变化兜底轮询间隔（毫秒）。 */
+  externalActivityPollMs?: number;
+  /** 外部 transcript_growth 通知节流窗口（毫秒）。 */
+  transcriptGrowthThrottleMs?: number;
+  /** fs.watch 事件防抖窗口（毫秒）。 */
+  transcriptWatchDebounceMs?: number;
 }
 
 export class ThreadManager {
@@ -78,14 +106,19 @@ export class ThreadManager {
   private readonly turnClientIds = new Map<string, string>();
   private counter = 0;
   private readonly host: RuntimeHost;
+  private readonly externalWatcher: ExternalActivityWatcher;
 
   constructor(private readonly options: ManagerOptions) {
     this.host = {
+      swarmRoster: options.swarmRoster,
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,
+      releaseClient: options.releaseClient,
+      retireClient: options.retireClient,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+      ...(options.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: options.steerHandoffTimeoutMs } : {}),
       onSessionOpen: options.onSessionOpen,
       onAvailableCommands: options.onAvailableCommands,
       onTitleUpdated: (threadId, title) => {
@@ -93,14 +126,30 @@ export class ThreadManager {
           this.titleChanged(threadId, title);
         }
       },
+      onOwnTurnWatermark: options.onOwnTurnWatermark,
       onTurnPersisted: options.onTurnPersisted,
       reserveTurnAttempt: options.reserveTurnAttempt,
+      projectReplay: options.projectReplay,
+      historyForResume: options.historyForResume,
       existingTurnCount: options.existingTurnCount,
       existingTurnInfo: options.existingTurnInfo,
       recordTurnClientId: (turnId, clientId) => this.recordTurnClientId(turnId, clientId),
       inspectTranscriptState: options.inspectTranscriptState,
       externalActivity: options.externalActivity,
+      onExternalActivityObserved: (threadId, info) => this.observeExternalActivity(threadId, info),
+      onOwnTurnSettled: (threadId) => this.externalWatcher.onOwnTurnSettled(threadId),
     };
+    this.externalWatcher = new ExternalActivityWatcher({
+      subscribedThreads: () => this.subscribedThreadIds(),
+      hasOwnActiveTurn: (threadId) => this.runtimes.get(threadId)?.isBusy() ?? false,
+      hasBroadcast: () => Boolean(this.options.broadcast),
+      inspect: (threadId) => this.options.externalActivity?.(threadId) ?? Promise.resolve(undefined),
+      onEvent: (event) => this.handleExternalActivityEvent(event),
+      log: options.log ?? ((message) => logger.debug("agy.external_watcher", { message })),
+      ...(options.externalActivityPollMs !== undefined ? { pollMs: options.externalActivityPollMs } : {}),
+      ...(options.transcriptGrowthThrottleMs !== undefined ? { growthThrottleMs: options.transcriptGrowthThrottleMs } : {}),
+      ...(options.transcriptWatchDebounceMs !== undefined ? { fsDebounceMs: options.transcriptWatchDebounceMs } : {}),
+    });
   }
 
   clientIdForTurn(turnId: string): string | undefined {
@@ -162,18 +211,29 @@ export class ThreadManager {
     title: string | null,
     appDataDirName?: string,
     initialTimestamps?: { createdAt?: number; updatedAt?: number },
+    preserveExistingMode = false,
   ): ThreadRuntime {
     const existing = this.runtimes.get(threadId);
     if (existing) {
       if (title && !existing.title) existing.title = title;
       return existing;
     }
-    const created = new ThreadRuntime(threadId, cwd, this.host, settings, true, title, appDataDirName, initialTimestamps);
+    const created = new ThreadRuntime(
+      threadId,
+      cwd,
+      this.host,
+      settings,
+      true,
+      title,
+      appDataDirName,
+      initialTimestamps,
+      preserveExistingMode,
+    );
     this.runtimes.set(threadId, created);
     return created;
   }
 
-  subscribe(threadId: string, session: Session): void {
+  subscribe(threadId: string, session: Session, initialExternalActivity?: TranscriptActivityInfo): void {
     let subs = this.subscribers.get(threadId);
     if (!subs) {
       subs = new Set();
@@ -195,6 +255,10 @@ export class ThreadManager {
         }
       }
     }
+    if (initialExternalActivity) {
+      this.externalWatcher.observe(threadId, initialExternalActivity);
+    }
+    this.externalWatcher.syncTracked();
   }
 
   unsubscribeSession(session: Session): void {
@@ -206,6 +270,72 @@ export class ThreadManager {
       if (!subs) continue;
       subs.delete(session);
       if (subs.size === 0) this.subscribers.delete(threadId);
+    }
+    this.externalWatcher.syncTracked();
+  }
+
+  observeExternalActivity(threadId: string, info: TranscriptActivityInfo | undefined): void {
+    this.externalWatcher.observe(threadId, info);
+  }
+
+  scanExternalActivityNow(): Promise<void> {
+    return this.externalWatcher.scanNow();
+  }
+
+  externalWatcherStats(): { trackedThreads: number; activeFileWatchers: number; pollActive: boolean } {
+    return this.externalWatcher.stats();
+  }
+
+  private *subscribedThreadIds(): Iterable<string> {
+    for (const [threadId, subs] of this.subscribers) {
+      if (subs.size > 0) yield threadId;
+    }
+  }
+
+  private handleExternalActivityEvent(event: ExternalActivityEvent): void {
+    if (this.runtimes.get(event.threadId)?.isBusy()) return;
+    const subscribers = this.subscribers.get(event.threadId) ?? new Set<Session>();
+    let params: Record<string, unknown>;
+    if (event.externallyBusy) {
+      const ownerTs = event.ownerStatusUpdatedAt ?? event.transcriptUpdatedAt ?? Date.now();
+      params = {
+        threadId: event.threadId,
+        status: { type: "active", activeFlags: [] },
+        canAcceptDirectInput: false,
+        claudeOwner: desktopOwnerSummary(ownerTs, event.holderPid),
+        externalActivity: event.externalActivity,
+        externalSyncReason: event.reason,
+        ...(event.transcriptRevision ? { transcriptRevision: event.transcriptRevision } : {}),
+        ...(event.transcriptUpdatedAt !== undefined ? { transcriptUpdatedAt: event.transcriptUpdatedAt } : {}),
+        ...(event.updatedAt !== undefined ? { updatedAt: event.updatedAt } : {}),
+      };
+    } else {
+      const hasLive = this.runtimes.get(event.threadId)?.hasLiveProcess() ?? false;
+      params = {
+        threadId: event.threadId,
+        status: hasLive ? { type: "idle" } : { type: "notLoaded" },
+        canAcceptDirectInput: true,
+        claudeOwner: null,
+        externalActivity: "idle",
+        externalSyncReason: "released",
+        ...(event.transcriptRevision ? { transcriptRevision: event.transcriptRevision } : {}),
+        ...(event.transcriptUpdatedAt !== undefined ? { transcriptUpdatedAt: event.transcriptUpdatedAt } : {}),
+        ...(event.updatedAt !== undefined ? { updatedAt: event.updatedAt } : {}),
+      };
+    }
+    const frame = notificationFrame("thread/status/changed", params);
+    if (event.reason === "transcript_growth") {
+      for (const session of subscribers) {
+        session.publish(frame);
+      }
+      return;
+    }
+    if (this.options.broadcast) {
+      this.options.broadcast(frame, subscribers);
+    } else {
+      for (const session of subscribers) {
+        session.publish(frame);
+      }
     }
   }
 
@@ -220,6 +350,13 @@ export class ThreadManager {
       .filter((runtime) => runtime.isLoaded())
       .map((runtime) => runtime.threadId)
       .sort();
+  }
+
+  hasBusyTurnInDirectory(appDataDirName: string): boolean {
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.appDataDirName === appDataDirName && runtime.isBusy()) return true;
+    }
+    return false;
   }
 
   isSessionBusy(session: Session): boolean {
@@ -277,6 +414,7 @@ export class ThreadManager {
   }
 
   async closeAll(): Promise<void> {
+    this.externalWatcher.stop();
     await Promise.all([...this.runtimes.values()].map((runtime) => runtime.close()));
     this.runtimes.clear();
   }

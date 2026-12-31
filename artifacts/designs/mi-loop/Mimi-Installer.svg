@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="400" viewBox="0 0 660 400">
+<defs>
+<linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+<stop stop-color="#edddfa"/><stop offset="0.28" stop-color="#fcf7f3"/>
+<stop offset="0.70" stop-color="#fcf7f3"/><stop offset="1" stop-color="#dcedfe"/>
+</linearGradient>
+<linearGradient id="arrow">
+<stop stop-color="#c997ff"/><stop offset="1" stop-color="#70d6ff"/>
+</linearGradient>
+</defs>
+<rect width="660" height="400" fill="url(#paper)"/>
+<path d="M258 193 C259 200 269 209 294 207 C323 205 352 187 390 199 L383 202 Q381 206 385 206 L401 200 L386 189 Q382 188 384 192 L390 196 C353 183 321 199 293 201 C274 203 265 199 262 192 Q259 189 258 193Z" fill="url(#arrow)"/>
+<g opacity="0.09"><g transform="translate(540 322) scale(0.115979381) translate(-116.885 -272.2)"><g fill="#481435"><g transform="translate(505 511) scale(1.025) matrix(1 0 -0.19 1 0 0)"><path d="M-311 157C-309 -95 -187 -177 -116 -177C-21 -177 -31 -33 -68 78C-139 276 -238 164 -167 19C-120 -80 3 -176 96 -176C198 -176 111 31 111 89" fill="none" stroke="#481435" stroke-width="64" stroke-linecap="round"/><path d="M143 89 C143 164 248 151 248 27 V-38 H328 V27 C328 232 79 257 79 89Z"/><circle cx="288" cy="-38" r="40"/><circle cx="288" cy="-178" r="50"/></g></g></g></g>
+</svg>

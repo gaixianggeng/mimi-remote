@@ -175,6 +175,18 @@ func TestFrontDoorRealOrphanBlocksUntilOldResidentExits(t *testing.T) {
 	_ = conn.Close()
 }
 
+func newRealCodexMockModel() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.created\n"+
+			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-test\"}}\n\n"+
+			"event: response.output_item.done\n"+
+			"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg-test\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\n"+
+			"event: response.completed\n"+
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-test\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":null,\"output_tokens\":0,\"output_tokens_details\":null,\"total_tokens\":0}}}\n\n")
+	}))
+}
+
 // 使用两个全新临时 CODEX_HOME 创建真实 Thread，验证普通 Codex 与独立 backend
 // 的历史完全隔离，同时验证 Mimi 公共 socket 与 SSH 使用的 Codex proxy 看到同一列表。
 func TestFrontDoorRealSeparateBackendThreadIsolation(t *testing.T) {
@@ -189,15 +201,7 @@ func TestFrontDoorRealSeparateBackendThreadIsolation(t *testing.T) {
 	backendHome := shortSharedLocalCodexHome(t)
 	ordinaryWorkspace := t.TempDir()
 	backendWorkspace := t.TempDir()
-	mockModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: response.created\n"+
-			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-test\"}}\n\n"+
-			"event: response.output_item.done\n"+
-			"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"id\":\"msg-test\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n\n"+
-			"event: response.completed\n"+
-			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-test\",\"usage\":{\"input_tokens\":0,\"input_tokens_details\":null,\"output_tokens\":0,\"output_tokens_details\":null,\"total_tokens\":0}}}\n\n")
-	}))
+	mockModel := newRealCodexMockModel()
 	defer mockModel.Close()
 	writeRealCodexMockConfig(t, publicHome, mockModel.URL)
 	writeRealCodexMockConfig(t, backendHome, mockModel.URL)
@@ -297,7 +301,7 @@ func writeRealCodexMockConfig(t *testing.T, codexHome, serverURL string) {
 	t.Helper()
 	config := fmt.Sprintf(`model = "mock-model"
 model_provider = "mock_provider"
-approval_policy = "never"
+approval_policy = "on-request"
 sandbox_mode = "read-only"
 
 [model_providers.mock_provider]
@@ -317,6 +321,7 @@ func startRealCodexSocketServer(t *testing.T, bin, codexHome, socket string) fun
 	t.Helper()
 	processCtx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(processCtx, bin, "app-server", "--listen", "unix://"+socket)
+	cmd.Dir = codexHome
 	cmd.Env = []string{
 		"HOME=" + codexHome,
 		"PATH=" + os.Getenv("PATH"),
@@ -410,8 +415,17 @@ func materializeRealCodexThread(t *testing.T, ctx context.Context, conn *websock
 		}
 		var frame struct {
 			Method string `json:"method"`
+			Params struct {
+				ThreadID string `json:"threadId"`
+				Turn     struct {
+					Status string `json:"status"`
+				} `json:"turn"`
+			} `json:"params"`
 		}
 		if json.Unmarshal(raw, &frame) == nil && frame.Method == "turn/completed" {
+			if frame.Params.ThreadID != threadID || frame.Params.Turn.Status != "completed" {
+				t.Fatal("隔离测试未完成预期会话的回合")
+			}
 			return
 		}
 	}
@@ -446,6 +460,13 @@ func listRealCodexThreads(t *testing.T, ctx context.Context, conn *websocket.Con
 
 func callRealCodexRPC(t *testing.T, ctx context.Context, conn *websocket.Conn, id int, method string, params, result any) {
 	t.Helper()
+	if rpcErr := requestRealCodexRPC(t, ctx, conn, id, method, params, result); rpcErr != nil {
+		t.Fatalf("%s 失败，错误码 %d", method, rpcErr.Code)
+	}
+}
+
+func requestRealCodexRPC(t *testing.T, ctx context.Context, conn *websocket.Conn, id int, method string, params, result any) *RPCError {
+	t.Helper()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(deadline)
 		_ = conn.SetWriteDeadline(deadline)
@@ -469,12 +490,12 @@ func callRealCodexRPC(t *testing.T, ctx context.Context, conn *websocket.Conn, i
 			continue
 		}
 		if frame.Error != nil {
-			t.Fatalf("%s 失败：%v", method, frame.Error)
+			return frame.Error
 		}
 		if err := json.Unmarshal(frame.Result, result); err != nil {
 			t.Fatalf("解析 %s 响应失败：%v", method, err)
 		}
-		return
+		return nil
 	}
 }
 

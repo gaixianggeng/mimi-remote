@@ -28,7 +28,7 @@ func harnessStub(t *testing.T, token string) *httptest.Server {
 		http.SetCookie(w, &http.Cookie{Name: "harness_session", Value: "c", Path: "/"})
 		w.WriteHeader(http.StatusSeeOther)
 	})
-	mux.HandleFunc("/api/session/modelCatalog", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/models/catalog", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := r.Cookie("harness_session"); err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			return

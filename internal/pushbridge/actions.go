@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -75,6 +76,11 @@ type Action struct {
 	Decision   Decision
 }
 
+func (a Action) snapshot() Action {
+	a.DeviceIDs = slices.Clone(a.DeviceIDs)
+	return a
+}
+
 func (a Action) Terminal() bool {
 	switch a.State {
 	case StateApproved, StateRejected, StateExpired, StateRevoked:
@@ -114,7 +120,7 @@ func (s *ActionStore) Issue(action Action, deviceIDs []string) (Action, bool, er
 	s.pruneLocked(now)
 	// 命中既有句柄要先于容量判断：重复请求不应该因为表满而失败。
 	if existing := s.findLocked(action.Runtime, action.SessionKey, action.RequestID); existing != nil {
-		return *existing, false, nil
+		return existing.snapshot(), false, nil
 	}
 	if len(s.actions) >= maxActions {
 		return Action{}, false, errActionStoreFull
@@ -125,7 +131,7 @@ func (s *ActionStore) Issue(action Action, deviceIDs []string) (Action, bool, er
 	action.State = StatePending
 	action.DeviceIDs = append([]string(nil), deviceIDs...)
 	s.actions[id] = &action
-	return action, true, nil
+	return action.snapshot(), true, nil
 }
 
 // Begin 是唯一的决策入口。它在同一把锁内完成有效期、绑定、状态和幂等校验，
@@ -140,47 +146,53 @@ func (s *ActionStore) Begin(actionID string, deviceID string, decision Decision)
 		return Action{}, OutcomeNotFound
 	}
 	if !decision.Valid() {
-		return *action, OutcomeConflict
+		return action.snapshot(), OutcomeConflict
 	}
 	if !action.allowsDevice(deviceID) {
 		// 句柄泄漏到另一台未注册设备时，绑定校验是最后一道闸。
-		return *action, OutcomeForbidden
+		return action.snapshot(), OutcomeForbidden
 	}
 	if !now.Before(action.ExpiresAt) {
 		action.State = StateExpired
-		return *action, OutcomeGone
+		return action.snapshot(), OutcomeGone
 	}
 	switch action.State {
 	case StateExpired, StateRevoked:
-		return *action, OutcomeGone
+		return action.snapshot(), OutcomeGone
 	case StateExecuting:
 		// 上一次决策还在跑。重复点击不应并发调用 runtime。
-		return *action, OutcomeBusy
+		return action.snapshot(), OutcomeBusy
 	case StateApproved, StateRejected:
 		if action.Decision == decision {
 			// 同设备同决策重放：回放既有结果，不再次调用 runtime。
-			return *action, OutcomeIdempotent
+			return action.snapshot(), OutcomeIdempotent
 		}
-		return *action, OutcomeConflict
+		return action.snapshot(), OutcomeConflict
 	}
 	action.State = StateExecuting
 	action.Decision = decision
-	return *action, OutcomeProceed
+	return action.snapshot(), OutcomeProceed
 }
 
-// Settle 在 runtime 已经接受决策后落定终态。
-func (s *ActionStore) Settle(actionID string, decision Decision) {
+// Settle 在写入 runtime 后结算本次决定，同时返回该次状态转换的结果。
+// 更早的撤销或过期保留原状态。写入成功无法证明 runtime 接受了哪个决定。
+func (s *ActionStore) Settle(actionID string, decision Decision) (Action, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneLocked(s.now())
 	action, ok := s.actions[actionID]
-	if !ok || action.State != StateExecuting {
-		return
+	if !ok {
+		return Action{}, false
+	}
+	if action.State != StateExecuting || action.Decision != decision {
+		return action.snapshot(), false
 	}
 	if decision == DecisionAllow {
 		action.State = StateApproved
 	} else {
 		action.State = StateRejected
 	}
+	return action.snapshot(), true
 }
 
 // Fail 把执行失败的句柄放回 pending，让用户可以重试。网络超时不能被当成
@@ -213,7 +225,7 @@ func (s *ActionStore) Revoke(runtime string, sessionKey string, requestID string
 			continue
 		}
 		action.State = StateRevoked
-		revoked = append(revoked, *action)
+		revoked = append(revoked, action.snapshot())
 	}
 	return revoked
 }
@@ -239,7 +251,7 @@ func (s *ActionStore) RevokeThread(runtime string, sessionKey string, threadID s
 			continue
 		}
 		action.State = StateRevoked
-		revoked = append(revoked, *action)
+		revoked = append(revoked, action.snapshot())
 	}
 	return revoked
 }
@@ -277,7 +289,7 @@ func (s *ActionStore) Get(actionID string) (Action, bool) {
 	if !ok {
 		return Action{}, false
 	}
-	return *action, true
+	return action.snapshot(), true
 }
 
 func (s *ActionStore) Len() int {

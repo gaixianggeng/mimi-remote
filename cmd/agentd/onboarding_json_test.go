@@ -51,6 +51,59 @@ func TestOnboardingEarlyJSONFailures(t *testing.T) {
 	}
 }
 
+func TestAgentdCommandHelp(t *testing.T) {
+	isolateOnboardingCommandEnv(t)
+	t.Setenv("MIMI_TEST_ONBOARDING_ERROR_CLI", "1")
+	for _, tc := range []struct {
+		command string
+		usage   string
+		status  int
+	}{
+		{"help", "agentd <命令>", 0},
+		{"--help", "agentd <命令>", 0},
+		{"preflight", "agentd preflight --json", 1},
+		{"preflight -h", "agentd preflight --json", 0},
+		{"preflight --help", "agentd preflight --json", 0},
+		{"network -h", "Usage of network", 0},
+		{"tailcat --help", "agentd tailcat <子命令>", 0},
+		{"tailcat status -h", "Usage of tailcat status", 0},
+		{"tailcat relay --help", "tailcat relay set", 0},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			args := append([]string{"-test.run=^TestOnboardingErrorCLIProcess$", "--"}, strings.Fields(tc.command)...)
+			cmd := exec.CommandContext(t.Context(), os.Args[0], args...)
+			out, err := cmd.CombinedOutput()
+			status := 0
+			if err != nil {
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) {
+					t.Fatal(err)
+				}
+				status = exit.ExitCode()
+			}
+			if status != tc.status || !bytes.Contains(out, []byte(tc.usage)) ||
+				bytes.Contains(out, []byte("flag: help requested")) {
+				t.Fatalf("status=%d, output=%q", status, out)
+			}
+		})
+	}
+}
+
+func TestAgentdJSONHelpKeepsErrorEnvelope(t *testing.T) {
+	isolateOnboardingCommandEnv(t)
+	for _, command := range []string{"preflight", "network", "tailcat pair"} {
+		t.Run(command, func(t *testing.T) {
+			var out, diag bytes.Buffer
+			args := append([]string{"agentd"}, strings.Fields(command)...)
+			args = append(args, "--json", "--help")
+			if status := commandExit(args, &out, &diag); status != 1 {
+				t.Fatalf("status %d", status)
+			}
+			assertOnboardingError(t, out.Bytes(), diag.String(), "invalid_request", "config_store")
+		})
+	}
+}
+
 func TestOnboardingMigrationFailure(t *testing.T) {
 	isolateOnboardingCommandEnv(t)
 	// A legacy directory masquerading as config.json must fail before pair.

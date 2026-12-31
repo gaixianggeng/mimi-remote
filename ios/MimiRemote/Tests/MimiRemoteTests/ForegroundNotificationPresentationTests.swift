@@ -56,6 +56,7 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
     func testPresentationMatrixAcrossCategoriesAndForegroundStates() {
         let messageTarget = ForegroundSessionNotice.Target.message(
             profileTag: LockScreenApprovalRouting.profileTag(installationID: installationID),
+            runtime: "codex",
             sessionTag: LockScreenApprovalRouting.messageSessionTag(threadID: route.sessionID)
         )
         var samples: [Sample] = []
@@ -69,7 +70,7 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
                 identifier: "remote-\(event)",
                 userInfo: remotePayload(event: event),
                 expected: [
-                    .noHost: .system,
+                    .noHost: tone == .failed ? .system : .silentBanner,
                     .targetHidden: .inApp(tone, messageTarget),
                     .targetVisibleInOtherScene: .quiet,
                     .messagesDisabled: .quiet,
@@ -81,9 +82,9 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
             identifier: "remote-approval",
             userInfo: remotePayload(event: "approval.pending", kind: "command"),
             expected: [
-                .noHost: .system,
-                .targetHidden: .system,
-                .targetVisibleInOtherScene: .system,
+                .noHost: .quiet,
+                .targetHidden: .quiet,
+                .targetVisibleInOtherScene: .quiet,
                 .messagesDisabled: .quiet,
             ]
         ))
@@ -92,9 +93,9 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
             identifier: "remote-holder-waiting",
             userInfo: remotePayload(event: "holder.waiting", runtime: "claude"),
             expected: [
-                .noHost: .system,
-                .targetHidden: .system,
-                .targetVisibleInOtherScene: .system,
+                .noHost: .quiet,
+                .targetHidden: .quiet,
+                .targetVisibleInOtherScene: .quiet,
                 .messagesDisabled: .quiet,
             ]
         ))
@@ -108,7 +109,7 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
                 identifier: runtimeID("\(kind.rawValue):thread-1:turn-1"),
                 userInfo: runtimeNotification(kind: kind).notificationUserInfo(route: route),
                 expected: [
-                    .noHost: .system,
+                    .noHost: tone == .failed ? .system : .silentBanner,
                     .targetHidden: .inApp(tone, .route(route)),
                     .targetVisibleInOtherScene: .quiet,
                     .messagesDisabled: .quiet,
@@ -120,8 +121,8 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
             identifier: runtimeID("approval:thread-1:request-1"),
             userInfo: runtimeNotification(kind: .approval).notificationUserInfo(route: route),
             expected: [
-                .noHost: .system,
-                .targetHidden: .system,
+                .noHost: .quiet,
+                .targetHidden: .quiet,
                 .targetVisibleInOtherScene: .quiet,
                 .messagesDisabled: .quiet,
             ]
@@ -215,6 +216,24 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
         }
     }
 
+    func testVisibleResumeIDMatchesOnlyTheSameRuntimeAndSource() {
+        let adapter = SessionNotificationResponseAdapter()
+        let scene = UUID()
+        let local = SessionNotificationRoute.current(
+            profileID: route.profileID, projectID: route.projectID, sessionID: "local-id", runtimeProvider: "anthropic"
+        )
+        adapter.setInAppNoticeHostAvailable(true, for: scene)
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: installationID, resumeID: route.sessionID)
+        let claude = remotePayload(event: "turn.completed", runtime: "claude")
+        let codex = remotePayload(event: "turn.completed")
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "claude", userInfo: claude), [])
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "codex", userInfo: codex), [.list])
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: "other", resumeID: route.sessionID)
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "other", userInfo: claude), [.list])
+        adapter.setVisibleSessionRoute(local, for: scene, installationID: installationID, resumeID: nil)
+        XCTAssertEqual(adapter.presentationOptions(forNotificationIdentifier: "changed", userInfo: claude), [.list])
+    }
+
     func testModalOverWorkbenchFallsBackToSystemBanner() {
         let adapter = SessionNotificationResponseAdapter()
         let scene = UUID()
@@ -223,7 +242,7 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
         let reply = remotePayload(event: "turn.completed")
         XCTAssertEqual(
             adapter.foregroundPresentation(forNotificationIdentifier: "remote", userInfo: reply),
-            .system,
+            .silentBanner,
             "工作台被 sheet 等模态页面盖住时轻提示看不到，交回系统横幅"
         )
         modalPresented = false
@@ -301,9 +320,9 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
                 identifier: "remote-approval", title: "Approve", subtitle: "", body: "Run",
                 userInfo: remotePayload(event: "approval.pending", kind: "command")
             ),
-            [.banner, .sound]
+            []
         )
-        XCTAssertNil(adapter.foregroundNotice, "审批仍走系统横幅，不能再叠一条轻提示")
+        XCTAssertNil(adapter.foregroundNotice, "审批只留在会话内")
 
         let visible = makeAdapter(for: .targetVisibleInOtherScene)
         XCTAssertEqual(
@@ -431,8 +450,10 @@ final class ForegroundNotificationPresentationTests: XCTestCase {
         )
         XCTAssertTrue(removed.isEmpty)
 
-        // 点按轻提示：只清这一会话的回复提醒。
+        // 仅点击不算打开成功，目标可见后才清理。
         await adapter.openForegroundNotice(thirdNotice)
+        XCTAssertTrue(removed.isEmpty)
+        adapter.setVisibleSessionRoute(thirdRoute, for: scene, installationID: installationID)
         XCTAssertEqual(removed, [[runtimeID("completed:thread-3:turn-1")]])
 
         // 自己打开会话：本地路由与远程标签两种回复提醒都清掉，审批与定时提醒不动。

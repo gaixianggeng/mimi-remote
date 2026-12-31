@@ -6,6 +6,8 @@ import XCTest
 /// 派生会话用真实的会话行渲染：子行缩进、连接线停在图标前，父行尾部是展开按钮。
 @MainActor
 final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
+    private let sessionDate = Date(timeIntervalSince1970: 1_792_200_000)
+
     func testExpandedHierarchyOnPhoneWidth() throws {
         try snapshot(width: 393, collapsed: false)
     }
@@ -35,6 +37,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
         let expansion = SessionHierarchyExpansionStore()
         if collapsed { expansion.toggle("root") }
         let density = SessionIndexRowDensity.compact
+        let snapshotDate = sessionDate.addingTimeInterval(86_400)
         let sessions = [
             session("root", title: "测试用例覆盖检查", status: "history"),
             session("child-ci", title: "#741 全量 iOS XCTest 跑绿与 selector 归属", status: "running", spawnedFrom: "root"),
@@ -42,6 +45,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             session("other", title: "产品宣传视频策划", status: "history")
         ]
 
+        let height: CGFloat = dynamicTypeSize.isAccessibilitySize ? 660 : (collapsed ? 240 : 300)
         let view = VStack(spacing: 0) {
             SessionHierarchyForEach(sessions: sessions, expansion: expansion) { row, _ in
                 SessionIndexRow(
@@ -54,27 +58,28 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
                     isObserving: false,
                     isUnread: row.session.id == "child-ui",
                     density: density,
-                    leadingSlot: .runtimeIcon
+                    leadingSlot: .geometricGlyph,
+                    currentDate: { snapshotDate }
                 )
-                .sessionHierarchyRow(
-                    row,
-                    expansion: expansion,
-                    guideX: density.horizontalPadding + density.stateGutterWidth / 2,
-                    contentInset: density.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
-                )
+                .sessionHierarchyRow(row, expansion: expansion, density: density)
             }
             Spacer(minLength: 0)
         }
         .padding(.vertical, 12)
-        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 560 : 240)
+        .frame(width: width, height: height)
         .background(tokens.background)
         .environmentObject(theme)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
+        .environment(\._accessibilityReduceMotion, true)
 
+        // 沿父子行的图标轨分段检查，辅助字号换行后也覆盖整条连接线。
+        let leadingRegions = stride(from: CGFloat.zero, to: height, by: 30).flatMap { y in
+            [CGRect(x: 12, y: y, width: 22, height: 30), CGRect(x: 34, y: y, width: 22, height: 30)]
+        }
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.99, layout: .sizeThatFits),
+            as: .image(precision: 0.99, layout: .sizeThatFits).checkingRegions(leadingRegions),
             file: file, testName: testName, line: line
         )
     }
@@ -90,8 +95,8 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             source: "claude",
             runtimeProvider: "claude",
             resumeID: id,
-            createdAt: Date(timeIntervalSince1970: 1_792_200_000),
-            updatedAt: Date(timeIntervalSince1970: 1_792_200_000),
+            createdAt: sessionDate,
+            updatedAt: sessionDate,
             activeTurnID: status == "running" ? "\(id)-turn" : nil,
             spawnedFromThreadID: spawnedFrom
         )

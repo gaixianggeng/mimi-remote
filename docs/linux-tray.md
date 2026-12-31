@@ -2,9 +2,9 @@
 
 Mimi Remote 在 Linux 上通过标准 StatusNotifierItem / DBusMenu 提供常驻系统托盘。菜单展示服务、Runtime 和 Tailcat 状态，提供终端入口、三种网络配对方式、复制地址，以及分组的服务管理和诊断/日志。菜单外观和位置由桌面环境决定，图标可能位于顶栏的折叠区；Omarchy 可以在托盘管理中固定 Mimi Remote。
 
-托盘使用透明单色 `Mi` 矢量字标，支持 symbolic 着色的桌面可将其匹配到顶栏前景色。加粗的圆角路径无需依赖字体文件，随 HiDPI 缩放保持清晰；感叹号和下方暂停标记分别表示需要处理和已停止，菜单与悬停提示同时给出文字状态。刷新失败保留最后一次有效状态并显示错误；确认状态前不允许配对或改变服务生命周期。单个登录用户只运行一个托盘实例，桌面面板重启后会自动重新注册。
+托盘使用透明单色 `mi` 回环矢量字标，支持 symbolic 着色的桌面可将其匹配到顶栏前景色。回环右侧的感叹号表示需要处理，下方暂停标记表示已停止；菜单与悬停提示同时给出文字状态。圆角路径无需依赖字体文件，随 HiDPI 缩放保持清晰；刷新失败保留最后一次有效状态并显示错误；确认状态前不允许配对或改变服务生命周期。单个登录用户只运行一个托盘实例，桌面面板重启后会自动重新注册。
 
-SVG 的默认尺寸为 128×128，字形坐标仍使用 24×24 viewBox。部分主题图标加载器会先按默认尺寸栅格化，再缩放到托盘尺寸；保持较高默认分辨率可避免 24 像素位图在 HiDPI 下被放大而模糊。安装后若仍显示旧图，需要让桌面托盘宿主重新加载图标缓存；本机 Omarchy 使用 `omarchy restart shell` 验证。
+SVG 的默认尺寸为 128×128，字形坐标仍使用 24×24 viewBox。部分主题图标加载器会先按默认尺寸栅格化，再缩放到托盘尺寸；保持较高默认分辨率可避免 24 像素位图在 HiDPI 下被放大而模糊。桌面入口与 pixmap 回退共用的 `mimi.png` 也由同一回环轮廓导出。安装后若仍显示旧图，需要让桌面托盘宿主重新加载图标缓存；本机 Omarchy 使用 `omarchy restart shell` 验证。
 
 ## 安装与使用
 
@@ -39,6 +39,23 @@ bash "$HOME/.local/share/mimi-remote/install-linux-tray.sh" uninstall
 ```
 
 托盘二进制、图标、桌面/自启动入口和安装助手使用同一快照回滚。升级失败会恢复原文件；首次安装的前一状态是“无托盘”。托盘日志为 `~/.local/share/mimi-remote/tray.log`。主安装器不修改桌面栏、Hyprland 或网络配置。
+
+## 界面语言 / Language
+
+托盘和管理终端依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中首个非空的值。中文区域设置使用中文，其他环境（包括 `C` 和未设置区域的环境）使用英文。可用 `MIMI_TRAY_LANG=zh` 或 `MIMI_TRAY_LANG=en` 单独指定显示语言。已有托盘实例时，先退出托盘再重新启动即可，无需重启 agentd。原始日志、诊断报告和用户自定义名称保留原文。
+
+The Linux tray and management terminal use Chinese for Chinese locales and English otherwise. The phone's language setting is independent. To try English in the current terminal without changing the running tray, use
+
+```bash
+MIMI_TRAY_LANG=en "$HOME/.local/bin/mimi-remote-tray" --terminal status
+```
+
+To switch the running tray, quit the tray and start a new instance in your desktop session. This leaves the host service running. Use `zh` for Chinese or omit the override to follow the desktop locale.
+
+```bash
+"$HOME/.local/bin/mimi-remote-tray" --quit
+MIMI_TRAY_LANG=en "$HOME/.local/bin/mimi-remote-tray" --show
+```
 
 ## 在托盘中复制配对链接
 

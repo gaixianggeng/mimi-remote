@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -32,6 +33,7 @@ import (
 )
 
 type Router struct {
+	desktopHandoff desktopHandoffControl
 	// codexWriterLocks 只在本机共享 App Server 上存在：SSH 与 Windows 受管模式没有可读的锁目录。
 	codexWriterLocks gatewayWriterLockInspector
 
@@ -44,7 +46,9 @@ type Router struct {
 	installationID string
 	upgrader       websocket.Upgrader
 	monitor        *relayMonitor
+	clients        connectedClientRegistry
 	historyMedia   *appServerHistoryMediaStore
+	artifacts      htmlArtifactRegistry
 	historyOutput  *appServerHistoryMediaStore
 	fileUploads    *fileUploadStore
 	// sessionFileGrants 记录已授权会话里 AI 提到的临时目录文件，供 /api/files/read 精确放行。
@@ -96,32 +100,39 @@ type Router struct {
 	claudeRuntimeQuota          *runtimeRateLimits
 	claudeRuntimeQuotaCheckedAt time.Time
 	// Antigravity (agy) 额度同样按短展示预算探测并在 Router 内缓存脱敏窗口。
-	agyRuntimeQuotaMu        sync.RWMutex
+	// 与账户探测共用 agyMu，停用时原子清除额度并拒绝写入晚到的结果。
 	agyRuntimeQuota          *runtimeRateLimits
 	agyRuntimeQuotaCheckedAt time.Time
 	// Token 活动只是低频展示数据。缓存成功响应可以让 iOS 重进「我的」页或重连后
 	// 立即拿到最近快照，避免每次都等待 account/usage/read 的慢查询。
-	accountTokenUsageMu       sync.RWMutex
-	accountTokenUsageResult   json.RawMessage
-	accountTokenUsageCachedAt time.Time
-	accountTokenUsageCacheTTL time.Duration
-	gatewayThreadsMu          sync.Mutex
-	gatewayThreads            map[string]appServerGatewayAllowedThread
-	gatewayGitOwnership       gatewayGitOwnershipCache
-	mimiTaskClaimsMu          sync.Mutex
-	mimiTaskClaims            map[string]mimiTaskDynamicClaim
-	codexGatewayMu            sync.Mutex
-	codexGatewayClosing       bool
-	codexGatewayNextID        uint64
-	codexGateways             map[uint64]*codexGatewayConnection
-	codexGatewayWG            sync.WaitGroup
-	appServerSSH              AppServerTransport
+	accountTokenUsageMu                 sync.RWMutex
+	accountTokenUsageResult             json.RawMessage
+	accountTokenUsageCachedAt           time.Time
+	accountTokenUsageCacheTTL           time.Duration
+	gatewayThreadsMu                    sync.Mutex
+	gatewayThreads                      map[string]appServerGatewayAllowedThread
+	gatewayThreadsMutationEpoch         uint64
+	nextGatewayThreadDirectInputVersion uint64
+	gatewayThreadRestrictions           map[string]gatewayThreadRestrictionFloor
+	gatewayRestrictionEvictionEpoch     uint64
+	gatewayGitOwnership                 gatewayGitOwnershipCache
+	mimiTaskClaimsMu                    sync.Mutex
+	mimiTaskClaims                      map[string]mimiTaskDynamicClaim
+	codexGatewayMu                      sync.Mutex
+	codexGatewayClosing                 bool
+	codexGatewayNextID                  uint64
+	codexGateways                       map[uint64]*codexGatewayConnection
+	codexGatewayWG                      sync.WaitGroup
+	appServerSSH                        AppServerTransport
+	sharedLocalSocketSafety             func() error
 	// codexBrokers 让具名 gateway 会话的上游连接在客户端离线后有界存活，
 	// iOS 退到后台期间仍能接住待审批反向请求。它不持久化：agentd 重启后
 	// 全部消失，上游请求继续 fail closed。
 	codexBrokersClosing bool
 	codexBrokerMu       sync.Mutex
 	codexBrokers        map[string]*codexGatewayBroker
+	codexNotifications  *codexNotificationObserver
+	resultPreviews      notificationResultCache
 	// push 是锁屏审批提醒（MIM-112）的安全层。nil 或未启用时所有入口都是空操作。
 	push *pushbridge.Manager
 	// claudeObservers 让 Claude bridge 会话在移动端离线后仍被观察；否则 agentd
@@ -135,19 +146,39 @@ type Router struct {
 	gatewayHistoryBudgetMu     sync.Mutex
 	gatewayHistoryGlobalBudget appServerGatewayHistoryBudget
 	claudeMu                   sync.Mutex
+	claudeInspectMu            sync.Mutex
 	claudeProbe                appServerBridgeProbe
+	claudeProbeGen             uint64
 	claudeCode                 claudeCodeVersionCache
+	claudeBgRefreshRunning     bool
+	claudeBgClosed             bool
+	claudeBgCtx                context.Context
+	claudeBgCancel             context.CancelFunc
+	claudeBgWG                 sync.WaitGroup
 	activeClaudeBridge         int
 	// claudeForeground 按具名会话登记当前前台连接，由 claudeMu 保护。
-	claudeForeground  map[string]*claudeForegroundLease
-	claudeBridge      *claudeBridgeSupervisor
-	agyMu             sync.Mutex
-	agyProbe          agyAdapterProbe
-	agyAuth           agyAuthProbeCache
-	agyAuthInFlight   *agyAuthProbeFlight
-	activeAgySessions int
-	agyForeground     map[string]*claudeForegroundLease
-	agyAdapter        *claudeBridgeSupervisor
+	claudeForeground    map[string]*claudeForegroundLease
+	claudeBridge        *claudeBridgeSupervisor
+	agyMu               sync.Mutex
+	agyInspectMu        sync.Mutex
+	agyAdapterMu        sync.Mutex
+	agyAdapterAccount   agyAccountKey // agyMu
+	agyProbe            agyAdapterProbe
+	agyAuth             agyAuthProbeCache
+	agyMissingEpoch     uint64 // agyMu
+	agyManualWaiting    int    // agyMu
+	agyBgRefreshRunning bool   // agyMu
+	agyBgClosed         bool   // agyMu
+	agyBgCtx            context.Context
+	agyBgCancel         context.CancelFunc
+	agyBgRunCancel      context.CancelFunc // agyMu
+	agyBgWG             sync.WaitGroup
+	activeAgySessions   int
+	agyForeground       map[string]*claudeForegroundLease
+	agyAdapter          *claudeBridgeSupervisor
+	piAdapter           *claudeBridgeSupervisor
+	piMu                sync.Mutex
+	piClients           map[string]*websocket.Conn
 	// Harness 原生资源由独立 owner 关闭和限流，Router 只负责入口与组合。
 	// harnessTurnPush 在手机离线后继续观察经 Mimi 提交的 DeepSeek 回合，结束时推送提醒。
 	harnessNative     harnessNativeResources
@@ -156,10 +187,20 @@ type Router struct {
 	managedPairing    managedPairingService
 	tailcatLocalToken string
 	// 覆盖一次远程升级的完整流程，防止本机控制或自建 claim 在确认检查后插队。
-	tailcatControlMu              sync.Mutex
-	tailcatActivation             tailcatActivationStore
-	managedWorktreesMu            sync.Mutex
-	managedWorktrees              map[string]managedWorktree
+	tailcatControlMu                     sync.Mutex
+	tailcatActivation                    tailcatActivationStore
+	managedWorktreesMu                   sync.Mutex
+	managedWorktrees                     map[string]managedWorktree
+	managedWorktreeColdCache             map[string]managedWorktree
+	managedWorktreePendingRegistryDelete map[string]pendingRegistryDeleteEntry
+	managedWorktreeDeleting              map[string]int
+	managedWorktreeRecentDeletions       []deletedManagedWorktreeRecord
+	managedWorktreeDeletionFloorEpoch    uint64
+	managedWorktreeNextGen               atomic.Uint64
+	managedWorktreeLifecycleEpoch        atomic.Uint64
+	// managedWorktreeCommitMu 仅保护纯内存生命周期提交边界（微秒级，绝不跨 Git/磁盘 I/O 持有），
+	// 与串行慢速批量清理的 managedWorktreeCleanupMu 分离，避免无关会话列表被慢速清理阻塞。
+	managedWorktreeCommitMu       sync.Mutex
 	managedWorktreeCleanupMu      sync.Mutex
 	managedWorktreeCleanupPlans   map[string]worktreeCleanupPlan
 	managedWorktreeCleanupDelete  managedWorktreeCleanupDeleteFunc
@@ -200,6 +241,7 @@ type RouterOptions struct {
 	tailcatLocalToken string
 }
 
+// AppServerTransport 为 Codex gateway 和主动诊断提供上游连接。
 type AppServerTransport interface {
 	EnsureReady(context.Context) error
 	WebSocketURL() (string, error)
@@ -242,6 +284,7 @@ func NewRouterWithInstallationIDAndOptions(
 		tailcatLocalToken, _ = ReadTailcatLocalControlToken(options.ConfigPath)
 	}
 	r := &Router{
+		desktopHandoff: desktopHandoffControl{run: bundledDesktopControl()},
 		cfg:            cfg,
 		configPath:     options.ConfigPath,
 		projects:       registry,
@@ -273,6 +316,8 @@ func NewRouterWithInstallationIDAndOptions(
 		accountTokenUsageCacheTTL:   defaultAccountTokenUsageCacheTTL,
 		claudeBridge:                newClaudeBridgeSupervisor(),
 		agyAdapter:                  newAgyAdapterSupervisor(),
+		piAdapter:                   newResidentAdapterSupervisor(residentAdapterSupervisorConfig{RuntimeID: appServerRuntimePiID, DisplayName: "Pi adapter"}),
+		piClients:                   make(map[string]*websocket.Conn),
 		tailcat:                     tailcat,
 		managedPairing:              managedPairing,
 		tailcatLocalToken:           tailcatLocalToken,
@@ -314,6 +359,9 @@ func NewRouterWithInstallationIDAndOptions(
 		// 活动票据与设备注册表同目录（#830）。
 		ActivityTicketStorePath: pushLiveActivityStorePath(options.ConfigPath),
 	})
+	if r.pushEnabled() && cfg.Codex.IsEnabled() {
+		r.codexNotifications = newCodexNotificationObserver(r, options.ConfigPath)
+	}
 	mux := http.NewServeMux()
 	r.registerLocalDiagnostics(mux, options.DiagnosticControlToken)
 	mux.HandleFunc("/healthz", r.healthz)
@@ -326,7 +374,9 @@ func NewRouterWithInstallationIDAndOptions(
 	}
 	coreAuth := auth.NewWithOptions(cfg.Auth.Token, false, auth.Options{})
 	mux.Handle("/api/local/pair/issue", coreAuth.Middleware(http.HandlerFunc(r.localPairIssue)))
+	mux.Handle(desktopHandoffPath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.controlDesktop))))
 	mux.Handle("/api/readyz", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readyz))))
+	mux.Handle(clientSessionScopePath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.reportClientSessionScope))))
 	mux.Handle("/api/version", authed(http.HandlerFunc(r.versionHandler)))
 	mux.Handle("/api/doctor", authed(http.HandlerFunc(r.doctorHandler)))
 	mux.Handle("/api/diagnostics/relay", authed(http.HandlerFunc(r.relayDiagnosticsHandler)))
@@ -370,6 +420,7 @@ func NewRouterWithInstallationIDAndOptions(
 	mux.Handle("/api/capabilities/list", authed(http.HandlerFunc(r.capabilityListHandler)))
 	mux.Handle("/api/push/status", authed(http.HandlerFunc(r.pushStatusHandler)))
 	mux.Handle("/api/push/devices", authed(http.HandlerFunc(r.pushDeviceHandler)))
+	mux.Handle("/api/push/v2/registration", authed(http.HandlerFunc(r.pushRegistrationHandler)))
 	mux.Handle("/api/push/live-activities", authed(http.HandlerFunc(r.pushLiveActivityHandler)))
 	mux.Handle("/api/push/actions/route", authed(http.HandlerFunc(r.pushActionRouteHandler)))
 	mux.Handle("/api/push/actions/decide", authed(http.HandlerFunc(r.pushDecideHandler)))
@@ -390,6 +441,7 @@ func NewRouterWithInstallationIDAndOptions(
 	mux.Handle("/api/local/lan-policy", coreAuth.Middleware(http.HandlerFunc(r.confirmLANHandler)))
 	mux.Handle("/api/app-server/config", authed(http.HandlerFunc(r.appServerConfigHandler)))
 	mux.Handle("/api/app-server/history-media/", authed(http.HandlerFunc(r.appServerHistoryMediaHandler)))
+	mux.Handle("/api/artifacts/read", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readHTMLArtifact))))
 	mux.Handle("/api/app-server/history-output/", authed(http.HandlerFunc(r.appServerHistoryOutputHandler)))
 	mux.Handle("/api/app-server/ws", authed(http.HandlerFunc(r.appServerGatewayWS)))
 	// 原生 Harness 只读中继：与 app-server 网关并列的第三条通道。认证走同一条
@@ -434,6 +486,8 @@ func (r *Router) Shutdown() {
 		// 观察订阅可能正在投递回合提醒，必须先于 push.Close 退出。
 		r.harnessTurnPush.shutdown()
 		r.shutdownCodexGateways()
+		r.codexNotifications.close()
+		r.resultPreviews.clear()
 		if r.push != nil {
 			// 等在途通知投递结束并落盘定位记录，之后才拆运行时与临时目录。
 			r.push.Close()
@@ -441,6 +495,9 @@ func (r *Router) Shutdown() {
 		if r.autoThreadTitles != nil {
 			r.autoThreadTitles.Close()
 		}
+		// 先停止后台刷新调度并取消在途后台探测，避免正在等锁的 runtime/pairing worker 卡住关闭流程。
+		r.cancelClaudeBridgeBackgroundRefreshForShutdown()
+		r.cancelAgyBackgroundRefreshForShutdown()
 		if r.runtimeStatus != nil {
 			r.runtimeStatus.Close()
 			r.runtimeWorkers.wg.Wait()
@@ -449,11 +506,16 @@ func (r *Router) Shutdown() {
 			r.pairingStatus.Close()
 			r.pairingWorkers.wg.Wait()
 		}
+		r.waitClaudeBridgeBackgroundRefresh()
+		r.waitAgyBackgroundRefresh()
 		if r.claudeBridge != nil {
 			r.claudeBridge.shutdown()
 		}
 		if r.agyAdapter != nil {
 			r.agyAdapter.shutdown()
+		}
+		if r.piAdapter != nil {
+			r.piAdapter.shutdown()
 		}
 		if r.tailcat != nil {
 			if r.managedPairing != nil {
@@ -527,7 +589,7 @@ func redactedRequestURI(u *url.URL) string {
 	query := next.Query()
 	for key := range query {
 		switch strings.ToLower(key) {
-		case "token", "access_token", "authorization", "pair_sig":
+		case "token", "access_token", "authorization", "pair_sig", "session":
 			query.Set(key, "<redacted>")
 		}
 	}

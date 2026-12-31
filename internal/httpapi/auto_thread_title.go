@@ -226,6 +226,9 @@ func (g *codexAutoThreadTitleGenerator) GenerateAndSet(
 	if g == nil || g.router == nil {
 		return "", false, errors.New("auto title generator 未配置")
 	}
+	if !autoThreadTitleRuntimeSupported(request.RuntimeID) {
+		return "", false, nil
+	}
 	// Claude 线程先连 bridge：bridge 不可用时直接跳过，不白白占用一次 Codex 请求。
 	var target autoThreadTitleRPC
 	if normalizeAppServerRuntimeID(request.RuntimeID) == "claude" {
@@ -247,6 +250,7 @@ func (g *codexAutoThreadTitleGenerator) GenerateAndSet(
 		}
 		target = bridge
 	}
+	// 使用宿主配置的 Codex 上游生成标题。目标 runtime 仅决定读取和写回通道。
 	upstreamURL, err := g.router.appServerUpstreamWebSocketURL()
 	if err != nil {
 		return "", false, err
@@ -433,6 +437,13 @@ func (r *Router) rememberAutoThreadTitleThread(threadID string) {
 
 func (r *Router) isAutoThreadTitleNotification(raw json.RawMessage) bool {
 	if r == nil || len(raw) == 0 {
+		return false
+	}
+	// 没有内部标题会话时，普通增量无需为此再次解码 params。
+	r.autoThreadTitleThreadsMu.Lock()
+	empty := len(r.autoThreadTitleThreads) == 0
+	r.autoThreadTitleThreadsMu.Unlock()
+	if empty {
 		return false
 	}
 	var params struct {

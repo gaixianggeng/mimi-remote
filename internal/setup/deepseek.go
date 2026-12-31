@@ -183,7 +183,7 @@ func connectDeepSeek(
 	}
 	result.Available = true
 	result.BaseURL = candidate.BaseURL
-	changed, err := storeDeepSeekConnection(ctx, document, candidate, true, discovered)
+	changed, err := storeDeepSeekConnection(ctx, document, candidate, true, discovered, dependencies)
 	if err != nil {
 		return DeepSeekConfigurationResult{}, err
 	}
@@ -260,7 +260,7 @@ func refreshDeepSeek(
 	}
 	result.Available = true
 	result.BaseURL = candidate.BaseURL
-	changed, err := storeDeepSeekConnection(ctx, document, candidate, true, true)
+	changed, err := storeDeepSeekConnection(ctx, document, candidate, true, true, dependencies)
 	if err != nil {
 		return DeepSeekConfigurationResult{}, err
 	}
@@ -339,6 +339,7 @@ func storeDeepSeekConnection(
 	candidate deepSeekConnectionCandidate,
 	enabled bool,
 	autoDiscover bool,
+	dependencies deepSeekRuntimeDependencies,
 ) (bool, error) {
 	tokenPath := managedDeepSeekTokenPath(document.configPath)
 	updated, err := encodeDeepSeekConfig(document, enabled, candidate.BaseURL, tokenPath, autoDiscover)
@@ -356,6 +357,7 @@ func storeDeepSeekConnection(
 		}
 	}
 
+	unchanged := false
 	err = withConfigCommitLock(ctx, document.configPath, func() error {
 		current, readErr := readPrivateConfig(document.configPath)
 		if readErr != nil {
@@ -363,6 +365,20 @@ func storeDeepSeekConnection(
 		}
 		if !bytes.Equal(current, document.original) {
 			return errors.New("配置已被其他进程修改，请重新执行")
+		}
+		if bytes.Equal(updated, document.original) {
+			if currentToken, tokenErr := readDeepSeekTokenFile(tokenPath); tokenErr == nil && currentToken == candidate.Token {
+				unchanged = true
+				return nil
+			}
+		}
+		// 仅凭 config.json 字节 CAS 无法察觉另一进程已把同一地址的新代次 token 落盘。
+		// 对自动发现的候选，在提交锁内复核当前 Harness PID，阻止旧代次覆盖已提交的新凭据。
+		if autoDiscover && candidate.PID > 0 && dependencies.currentPID != nil {
+			pid, pidErr := dependencies.currentPID(ctx)
+			if pidErr != nil || pid != candidate.PID {
+				return errors.New("Harness 进程在提交前发生变化，已放弃写入旧凭据")
+			}
 		}
 		return writeSetupFilesAtomically(
 			configImage{path: document.configPath, raw: document.original, exists: true},
@@ -374,6 +390,9 @@ func storeDeepSeekConnection(
 	})
 	if err != nil {
 		return false, fmt.Errorf("保存 DeepSeek 连接失败：%w", err)
+	}
+	if unchanged {
+		return false, nil
 	}
 	return true, nil
 }

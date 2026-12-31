@@ -3,9 +3,11 @@ Mimi Remote is a native mobile workspace for a computer you own or are authorize
 Connect to your development environment, start or resume coding sessions, review changes, and choose how each session handles restricted actions while all commands continue to run on the computer you control.
 
 Features:
-- Browse, search, create, and resume coding sessions
-- Review structured responses, reasoning, code blocks, images, and diffs
-- Choose a permission mode for each session; in approval modes, confirm restricted actions before they run (new sessions default to full access)
+- Group, filter, and search sessions by project; jump between Waiting on you and recent sessions
+- Follow live turn progress and subagent activity; finished steps fold away
+- Review turn-end file changes in a summary capsule with inline diffs
+- Review structured replies, reasoning, images, and diffs; answer questions inline
+- Choose a permission mode for each session; in approval modes, confirm restricted actions before they run (new sessions default to Full File Access)
 - Inspect Git status and manage branches and worktrees
 - Use text, images, and optional voice input
 - Keep separate connection profiles for different computers
@@ -13,7 +15,7 @@ Features:
 
 The app and computer software are free and open source. Local-network, Tailscale, and self-hosted Tailcat connections remain free. Mimi Remote does not download or execute code on your mobile device, provide models or third-party accounts, execute code in the cloud, or host projects. Commands and project content are processed on your own computer.
 
-Optional Mimi Relay lets you connect to your own computer on different Wi-Fi networks, without installing another networking tool. Each subscription supports up to 3 computers and 5 phones or tablets; remove devices in the app. Traffic travels directly when possible; otherwise, a Mimi-operated relay forwards end-to-end encrypted packets. The developer cannot read code, conversations, or file contents. The service processes subscription and device authorization data, connection results, and necessary network metadata, as described in the Privacy Policy. Message notifications also use a developer-operated push service.
+Optional Mimi Relay lets you connect to your own computer on different Wi-Fi networks, without installing another networking tool. Each subscription supports up to 3 computers and 5 phones or tablets; manage devices in Devices → Mimi Relay. Traffic travels directly when possible; otherwise, a Mimi-operated relay forwards end-to-end encrypted packets. The developer cannot read code, conversations, or file contents. The service processes subscription and device authorization data, connection results, and necessary network metadata, as described in the Privacy Policy. Message notifications also use a developer-operated push service.
 
 No Mimi account is required. Restore subscription entitlements with the same Apple ID. Connection addresses, private keys, and computer access credentials do not sync; a new phone or tablet must connect to each computer again.
 
@@ -35,4 +37,4 @@ Auto-renewable subscription:
 
 Terms of Use: https://github.com/gaixianggeng/mimi-remote/blob/main/docs/terms-of-use.md
 Privacy Policy: https://github.com/gaixianggeng/mimi-remote/blob/main/docs/privacy-policy.md
-These links are also available in the app under Settings → Legal & Support.
+Both links are available under Devices → Mimi Relay and Me → About & Legal.

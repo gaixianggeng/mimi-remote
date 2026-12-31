@@ -11,9 +11,13 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import type { Plan } from "../claude/checklist.ts";
+import { ClaudeTaskProgress } from "../claude/taskProgress.ts";
 import { notificationTurnId } from "../claude/itemIds.ts";
-import { runsAsClaudeCommand } from "../claude/skillCommand.ts";
+import { isCatalogSkillSource, runsAsClaudeCommand } from "../claude/skillCommand.ts";
+import { mergeUserProviderEnv, readUserProviderEnv } from "../claude/providerEnv.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
+import type { SdkDeliveryOptions } from "../claude/claudeCode.ts";
 import { promptSuggestionsAllowed } from "../claude/promptSuggestions.ts";
 import { RpcError } from "../rpc/frames.ts";
 import { serverRequestFor } from "./approvals.ts";
@@ -32,10 +36,12 @@ import {
 } from "./turnHints.ts";
 
 export interface RuntimeHost {
+  previousTasks?(threadId: string): Promise<Plan | undefined>;
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   claudeExecutable(): string;
   promptSuggestionsSupported?(): boolean;
+  deliveryOptions?(): SdkDeliveryOptions;
   log(message: string): void;
   ownPids: Set<number>;
   /** 自己的 Claude 进程拿到 pid：此前被当作"可能是自己"的登记需要重新判断。 */
@@ -59,6 +65,16 @@ export interface TurnRequest {
 }
 
 const INVALID_PARAMS = -32602;
+
+function skillPluginOutdated() {
+  return new RpcError(INVALID_PARAMS, "当前 Claude 进程未加载所选技能。请等任务结束后重试，或移除该技能附件。", {
+    accepted: false,
+    reason: "skill_identity_conflict",
+    retryable: false,
+  });
+}
+
+type PromotedSkill = Parameters<SkillCheck>[0];
 
 /** 主动结束进程的原因：空闲回收、让出给别处持有方、执行边界变化重启、适配器退出。 */
 type StopReason = "idle" | "yield" | "restart" | "close";
@@ -105,9 +121,13 @@ function threadStatus(state: unknown): Record<string, unknown> | undefined {
 }
 
 export class ThreadRuntime {
+  readonly progress = new ClaudeTaskProgress((sourceTurnId, progress) => {
+    this.emit("thread/claudeProgress/updated", { threadId: this.threadId, sourceTurnId, progress });
+  });
   private query: Query | undefined;
   private input: InputQueue | undefined;
   private pump: Promise<void> | undefined;
+  private stopping: { reason: StopReason; done: Promise<void> } | undefined;
   private applied: RunSettings | undefined;
   /** 正在接收 Claude 输出的 turn。 */
   private current: LiveTurn | undefined;
@@ -208,7 +228,7 @@ export class ThreadRuntime {
    * turn 记为中断。直接给 CLI 发 SIGTERM，不等 SDK 关闭输入后的宽限期，尽量不再写 transcript。
    */
   async yieldToHolder(): Promise<void> {
-    if (!this.query) return;
+    if (!this.query && !this.stopping) return;
     logger.debug("claude.yield", { thread: this.threadId, pid: this.pid ?? null, openTurns: this.openTurns().length });
     this.cancelIdleClose();
     for (const turn of this.openTurns()) turn.markInterrupted();
@@ -234,8 +254,7 @@ export class ThreadRuntime {
         retryable: false,
       });
     }
-    const promoted = new Set<string>();
-    const content = toClaudeContent(request.input, this.skillCheck(promoted));
+    const { content, promoted } = this.prepareInput(request.input);
     // 检查与预占之间没有 await：第一个异步操作之前就占住，后来的 turn/start 看到的是 active_turn。
     const turnId = randomUUID();
     this.suggestionTurnId = undefined;
@@ -248,7 +267,7 @@ export class ThreadRuntime {
         permissionMode: request.settings.permissionMode ?? this.settings.permissionMode,
         executionPolicy: request.settings.executionPolicy ?? this.settings.executionPolicy,
       };
-      await this.ensureQuery();
+      await this.ensureQuery(promoted);
     } catch (error) {
       this.settings = previousSettings;
       throw error;
@@ -256,7 +275,8 @@ export class ThreadRuntime {
       this.reserved = undefined;
     }
     // 等待切换设置期间别处接手、进程已让出：不开 turn，客户端按持有方提示处理。
-    if (!this.input) {
+    const input = this.input;
+    if (!input) {
       throw new RpcError(INVALID_PARAMS, `thread \`${this.threadId}\` was continued by another local claude process`, {
         accepted: false,
         reason: "owned_elsewhere",
@@ -267,14 +287,14 @@ export class ThreadRuntime {
     // 进程可能刚按新的执行边界重启，按它的档位与实际加载的技能改写命令。
     const message = this.commandFor(content, promoted);
     const turn = this.makeLiveTurn(turnId);
+    // 用户消息的 uuid 取 turn ID：transcript 里这条记录就是历史 turn 的锚点，实时与历史 ID 一致。
+    input.push({ type: "user", message: { role: "user", content: message }, parent_tool_use_id: null, uuid: turnId as UUID });
     this.current = turn;
     this.commands.set(turnId, turn);
     logger.debug("turn.start", { thread: this.threadId, turn: turnId, model: this.settings.model ?? null });
     this.cancelIdleClose();
     turn.begin();
     turn.userMessage(turnId, request.clientUserMessageId, request.input);
-    // 用户消息的 uuid 取 turn ID：transcript 里这条记录就是历史 turn 的锚点，实时与历史 ID 一致。
-    this.input!.push({ type: "user", message: { role: "user", content: message }, parent_tool_use_id: null, uuid: turnId as UUID });
     return turn.snapshot();
   }
 
@@ -293,8 +313,12 @@ export class ThreadRuntime {
         activeTurnId: turn.id,
       });
     }
-    const promoted = new Set<string>();
-    const content = this.commandFor(toClaudeContent(input, this.skillCheck(promoted)), promoted);
+    const { content, promoted } = this.prepareInput(input);
+    // 引导不能更换当前进程，也不能把新技能发到旧命令上。
+    if (promoted && this.settings.executionPolicy.type !== "dangerFullAccess" && !this.skillPlugin?.hasSkill(promoted)) {
+      throw skillPluginOutdated();
+    }
+    const message = this.commandFor(content, promoted);
     const id = randomUUID();
     this.suggestionTurnId = undefined;
     logger.debug("turn.steer", { thread: this.threadId, turn: turn.id, message: id });
@@ -302,7 +326,7 @@ export class ThreadRuntime {
     this.commands.set(id, turn);
     this.input.push({
       type: "user",
-      message: { role: "user", content },
+      message: { role: "user", content: message },
       parent_tool_use_id: null,
       uuid: id as UUID,
       priority: "now",
@@ -313,24 +337,35 @@ export class ThreadRuntime {
 
   /**
    * 技能附件能否写成开头的 `/名称`。受限档位不加载用户与项目设置，这些技能改经合成插件加载，查找范围与
-   * 优先顺序和完全访问档相同（见 claude/skillPlugin），所以两档用同一条规则；promoted 记下提前的技能名。
+   * 优先顺序和完全访问档相同。只记下实际提前的第一个技能，保留路径以核对常驻插件。
    */
-  private skillCheck(promoted: Set<string>): SkillCheck {
+  private prepareInput(input: UserInput[]) {
     const configDir = claudeConfigDir();
-    return (skill) => {
+    let promoted: PromotedSkill | undefined;
+    const content = toClaudeContent(input, (skill) => {
       const runs = runsAsClaudeCommand(skill, this.cwd, configDir);
-      if (runs) promoted.add(skill.name);
+      if (!runs && isCatalogSkillSource(skill, this.cwd, configDir)) {
+        throw new RpcError(INVALID_PARAMS, "无法确认所选 Claude 技能对应的命令。请移除该技能附件后重试。", {
+          accepted: false,
+          reason: "skill_identity_conflict",
+          retryable: false,
+        });
+      }
+      if (runs) promoted ??= skill;
       return runs;
-    };
+    });
+    return { content, promoted };
   }
 
   /**
    * 受限档位的技能在 CLI 里登记为 `mimi:名称`，开头的 `/名称` 改写成带前缀的形式。提前的技能即使插件没能
    * 生成也带前缀：CLI 找不到时按原文交给模型（实测），不会落到同名的内置命令或自带技能上。
    */
-  private commandFor(content: ReturnType<typeof toClaudeContent>, promoted: ReadonlySet<string>): ReturnType<typeof toClaudeContent> {
+  private commandFor(content: ReturnType<typeof toClaudeContent>, promoted?: PromotedSkill): ReturnType<typeof toClaudeContent> {
     if (this.settings.executionPolicy.type === "dangerFullAccess") return content;
-    return qualifySkillCommand(content, new Set([...promoted, ...(this.skillPlugin?.names ?? [])]));
+    const names = new Set(this.skillPlugin?.names);
+    if (promoted) names.add(promoted.name);
+    return qualifySkillCommand(content, names);
   }
 
   async interrupt(turnId: string): Promise<void> {
@@ -354,18 +389,30 @@ export class ThreadRuntime {
   private readonly emit = (method: string, params: Record<string, unknown>) =>
     this.host.publish(this.threadId, method, params);
 
-  private async ensureQuery(): Promise<void> {
+  private async ensureQuery(promoted?: PromotedSkill): Promise<void> {
+    const stopping = this.stopping;
+    if (stopping) {
+      await stopping.done;
+      if (stopping.reason !== "idle") return;
+    }
     const wanted = this.settings;
     const applied = this.applied;
     const fullAccessChanged =
       applied !== undefined && (applied.permissionMode === "bypassPermissions") !== (wanted.permissionMode === "bypassPermissions");
     const policyChanged = applied !== undefined && JSON.stringify(applied.executionPolicy) !== JSON.stringify(wanted.executionPolicy);
-    if (this.query && (fullAccessChanged || policyChanged)) await this.stopQuery("restart");
+    // 目录刷新不改变常驻进程的插件。只在用户实际选中的技能来源有变化时重建，保留后台任务和待续写。
+    const refreshSkill = this.query && wanted.executionPolicy.type !== "dangerFullAccess"
+      && promoted && !this.skillPlugin?.hasSkill(promoted) ? promoted : undefined;
+    if (refreshSkill && (this.backgroundTasks.size || this.cliActive || this.notificationRunId)) throw skillPluginOutdated();
+    if (this.query && (fullAccessChanged || policyChanged || refreshSkill)) {
+      if (await this.stopQuery("restart") !== "restart") return;
+    }
     const query = this.query;
     if (!query) {
-      await this.startQuery(wanted);
+      await this.startQuery(wanted, refreshSkill);
       return;
     }
+    let effectivePermissionMode = wanted.permissionMode;
     const steps: Array<() => Promise<unknown>> = [];
     logger.debug("claude.settings", {
       thread: this.threadId,
@@ -374,25 +421,34 @@ export class ThreadRuntime {
       effort: wanted.effort && wanted.effort !== applied?.effort ? wanted.effort : undefined,
     });
     if (wanted.model && wanted.model !== applied?.model) steps.push(() => query.setModel(wanted.model));
-    if (wanted.permissionMode !== applied?.permissionMode) steps.push(() => query.setPermissionMode(wanted.permissionMode));
+    if (wanted.permissionMode !== applied?.permissionMode) {
+      steps.push(async () => {
+        const result = await query.setPermissionMode(wanted.permissionMode);
+        if (result?.mode) effectivePermissionMode = result.mode;
+      });
+    }
     if (wanted.effort && wanted.effort !== applied?.effort) steps.push(() => query.applyFlagSettings({ effortLevel: wanted.effort }));
     try {
       for (const step of steps) {
         // 切换途中进程被关闭（让出给别处）：不再对旧进程发控制请求，由调用方处理。
-        if (this.query !== query) return;
+        if (this.query !== query || !this.input) return;
         await step();
       }
     } catch (error) {
-      if (this.query === query) throw error;
+      if (this.query === query && this.input) throw error;
       return;
     }
-    if (this.query === query) this.applied = { ...wanted };
+    if (this.query === query && this.input) {
+      this.settings = { ...wanted, permissionMode: effectivePermissionMode };
+      this.applied = { ...this.settings };
+    }
   }
 
-  private async startQuery(settings: RunSettings): Promise<void> {
+  private async startQuery(settings: RunSettings, refreshSkill?: PromotedSkill): Promise<void> {
     const skillPlugin = await this.skillPluginFor(settings.executionPolicy);
     let policyOptions: Partial<Options>;
     try {
+      if (refreshSkill && !skillPlugin?.hasSkill(refreshSkill)) throw skillPluginOutdated();
       policyOptions = await sandboxOptions(settings.executionPolicy, this.cwd, process.platform, skillPlugin?.path);
     } catch (error) {
       await skillPlugin?.dispose().catch(() => {});
@@ -404,10 +460,19 @@ export class ThreadRuntime {
       : undefined;
     const promptSuggestions = this.host.promptSuggestionsSupported?.()
       && await promptSuggestionsAllowed(claudeConfigDir(), this.cwd);
+    // 受限档位设了 settingSources: []，补入用户级 settings.json 中白名单内的第三方模型端点变量，
+    // 让 DeepSeek / 自定义网关在受限沙箱下也能生效，同时绝不读项目 settings.json。
+    const providerEnv = settings.executionPolicy.type === "dangerFullAccess"
+      ? {}
+      : await readUserProviderEnv(claudeConfigDir());
+    const delivery = this.host.deliveryOptions?.();
     const options: Options = {
       ...policyOptions,
+      ...(delivery ? delivery : {}),
       cwd: this.cwd,
       includePartialMessages: true,
+      // 第三方兼容端点不支持 auto 分类器时回退到 canUseTool 由人工审批，而不是直接拒绝。
+      askWhenAutoModeCannotCheck: true,
       // 不覆盖用户/组织的关闭配置，也不设置强制启用建议的环境变量。
       ...(promptSuggestions ? { promptSuggestions: true } : {}),
       pathToClaudeCodeExecutable: this.host.claudeExecutable(),
@@ -424,7 +489,7 @@ export class ThreadRuntime {
       ...(settings.effort ? { effort: settings.effort } : {}),
       ...(this.transcriptExists ? { resume: this.threadId } : { sessionId: this.threadId }),
       canUseTool: (toolName, toolInput, context) => this.canUseTool(toolName, toolInput, context),
-      env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
+      env: { ...mergeUserProviderEnv(process.env, providerEnv), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
       stderr: (data) => logger.debug("claude.stderr", { thread: this.threadId, text: data.trimEnd().slice(0, 500) }),
     };
     logger.debug("claude.start", {
@@ -459,7 +524,7 @@ export class ThreadRuntime {
         }
       })
       .catch(() => {});
-    this.pump = this.runPump(query, skillPlugin);
+    this.pump = this.runPump(query, skillPlugin, options.resume !== undefined);
   }
 
   /**
@@ -476,10 +541,19 @@ export class ThreadRuntime {
     }
   }
 
-  private async runPump(query: Query, skillPlugin: SkillPlugin | undefined): Promise<void> {
+  private async runPump(query: Query, skillPlugin: SkillPlugin | undefined, restoreTasks: boolean): Promise<void> {
     try {
       for await (const message of query) {
         if (message.type === "prompt_suggestion" && this.query !== query) continue;
+        // A resumed session may update an existing task before it lists any.
+        // Defer the single cached read until the first relevant main-chain use.
+        if (restoreTasks && message.type === "assistant" && !message.parent_tool_use_id
+            && this.progress.needsTaskState(message.message)) {
+          restoreTasks = false;
+          const plan = await this.host.previousTasks?.(this.threadId).catch(() => undefined);
+          if (this.query !== query) return;
+          this.progress.restoreTasks(plan);
+        }
         this.onMessage(message);
       }
     } catch (error) {
@@ -489,6 +563,7 @@ export class ThreadRuntime {
       if (this.query === query) {
         logger.debug("claude.exit", { thread: this.threadId, pid: this.pid ?? null, openTurns: this.openTurns().length });
         // 主动关闭时已按原因记过；剩下的是进程自己退出（崩溃或被结束）。
+        this.progress.stop();
         this.dropBackgroundTasks("exited");
         this.cliActive = false;
         this.continuation = undefined;
@@ -516,15 +591,32 @@ export class ThreadRuntime {
     }
   }
 
-  private async stopQuery(reason: StopReason): Promise<void> {
+  private async stopQuery(reason: StopReason): Promise<StopReason> {
     this.suggestionTurnId = undefined;
     this.promptSuggestionsEnabled = false;
+    const stopping = this.stopping;
+    if (stopping) {
+      if (reason === "yield" || reason === "close") stopping.reason = reason;
+      await stopping.done;
+      return stopping.reason;
+    }
     const query = this.query;
-    if (!query) return;
+    const pump = this.pump;
+    if (!query || !pump) return reason;
+    const pending = { reason, done: pump };
+    this.stopping = pending;
     this.dropBackgroundTasks(reason);
-    this.input?.close();
-    query.close();
-    await this.pump;
+    // 停止接收用户输入，等待输出流清理完毕后才能启动下一进程。
+    const input = this.input;
+    this.input = undefined;
+    try {
+      input?.close();
+      query.close();
+      await pump;
+      return pending.reason;
+    } finally {
+      this.stopping = undefined;
+    }
   }
 
   /**
@@ -593,6 +685,7 @@ export class ThreadRuntime {
       id,
       this.threadId,
       this.emit,
+      this.progress,
       store ? (proposalId) => store.isTaskProposal(this.threadId, proposalId) : undefined,
     );
   }
@@ -601,16 +694,25 @@ export class ThreadRuntime {
     const record = message as unknown as Record<string, unknown>;
     this.trace(record);
     // 子代理内部的消息不进主时间线（历史侧同样只取主链）。
-    if (record.parent_tool_use_id) return;
+    if (record.parent_tool_use_id) {
+      if (!record.isReplay) this.progress.child(record);
+      return;
+    }
     switch (message.type) {
       case "stream_event":
         this.turnFor(record).onStreamEvent(record.event as Record<string, unknown>);
         return;
-      case "assistant":
-        this.turnFor(record).onAssistant(record.message as Record<string, unknown>, this.threadId);
+      case "assistant": {
+        const turn = this.turnFor(record);
+        if (!record.isReplay) this.progress.assistant(turn.id, record.message);
+        turn.onAssistant(record.message as Record<string, unknown>, this.threadId);
         return;
+      }
       case "user":
-        if (!record.isReplay) this.current?.onUserMessage(record.message as Record<string, unknown>);
+        if (!record.isReplay) {
+          this.progress.user(record.message, record.tool_use_result);
+          this.current?.onUserMessage(record.message as Record<string, unknown>);
+        }
         return;
       case "result": {
         this.suggestionTurnId = undefined;
@@ -678,6 +780,9 @@ export class ThreadRuntime {
         return;
       }
       case "system":
+        if (!record.isReplay && (!record.session_id || record.session_id === this.threadId)) {
+          this.progress.event(record, this.current?.id);
+        }
         if (record.subtype === "compact_boundary") this.turnFor(record).onCompactBoundary(String(record.uuid));
         else if (record.subtype === "init") {
           // 字段只在有终端专用命令时出现，缺省即为空。
@@ -733,8 +838,14 @@ export class ThreadRuntime {
         toolName,
         input,
         toolUseID: context.toolUseID,
-        // 会话授权建议可能增加可写目录或网络范围，受限档位只能批准本次调用。
-        ...(this.settings.executionPolicy.type === "dangerFullAccess" && context.suggestions ? { suggestions: context.suggestions } : {}),
+        member: this.progress.approval(context.agentID, context.toolUseID),
+        // 会话授权建议可能增加可写目录或网络范围，受限档位、auto 未经分类器检查或 CLI 明确抑制持久规则时只能批准本次调用。
+        ...(this.settings.executionPolicy.type === "dangerFullAccess"
+          && !context.autoModeUnchecked
+          && !context.suppressAlwaysAllowRule
+          && context.suggestions
+          ? { suggestions: context.suggestions }
+          : {}),
         ...(context.decisionReason ? { decisionReason: context.decisionReason } : {}),
         ...(context.blockedPath ? { blockedPath: context.blockedPath } : {}),
       },

@@ -33,18 +33,39 @@ func TestBuildEnvStripsAntigravityDesktopVariables(t *testing.T) {
 	}
 }
 
+func TestAgyHomeMatchesAcrossProbeAndResidentAdapter(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	absolute := t.TempDir()
+	for value, want := range map[string]string{
+		"~":             home,
+		"~/account one": filepath.Join(home, "account one"),
+		absolute:        absolute,
+	} {
+		custom := map[string]string{"HOME": value}
+		probe := BuildEnv(custom)
+		resident := BuildEnv(BuildEnvMap(custom))
+		if AgyAccountHome(probe) != want || AgyAccountHome(resident) != want || AgyAuthCacheKey(probe) != AgyAuthCacheKey(resident) {
+			t.Fatal("inconsistent Antigravity account home")
+		}
+	}
+}
+
 func TestParseAdapterCapabilitiesAndVersionGate(t *testing.T) {
 	caps, err := ParseAdapterCapabilities([]byte(`{
 		"name":"mimi-agy-adapter",
 		"version":"0.1.0",
 		"methods":["initialize","thread/list","turn/start","slashCommand/list"],
 		"fullAccess":true,
+		"preserveThreadPermissions":true,
 		"agy":{"minimumVersion":"1.5.0"}
 	}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !caps.FullAccess || !caps.Supports("slashCommand/list") {
+	if !caps.FullAccess || !caps.PreserveThreadPermissions || !caps.Supports("slashCommand/list") {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 	if !caps.AgySupported("1.5.10") || caps.AgySupported("1.4.9") {
@@ -101,9 +122,21 @@ while [ $# -gt 0 ]; do
           echo "Error: Please sign in to view available models. Launch the CLI without arguments to sign in." >&2
           exit 1
           ;;
+        suspended)
+          echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
+          exit 1
+          ;;
+        suspended_with_signin)
+          echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
+          echo "Please sign in to view available models." >&2
+          exit 1
+          ;;
+        ordinary_403)
+          echo "PERMISSION_DENIED (code 403): Permission denied by the service." >&2
+          exit 1
+          ;;
         slow)
-          /bin/sleep 2
-          exit 0
+          exec /bin/sleep 2
           ;;
         *)
           echo "unexpected upstream failure" >&2
@@ -142,6 +175,26 @@ exit 2
 	state, msg = CheckAgyAuthStatus(context.Background(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=unknown"))
 	if state != AgyAuthUnknown || !strings.Contains(msg, "unexpected upstream failure") {
 		t.Fatalf("expected unknown on generic error, got state=%s msg=%q", state, msg)
+	}
+
+	const denialLine = "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."
+	state, msg, suspended := ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended"))
+	if state != AgyAuthUnknown || msg != denialLine || !suspended {
+		t.Fatalf("suspended: got state=%s msg=%q suspended=%v, want unknown + CLI first line + suspended=true", state, msg, suspended)
+	}
+	pubState, pubMsg := CheckAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended"))
+	if pubState != AgyAuthUnknown || pubMsg != denialLine {
+		t.Fatalf("CheckAgyAuthStatus(suspended): got state=%s msg=%q, want unknown + %q", pubState, pubMsg, denialLine)
+	}
+
+	state, msg, suspended = ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended_with_signin"))
+	if state != AgyAuthSignedOut || !strings.Contains(msg, "尚未登录") || !suspended {
+		t.Fatalf("suspended_with_signin: got state=%s msg=%q suspended=%v", state, msg, suspended)
+	}
+
+	state, msg, suspended = ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=ordinary_403"))
+	if state != AgyAuthUnknown || msg != "PERMISSION_DENIED (code 403): Permission denied by the service." || suspended {
+		t.Fatalf("ordinary_403: got state=%s msg=%q suspended=%v", state, msg, suspended)
 	}
 
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)

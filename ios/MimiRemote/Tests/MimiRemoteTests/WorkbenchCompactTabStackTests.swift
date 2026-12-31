@@ -5,7 +5,7 @@ import XCTest
 
 /// 紧凑布局下每个 Tab 只保留路由当前指向的详情栈。程序化跳转把用户带离某个 Tab 后，
 /// 再点回来必须是列表，不能恢复一个早已离开的旧会话（#787）。
-final class WorkbenchCompactTabStackTests: XCTestCase {
+final class WorkbenchCompactTabStackTests: XCTestCase, HostedAccessibilityQuerying {
     func testNotificationFromWorkspaceDetailLeavesWorkspaceTabOnList() {
         var state = WorkbenchNavigationState(
             route: .session(id: "workspace-session", source: .workspaces)
@@ -474,6 +474,706 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
     }
 
     @MainActor
+    func testNarrowIPadWorkbenchUsesSingleCanvasWithoutBottomTabBar() throws {
+        let suite = "CompactSingleCanvasShellTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = TestKeychainOperations()
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+        let conversationStore = ConversationStore()
+        let logStore = LogStore()
+        let tailcat = TailcatExperimentController(appStore: appStore)
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: logStore,
+            tailcatExperimentController: tailcat
+        )
+        appStore.enterDebugWorkbenchWithoutPairing()
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        sessionStore.applyDebugWorkbenchUISeedIfNeeded()
+        sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
+        sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
+        let theme = ThemeStore(defaults: defaults)
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
+        let settingsNavigation = SettingsNavigationState()
+        let root = UnifiedWorkbenchShell(
+            showingInspector: .constant(false),
+            restorationRoute: .constant(.sessions),
+            settingsNavigation: settingsNavigation
+        )
+        .frame(width: 744)
+        .environment(\.horizontalSizeClass, .regular)
+        .environment(\.accessibilityEnabled, true)
+        .defaultAppStorage(defaults)
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(conversationStore)
+        .environmentObject(logStore)
+        .environmentObject(SessionContextStore())
+        .environmentObject(theme)
+        .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
+        .environmentObject(SessionNotificationResponseAdapter())
+        .environmentObject(HostStatusStore())
+        .environmentObject(tailcat)
+        .environmentObject(LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: PushInstallationIdentityStore(keychain: keychain)
+        ))
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1_133)
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+
+        func visibleTabBars(in view: UIView) -> [UITabBar] {
+            guard !view.isHidden, view.alpha > 0.01 else { return [] }
+            if let bar = view as? UITabBar, !bar.bounds.isEmpty { return [bar] }
+            return view.subviews.flatMap { visibleTabBars(in: $0) }
+        }
+
+        func tabControllers(in controller: UIViewController) -> [UITabBarController] {
+            (controller as? UITabBarController).map { [$0] } ?? controller.children.flatMap { tabControllers(in: $0) }
+        }
+
+        func navigationControllers(in controller: UIViewController) -> [UINavigationController] {
+            let own = (controller as? UINavigationController).map { [$0] } ?? []
+            return own + controller.children.flatMap { navigationControllers(in: $0) }
+        }
+
+        let dockIDs: Set<String> = ["compact.dock", "compact.dock.me", "compact.dock.search", "compact.dock.newSession"]
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            host.view.layoutIfNeeded()
+            if findAccessibilityElements(identifiers: dockIDs, in: host.view).count == dockIDs.count,
+               !navigationControllers(in: host).isEmpty {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        host.view.layoutIfNeeded()
+
+        XCTAssertTrue(visibleTabBars(in: host.view).isEmpty, "紧凑单画布不得渲染底部 Tab 栏")
+        XCTAssertTrue(tabControllers(in: host).isEmpty, "紧凑单画布不再嵌套 UITabBarController")
+        XCTAssertEqual(navigationControllers(in: host).count, 1, "紧凑单画布应由单一 NavigationStack 承载")
+        let chrome = findAccessibilityElements(
+            identifiers: dockIDs.union(["compact.topBar", "compact.topBar.me", "compact.topBar.devices"]), in: host.view
+        )
+        XCTAssertEqual(Set(chrome.keys), dockIDs, "紧凑画布应挂载完整底栏，且不再渲染旧顶栏")
+        XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 0), 88)
+        XCTAssertEqual(CompactBottomDockMetrics.bottomChromeClearance(bottomSafeAreaInset: 34), 106)
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: false),
+            -6
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 20, isSearchFocused: false),
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 44, isSearchFocused: false),
+            -6
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 0, isSearchFocused: false),
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 34, isSearchFocused: true),
+            8
+        )
+        XCTAssertEqual(
+            CompactBottomDockMetrics.resolvedBottomPadding(bottomSafeAreaInset: 300, isSearchFocused: false),
+            8
+        )
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 25), 10)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 15), 5)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 0), 0)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 300), 0)
+    }
+
+    func testCompactDockMeAttentionPolicyCoversAllHostAndConnectionStates() {
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: true,
+                connectionStatus: .idle,
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            ),
+            "未配对主机时「我的」入口应亮提醒微点"
+        )
+
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .testing,
+                isEstablishingConnection: true,
+                isNetworkUnavailable: true,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            ),
+            "网络不可用应优先于连接预热窗口展示提醒微点"
+        )
+
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .testing,
+                isEstablishingConnection: true,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: true,
+                requiresRePairing: false
+            )
+        )
+
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: true
+            )
+        )
+
+        XCTAssertFalse(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .failed("preflight"),
+                isEstablishingConnection: true,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            ),
+            "预热窗口期间不提前误报断线微点"
+        )
+
+        XCTAssertFalse(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .testing,
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            )
+        )
+
+        XCTAssertTrue(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .failed("timeout"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            )
+        )
+
+        XCTAssertFalse(
+            CompactDockMeAttentionPolicy.showsWarningDot(
+                hasNoConfiguredHost: false,
+                connectionStatus: .connected("ok"),
+                isEstablishingConnection: false,
+                isNetworkUnavailable: false,
+                hasConnectionTermination: false,
+                requiresRePairing: false
+            )
+        )
+    }
+
+    func testCompactDockLayoutPolicyCoversGlobalSearchPlaceholderAndFilterMenu() {
+        XCTAssertEqual(
+            CompactDockLayoutPolicy.searchPlaceholder(mode: .all),
+            L10n.text("ui.search_session")
+        )
+        XCTAssertEqual(
+            CompactDockLayoutPolicy.searchPlaceholder(mode: .workspace),
+            L10n.text("ui.search_session")
+        )
+
+        XCTAssertTrue(CompactDockLayoutPolicy.showsFilterMenu(mode: .all, isSearchFocused: false))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .all, isSearchFocused: true))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .workspace, isSearchFocused: false))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(mode: .workspace, isSearchFocused: true))
+    }
+
+    func testCompactCrossProjectAttentionOnlyLightsUpInWorkspaceModeForOtherProjects() {
+        let now = Date(timeIntervalSince1970: 1_782_900_000)
+        let currentWaiting = makeSession(
+            id: "s-current-wait",
+            projectID: "proj-a",
+            title: "Current approval",
+            status: SessionStatus.waitingForApproval.rawValue,
+            source: "codex",
+            recencyAt: now
+        )
+        let otherWaiting = makeSession(
+            id: "s-other-wait",
+            projectID: "proj-b",
+            title: "Other input",
+            status: SessionStatus.waitingForInput.rawValue,
+            source: "codex",
+            recencyAt: now
+        )
+        let otherStaleFailed = makeSession(
+            id: "s-other-old-fail",
+            projectID: "proj-b",
+            title: "Old fail",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            recencyAt: now.addingTimeInterval(-(SessionAttentionPolicy.failedAttentionWindow + 60))
+        )
+        let otherRecentFailed = makeSession(
+            id: "s-other-recent-fail",
+            projectID: "proj-b",
+            title: "Recent fail",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            recencyAt: now.addingTimeInterval(-300)
+        )
+
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .all,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherWaiting],
+                now: now
+            ),
+            "已在「全部」模式下不需要跨项目提醒点"
+        )
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: true,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherWaiting],
+                now: now
+            )
+        )
+        XCTAssertFalse(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [currentWaiting, otherStaleFailed],
+                now: now
+            ),
+            "仅当前项目待处理或其他项目已过 12h 失败窗口时不亮红点"
+        )
+        XCTAssertTrue(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [currentWaiting, otherWaiting],
+                now: now
+            )
+        )
+        XCTAssertTrue(
+            CompactCrossProjectAttentionPolicy.hasCrossProjectAttention(
+                mode: .workspace,
+                hasNoConfiguredHost: false,
+                currentWorkspaceID: "proj-a",
+                sessions: [otherRecentFailed],
+                now: now
+            )
+        )
+    }
+
+    @MainActor
+    func testCompactBottomDockBarRendersPairedAndUnpairedStatesWithinCompactHeight() throws {
+        let suite = "CompactBottomDockBarTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let keychain = TestKeychainOperations()
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore()
+        )
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+        let bridge = CompactSingleCanvasBridge()
+
+        func makeDock(mode: CompactCanvasMode) -> some View {
+            CompactBottomDockBar(
+                mode: mode,
+                tokens: tokens,
+                bridge: bridge,
+                onOpenMe: {},
+                onOpenDevicesForReconnect: {},
+                onCreateDraftSession: {}
+            )
+            .environmentObject(appStore)
+            .environmentObject(sessionStore)
+            .environmentObject(themeStore)
+            .environment(\.colorScheme, .light)
+            .environment(\.accessibilityEnabled, true)
+        }
+
+        // 1. 未配对态：仅左下保留「我的」按钮，隐藏搜索与新建按钮。
+        let unpairedView = makeDock(mode: .all)
+        let unpairedSize = UIHostingController(rootView: unpairedView)
+            .sizeThatFits(in: CGSize(width: 393, height: 140))
+        XCTAssertGreaterThanOrEqual(unpairedSize.height, CompactBottomDockMetrics.controlSize)
+        XCTAssertLessThanOrEqual(unpairedSize.height, 80)
+        try withHostedView(unpairedView, size: CGSize(width: 393, height: 100)) { rootView in
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.me", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.search", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
+        }
+
+        // 2. 已配对态 `.all`：渲染三段浮栏与内嵌筛选菜单。
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "dock-test", displayName: "Mac Studio", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        sessionStore.applyDebugWorkbenchUISeedIfNeeded()
+        let pairedAllView = makeDock(mode: .all)
+        let pairedAllSize = UIHostingController(rootView: pairedAllView)
+            .sizeThatFits(in: CGSize(width: 393, height: 140))
+        XCTAssertGreaterThanOrEqual(pairedAllSize.height, CompactBottomDockMetrics.controlSize)
+        XCTAssertLessThanOrEqual(pairedAllSize.height, 80)
+        try withHostedView(pairedAllView, size: CGSize(width: 393, height: 100)) { rootView in
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.me", in: rootView))
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.search", in: rootView))
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.filter", in: rootView))
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
+        }
+
+        // 3. 已配对态 `.workspace` 聚焦搜索：收起左右两钮、显示取消，不再弹多余作用域浮条。
+        bridge.activeWorkspaceID = sessionStore.sidebarProjects.first?.id
+        bridge.isSearchFocused = true
+        sessionStore.sessionSearchQuery = "review"
+        let focusedWorkspaceView = makeDock(mode: .workspace)
+        let focusedSize = UIHostingController(rootView: focusedWorkspaceView)
+            .sizeThatFits(in: CGSize(width: 393, height: 140))
+        XCTAssertGreaterThanOrEqual(focusedSize.height, CompactBottomDockMetrics.controlSize)
+        XCTAssertLessThanOrEqual(focusedSize.height, 80, "极简全局搜索聚焦态仍为单行浮栏，不得额外撑高")
+        try withHostedView(focusedWorkspaceView, size: CGSize(width: 393, height: 100)) { rootView in
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.search", in: rootView))
+            XCTAssertTrue(self.findAccessibilityIdentifier("compact.dock.searchCancel", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.scope", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.me", in: rootView))
+            XCTAssertFalse(self.findAccessibilityIdentifier("compact.dock.newSession", in: rootView))
+        }
+    }
+
+    @MainActor
+    func testCompactBottomDockSitsAtNativeBottomBarMarginWith34ptSafeArea() async throws {
+        let suite = "CompactDockBottomMargin.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let appStore = makeIsolatedAppStore()
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "dock-margin", displayName: "Mac Studio", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        let conversationStore = ConversationStore()
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore()
+        )
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .dark)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+        func measureDockDistanceFromBottom(isSearchFocused: Bool) async throws -> CGFloat {
+            let bridge = CompactSingleCanvasBridge()
+            bridge.activeCanvasMode = .all
+            bridge.isSearchFocused = isSearchFocused
+
+            let root = Color.clear
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    CompactBottomDockBar(
+                        mode: .all,
+                        tokens: tokens,
+                        bridge: bridge,
+                        bottomSafeAreaInset: 34,
+                        onOpenMe: {},
+                        onOpenDevicesForReconnect: {},
+                        onCreateDraftSession: {}
+                    )
+                }
+                .environmentObject(appStore)
+                .environmentObject(sessionStore)
+                .environmentObject(themeStore)
+                .environment(\.colorScheme, .dark)
+
+            let host = UIHostingController(rootView: root)
+            host.additionalSafeAreaInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.overrideUserInterfaceStyle = .dark
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            host.view.frame = window.bounds
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+
+            func findTextField(in view: UIView) -> UITextField? {
+                if let field = view as? UITextField { return field }
+                for child in view.subviews {
+                    if let found = findTextField(in: child) { return found }
+                }
+                return nil
+            }
+
+            let searchField = try XCTUnwrap(findTextField(in: host.view))
+            let searchFrame = searchField.convert(searchField.bounds, to: window)
+            let dockBottomEdge = searchFrame.midY + CompactBottomDockMetrics.controlSize / 2
+            return window.bounds.maxY - dockBottomEdge
+        }
+
+        // 34pt 安全区借用 6pt -> 列表底栏底边落在距物理屏底 28pt，与会话详情输入栏（38pt）解耦。
+        let unfocusedDistance = try await measureDockDistanceFromBottom(isSearchFocused: false)
+        XCTAssertEqual(unfocusedDistance, 28, accuracy: 2.5)
+
+        // 搜索聚焦态：不再借用安全区，恢复 8pt 正留白（34 + 8 = 42pt）。
+        let focusedDistance = try await measureDockDistanceFromBottom(isSearchFocused: true)
+        XCTAssertEqual(focusedDistance, 42, accuracy: 2.5)
+    }
+
+    @MainActor
+    func testCompactSingleCanvasBridgeMutationsDoNotInvalidateOwningShell() throws {
+        final class EvaluationCounter {
+            var shellEvaluations = 0
+            var childEvaluations = 0
+            var bridge: CompactSingleCanvasBridge?
+        }
+
+        struct ReaderChild: View {
+            let bridge: CompactSingleCanvasBridge
+            let counter: EvaluationCounter
+
+            var body: some View {
+                let _ = (counter.childEvaluations += 1)
+                let summary = "\(bridge.statusFilterRawValue)-\(bridge.workspaceFilterID)-\(bridge.isSearchFocused)-\(bridge.activeWorkspaceID ?? "")-\(bridge.refreshRequestToken?.uuidString ?? "")"
+                Text(summary)
+            }
+        }
+
+        struct OwningShellHarness: View {
+            @State private var bridge = CompactSingleCanvasBridge()
+            let counter: EvaluationCounter
+
+            var body: some View {
+                let _ = {
+                    counter.shellEvaluations += 1
+                    counter.bridge = bridge
+                }()
+                ReaderChild(bridge: bridge, counter: counter)
+            }
+        }
+
+        let counter = EvaluationCounter()
+        try withHostedView(OwningShellHarness(counter: counter), size: CGSize(width: 320, height: 120)) { _ in
+            let bridge = try XCTUnwrap(counter.bridge)
+            let baselineShell = counter.shellEvaluations
+            let baselineChild = counter.childEvaluations
+
+            bridge.isSearchFocused = true
+            bridge.activeWorkspaceID = "proj-a"
+            bridge.statusFilterRawValue = SessionLibraryStatusFilter.active.rawValue
+            bridge.workspaceFilterID = "proj-a"
+            bridge.refreshRequestToken = UUID()
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            XCTAssertGreaterThan(counter.childEvaluations, baselineChild, "读取桥接属性的子视图应响应更新")
+            XCTAssertEqual(counter.shellEvaluations, baselineShell, "仅持有并向下传递桥接对象的壳层不得因搜索或筛选变更重绘")
+        }
+    }
+
+    @MainActor
+    func testPhoneFloatingCapsuleHeaderRendersLocalDraftTargetMenuAndRevertsAfterConversion() throws {
+        let suite = "PhoneFloatingHeaderDraftTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let keychain = TestKeychainOperations()
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "draft-header", displayName: "Mac Studio", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore()
+        )
+        sessionStore.applyDebugWorkbenchUISeedIfNeeded()
+        let themeStore = ThemeStore(defaults: defaults)
+        let tokens = themeStore.tokens(for: .light)
+
+        _ = sessionStore.beginCompactDraftSession(
+            preferredProjectID: sessionStore.sidebarProjects.first?.id,
+            preferredRuntimeProvider: "codex",
+            defaults: defaults
+        )
+        let draftSession = try XCTUnwrap(sessionStore.selectedSession)
+        XCTAssertTrue(draftSession.isLocalDraft)
+
+        let data = SessionNavigationTitleDisplayData(
+            title: draftSession.title,
+            subtitle: "",
+            showsStatus: false,
+            subtitleColor: tokens.tertiaryText,
+            subtitleFont: themeStore.uiFont(.caption2, weight: .medium),
+            accessibilityValue: "",
+            workspaceIcon: .emoji("🐱")
+        )
+
+        let draftHeader = PhoneSessionFloatingCapsuleHeader(
+            data: data,
+            tokens: tokens,
+            availableWidth: 393,
+            isMenuDisabled: false,
+            draftSession: draftSession,
+            onBack: {},
+            onOpenOtherWorkspaceForDraft: {},
+            moreMenuContent: { Button("Refresh") {} }
+        )
+        .environmentObject(sessionStore)
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+        .environment(\.accessibilityEnabled, true)
+
+        try withHostedView(draftHeader, size: CGSize(width: 393, height: 100)) { rootView in
+            XCTAssertTrue(
+                self.findAccessibilityIdentifier("localDraft.targetMenu", in: rootView),
+                "本地草稿态悬浮顶栏应内嵌目标工作区与助手菜单"
+            )
+        }
+
+        let convertedHeader = PhoneSessionFloatingCapsuleHeader(
+            data: data,
+            tokens: tokens,
+            availableWidth: 393,
+            isMenuDisabled: false,
+            draftSession: nil,
+            onBack: {},
+            moreMenuContent: { Button("Refresh") {} }
+        )
+        .environmentObject(sessionStore)
+        .environmentObject(themeStore)
+        .environment(\.colorScheme, .light)
+        .environment(\.accessibilityEnabled, true)
+
+        try withHostedView(convertedHeader, size: CGSize(width: 393, height: 100)) { rootView in
+            XCTAssertTrue(
+                self.findAccessibilityIdentifier("sessionDetail.title", in: rootView),
+                "草稿转正后悬浮顶栏应恢复普通标题胶囊"
+            )
+            XCTAssertFalse(self.findAccessibilityIdentifier("localDraft.targetMenu", in: rootView))
+        }
+    }
+
+    @MainActor
+    private func withHostedView<Content: View>(
+        _ view: Content,
+        size: CGSize,
+        body: (UIView) throws -> Void
+    ) throws {
+        let bounds = CGRect(origin: .zero, size: size)
+        let host = UIHostingController(rootView: view)
+        let window: UIWindow
+        let previousKeyWindow: UIWindow?
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            previousKeyWindow = scene.keyWindow
+            window = UIWindow(windowScene: scene)
+            window.frame = bounds
+        } else {
+            previousKeyWindow = nil
+            window = UIWindow(frame: bounds)
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+        host.view.frame = bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        host.view.layoutIfNeeded()
+        try body(host.view)
+    }
+
+    @MainActor
+    private func findAccessibilityIdentifier(_ id: String, in root: UIView) -> Bool {
+        findAccessibilityElement(identifier: id, in: root) != nil
+    }
+
+    func testCompactSingleCanvasPathAggregatesActiveSessionOrSubagentStack() {
+        var state = WorkbenchNavigationState(route: .sessions)
+        XCTAssertEqual(state.compactCanvasMode, .all)
+        XCTAssertTrue(state.compactSingleCanvasPath.isEmpty)
+
+        _ = state.reduce(.open(.workspaces, source: nil), usesCompactNavigation: true, selectedSessionID: nil)
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+        XCTAssertTrue(state.compactSingleCanvasPath.isEmpty)
+
+        _ = state.reduce(
+            .open(.session("ws-1"), source: .workspaces),
+            usesCompactNavigation: true,
+            selectedSessionID: nil
+        )
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("ws-1")])
+        XCTAssertEqual(state.compactCanvasMode, .workspace)
+
+        _ = state.reduce(
+            .open(.subagent(parentID: "ws-1", childID: "child-1"), source: .workspaces),
+            usesCompactNavigation: true,
+            selectedSessionID: "ws-1"
+        )
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("ws-1"), .subagent(parentID: "ws-1", childID: "child-1")])
+        XCTAssertEqual(state.visibleSessionID(usesCompactNavigation: true), "child-1")
+
+        _ = state.reduce(
+            .selectionCommitted(SessionSelectionCommit(
+                sequence: 2,
+                projectID: "proj",
+                sessionID: "notif-1",
+                reason: .notification
+            )),
+            usesCompactNavigation: true,
+            selectedSessionID: "notif-1"
+        )
+        XCTAssertEqual(state.compactCanvasMode, .all)
+        XCTAssertEqual(state.compactSingleCanvasPath, [.session("notif-1")])
+    }
+
+    @MainActor
     func testReadOnlySubagentDestinationHidesBottomTabBarOnPhone() throws {
         let defaultsSuite = "ReadOnlySubagentTabBarTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
@@ -590,7 +1290,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
     }
 
     @MainActor
-    func testPhoneSessionNavigationTitleShowsWorkspaceIconOnlyOnPhoneWithProject() {
+    func testSessionNavigationTitleShowsWorkspaceIconOnFloatingCapsuleHeader() {
         let phoneLayout = WorkbenchLayout(
             containerWidth: 402,
             horizontalSizeClass: .compact,
@@ -628,19 +1328,19 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
                 projectID: nil
             )
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             SessionNavigationTitlePresentation.showsWorkspaceIcon(
                 layout: compactPadLayout,
                 projectID: "proj_mimi"
             ),
-            "窄窗 iPad 顶栏保持原有纯文字排版"
+            "窄窗 iPad 悬浮顶栏与 iPhone 一样显示工作区图标"
         )
         XCTAssertFalse(
             SessionNavigationTitlePresentation.showsWorkspaceIcon(
                 layout: widePadLayout,
                 projectID: "proj_mimi"
             ),
-            "宽屏 iPad 顶栏保持原有纯文字排版"
+            "宽屏 iPad 仍用系统导航栏，标题保持纯文字"
         )
     }
 
@@ -671,9 +1371,9 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         )
 
         XCTAssertTrue(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: phoneLayout))
-        XCTAssertFalse(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: compactPadLayout), "窄窗 iPad 不启用悬浮玻璃顶栏")
-        XCTAssertFalse(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: miniPortraitPadLayout), "竖屏 iPad mini 不启用悬浮玻璃顶栏")
-        XCTAssertFalse(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: widePadLayout), "宽屏 iPad 不启用悬浮玻璃顶栏")
+        XCTAssertTrue(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: compactPadLayout), "窄窗 iPad 与 iPhone 一样启用悬浮玻璃顶栏")
+        XCTAssertTrue(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: miniPortraitPadLayout), "竖屏 iPad mini 与 iPhone 一样启用悬浮玻璃顶栏")
+        XCTAssertFalse(PhoneSessionFloatingCapsuleMetrics.isEnabled(layout: widePadLayout), "宽屏 iPad 保留系统导航栏，不替换侧栏与检查器入口")
 
         // 三件等高（44pt），中间胶囊与左右按钮最小间距 8pt，最大宽度按 min(304, 可用宽度) 兜底。
         XCTAssertEqual(PhoneSessionFloatingCapsuleMetrics.itemHeight, 44)
@@ -1004,16 +1704,16 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             SessionListTopChromeLayout.usesPhoneSingleRowHeader(
                 usesCompactNavigation: true,
                 hasBottomTabBar: true,
-                hasHostSwitcher: true,
+                isPhone: true,
                 isAccessibilityTextSize: false
             ),
-            "iPhone 常规字号应启用单行极简三件式顶栏"
+            "iPhone 隐藏设备按钮后，常规字号仍应将搜索和新建放在同一行"
         )
         XCTAssertFalse(
             SessionListTopChromeLayout.usesPhoneSingleRowHeader(
                 usesCompactNavigation: true,
                 hasBottomTabBar: true,
-                hasHostSwitcher: true,
+                isPhone: true,
                 isAccessibilityTextSize: true
             ),
             "AX 超大字号应回退两行以免挤压搜索输入宽度"
@@ -1022,16 +1722,16 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             SessionListTopChromeLayout.usesPhoneSingleRowHeader(
                 usesCompactNavigation: true,
                 hasBottomTabBar: true,
-                hasHostSwitcher: false,
+                isPhone: false,
                 isAccessibilityTextSize: false
             ),
-            "紧凑 iPad（无内嵌设备入口）保持既有工具栏布局"
+            "紧凑 iPad 即使有底栏也保持既有工具栏布局"
         )
         XCTAssertFalse(
             SessionListTopChromeLayout.usesPhoneSingleRowHeader(
                 usesCompactNavigation: false,
                 hasBottomTabBar: false,
-                hasHostSwitcher: false,
+                isPhone: false,
                 isAccessibilityTextSize: false
             ),
             "宽屏 iPad 保持既有工具栏搜索布局"
@@ -1380,5 +2080,245 @@ private struct ReadOnlySubagentTabBarHost: View {
                 onClose: {}
             )
         }
+    }
+}
+
+// 预览点开与联机页提交同处主线程，按两者可能交错的顺序检查实际切页条件。
+extension SessionIndexDiskCacheTests {
+    private func previewNavigationFixture() -> (SessionStore, AgentSession) {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            webSocketFactory: { MockWebSocketClient() }
+        )
+        let workspace = AgentWorkspace(project: makeProject(id: "navigation"))
+        store.recentWorkspaces = [workspace]
+        var row = makeSession(
+            id: "cached", projectID: workspace.id, title: "Preview", status: "idle",
+            source: "codex", runtimeProvider: "codex"
+        )
+        row.sessionIndexPreviewOrigin = store.sessionIndexPreviewOrigin
+        row.canAcceptDirectInput = false
+        store.setCachedPreviewSessionIDs([row.id])
+        store.sessions = [row]
+        return (store, row)
+    }
+
+    func testRemovedPreviewCannotLeaveBlankDetailOrReplaceExistingSelection() async throws {
+        for compact in [true, false] {
+            for source in [WorkbenchRootPage.sessions, .workspaces] {
+                let (store, row) = previewNavigationFixture()
+                let previous = makeSession(
+                    id: "previous", projectID: row.projectID, title: "Previous", status: "idle", source: "codex"
+                )
+                if !compact {
+                    store.sessions.append(previous)
+                    _ = store.commitSelection(projectID: row.projectID, sessionID: previous.id, reason: .userOpen)
+                }
+                let root: WorkbenchRestorationRoute = source == .sessions ? .sessions : .workspaces
+                let original = WorkbenchNavigationState(
+                    route: compact ? root : .session(id: previous.id, source: source)
+                )
+                let lease = store.currentSelectionLease()
+                var proposed = original
+                let effect = proposed.reduce(
+                    .open(.session(row.id), source: source), usesCompactNavigation: compact,
+                    selectedSessionID: lease.sessionID, usesPhoneIntegratedBottomChrome: compact
+                )
+                XCTAssertFalse(proposed.canPresentSessionDetail(selectedSessionID: lease.sessionID))
+                let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+                    effect: effect, preferred: compact ? row : nil, navigation: original, store: store
+                ))
+                store.sessions.removeAll { $0.id == row.id }
+                var displayed = original
+                await attempt.perform(in: store, navigation: original) { displayed = proposed }
+                XCTAssertEqual(displayed, original)
+                XCTAssertEqual(store.currentSelectionLease(), lease)
+                XCTAssertNil(store.sessionsByID[row.id])
+            }
+        }
+    }
+
+    func testDelayedPreviewRespectsNewNavigationNotificationSelectionAndHost() async throws {
+        let (store, row) = previewNavigationFixture()
+        let original = WorkbenchNavigationState(route: .sessions)
+        func capture() throws -> WorkbenchSessionOpen {
+            try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: row, navigation: original, store: store
+            ))
+        }
+        let first = try capture()
+        store.notificationNavigation.userNavigated()
+        await first.perform(in: store, navigation: original) { XCTFail("再次点击后旧任务不能切页") }
+        let second = try capture()
+        let intent = store.notificationNavigation.accept()
+        await second.perform(in: store, navigation: original) { XCTFail("不能覆盖后到的通知") }
+        XCTAssertTrue(store.notificationNavigation.isCurrent(intent))
+        let third = try capture()
+        _ = store.commitSelection(projectID: row.projectID, sessionID: "other", reason: .notification)
+        await third.perform(in: store, navigation: original) { XCTFail("不能覆盖已经提交的选择") }
+        XCTAssertEqual(store.selectedSessionID, "other")
+        let fourth = try capture()
+        await fourth.perform(in: store, navigation: .init(route: .workspaces)) { XCTFail("不能替换新路由") }
+        let fifth = try capture()
+        let host = store.appStore.activeHostScope
+        try await store.appStore.clearPairing()
+        XCTAssertNotEqual(store.appStore.activeHostScope, host)
+        await fifth.perform(in: store, navigation: original) { XCTFail("不能把旧点击带到新连接") }
+        XCTAssertEqual(store.selectedSessionID, "other")
+    }
+
+    func testLiveReplacementStillOpensFromCachedRowAndSidebar() async throws {
+        for byID in [true, false] {
+            let (store, row) = previewNavigationFixture()
+            let original = WorkbenchNavigationState(route: .workspaces)
+            let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: byID ? nil : row, navigation: original, store: store
+            ))
+            var live = row
+            live.sessionIndexPreviewOrigin = nil
+            live.title = "Live"
+            store.setCachedPreviewSessionIDs([])
+            store.sessions = [live]
+            var presented = false
+            await attempt.perform(in: store, navigation: original) { presented = true }
+            XCTAssertTrue(presented)
+            XCTAssertEqual(store.selectedSessionID, live.id)
+            XCTAssertEqual(store.sessionsByID[live.id]?.title, live.title)
+        }
+    }
+
+    func testPreviewTapReservesSelectionBeforeColdCatalogMayChooseDefaultWorkspace() async throws {
+        let (store, row) = previewNavigationFixture()
+        let startup = store.currentSelectionLease()
+        let original = WorkbenchNavigationState(route: .sessions)
+        let event = WorkbenchNavigationEvent.open(.session(row.id), source: .sessions)
+        var proposed = original
+        let effect = proposed.reduce(event, usesCompactNavigation: true, selectedSessionID: nil)
+        let commit = WorkbenchNavigationCommit(state: proposed, effect: effect)
+        WorkbenchNavigationLease.observe(event, origin: .user, from: original, commit: commit, store: store)
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: effect, preferred: row, navigation: original, store: store
+        ))
+        if store.isSelectionLeaseCurrent(startup) { store.setSelectedProjectID("other") }
+        var displayed = false
+        await attempt.perform(in: store, navigation: original) { displayed = true }
+        XCTAssertTrue(displayed)
+        XCTAssertEqual(store.selectedSessionID, row.id)
+        XCTAssertEqual(store.selectedProjectID, row.projectID)
+    }
+
+    func testTappingSelectedSidebarSessionAgainCancelsOlderPreviewButUnchangedPathDoesNot() async throws {
+        let (store, preview) = previewNavigationFixture()
+        let live = makeSession(
+            id: "selected", projectID: preview.projectID, title: "Selected", status: "idle", source: "codex"
+        )
+        store.sessions.append(live)
+        _ = store.commitSelection(projectID: live.projectID, sessionID: live.id, reason: .userOpen)
+        let current = WorkbenchNavigationState(route: .session(id: live.id, source: .workspaces))
+        func open(_ id: SessionID) -> WorkbenchNavigationCommit {
+            var next = current
+            let event = WorkbenchNavigationEvent.open(.session(id), source: .workspaces)
+            let effect = next.reduce(event, usesCompactNavigation: false, selectedSessionID: live.id)
+            let commit = WorkbenchNavigationCommit(state: next, effect: effect)
+            WorkbenchNavigationLease.observe(event, origin: .user, from: current, commit: commit, store: store)
+            return commit
+        }
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: open(preview.id).effect, preferred: nil, navigation: current, store: store
+        ))
+        let again = open(live.id)
+        XCTAssertEqual(again.state, current)
+        XCTAssertNil(again.effect)
+        await attempt.perform(in: store, navigation: current) { XCTFail("后点当前行应撤销旧点击") }
+        XCTAssertEqual(store.selectedSessionID, live.id)
+        let lease = WorkbenchNavigationLease(store)
+        WorkbenchNavigationLease.observe(
+            .compactTabChanged(.workspaces), origin: .user, from: current, commit: again, store: store
+        )
+        XCTAssertTrue(lease.isCurrent(in: store))
+    }
+
+    func testVanishedPreviewAfterCompactPopStillFinishesReturningToList() async throws {
+        let (store, row) = previewNavigationFixture()
+        _ = store.commitSelection(projectID: row.projectID, sessionID: "prior", reason: .userOpen)
+        let saved = WorkbenchRestorationRoute.session(id: "prior", source: .workspaces)
+        var popped = WorkbenchNavigationState(route: saved)
+        let event = WorkbenchNavigationEvent.compactPathChanged(tab: .workspaces, path: [])
+        let back = popped.reduce(event, usesCompactNavigation: true, selectedSessionID: "prior")
+        XCTAssertEqual(back, .returnToSessionList)
+        let attempt = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession(row.id), preferred: row, navigation: popped, store: store
+        ))
+        XCTAssertNil(attempt.unfinishedReturn(from: .workspaces))
+        XCTAssertNil(attempt.unfinishedReturn(from: .session(id: "other", source: .workspaces)))
+        store.sessions = []
+        var persisted = saved
+        await attempt.perform(in: store, navigation: popped, missing: {
+            let completion = attempt.unfinishedReturn(from: persisted)
+            XCTAssertEqual(completion?.effect, .returnToSessionList)
+            if let completion {
+                persisted = completion.state.route
+                store.returnToSessionList()
+            }
+        }) {
+            XCTFail("失效会话不能呈现")
+        }
+        XCTAssertEqual(persisted, .workspaces)
+        XCTAssertNil(store.selectedSessionID)
+    }
+
+    func testNewPreviewWinsOverEarlierLiveTapAndPendingCompactReturn() async throws {
+        let (store, preview) = previewNavigationFixture()
+        let live = makeSession(
+            id: "live", projectID: preview.projectID, title: "Online", status: "idle", source: "codex"
+        )
+        store.sessions.append(live)
+        let original = WorkbenchNavigationState(route: .sessions)
+        store.notificationNavigation.observe(.compactPathChanged(tab: .sessions, path: []), origin: .user)
+        let back = WorkbenchNavigationLease(store)
+        func tap(_ row: AgentSession) throws -> WorkbenchSessionOpen {
+            store.notificationNavigation.observe(.open(.session(row.id), source: .sessions), origin: .user)
+            return try XCTUnwrap(WorkbenchSessionOpen(
+                effect: .selectSession(row.id), preferred: row, navigation: original, store: store
+            ))
+        }
+        let first = try tap(live)
+        let last = try tap(preview)
+        XCTAssertFalse(back.isCurrent(in: store))
+        await first.perform(in: store, navigation: original) { XCTFail("不能展示已被后一次点击替代的详情") }
+        XCTAssertNil(store.selectedSessionID)
+        var opened = false
+        await last.perform(in: store, navigation: original) { opened = true }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(store.selectedSessionID, preview.id)
+        XCTAssertTrue(store.isCachedPreviewSession(preview.id))
+    }
+
+    func testMissingSidebarIDCannotOpenDetailAndLatePendingClearAllowsNextTap() async throws {
+        let (store, preview) = previewNavigationFixture()
+        var original = WorkbenchNavigationState(route: .workspaces)
+        _ = original.reduce(
+            .open(.session("prior"), source: .workspaces), usesCompactNavigation: true, selectedSessionID: nil
+        )
+        let missing = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession("missing"), preferred: nil, navigation: original, store: store
+        ))
+        var returned = false
+        await missing.perform(in: store, navigation: original, missing: { returned = true }) {
+            XCTFail("快捷键目标已移除")
+        }
+        XCTAssertTrue(returned)
+        let next = try XCTUnwrap(WorkbenchSessionOpen(
+            effect: .selectSession(preview.id), preferred: preview, navigation: original, store: store
+        ))
+        var finished = original
+        let prior = SessionSelectionCommit(sequence: 1, projectID: preview.projectID, sessionID: "prior", reason: .userOpen)
+        _ = finished.reduce(.selectionCommitted(prior), usesCompactNavigation: true, selectedSessionID: "prior")
+        XCTAssertNotEqual(finished, original)
+        var opened = false
+        await next.perform(in: store, navigation: finished) { opened = true }
+        XCTAssertTrue(opened)
+        XCTAssertEqual(store.selectedSessionID, preview.id)
     }
 }

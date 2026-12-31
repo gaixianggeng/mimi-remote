@@ -26,12 +26,12 @@ type linuxTerminalScreen struct {
 
 func runLinuxTerminal(agent, action string) error {
 	if !validLinuxTerminalAction(action) {
-		return errors.New("未知终端页面")
+		return errors.New(linuxText("未知终端页面", "Unknown management page"))
 	}
 	// The pairing screen may render a ticket. Require a terminal for its output too.
 	for _, stream := range []*os.File{os.Stdin, os.Stdout} {
 		if _, err := unix.IoctlGetTermios(int(stream.Fd()), unix.TCGETS); err != nil {
-			return errors.New("请在交互终端运行 mimi-remote-tray --terminal status")
+			return errors.New(linuxText("请在交互终端运行 mimi-remote-tray --terminal status", "Run mimi-remote-tray --terminal status in an interactive terminal."))
 		}
 	}
 	controller, err := newLinuxController(agent)
@@ -45,7 +45,7 @@ func runLinuxTerminal(agent, action string) error {
 	// Use the alternate buffer so short tickets never remain in scrollback.
 	fmt.Fprint(os.Stdout, "\x1b[?1049h")
 	defer fmt.Fprint(os.Stdout, "\x1b[0m\x1b[?1049l")
-	fmt.Fprintln(os.Stdout, "Mimi Remote · 正在读取主机状态…")
+	fmt.Fprintln(os.Stdout, linuxText("Mimi Remote · 正在读取主机状态…", "Mimi Remote — Checking host status…"))
 	app.refresh(false)
 	screen.selectAction(action)
 	lines := make(chan string)
@@ -62,7 +62,7 @@ func runLinuxTerminal(agent, action string) error {
 			if !ok || strings.EqualFold(strings.TrimSpace(input), "q") {
 				return nil
 			}
-			fmt.Fprint(os.Stdout, "\r\x1b[2K处理中…")
+			fmt.Fprint(os.Stdout, linuxText("\r\x1b[2K处理中…", "\r\x1b[2KWorking…"))
 			screen.input(strings.TrimSpace(input), height)
 		case <-ticker.C:
 			w, h := linuxTerminalSize()
@@ -100,7 +100,7 @@ func (s *linuxTerminalScreen) input(input string, height int) {
 		pending, next := s.pending, s.next
 		s.pending, s.next = "", ""
 		if input != linuxConfirmationWord(pending) {
-			s.output = "已取消，服务和连接保持原状。"
+			s.output = linuxText("已取消，服务和连接保持原状。", "Cancelled. The service and connections are unchanged.")
 			return
 		}
 		if s.execute(pending) && next != "" {
@@ -122,7 +122,7 @@ func (s *linuxTerminalScreen) input(input string, height int) {
 			s.selectAction(s.page)
 		} else {
 			s.page = "status"
-			s.output = "状态已刷新"
+			s.output = linuxText("状态已刷新", "Status refreshed")
 		}
 		return
 	}
@@ -159,7 +159,7 @@ func (s *linuxTerminalScreen) selectAction(action string) {
 	if action == "pair-tailcat" {
 		state := s.app.snapshot()
 		if !state.HasTailcat || state.TailcatError != "" {
-			s.output = "Tailcat 状态暂不可用。\n" + state.TailcatError
+			s.output = linuxText("Tailcat 状态暂不可用。\n", "Tailcat status is unavailable.\n") + state.TailcatError
 			return
 		}
 		if !state.Tailcat.Enabled {
@@ -167,7 +167,7 @@ func (s *linuxTerminalScreen) selectAction(action string) {
 			return
 		}
 		if !state.Tailcat.Running {
-			s.output = "Tailcat 已启用但未就绪。\n" + state.Tailcat.Error
+			s.output = linuxText("Tailcat 已启用但未就绪。\n", "Tailcat is enabled but not ready.\n") + state.Tailcat.Error
 			return
 		}
 	}
@@ -182,11 +182,11 @@ func (s *linuxTerminalScreen) execute(action string) bool {
 	output, pair, err := s.app.perform(action)
 	s.output, s.pair, s.offset = output, pair, 0
 	if err != nil {
-		s.output = strings.TrimSpace(output + "\n" + err.Error())
+		s.output = strings.TrimSpace(output + "\n" + formatLinuxTrayError(err))
 		return false
 	}
 	if output == "" && pair == nil {
-		s.output = "操作已完成"
+		s.output = linuxText("操作已完成", "Done")
 	}
 	return true
 }
@@ -200,6 +200,6 @@ func (s *linuxTerminalScreen) expire(now time.Time) bool {
 		return false
 	}
 	s.pair = nil
-	s.output = "配对码已过期并清除。输入 r 重新生成。"
+	s.output = linuxText("配对码已过期并清除。输入 r 重新生成。", "Pairing code expired and cleared. Enter r for a new code.")
 	return true
 }

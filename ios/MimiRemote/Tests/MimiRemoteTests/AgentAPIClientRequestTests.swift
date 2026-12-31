@@ -85,6 +85,84 @@ final class AgentAPIClientRequestTests: XCTestCase {
         )
     }
 
+    func testFilePreviewErrorPresentationUsesReadableRequestFailureMessages() {
+        let decodingError = DecodingError.dataCorrupted(
+            .init(codingPath: [], debugDescription: "Invalid preview fixture")
+        )
+        let cases: [(Error, String)] = [
+            (URLError(.notConnectedToInternet), "ui.connection_diagnosis_no_network"),
+            (URLError(.cannotConnectToHost), "ui.error_host_unreachable"),
+            (AgentAPIError.server(status: 500, message: "JSON-RPC preview fixture"), "ui.error_host_error"),
+            (AgentAPIError.decoding(decodingError), "ui.error_invalid_response")
+        ]
+
+        for (error, key) in cases {
+            XCTAssertEqual(FilePreviewErrorPresentation.message(for: error), L10n.text(key))
+        }
+    }
+
+    func testFilePreviewErrorPresentationKeepsSpecificPreviewGuidance() {
+        let olderHost = L10n.text("ui.the_current_agentd_version_does_not_support_file")
+        for status in [404, 405] {
+            let error = AgentAPIError.server(status: status, message: "Legacy preview fixture")
+            XCTAssertEqual(FilePreviewErrorPresentation.message(for: error), olderHost)
+        }
+        XCTAssertEqual(
+            FilePreviewErrorPresentation.message(for: AgentAPIError.server(status: 413, message: "Too large")),
+            L10n.text("ui.the_file_is_too_large_and_preview_is")
+        )
+        XCTAssertEqual(
+            FilePreviewErrorPresentation.message(for: FilePreviewStoreError.invalidPayload),
+            L10n.text("ui.file_preview_content_is_invalid")
+        )
+    }
+
+    func testFileImageVariantsKeepLegacyBodyAndUseConditionalRequestHeader() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AgentAPIRequestStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = AgentAPIClient(endpoint: "https://fixture.invalid", token: "fixture", session: session)
+
+        for (variant, version) in [(FileImageVariant.preview, Optional("v1")), (.original, nil)] {
+            AgentAPIRequestStubURLProtocol.reset()
+            do {
+                _ = try await client.readImageFile(path: "/sample.png", variant: variant, ifVersion: version)
+                XCTFail("Expected request-capture stub to return 500")
+            } catch AgentAPIError.server(let status, _) {
+                XCTAssertEqual(status, 500)
+            }
+            let request = try XCTUnwrap(AgentAPIRequestStubURLProtocol.lastRequest())
+            XCTAssertEqual(request.url?.query, "variant=\(variant.rawValue)")
+            XCTAssertEqual(request.url?.path, "/api/files/read")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mimi-If-Content-Version"), version)
+            let body = try XCTUnwrap(request.httpBody)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: body), ["path": "/sample.png"])
+        }
+    }
+
+    func testFileImageDecodesLegacyContentAndVersionOnlyResponses() throws {
+        let legacy = Data(#"{"path":"/a","name":"a","content_type":"image/png","size":1,"content_base64":"YQ=="}"#.utf8)
+        guard case .content(let content, nil) = try JSONDecoder().decode(FileImageReadResponse.self, from: legacy) else {
+            return XCTFail("Expected complete legacy image")
+        }
+        XCTAssertEqual(content.contentBase64, "YQ==")
+        XCTAssertNil(content.originalByteCount)
+        let derived = Data(#"{"path":"/a","name":"a.jpg","content_type":"image/jpeg","size":1,"content_base64":"YQ==","original_byte_count":42}"#.utf8)
+        guard case .content(let preview, _) = try JSONDecoder().decode(FileImageReadResponse.self, from: derived) else {
+            return XCTFail("Expected derived image")
+        }
+        XCTAssertEqual(preview.originalByteCount, 42)
+        let unchanged = Data(#"{"unchanged":true,"contentVersion":"sample-version"}"#.utf8)
+        guard case .unchanged(let version) = try JSONDecoder().decode(FileImageReadResponse.self, from: unchanged) else {
+            return XCTFail("Expected unchanged image")
+        }
+        XCTAssertEqual(version, "sample-version")
+        XCTAssertThrowsError(try JSONDecoder().decode(FileImageReadResponse.self, from: Data(#"{"unchanged":true}"#.utf8)))
+    }
+
     func testEveryRESTRequestMatchesAgentDContract() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AgentAPIRequestStubURLProtocol.self]
@@ -155,6 +233,24 @@ final class AgentAPIClientRequestTests: XCTestCase {
             },
             .init("app-server config", path: "/api/app-server/config", method: "GET") { client in
                 _ = try await client.appServerConfig()
+            },
+            .init(
+                "desktop preview", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 16,
+                json: ["thread_id": "original", "action": "prepare", "confirmed": false]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original"))
+            },
+            .init(
+                "confirmed desktop quit", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 16,
+                json: ["thread_id": "original", "action": "quit", "confirmation_id": "preview", "confirmed": true]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original", confirming: "preview"))
+            },
+            .init(
+                "desktop quit status", path: "/api/app-server/desktop-handoff", method: "POST", timeout: 3,
+                json: ["thread_id": "original", "action": "status", "confirmation_id": "preview", "confirmed": false]
+            ) { client in
+                _ = try await client.desktopHandoff(.init(threadID: "original", checking: "preview"))
             },
             .init("relay diagnostics", path: "/api/diagnostics/relay", method: "GET") { client in
                 _ = try await client.relayDiagnostics()

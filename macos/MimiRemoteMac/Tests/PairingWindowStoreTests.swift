@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import SwiftUI
+import Vision
 import XCTest
 @testable import MimiRemoteMac
 
@@ -163,7 +166,64 @@ final class PairingWindowStoreTests: XCTestCase {
         XCTAssertFalse(store.canCopyPairingLink)
     }
 
+    func testLateEnableFailureDoesNotSuppressReopenedWindowPairing() async {
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        let enableGate = PairingTestGate()
+        let report = Self.makePairReport(
+            tailscaleEnabled: false,
+            tailscaleAvailable: true,
+            tailcatEnabled: true,
+            tailcatAvailable: true,
+            recommendedTransport: .tailscale
+        )
+        var deps = Self.makeDependencies(report: report, now: { now })
+        deps.enableTransport = { _ in
+            await enableGate.wait()
+            throw AgentClientError.onboarding(
+                OnboardingCopyCatalog.synthesizeLocal(code: "command_timeout", step: .networkTailscale)
+            )
+        }
+        deps.pair = { network in
+            Self.makePairing(network: network, expiresAt: Self.formatUTC(now.addingTimeInterval(180)))
+        }
+
+        let store = PairingWindowStore(dependencies: deps)
+        await store.handleAppear()
+        XCTAssertTrue(store.canExplicitlyEnable(.tailscale))
+        let enabling = Task { await store.enableSelectedTransport(.tailscale) }
+        await enableGate.waitUntilWaiting()
+
+        store.handleDisappear()
+        await store.handleAppear(preferredTransport: .tailcat)
+        XCTAssertNil(store.activePairing)
+        enableGate.resume()
+        await enabling.value
+
+        XCTAssertNil(store.pairingError)
+        XCTAssertEqual(store.activePairing?.network, .tailcat)
+    }
+
     // MARK: - Issuance gates: assistant_any, network_any, service_daemon, approval vs main-app login item
+
+    func testPiOnlyPairingRequiresExplicitEvidenceOnAssistantSummary() async throws {
+        for flag in [true, false, nil] as [Bool?] {
+            let evidence = flag.map { ",\"pi_ready\":\($0)" } ?? ""
+            let ready = flag == true
+            let json = """
+            {"id":"assistant_any","group":"assistant","state":"ok","title":"可用助手",
+             "detail":"检查通过。","blocking":false\(evidence)}
+            """
+            let summary = try JSONDecoder().decode(OnboardingCheck.self, from: Data(json.utf8))
+            let report = Self.makePairReport(assistantReady: false, assistantSummary: summary)
+            let store = PairingWindowStore(dependencies: Self.makeDependencies(report: report))
+            await store.handleAppear()
+            await store.issuePairingQR()
+            XCTAssertEqual(store.canIssuePairingQR, ready)
+            XCTAssertEqual(store.activePairing?.hasTicket == true, ready)
+            XCTAssertEqual(store.preflightError == nil, ready)
+            store.handleDisappear()
+        }
+    }
 
     func testIssuanceRequiresAssistantAnyNetworkAnyAndServiceDaemonOK() async {
         let pairCalls = CallCounter()
@@ -351,6 +411,74 @@ final class PairingWindowStoreTests: XCTestCase {
         XCTAssertNil(store.issuedPairing)
     }
 
+#if DEBUG
+    func testPairingSheetFitsSmallWorkspaceAndKeepsCodeScannable() async throws {
+        let host = HostStore.preview(.ready)
+        let clock = MutablePairingClock(Date())
+        let sample = String(repeating: "sample-", count: 85)
+        var deps = Self.makeDependencies(report: Self.makePairReport(), now: { clock.now })
+        deps.pair = { network in
+            Self.makePairing(network: network, pairURL: sample, expiresAt: Self.formatUTC(clock.now.addingTimeInterval(600)))
+        }
+        let controller = PairingWindowStore(dependencies: deps)
+        defer { controller.handleDisappear() }
+
+        func render(
+            _ name: String, dark: Bool = false, hasCode: Bool,
+            status: PairingWindowStore? = nil, switching: Bool = false
+        ) throws {
+            host.tailcatStatus = TailcatStatus(
+                enabled: true, running: true, version: nil, derpMapURL: nil, pairedDeviceCount: 0, error: nil, mode: "managed"
+            )
+            let sheet = PairingSheet(
+                store: host, pairingStore: status ?? controller, isApplyingRelay: .constant(switching)
+            )
+            .environment(\.colorScheme, dark ? .dark : .light)
+            let view = NSHostingView(rootView: sheet)
+            let size = view.fittingSize
+            // 600 × 480 的最小工作区，两侧各留 16 pt，纵向为标题栏和下缘留出 64 pt。
+            XCTAssertLessThanOrEqual(size.width, 600 - 32)
+            XCTAssertLessThanOrEqual(size.height, 480 - 64)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = view
+            defer { window.contentView = nil }
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            // 直接验证 SwiftUI 渲染结果，不写出图片或读取真实配对票据。
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+            let codes = (request.results ?? []).compactMap(\.payloadStringValue)
+            XCTAssertEqual(codes, hasCode ? [sample] : [], name)
+        }
+
+        await controller.handleAppear()
+        for transport in PairingWindowStore.orderedTransports {
+            controller.selectTransport(transport)
+            await controller.issuePairingQR()
+            XCTAssertEqual(controller.activePairing?.network, transport.pairingNetwork)
+            try render(transport.rawValue, hasCode: true)
+        }
+        controller.selectTransport(.tailcat)
+        await controller.issuePairingQR()
+        try render("dark", dark: true, hasCode: true)
+        try render("switching", hasCode: false, switching: true)
+        clock.advance(by: 601)
+        controller.clearIssuedPairingIfExpired()
+        XCTAssertFalse(controller.canCopyPairingLink)
+        try render("expired", hasCode: false)
+        let blocked = PairingWindowStore(dependencies: Self.makeDependencies(
+            report: Self.makePairReport(assistantReady: false)
+        ))
+        defer { blocked.handleDisappear() }
+        await blocked.handleAppear(preferredTransport: .tailcat)
+        try render("blocked", hasCode: false, status: blocked)
+    }
+#endif
+
     // MARK: - Helpers
 
     private nonisolated static func makePairing(
@@ -394,6 +522,7 @@ final class PairingWindowStoreTests: XCTestCase {
     nonisolated static func makePairReport(
         serviceReady: Bool = true,
         assistantReady: Bool = true,
+        assistantSummary: OnboardingCheck? = nil,
         tailscaleEnabled: Bool = true,
         tailscaleAvailable: Bool = true,
         tailcatEnabled: Bool = true,
@@ -519,7 +648,7 @@ final class PairingWindowStoreTests: XCTestCase {
                 code: "deepseek_not_running", fix: .openURL(.harness),
                 enabled: false, available: false
             ),
-            assistantAnyCheck,
+            assistantSummary ?? assistantAnyCheck,
             tsCheck,
             tcCheck,
             lanCheck,

@@ -269,7 +269,7 @@ struct OnboardingFlowView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在核对服务、助手与连接通道状态…")
+                            Text("正在核对服务、代理与连接通道状态…")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }

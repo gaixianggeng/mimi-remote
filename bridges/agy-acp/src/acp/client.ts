@@ -1,6 +1,7 @@
 import type { Readable, Writable } from "node:stream";
 import { classifyFrame, ErrorCode, errorFrame, resultFrame, RpcError, type RequestId } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
 import type {
   AcpClientInfo,
   AcpConfigOption,
@@ -10,6 +11,7 @@ import type {
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionOpenResult,
+  AcpSessionRestoreResult,
   AcpSessionSummary,
   AcpSessionUpdate,
 } from "./types.ts";
@@ -27,6 +29,9 @@ export interface AcpClientOptions {
   onSessionUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
   onRequestPermission?: (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>;
   onClose?: (error?: Error) => void;
+  onAccountSuspended?: () => void;
+  assertAccountAvailable?: () => void;
+  canPublishAccountMetadata?: () => boolean;
   log?: (message: string) => void;
   /** `session/load` 响应返回后等待尾部异步历史回放静默的窗口（毫秒），默认 200ms。 */
   replaySettleMs?: number;
@@ -34,6 +39,7 @@ export interface AcpClientOptions {
 
 interface PendingCall {
   method: string;
+  sessionId?: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
@@ -46,21 +52,42 @@ interface ReplayCapture {
   onClose?: () => void;
 }
 
+interface ReplayResult {
+  result: AcpSessionOpenResult;
+  updates: AcpSessionUpdate[];
+}
+
+interface ReplayLoad {
+  method: "session/load" | "session/resume";
+  cwd: string;
+  servers: string;
+  retainedBy: number;
+  closing: boolean;
+}
+
+export const DEFAULT_ACP_INITIALIZE_TIMEOUT_MS = 15_000;
 const DEFAULT_REPLAY_SETTLE_MS = 200;
 const MAX_REPLAY_SETTLE_MS = 5_000;
 
 export class AcpClient {
   private nextId = 1;
   private closed = false;
+  private resumeSupported = false;
   private readonly pending = new Map<RequestId, PendingCall>();
   private readonly inboundControllers = new Set<AbortController>();
   private readonly sessionListeners = new Map<string, Set<(update: AcpSessionUpdate) => void>>();
+  private readonly promptFulfilledListeners = new Map<string, Set<() => void>>();
   private readonly replayCaptures = new Map<string, ReplayCapture>();
+  private readonly replayLoads = new Map<string, { load: ReplayLoad; result: Promise<ReplayResult> }>();
+  private readonly abandonedReplaySessions = new Set<string>();
+  private readonly prompting = new Map<string, number>();
+  private readonly replayShutdown = new AbortController();
   private readonly permissionHandlers = new Map<
     string,
     (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>
   >();
   private readonly readerDone: Promise<void>;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     private readonly transport: AcpTransport,
@@ -75,6 +102,28 @@ export class AcpClient {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get supportsSessionResume(): boolean {
+    return !this.closed && this.resumeSupported;
+  }
+
+  get hasPendingWork(): boolean {
+    return this.pending.size > 0 || this.inboundControllers.size > 0 || this.replayLoads.size > 0;
+  }
+
+  hasAbandonedReplay(sessionId: string): boolean {
+    return this.abandonedReplaySessions.has(sessionId);
+  }
+
+  assertReplayAvailable(sessionId: string): void {
+    if (this.hasAbandonedReplay(sessionId)) {
+      throw new RpcError(
+        ErrorCode.internalError,
+        "ACP session needs to reconnect after session setup timed out. Retry once other active conversations finish.",
+        { reason: "replay_recovery_required", accepted: false, retryable: true },
+      );
+    }
   }
 
   onSession(sessionId: string, listener: (update: AcpSessionUpdate) => void): () => void {
@@ -92,6 +141,25 @@ export class AcpClient {
     };
   }
 
+  /**
+   * 在 `pumpStdout` 解析到该会话的 `session/prompt` 成功响应时同步回调（早于后续同块 `session/update` 派发），
+   * 供运行时在交接边界缓冲后续流式更新，直到引导用户消息已插入时间线。
+   */
+  onPromptFulfilled(sessionId: string, listener: () => void): () => void {
+    let set = this.promptFulfilledListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.promptFulfilledListeners.set(sessionId, set);
+    }
+    set.add(listener);
+    return () => {
+      const existing = this.promptFulfilledListeners.get(sessionId);
+      if (!existing) return;
+      existing.delete(listener);
+      if (existing.size === 0) this.promptFulfilledListeners.delete(sessionId);
+    };
+  }
+
   onPermission(
     sessionId: string,
     handler: (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>,
@@ -104,8 +172,8 @@ export class AcpClient {
     };
   }
 
-  async initialize(timeoutMs = 15_000, signal?: AbortSignal): Promise<AcpInitializeResult> {
-    return (await this.call(
+  async initialize(timeoutMs = DEFAULT_ACP_INITIALIZE_TIMEOUT_MS, signal?: AbortSignal): Promise<AcpInitializeResult> {
+    const result = (await this.call(
       "initialize",
       {
         protocolVersion: 1,
@@ -115,6 +183,9 @@ export class AcpClient {
       timeoutMs,
       signal,
     )) as AcpInitializeResult;
+    const resume = result?.agentCapabilities?.sessionCapabilities?.resume;
+    this.resumeSupported = result?.protocolVersion === 1 && !!resume && typeof resume === "object" && !Array.isArray(resume);
+    return result;
   }
 
   async sessionList(timeoutMs = 15_000, signal?: AbortSignal): Promise<AcpSessionSummary[]> {
@@ -122,8 +193,29 @@ export class AcpClient {
     return Array.isArray(res?.sessions) ? res.sessions : [];
   }
 
+  get canPublishAccountMetadata(): boolean {
+    return this.options.canPublishAccountMetadata?.() ?? true;
+  }
+
   async sessionNew(cwd: string, mcpServers: unknown[] = [], timeoutMs = 20_000): Promise<AcpSessionOpenResult> {
     return (await this.call("session/new", { cwd, mcpServers }, timeoutMs)) as AcpSessionOpenResult;
+  }
+
+  /** ACP v1 的 resume 只恢复连接。仅方法确实不可用时允许调用方改用 load。 */
+  async sessionResume(
+    sessionId: string, cwd: string, mcpServers: unknown[] = [], timeoutMs = 30_000,
+  ): Promise<AcpSessionOpenResult | undefined> {
+    if (!this.resumeSupported) return undefined;
+    try {
+      const { result } = await this.openExistingSession("session/resume", sessionId, cwd, mcpServers, timeoutMs);
+      return result;
+    } catch (error) {
+      if (error instanceof RpcError && error.code === ErrorCode.methodNotFound) {
+        this.resumeSupported = false;
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -137,25 +229,116 @@ export class AcpClient {
     cwd: string,
     mcpServers: unknown[] = [],
     timeoutMs = 30_000,
-  ): Promise<{ result: AcpSessionOpenResult; updates: AcpSessionUpdate[] }> {
+    closeAfterReplay?: () => boolean,
+  ): Promise<ReplayResult> {
+    return this.openExistingSession("session/load", sessionId, cwd, mcpServers, timeoutMs, closeAfterReplay);
+  }
+
+  private async openExistingSession(
+    method: ReplayLoad["method"],
+    sessionId: string,
+    cwd: string,
+    mcpServers: unknown[],
+    timeoutMs: number,
+    closeAfterReplay?: () => boolean,
+  ): Promise<ReplayResult> {
+    // Updates identify the session, so at most one RPC per session can
+    // own its replay. Equivalent calls can read the same completed capture.
+    this.assertReplayAvailable(sessionId);
+    const servers = JSON.stringify(mcpServers);
+    const shutdown = this.replayShutdown.signal;
+    let waitSignal: AbortSignal | undefined;
+    for (let active = this.replayLoads.get(sessionId); active; active = this.replayLoads.get(sessionId)) {
+      waitSignal ??= timeoutMs > 0 ? AbortSignal.any([shutdown, AbortSignal.timeout(timeoutMs)]) : shutdown;
+      if (active.load.method === method && !active.load.closing && active.load.cwd === cwd && active.load.servers === servers) {
+        const keepOpen = closeAfterReplay === undefined;
+        if (keepOpen) active.load.retainedBy += 1;
+        try {
+          return await this.waitForReplayLoad(active.result, waitSignal);
+        } catch (error) {
+          if (keepOpen) active.load.retainedBy -= 1;
+          throw error;
+        }
+      }
+      await this.waitForReplayLoad(active.result.then(() => {}, () => {}), waitSignal);
+    }
+    if (this.closed) throw new RpcError(ErrorCode.internalError, `ACP connection closed before ${method}`);
+    if (waitSignal?.aborted) throw new RpcError(ErrorCode.internalError, `ACP ${method} timed out in replay queue`);
+    this.assertReplayAvailable(sessionId);
+    if (this.isPrompting(sessionId)) {
+      throw new RpcError(ErrorCode.invalidParams, "ACP session is already prompting; retry the history request after it finishes");
+    }
+
+    const load: ReplayLoad = { method, cwd, servers, retainedBy: closeAfterReplay === undefined ? 1 : 0, closing: false };
+    const result = Promise.resolve()
+      .then(() => this.restoreSession(sessionId, load, mcpServers, timeoutMs, closeAfterReplay))
+      .finally(() => {
+        if (this.replayLoads.get(sessionId)?.load === load) this.replayLoads.delete(sessionId);
+      });
+    this.replayLoads.set(sessionId, { load, result });
+    return result;
+  }
+
+  private async restoreSession(
+    sessionId: string,
+    load: ReplayLoad,
+    mcpServers: unknown[],
+    timeoutMs: number,
+    closeAfterReplay?: () => boolean,
+  ): Promise<ReplayResult> {
     const capture: ReplayCapture = { updates: [] };
-    const previous = this.replayCaptures.get(sessionId);
     this.replayCaptures.set(sessionId, capture);
     try {
-      const result = (await this.call("session/load", { sessionId, cwd, mcpServers }, timeoutMs)) as AcpSessionOpenResult;
-      await this.waitForReplayQuiescence(capture);
-      return { result, updates: capture.updates };
+      const result = (await this.call(
+        load.method,
+        { sessionId, cwd: load.cwd, mcpServers },
+        timeoutMs,
+        undefined,
+        () => {
+          // Frames carry a session ID but no load ID. Even a late reply
+          // cannot certify that the outstanding replay has finished.
+          this.abandonedReplaySessions.add(sessionId);
+          capture.updates.length = 0;
+        },
+      )) as AcpSessionRestoreResult;
+      if (load.method === "session/load") {
+        await this.waitForReplayQuiescence(capture);
+        if (!this.closed && !load.retainedBy && closeAfterReplay?.()) {
+          // Keep ownership until closing completes. New callers cannot join a
+          // load whose temporary session is already being closed.
+          load.closing = true;
+          await this.sessionClose(sessionId).catch(() => {});
+        }
+      }
+      if (this.closed) throw new RpcError(ErrorCode.internalError, `ACP connection closed during ${load.method}`);
+      if (!result || typeof result !== "object" || Array.isArray(result)
+        || (result.sessionId !== undefined && result.sessionId !== sessionId)) {
+        throw new RpcError(ErrorCode.internalError, `Invalid ACP ${load.method} response`);
+      }
+      return { result: { ...result, sessionId }, updates: capture.updates };
     } finally {
       capture.onUpdate = undefined;
       capture.onClose = undefined;
-      if (this.replayCaptures.get(sessionId) === capture) {
-        if (previous) {
-          this.replayCaptures.set(sessionId, previous);
-        } else {
-          this.replayCaptures.delete(sessionId);
-        }
-      }
+      this.replayCaptures.delete(sessionId);
     }
+  }
+
+  private waitForReplayLoad<T>(result: Promise<T>, signal: AbortSignal, message = "ACP session setup timed out in replay queue"): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const stopped = () => reject(new RpcError(
+        ErrorCode.internalError,
+        this.closed ? "ACP connection closed before replay recovery" : message,
+      ));
+      if (signal.aborted) {
+        stopped();
+        return;
+      }
+      signal.addEventListener("abort", stopped, { once: true });
+      void result.then(
+        (value) => { signal.removeEventListener("abort", stopped); resolve(value); },
+        (error: unknown) => { signal.removeEventListener("abort", stopped); reject(error); },
+      );
+    });
   }
 
   private waitForReplayQuiescence(capture: ReplayCapture): Promise<void> {
@@ -203,8 +386,55 @@ export class AcpClient {
     };
   }
 
-  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[]): Promise<AcpPromptResult> {
-    return (await this.call("session/prompt", { sessionId, prompt })) as AcpPromptResult;
+  private isPrompting(sessionId: string): boolean {
+    return (this.prompting.get(sessionId) ?? 0) > 0;
+  }
+
+  private async dispatchSessionPrompt(
+    sessionId: string,
+    prompt: AcpContentBlock[],
+    signal?: AbortSignal,
+  ): Promise<AcpPromptResult> {
+    this.prompting.set(sessionId, (this.prompting.get(sessionId) ?? 0) + 1);
+    try {
+      return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal, undefined, sessionId)) as AcpPromptResult;
+    } finally {
+      const remaining = (this.prompting.get(sessionId) ?? 1) - 1;
+      if (remaining <= 0) this.prompting.delete(sessionId);
+      else this.prompting.set(sessionId, remaining);
+    }
+  }
+
+  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
+    this.assertReplayAvailable(sessionId);
+    // An ordinary load may still be draining history after its reply.
+    for (let active = this.replayLoads.get(sessionId); active; active = this.replayLoads.get(sessionId)) {
+      // 历史读取可以独立失败，恢复连接失败则不能继续发送。
+      const settled = active.load.method === "session/resume" ? active.result : active.result.catch(() => {});
+      if (signal) await this.waitForReplayLoad(settled, signal, "ACP session/prompt aborted");
+      else await settled;
+      this.assertReplayAvailable(sessionId);
+    }
+    if (this.isPrompting(sessionId)) {
+      throw new RpcError(ErrorCode.invalidParams, "ACP session is already prompting");
+    }
+    return this.dispatchSessionPrompt(sessionId, prompt, signal);
+  }
+
+  /**
+   * 在已有 `session/prompt` 运行期间并发发送一条引导 `session/prompt`。
+   * 上游 `agy acp` 会立即结算前一条 prompt 并把本回合终态归属移交到新请求；
+   * 若当前回合正等待权限审批或提问回复，上游会拒绝新请求并保持原 prompt 不受影响。
+   */
+  async sessionPromptSteer(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
+    this.assertReplayAvailable(sessionId);
+    if (!this.isPrompting(sessionId)) {
+      throw new RpcError(ErrorCode.invalidParams, "ACP session has no active prompt to steer", {
+        accepted: false,
+        reason: "no_active_turn",
+      });
+    }
+    return this.dispatchSessionPrompt(sessionId, prompt, signal);
   }
 
   sessionCancel(sessionId: string): void {
@@ -213,16 +443,26 @@ export class AcpClient {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      await this.readerDone;
-      return;
-    }
     this.failAll(new Error("ACP client closed"));
-    await this.transport.close();
-    await this.readerDone;
+    // stdout 可能先于进程退出关闭。回收仍需等待 transport 确认进程退出。
+    this.closePromise ??= (async () => {
+      await this.transport.close();
+      await this.readerDone;
+    })();
+    await this.closePromise;
   }
 
-  private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+  private call(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    onTimeout?: () => void,
+    sessionId?: string,
+  ): Promise<unknown> {
+    if (method === "session/new" || method === "session/load" || method === "session/resume" || method === "session/prompt") {
+      this.options.assertAccountAvailable?.();
+    }
     if (this.closed) {
       return Promise.reject(new RpcError(ErrorCode.internalError, `ACP connection closed before ${method}`));
     }
@@ -231,7 +471,7 @@ export class AcpClient {
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const pending: PendingCall = { method, resolve, reject };
+      const pending: PendingCall = { method, ...(sessionId ? { sessionId } : {}), resolve, reject };
       const finishReject = (err: Error) => {
         if (!this.pending.delete(id)) return;
         if (pending.timer) clearTimeout(pending.timer);
@@ -240,6 +480,7 @@ export class AcpClient {
       };
       if (timeoutMs !== undefined && timeoutMs > 0) {
         pending.timer = setTimeout(() => {
+          onTimeout?.();
           finishReject(new RpcError(ErrorCode.internalError, `ACP ${method} timed out after ${timeoutMs}ms`));
         }, timeoutMs);
       }
@@ -290,18 +531,26 @@ export class AcpClient {
             if (raw.error && typeof raw.error === "object") {
               const code = typeof raw.error.code === "number" ? raw.error.code : ErrorCode.internalError;
               const message = typeof raw.error.message === "string" ? raw.error.message : `ACP ${pending.method} failed`;
-              pending.reject(new RpcError(code, message, raw.error.data));
+              const error = new RpcError(code, message, raw.error.data);
+              if (isAgySuspension(error)) this.options.onAccountSuspended?.();
+              pending.reject(error);
             } else {
+              if (pending.method === "session/prompt" && pending.sessionId) {
+                const listeners = this.promptFulfilledListeners.get(pending.sessionId);
+                if (listeners) {
+                  for (const listener of [...listeners]) listener();
+                }
+              }
               pending.resolve(raw.result);
             }
             break;
           }
           case "notification": {
-            if (classified.frame.method === "session/update") {
+            if (!this.closed && classified.frame.method === "session/update") {
               const params = classified.frame.params as { sessionId?: unknown; update?: AcpSessionUpdate } | undefined;
               const sessionId = typeof params?.sessionId === "string" ? params.sessionId : "";
               const update = params?.update;
-              if (sessionId && update && typeof update === "object" && typeof update.sessionUpdate === "string") {
+              if (sessionId && !this.hasAbandonedReplay(sessionId) && update && typeof update === "object" && typeof update.sessionUpdate === "string") {
                 const capture = this.replayCaptures.get(sessionId);
                 if (capture) {
                   capture.updates.push(update);
@@ -365,6 +614,10 @@ export class AcpClient {
   private failAll(error: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.replayShutdown.abort();
+    this.replayLoads.clear();
+    this.abandonedReplaySessions.clear();
+    this.prompting.clear();
     for (const capture of this.replayCaptures.values()) capture.onClose?.();
     this.replayCaptures.clear();
     for (const controller of this.inboundControllers) controller.abort();

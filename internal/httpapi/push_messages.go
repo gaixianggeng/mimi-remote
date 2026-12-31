@@ -15,6 +15,17 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 		return
 	}
 	runtime := normalizeAppServerRuntimeID(p.runtimeID)
+	if frame.Method == "item/completed" {
+		p.captureNotificationAnswer(runtime, frame.Params)
+	}
+	if runtime == appServerRuntimeCodexID {
+		if p.router.codexNotifications != nil {
+			p.observeCodexProgress(frame)
+		}
+		if strings.TrimSpace(frame.Method) == "error" {
+			return
+		}
+	}
 	message, ok := terminalMessageFromFrame(frame)
 	if !ok && runtime == "claude" {
 		message, ok = holderWaitingMessageFromFrame(frame)
@@ -25,8 +36,17 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 	message.Runtime = runtime
 	// 推送时截下线程事实：定位记录会落盘跨重启，之后没有第二次机会读到授权表。
 	route := p.threadRouteFacts(message.ThreadID)
-	if route.runtime == "" {
+	if route.runtime == "" || route.subagent {
 		return
+	}
+	if runtime == appServerRuntimeCodexID {
+		if o := p.router.codexNotifications; o != nil {
+			if !o.settleLive(frame, &message, route) {
+				return
+			}
+		} else {
+			message.Intermediate = p.router.hasFollowingTurn(frame, message.ThreadID, strings.TrimPrefix(message.MessageID, "turn:"))
+		}
 	}
 	message.ProjectID = route.projectID
 	message.ScopeID = route.scopeID
@@ -35,6 +55,9 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 	delivery := p.router.push.PrepareMessage(message)
 	if delivery == nil {
 		return
+	}
+	if message.Event == pushbridge.EventTurnCompleted && !message.Intermediate {
+		p.completeNotificationAnswer(message, frame.Params)
 	}
 	p.router.push.Dispatch(delivery, pushDecideTimeout)
 }
@@ -92,6 +115,7 @@ func holderWaitingMessageFromFrame(frame *appServerGatewayFrame) (pushbridge.Mes
 	var params struct {
 		ThreadID             string `json:"threadId"`
 		CanAcceptDirectInput *bool  `json:"canAcceptDirectInput"`
+		ExternalSyncReason   string `json:"externalSyncReason"`
 		Status               struct {
 			Type        string   `json:"type"`
 			ActiveFlags []string `json:"activeFlags"`
@@ -104,6 +128,7 @@ func holderWaitingMessageFromFrame(frame *appServerGatewayFrame) (pushbridge.Mes
 		} `json:"claudeOwner"`
 	}
 	if json.Unmarshal(frame.Params, &params) != nil || strings.TrimSpace(params.ThreadID) == "" ||
+		strings.TrimSpace(params.ExternalSyncReason) == "transcript_growth" ||
 		params.CanAcceptDirectInput == nil || *params.CanAcceptDirectInput || params.Status.Type != "active" ||
 		params.ClaudeOwner.PID <= 0 || params.ClaudeOwner.StatusUpdatedAt <= 0 || params.ClaudeOwner.Status != "waiting" {
 		return pushbridge.Message{}, false

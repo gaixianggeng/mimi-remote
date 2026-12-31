@@ -151,7 +151,7 @@ func (r *Router) pairingGateFor(parent context.Context, route func(context.Conte
 		return pairingFailure("service_version_mismatch", "service_daemon")
 	}
 	// A slow policy or node check can outlive the evidence that admitted it.
-	if !r.pairingStatus.stillFreshForPairing(generation) {
+	if !r.pairingAssistantStillFresh(generation) {
 		return pairingFailure("probe_timeout", "assistant_any")
 	}
 	return nil

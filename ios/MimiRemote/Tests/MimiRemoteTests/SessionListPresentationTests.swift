@@ -7,6 +7,79 @@ import XCTest
 @testable import MimiRemote
 
 final class SessionListPresentationTests: XCTestCase {
+    @MainActor
+    func testUnrecognizedRuntimeRowDoesNotDisplayCodexGlyph() throws {
+        let suiteName = "SessionListPresentationTests.UnknownRuntime.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let themeStore = ThemeStore(defaults: defaults)
+
+        func render(
+            provider: String?,
+            width: CGFloat,
+            colorScheme: ColorScheme,
+            dynamicTypeSize: DynamicTypeSize
+        ) throws -> UIImage {
+            let row = SessionIndexRow(
+                session: makeSession(id: "runtime-row", runtimeProvider: provider),
+                foregroundActivity: nil,
+                isSelected: false,
+                isPinned: false,
+                isArchived: false,
+                reminder: nil,
+                isObserving: false,
+                density: .resolved(availableWidth: width, dynamicTypeSize: dynamicTypeSize),
+                leadingSlot: .runtimeIcon
+            )
+            .environmentObject(themeStore)
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .frame(width: width)
+            return try XCTUnwrap(ImageRenderer(content: row).uiImage)
+        }
+
+        let layouts: [(CGFloat, ColorScheme, DynamicTypeSize)] = [
+            (375, .light, .large),
+            (744, .dark, .large),
+            (1_366, .light, .accessibility3)
+        ]
+        for (width, colorScheme, dynamicTypeSize) in layouts {
+            let codex = try render(provider: "codex", width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            let unknown = try render(provider: "future-runtime", width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            let legacy = try render(provider: nil, width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            XCTAssertEqual(unknown.size, codex.size)
+            let codexPixels = try XCTUnwrap(codex.pngData())
+            XCTAssertEqual(try XCTUnwrap(legacy.pngData()), codexPixels)
+            XCTAssertNotEqual(try XCTUnwrap(unknown.pngData()), codexPixels, "Unexpected Codex glyph at \(width)pt")
+        }
+    }
+
+    func testSessionIndexRuntimeIdentityPreservesAliasesAndLegacyFallback() {
+        let cases: [(provider: String?, source: String, mark: RuntimeBrandMark, title: String)] = [
+            (" OpenAI ", "local", .openAI, L10n.text("ui.runtime_default")),
+            ("claude-code", "codex", .claude, L10n.text("ui.runtime_optional")),
+            ("antigravity-cli", "local", .antigravity, "Antigravity"),
+            ("dsh", "local", .deepSeek, "DeepSeek"),
+            (nil, "local", .openAI, L10n.text("ui.runtime_default")),
+            (nil, "openai", .openAI, L10n.text("ui.runtime_default")),
+            ("  ", "anthropic", .claude, L10n.text("ui.runtime_optional"))
+        ]
+        for testCase in cases {
+            let session = makeSession(id: "runtime-row", source: testCase.source, runtimeProvider: testCase.provider)
+            XCTAssertEqual(SessionRuntimePresentation.listPresentation(for: session)?.brandMark, testCase.mark)
+            XCTAssertEqual(SessionRuntimePresentation.listAccessibilityTitle(for: session), testCase.title)
+        }
+
+        let session = makeSession(id: "future-row", source: "codex", runtimeProvider: " future-runtime ")
+        XCTAssertNil(SessionRuntimePresentation.listPresentation(for: session))
+        XCTAssertEqual(
+            SessionRuntimePresentation.listAccessibilityTitle(for: session),
+            L10n.format("ui.labeled_value", L10n.text("ui.runtime"), L10n.text("ui.unknown"))
+        )
+        // 输入框等其他载体继续沿用原来的运行时呈现。
+        XCTAssertEqual(SessionRuntimePresentation(session: session).brandMark, .openAI)
+    }
+
     func testWorkspaceIdentityAppearsOnlyWhenDirectoriesDiffer() {
         let main = makeSession(id: "main", project: "mimi", dir: "/work/mimi")
         let another = makeSession(id: "another", project: "mimi", dir: "/work/mimi")
@@ -86,35 +159,13 @@ final class SessionListPresentationTests: XCTestCase {
         XCTAssertEqual(state(loading: true), .loading)
         XCTAssertEqual(state(connection: .testing), .loading)
         XCTAssertEqual(state(connection: .failed("unavailable")), .runtimeUnavailable("unavailable"))
+        XCTAssertEqual(
+            state(connection: .failed("HTTP 500: JSON-RPC internal failure")),
+            .runtimeUnavailable(L10n.text("ui.error_host_error"))
+        )
         XCTAssertEqual(state(error: "load failed"), .loadFailed("load failed"))
         XCTAssertEqual(state(offline: true), .networkUnavailable)
         XCTAssertEqual(state(visible: true), .content)
-    }
-
-    func testOnlyInProgressStatesAskTheHostSwitcherToStepAside() {
-        for state in [SessionListPresentationState.connecting, .loading] {
-            XCTAssertTrue(
-                state.showsInPlaceConnectionProgress,
-                "\(state) 正文自己在转，设备入口必须让位"
-            )
-        }
-
-        // 结论型与内容态由正文之外的地方表达，徽标要照常出现。
-        for state in [
-            SessionListPresentationState.content,
-            .searching,
-            .needsWorkspace,
-            .noSessions,
-            .noMatches,
-            .networkUnavailable,
-            .runtimeUnavailable("gateway down"),
-            .loadFailed("timeout")
-        ] {
-            XCTAssertFalse(
-                state.showsInPlaceConnectionProgress,
-                "\(state) 不是进行中，顶栏徽标不该被按下去"
-            )
-        }
     }
 
     func testWaitingStatesAreCenteredOnThePageInsteadOfTheFirstRow() {
@@ -269,29 +320,24 @@ final class SessionListPresentationTests: XCTestCase {
         let warmUp = store.beginConnectionWarmUp()
         XCTAssertTrue(store.isEstablishingConnection)
 
-        func conversationShowsError() -> Bool {
-            // 与 ConversationView 顶部错误条同一判定。
-            !(store.isEstablishingConnection && store.errorMessageOrigin == .connectionProbe)
-        }
-
         store.setErrorMessage("无法连接服务器。", origin: .connectionProbe)
         XCTAssertEqual(store.errorMessageOrigin, .connectionProbe)
-        XCTAssertFalse(conversationShowsError(), "探测失败在预热窗口内仍会自动重试，不该弹错误条")
+        XCTAssertNil(store.visibleConversationError, "探测失败在预热窗口内仍会自动重试，不该弹错误条")
 
         store.setErrorMessage("发送失败：WebSocket 未连接")
         XCTAssertEqual(store.errorMessageOrigin, .userAction)
-        XCTAssertTrue(conversationShowsError(), "用户主动发送的失败必须照常展示")
+        XCTAssertEqual(store.visibleConversationError, "发送失败：WebSocket 未连接")
 
         // 同一条文案先由探测写入、随后被用户操作再次触发时，也要回到可见。
         store.setErrorMessage(nil)
         store.setErrorMessage("无法连接服务器。", origin: .connectionProbe)
-        XCTAssertFalse(conversationShowsError())
+        XCTAssertNil(store.visibleConversationError)
         store.setErrorMessage("无法连接服务器。")
-        XCTAssertTrue(conversationShowsError())
+        XCTAssertEqual(store.visibleConversationError, "无法连接服务器。")
 
         store.endConnectionWarmUp(warmUp)
         store.setErrorMessage("无法连接服务器。", origin: .connectionProbe)
-        XCTAssertTrue(conversationShowsError(), "窗口结束后探测失败也要如实展示")
+        XCTAssertEqual(store.visibleConversationError, "无法连接服务器。", "窗口结束后探测失败也要如实展示")
     }
 
     /// 冷启动会有 RootView 启动任务、bootstrap 和一到多个退避循环同时持有窗口。
@@ -333,6 +379,36 @@ final class SessionListPresentationTests: XCTestCase {
         store.beginConnectionWarmUp()
         XCTAssertFalse(store.isConnectionWarmUpActive, "初次配对页不应出现连接过渡")
         XCTAssertFalse(store.isEstablishingConnection)
+    }
+
+    func testCalendarCacheSeparatesChineseLeapMonthFromRegularMonth() {
+        let gregorian = makeCalendar(timeZone: "Asia/Shanghai")
+        var chinese = Calendar(identifier: .chinese)
+        chinese.timeZone = gregorian.timeZone
+        let regular = makeDate(gregorian, year: 2025, month: 6, day: 25, hour: 16)
+        let leap = makeDate(gregorian, year: 2025, month: 7, day: 25, hour: 16)
+
+        XCTAssertEqual(chinese.component(.month, from: regular), chinese.component(.month, from: leap))
+        XCTAssertEqual(chinese.component(.day, from: regular), chinese.component(.day, from: leap))
+        XCTAssertFalse(chinese.isDate(regular, inSameDayAs: leap))
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: regular, calendar: chinese),
+                          SessionListCalendarDayBucket(date: leap, calendar: chinese))
+        XCTAssertEqual(SessionListCalendarDayBucket(date: leap, calendar: chinese),
+                       SessionListCalendarDayBucket(date: leap.addingTimeInterval(60), calendar: chinese))
+    }
+
+    func testCalendarCacheChangesAtLocalMidnightAndWithTimeZone() {
+        let shanghai = makeCalendar(timeZone: "Asia/Shanghai")
+        let utc = makeCalendar(timeZone: "Etc/UTC")
+        let before = makeDate(shanghai, year: 2025, month: 6, day: 1, hour: 23, minute: 59)
+        let after = before.addingTimeInterval(120)
+
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: before, calendar: shanghai),
+                          SessionListCalendarDayBucket(date: after, calendar: shanghai))
+        XCTAssertEqual(SessionListCalendarDayBucket(date: before, calendar: utc),
+                       SessionListCalendarDayBucket(date: after, calendar: utc))
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: after, calendar: shanghai),
+                          SessionListCalendarDayBucket(date: after, calendar: utc))
     }
 
     func testDateBucketsPreferTodayAndYesterdayAtLocalMidnight() {
@@ -1185,6 +1261,45 @@ final class SessionListPresentationTests: XCTestCase {
         )
     }
 
+    func testDirectoryTailHandlesMultipleSlashesEmptyAndUnicodePaths() {
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "multi-root", project: "Fallback", dir: "///")
+            ),
+            "///"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "whitespace", project: "   ", dir: " \n ")
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "nested-slashes", project: "Fallback", dir: "/Users/me//nested///app///")
+            ),
+            "app"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "unicode-path", project: "Fallback", dir: "/Users/me/工作区/café-🚀///")
+            ),
+            "café-🚀"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "unicode-combining", project: "Fallback", dir: "/Users/me/cafe\u{0301}//")
+            ),
+            "cafe\u{0301}"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "single-unicode", project: "", dir: "单目录///")
+            ),
+            "单目录"
+        )
+    }
+
     func testTableDensityFallsBackAtAccessibilitySizes() {
         XCTAssertEqual(
             SessionIndexRowDensity.resolved(prefersTable: true, dynamicTypeSize: .large),
@@ -1390,7 +1505,6 @@ final class SessionListPresentationTests: XCTestCase {
 
         for state in states {
             XCTAssertEqual(state, .noHostConfigured)
-            XCTAssertFalse(state.showsInPlaceConnectionProgress)
             XCTAssertFalse(state.showsCenteredLoading)
         }
 
@@ -1545,10 +1659,28 @@ final class SessionListPresentationTests: XCTestCase {
             prefersLocalConnection: false
         )
         XCTAssertEqual(relaunchedLockedStore.connectionProfiles.count, 1)
-        XCTAssertNil(relaunchedLockedStore.activeConnectionProfileID)
+        XCTAssertEqual(relaunchedLockedStore.activeConnectionProfileID, pairedStore.activeConnectionProfileID)
+        XCTAssertFalse(relaunchedLockedStore.isConfigured)
+        XCTAssertTrue(relaunchedLockedStore.token.isEmpty)
         XCTAssertTrue(relaunchedLockedStore.hasPendingKeychainRecovery)
         XCTAssertFalse(relaunchedLockedStore.hasNoConfiguredHost)
         pairedKeychain.forcedCopyStatus = nil
+        try await relaunchedLockedStore.restoreCredentialsForForeground()
+        XCTAssertEqual(relaunchedLockedStore.token, "token-1")
+        XCTAssertFalse(relaunchedLockedStore.hasPendingKeychainRecovery)
+        XCTAssertTrue(relaunchedLockedStore.isConfigured)
+        XCTAssertFalse(relaunchedLockedStore.requiresRePairing)
+
+        // 若钥匙串确认条目缺失，则仍允许删除未选中的档案。
+        let missing = AppStore(
+            defaults: pairedDefaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false
+        )
+        XCTAssertNil(missing.activeConnectionProfileID)
+        XCTAssertFalse(missing.needsStartupCredentialRecovery)
+        let inactiveID = try XCTUnwrap(missing.connectionProfiles.first?.id)
+        try await missing.deleteConnectionProfile(id: inactiveID)
+        XCTAssertTrue(missing.hasNoConfiguredHost)
 
         // 7. 两台电脑删除当前电脑 → 仍剩 1 台已保存电脑，hasNoConfiguredHost == false；删空最后一台 → true。
         _ = try await pairedStore.commitConnectionSettings(
@@ -1568,10 +1700,6 @@ final class SessionListPresentationTests: XCTestCase {
         }
         XCTAssertTrue(pairedStore.connectionProfiles.isEmpty)
         XCTAssertTrue(pairedStore.hasNoConfiguredHost)
-
-        let inactiveID = try XCTUnwrap(relaunchedLockedStore.connectionProfiles.first?.id)
-        try await relaunchedLockedStore.deleteConnectionProfile(id: inactiveID)
-        XCTAssertTrue(relaunchedLockedStore.hasNoConfiguredHost)
     }
 
     @MainActor
@@ -1796,6 +1924,7 @@ final class SessionListPresentationTests: XCTestCase {
         preview: String? = nil,
         status: String = SessionStatus.history.rawValue,
         source: String = "codex",
+        runtimeProvider: String? = nil,
         createdAt: Date? = nil,
         updatedAt: Date? = nil,
         recencyAt: Date? = nil,
@@ -1810,6 +1939,7 @@ final class SessionListPresentationTests: XCTestCase {
             title: title ?? id,
             status: status,
             source: source,
+            runtimeProvider: runtimeProvider,
             resumeID: nil,
             createdAt: createdAt,
             updatedAt: updatedAt,
@@ -1836,6 +1966,136 @@ final class SessionListPresentationTests: XCTestCase {
     ) -> Date {
         calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
     }
+
+    @MainActor
+    func testCwdMissingBadgeKeepsFullEnglishCopyOnCompactLargeType() throws {
+        let expected = "Original folder no longer exists (read-only)"
+        XCTAssertEqual(L10n.text("ui.session_cwd_missing_badge", language: .english), expected)
+        XCTAssertTrue(expected.contains("read-only"))
+
+        let defaults = UserDefaults.standard
+        let hadStoredLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        let previousLanguage = defaults.string(forKey: AppLanguage.preferenceKey)
+        defaults.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        defer {
+            if hadStoredLanguage {
+                defaults.set(previousLanguage, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+        }
+
+        let compactWidth: CGFloat = 375
+        let missingHeight = try libraryRowHeight(
+            cwdMissing: true,
+            width: compactWidth,
+            dynamicTypeSize: .xxxLarge
+        )
+        let presentHeight = try libraryRowHeight(
+            cwdMissing: false,
+            width: compactWidth,
+            dynamicTypeSize: .xxxLarge
+        )
+
+        XCTAssertGreaterThan(
+            missingHeight,
+            presentHeight,
+            "full English badge should wrap below the title on a compact large-type row; missing=\(missingHeight) present=\(presentHeight)"
+        )
+    }
+
+    @MainActor
+    func testLibraryRowsMoveApprovalStatusBelowLongTitleOnNarrowScreens() throws {
+        XCTAssertEqual(WorkspaceSessionRowMetrics.sectionBoundarySpacing, 20)
+        let ordinary = try libraryRowHeight(cwdMissing: false, width: 390, dynamicTypeSize: .large, source: "codex")
+        XCTAssertEqual(ordinary, 64, accuracy: 0.5)
+        XCTAssertEqual(floor(520 / ordinary), 8)
+
+        for slot in [SessionIndexRowLeadingSlot.runtimeIcon, .none] {
+            let history = try libraryRowHeight(
+                cwdMissing: false,
+                width: 300,
+                dynamicTypeSize: .xxxLarge,
+                leadingSlot: slot
+            )
+            let awaitingApproval = try libraryRowHeight(
+                cwdMissing: false,
+                width: 300,
+                dynamicTypeSize: .xxxLarge,
+                leadingSlot: slot,
+                status: .waitingForApproval
+            )
+            XCTAssertGreaterThanOrEqual(history, ordinary)
+            XCTAssertGreaterThan(awaitingApproval, history)
+        }
+    }
+
+    @MainActor
+    private func libraryRowHeight(
+        cwdMissing: Bool,
+        width: CGFloat,
+        dynamicTypeSize: DynamicTypeSize,
+        leadingSlot: SessionIndexRowLeadingSlot = .runtimeIcon,
+        status: SessionStatus = .history,
+        source: String = "agy"
+    ) throws -> CGFloat {
+        let suiteName = "SessionListPresentationTests.CwdMissingBadge.\(UUID().uuidString)"
+        let themeDefaults = UserDefaults(suiteName: suiteName)!
+        themeDefaults.removePersistentDomain(forName: suiteName)
+        let themeStore = ThemeStore(defaults: themeDefaults)
+        let timestamp = Date(timeIntervalSince1970: 1_780_000_000)
+
+        let session = AgentSession(
+            id: cwdMissing ? "cwd-missing-en" : "cwd-present-en",
+            projectID: "project-id",
+            project: "sample-workspace",
+            dir: "/Users/me/worktrees/sample-workspace/feature-one",
+            title: "Round 2 fixes for sample request review entry",
+            status: status.rawValue,
+            source: source,
+            runtimeProvider: source,
+            resumeID: nil,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+            recencyAt: timestamp,
+            sessionOrigin: source == "agy" ? "cli" : nil,
+            cwdMissing: cwdMissing
+        )
+
+        let row = SessionIndexRow(
+            session: session,
+            foregroundActivity: nil,
+            isSelected: false,
+            isPinned: false,
+            isArchived: false,
+            reminder: nil,
+            isObserving: false,
+            density: .compact,
+            leadingSlot: leadingSlot,
+            currentDate: { timestamp }
+        )
+        .environmentObject(themeStore)
+        .environment(\.locale, Locale(identifier: "en_US"))
+        .environment(\.dynamicTypeSize, dynamicTypeSize)
+        .environment(\.colorScheme, .light)
+        .frame(width: width)
+
+        let windowScene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        )
+        let host = UIHostingController(rootView: row)
+        host.safeAreaRegions = []
+        host.overrideUserInterfaceStyle = .light
+        let window = UIWindow(windowScene: windowScene)
+        window.frame = CGRect(x: 0, y: 0, width: width, height: 600)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        return host.sizeThatFits(in: CGSize(width: width, height: 600)).height
+    }
+
 }
 
 @MainActor
@@ -1881,13 +2141,14 @@ final class SessionStatusIndicatorSnapshotTests: SimplifiedChineseSnapshotTestCa
             .padding(16)
             .environmentObject(themeStore)
             .environment(\.colorScheme, appearance.colorScheme)
-            .background(themeStore.tokens(for: appearance.colorScheme).background)
+            .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
             .frame(width: 460, height: 330)
+            .background(themeStore.tokens(for: appearance.colorScheme).background)
 
             assertSnapshot(
                 of: view,
-                // 快照覆盖矢量来源标记、小点位置及标题同字重；精确色值由 ThemeStoreTests 断言。
-                as: .image(precision: 0.995, layout: .fixed(width: 460, height: 330)),
+                // 两枚未读点只占约 0.04%，忽略字形边缘的轻微色差，保留对小点移位的敏感度。
+                as: .image(precision: 0.9997, perceptualPrecision: 0.75, layout: .fixed(width: 460, height: 330)),
                 named: appearance.name
             )
         }

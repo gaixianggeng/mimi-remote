@@ -219,11 +219,11 @@ enum OnboardingCopyCatalog {
                 .init(when: .init(step: .assistantAgy), fix: .openURL(.agy)),
               ]),
         entry("runtime_probe_failed", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: [.error], pair: [.error],
-              message: "{title}：未能确认助手状态。请重新检查。", variants: always(.retry)),
+              message: "{title}：未能确认代理状态。请重新检查。", variants: always(.retry)),
         entry("runtime_unsupported_platform", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: [.optional], pair: [.optional],
-              message: "{title}：当前平台尚不支持此助手，可以跳过。", variants: always(.skip)),
+              message: "{title}：当前平台尚不支持此代理，可以跳过。", variants: always(.skip)),
         entry("assistant_disabled", steps: [.assistantCodex, .assistantClaude, .assistantAgy, .assistantDeepSeek], setup: optAction, pair: optAction,
-              message: "{title}：已检测到可用助手。需要使用时可启用。", variants: [
+              message: "{title}：已检测到可用代理。需要使用时可启用。", variants: [
                 .init(when: .init(step: .assistantCodex), fix: .runFix(.enableCodex)),
                 .init(when: .init(step: .assistantClaude), fix: .runFix(.enableClaude)),
                 .init(when: .init(step: .assistantAgy), fix: .runFix(.enableAgy)),
@@ -237,7 +237,7 @@ enum OnboardingCopyCatalog {
         entry("deepseek_no_models", steps: [.assistantDeepSeek], setup: [.error], pair: [.error],
               message: "DeepSeek Harness 暂无可用模型。请添加模型后重新检查。", variants: always(.retry)),
         entry("no_enabled_assistant", steps: [.assistantAny], surfaces: surfCheckCLIHTTP, setup: [.actionNeeded], pair: [.actionNeeded],
-              message: "请启用至少一个可用助手，然后重新配对。", variants: always(.openURL(.guide))),
+              message: "请启用至少一个可用代理，然后继续配对。", variants: always(.openURL(.guide))),
         entry("workspace_confirmation_required", steps: [.workspaceRoot], surfaces: surfCheckCLIHTTP, setup: [.actionNeeded], pair: [.actionNeeded],
               message: "请先在电脑上确认要与手机共享的代码目录。", variants: always(.choosePath(.workspaceRoot))),
         entry("workspace_not_found", steps: [.workspaceRoot], setup: [.error], pair: [.error],
@@ -388,7 +388,7 @@ enum OnboardingCopyCatalog {
             switch warning {
             case "局域网配对仅适用于与这台电脑位于同一局域网的设备",
                  "仅用于受信任的局域网；仍需 Mimi 配对鉴权",
-                 "Tailcat 是邀请实验；二维码十分钟内有效，且不会包含长期访问码。",
+                 "Tailcat 二维码在所示时间前有效，且不会包含长期访问码。",
                  "agentd 绑定在所有网卡，但未检测到 Tailscale IP；请确认移动设备能访问这台电脑",
                  "当前 Endpoint 是本机地址，只适合这台电脑本机或模拟器；移动设备连接前建议先安装并登录 Tailscale，或显式启用受限的局域网访问":
                 message = warning
@@ -516,6 +516,13 @@ enum OnboardingCopyCatalog {
     ) -> Result<OnboardingResolvedDiagnostic, OnboardingValidationError> {
         guard check.group == check.id.group, check.id.platforms.contains(context.platform) else {
             return .failure(.invalidTuple("\(check.id.rawValue) group/platform mismatch"))
+        }
+        if let piReady = check.piReady {
+            guard piReady, check.id == .assistantAny, check.state == .ok,
+                  context.stage == .pair, context.configured == true, context.platform != .windows
+            else {
+                return .failure(.invalidTuple("unexpected Pi pairing evidence"))
+            }
         }
         if context.surface == .native {
             let isPermission = check.id.group == .permission
@@ -712,7 +719,7 @@ enum OnboardingCopyCatalog {
                 }
             }
             if check.id == .assistantAny || check.id == .networkAny {
-                let groupEligible = eligibleByGroup[check.group] ?? false
+                let groupEligible = eligibleByGroup[check.group] == true || check.piReady == true
                 guard (check.state == .ok) == groupEligible,
                       check.blocking == (report.stage == .pair && !groupEligible)
                 else {

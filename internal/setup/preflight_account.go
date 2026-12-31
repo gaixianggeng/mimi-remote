@@ -14,6 +14,10 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 )
 
+// PreflightCodexAPIKeyUnverified means an existing account selection was
+// observed. Preflight never tests the key against its provider.
+const PreflightCodexAPIKeyUnverified = "api_key_configured_unverified"
+
 // passiveFileAccount only consults the standard private, file-backed account.
 // A missing, expired or unsupported credential is unknown. Neither absence nor
 // parse failure proves that the user signed out (the CLI may use a keychain).
@@ -55,7 +59,10 @@ func passiveFileAccount(cfg config.Config, name string) string {
 		return ""
 	}
 	defer clear(raw)
-	if name == "codex" && currentCodexFileAccount(raw, time.Now()) || name == "claude" && currentClaudeFileAccount(raw, time.Now()) {
+	if name == "codex" {
+		return codexFileAccount(raw, time.Now())
+	}
+	if currentClaudeFileAccount(raw, time.Now()) {
 		return "connected"
 	}
 	return ""
@@ -100,40 +107,51 @@ func claudeUsesFileAccount(env map[string]string, dir string) bool {
 	return true
 }
 
-func currentCodexFileAccount(raw []byte, now time.Time) bool {
+func codexFileAccount(raw []byte, now time.Time) string {
 	var doc struct {
 		AuthMode string `json:"auth_mode"`
+		APIKey   string `json:"OPENAI_API_KEY"`
 		Tokens   struct {
 			AccessToken string `json:"access_token"`
 		} `json:"tokens"`
 	}
-	if json.Unmarshal(raw, &doc) != nil || doc.AuthMode != "chatgpt" {
-		return false
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	if doc.AuthMode == "apikey" && doc.APIKey != "" &&
+		!strings.ContainsFunc(doc.APIKey, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return PreflightCodexAPIKeyUnverified
+	}
+	if doc.AuthMode != "chatgpt" {
+		return ""
 	}
 	parts := strings.Split(doc.Tokens.AccessToken, ".")
 	if len(parts) != 3 {
-		return false
+		return ""
 	}
 	header, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return false
+		return ""
 	}
 	var meta struct{ Alg string }
 	if json.Unmarshal(header, &meta) != nil || strings.TrimSpace(meta.Alg) == "" || strings.EqualFold(meta.Alg, "none") {
-		return false
+		return ""
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil || len(signature) == 0 {
-		return false
+		return ""
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return false
+		return ""
 	}
 	// This reads expiry evidence in an owner-controlled CLI file. Only the
 	// provider can establish acceptance of the credential.
 	var claims struct{ Exp, Nbf int64 }
-	return json.Unmarshal(payload, &claims) == nil && claims.Exp > now.Unix() && claims.Nbf <= now.Unix()
+	if json.Unmarshal(payload, &claims) == nil && claims.Exp > now.Unix() && claims.Nbf <= now.Unix() {
+		return "connected"
+	}
+	return ""
 }
 
 func currentClaudeFileAccount(raw []byte, now time.Time) bool {

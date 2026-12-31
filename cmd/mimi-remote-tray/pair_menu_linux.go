@@ -52,23 +52,27 @@ func (a *linuxTrayApplication) prepareMenuPair(action string) func() {
 	return func() {
 		state := a.snapshot()
 		if action == "pair-tailcat" && (!state.HasTailcat || state.TailcatError != "" || !state.Tailcat.Enabled || !state.Tailcat.Running) {
-			a.menuPairFailed(request, "Tailcat 尚未就绪，请在服务管理中检查")
+			a.menuPairFailed(request, linuxText("Tailcat 尚未就绪，请在服务管理中检查", "Tailcat is not ready. Check its status under Manage service."))
 			return
 		}
 		_, pair, err := a.perform(action)
 		if err != nil {
 			// CLI output can contain parts of the ticket even on failure.
-			message := "无法生成配对链接，请刷新状态后重试"
+			message := linuxText("无法生成配对链接，请刷新状态后重试", "Could not create a pairing link. Refresh the status and try again.")
 			var typed *onboardingCLIError
 			if errors.As(err, &typed) && typed.Diagnostic.Trusted {
-				message = formatOnboardingMessage(typed.Diagnostic.Code, typed.Diagnostic.Step, "")
+				if linuxEnglish() {
+					message = englishLinuxDiagnostic(typed.Diagnostic)
+				} else {
+					message = formatOnboardingMessage(typed.Diagnostic.Code, typed.Diagnostic.Step, "")
+				}
 			}
 			a.menuPairFailed(request, message)
 			return
 		}
 		expires, err := time.Parse(time.RFC3339Nano, pair.PairExpiresAt)
 		if err != nil {
-			a.menuPairFailed(request, "配对链接有效期无效，请重新生成")
+			a.menuPairFailed(request, linuxText("配对链接有效期无效，请重新生成", "Invalid expiry time. Create a new pairing link."))
 			return
 		}
 		a.update(func(s *linuxTraySnapshot) {
@@ -77,7 +81,7 @@ func (a *linuxTrayApplication) prepareMenuPair(action string) func() {
 			}
 			if !a.pairVault.Store(generation, action, pair.PairURL, expires) {
 				a.clearMenuPairLocked(s)
-				s.UIError = "配对链接已失效，请重新生成"
+				s.UIError = linuxText("配对链接已失效，请重新生成", "Pairing link expired. Create a new link.")
 				return
 			}
 			s.HasPairLink = true
@@ -112,7 +116,7 @@ func (a *linuxTrayApplication) copyPairLinkLocked(s *linuxTraySnapshot) {
 	pairURL, expires, ok := a.pairVault.RedeemableURL("")
 	if !ok {
 		s.HasPairLink = false
-		s.UIError = "当前没有有效配对链接，请重新生成"
+		s.UIError = linuxText("当前没有有效配对链接，请重新生成", "No active pairing link. Create a new link.")
 		return
 	}
 	copyFn := a.clipboardCopy
@@ -122,7 +126,7 @@ func (a *linuxTrayApplication) copyPairLinkLocked(s *linuxTraySnapshot) {
 	ctx, cancel := context.WithTimeout(a.ctx, expires.Sub(a.pairVault.currentTime()))
 	defer cancel()
 	if ctx.Err() != nil || copyFn(ctx, pairURL) != nil {
-		s.UIError = "无法复制配对链接，请检查剪贴板工具后重试"
+		s.UIError = linuxText("无法复制配对链接，请检查剪贴板工具后重试", "Could not copy the pairing link. Check the clipboard tool and try again.")
 		return
 	}
 	s.UIError = ""

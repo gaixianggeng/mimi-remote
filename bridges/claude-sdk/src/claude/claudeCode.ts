@@ -32,6 +32,11 @@ export function compareVersions(left: string, right: string): number {
   return 0;
 }
 
+export interface SdkDeliveryOptions {
+  settingsDelivery: "argv" | "initialize";
+  mcpServersDelivery: "argv" | "initialize";
+}
+
 export class ClaudeCodeVersionGate {
   private verified: string | undefined;
   private verifiedVersion: string | undefined;
@@ -40,6 +45,18 @@ export class ClaudeCodeVersionGate {
   get supportsPromptSuggestions(): boolean {
     return this.verified === this.executable() && this.verifiedVersion !== undefined
       && compareVersions(this.verifiedVersion, "2.1.307") >= 0;
+  }
+
+  /**
+   * SDK 0.3.353 起推荐通过 stdin initialize 传递内联 settings（CLI >= 2.1.327）与 MCP（CLI >= 2.1.326），
+   * 避免命令行暴露配置并消除 CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED 警告；旧版 CLI 回退 argv 保持兼容。
+   */
+  deliveryOptions(): SdkDeliveryOptions {
+    const version = this.verified === this.executable() ? this.verifiedVersion : undefined;
+    return {
+      settingsDelivery: version !== undefined && compareVersions(version, "2.1.327") >= 0 ? "initialize" : "argv",
+      mcpServersDelivery: version !== undefined && compareVersions(version, "2.1.326") >= 0 ? "initialize" : "argv",
+    };
   }
 
   constructor(

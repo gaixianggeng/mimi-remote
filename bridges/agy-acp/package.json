@@ -6,6 +6,7 @@
   "description": "Mimi Remote 的 Antigravity CLI (agy) 通道适配器，基于标准 ACP (Agent Client Protocol) v1",
   "scripts": {
     "build": "bun build --compile --minify src/main.ts --outfile dist/mimi-agy-adapter",
+    "install:linux": "bun scripts/install-linux.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "sync-protocol": "bash scripts/sync-protocol.sh"

@@ -12,7 +12,13 @@ func (c *relayGatewayConnMonitor) logSessionListStage(payload []byte, stage stri
 	if c == nil || c.parent == nil {
 		return
 	}
-	meta := relayFrameMetaFromPayload(payload)
+	c.logSessionListStageMeta(relayFrameMetaFromPayload(payload), len(payload), stage, duration)
+}
+
+func (c *relayGatewayConnMonitor) logSessionListStageMeta(meta relayFrameMeta, payloadBytes int, stage string, duration time.Duration) {
+	if c == nil || c.parent == nil {
+		return
+	}
 	method := meta.Method
 	if meta.IsResponse && meta.ID != "" {
 		c.parent.mu.Lock()
@@ -31,5 +37,5 @@ func (c *relayGatewayConnMonitor) logSessionListStage(payload []byte, stage stri
 	}
 	digest := sha256.Sum256([]byte(meta.ID))
 	log.Printf("session_list_trace connection=%s rpc=%x stage=%s duration_ms=%.3f at_unix_ms=%d bytes=%d",
-		c.id, digest[:8], stage, float64(duration)/float64(time.Millisecond), time.Now().UnixMilli(), len(payload))
+		c.id, digest[:8], stage, float64(duration)/float64(time.Millisecond), time.Now().UnixMilli(), payloadBytes)
 }

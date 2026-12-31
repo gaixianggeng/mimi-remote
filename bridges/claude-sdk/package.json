@@ -12,7 +12,7 @@
     "acceptance": "bun scripts/acceptance/main.ts"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.296",
+    "@anthropic-ai/claude-agent-sdk": "0.3.353",
     "zod": "4.1.12"
   },
   "devDependencies": {

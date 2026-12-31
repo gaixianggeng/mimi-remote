@@ -55,6 +55,8 @@ Source: "{#SourceDir}\alleycat-claude-bridge.exe"; DestDir: "{app}"; Flags: igno
 Source: "{#SourceDir}\mimi-remote-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\mimi-tailcat-experiment.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\mimi-remote.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\mimi-remote-tray-white.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\mimi-remote-tray-black.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "register-service.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "configure-firewall.ps1"; DestDir: "{tmp}"; Flags: dontcopy

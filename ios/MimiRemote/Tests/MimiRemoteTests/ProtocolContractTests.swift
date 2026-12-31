@@ -3,6 +3,58 @@ import XCTest
 @testable import MimiRemote
 
 final class ProtocolContractTests: XCTestCase {
+    func testNotificationResultRequiresAuthorizationAndInvalidPreviewDoesNotBreakRouting() throws {
+        let data = try fixtureData("notification-result.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func decode() throws -> PushActionRouteResponse {
+            try AgentAPIClient.decoder.decode(PushActionRouteResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        XCTAssertEqual(try decode().resultPreview, NotificationResultPreview(
+            turnID: "turn-one", itemID: "answer-1", text: "本轮结果已生成。"
+        ))
+        json["thread_authorized"] = false
+        XCTAssertNil(try decode().resultPreview)
+        json["thread_authorized"] = true
+        json["result_preview"] = ["turn_id": "one"]
+        XCTAssertEqual(try decode().resultPreview?.turnID, "one")
+        for invalid in [42, ["turn_id": ""], ["turn_id": "one", "text": "answer"],
+                        ["turn_id": "one", "item_id": "i", "text": String(repeating: "文", count: 11000)]] as [Any] {
+            json["result_preview"] = invalid
+            XCTAssertNil(try decode().resultPreview)
+            XCTAssertEqual(try decode().threadID, "thread-1")
+        }
+        json.removeValue(forKey: "result_preview")
+        XCTAssertNil(try decode().resultPreview)
+    }
+
+    func testFileUploadPreviewIsOptionalAndUsedForOfficeAttachments() async throws {
+        let data = try fixtureData("file-upload-preview.json")
+        let response = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: data)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(response.name)
+        // 客户端仅识别容器，预览 XML 的校验和解包由电脑端测试覆盖。
+        try Data([0x50, 0x4b, 0x03, 0x04] + Array(repeating: 0, count: 508)).write(to: url)
+        let prepared = try await FileAttachmentPreparer.prepare(selectedURL: url)
+        defer { prepared.removeStagingFiles() }
+        let attachment = try response.attachment(for: prepared)
+        XCTAssertEqual(attachment.extractedText, "第一段\n第二段")
+        let inputs = MimiFileContextCodec.expandedInputs(for: attachment)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertTrue(inputs[0].previewText.contains("第一段"))
+        XCTAssertEqual(MimiFileContextCodec.collapsingExpandedInputs(inputs), [.uploadedFile(attachment)])
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "preview_text")
+        let legacy = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(legacy.previewText)
+        XCTAssertThrowsError(try legacy.attachment(for: prepared))
+        json["preview_text"] = String(repeating: "x", count: FileAttachmentPreparer.maximumExtractedTextBytes + 1)
+        let oversized = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertThrowsError(try oversized.attachment(for: prepared))
+    }
+
     func testSharedServerFixturesCoverCurrentPreviousAndIncompatibleWindows() throws {
         let current = try decodeVersionFixture("version-current.json")
         XCTAssertEqual(current.protocolRevision, MimiProtocolContract.currentRevision)

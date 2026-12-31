@@ -161,7 +161,7 @@ final class ConversationQuestionReplyTests: XCTestCase {
     func testLiveHistoryAndPagedReloadProduceSameTimeline() async throws {
         let expected = [
             "user/message/更新商店素材，然后准备送审。",
-            "process",
+            "assistant/commentary/我先核对当前可用构建。",
             "assistant/message/\(Fixture.questionText)",
             "process",
             "user/question_reply/\(Fixture.answer)",
@@ -338,7 +338,7 @@ final class ConversationQuestionReplyTests: XCTestCase {
                 return "\(message.role.rawValue)/\(message.kind.rawValue)/\(content)"
             case .processGroup:
                 return "process"
-            case .activity, .processMessage, .fileChanges:
+            case .activity, .processMessage, .fileChanges, .progress:
                 return nil
             }
         }

@@ -105,6 +105,7 @@ final class PairingWindowStore {
     let verifiedCapability: String?
 
     private let deps: PairingWindowDependencies
+    private var windowGeneration: UInt64 = 0
     private var preflightGeneration: UInt64 = 0
     private var activePreflightGeneration: UInt64?
     private var preflightTask: Task<Void, Never>?
@@ -278,6 +279,7 @@ final class PairingWindowStore {
 
     func handleAppear(preferredTransport: OnboardingTransport? = nil) async {
         isVisible = true
+        windowGeneration &+= 1
         if let preferredTransport {
             hasUserSelectedTransport = true
             selectedTransport = preferredTransport
@@ -321,21 +323,24 @@ final class PairingWindowStore {
         pairingError = nil
         didExpireCurrentPairing = false
         invalidateIssuedPairing()
+        let generation = windowGeneration
 
+        let result: Result<Void, Error>
         do {
-            try await deps.enableTransport(transport)
-        } catch is CancellationError {
-            isEnablingTransport = false
-            return
+            result = .success(try await deps.enableTransport(transport))
         } catch {
-            isEnablingTransport = false
-            pairingError = diagnosticFromError(error, defaultStep: transport.checkID)
-            return
+            result = .failure(error)
         }
 
         isEnablingTransport = false
         guard isVisible else { return }
-        // 显式开启并重载后必须先跑一次被动预检复核生效路由与全量门槛，再决定是否出码。
+        if generation == windowGeneration, case .failure(let error) = result {
+            if !(error is CancellationError) {
+                pairingError = diagnosticFromError(error, defaultStep: transport.checkID)
+            }
+            return
+        }
+        // 重新打开的窗口可能在启用尚未结束时完成预检。启用收尾后再复核当前路由。
         await runPreflight()
         if let task = pairingTask {
             await task.value

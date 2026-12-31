@@ -98,6 +98,168 @@ final class NotificationRoutingGateTests: XCTestCase {
         XCTAssertEqual(gate.closedReason?.rawValue, "resume_in_flight")
     }
 
+    func testOnlySessionOpensCanProceedDuringStartupAndForegroundListRefresh() {
+        var tracker = ForegroundResumeTracker()
+        tracker.observeScene(active: true)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .preparingConnection, opensSession: true).closedReason, .bootstrapping)
+        XCTAssertTrue(tracker.routingGate(bootstrap: .refreshingSessions, opensSession: true).isReady)
+        XCTAssertFalse(tracker.routingGate(bootstrap: .refreshingSessions, opensSession: false).isReady)
+
+        let failed = tracker.begin()
+        tracker.finish(generation: failed, outcome: .tailcatUnavailable, profileID: "mac")
+        let current = tracker.begin()
+        tracker.connectionReady(generation: failed)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true).closedReason, .resumeInFlight)
+        tracker.connectionReady(generation: current)
+        XCTAssertNil(tracker.outcome(forActiveProfileID: "mac"))
+        let gate = tracker.routingGate(bootstrap: .refreshingSessions, opensSession: true)
+        XCTAssertTrue(gate.isReady)
+        XCTAssertFalse(tracker.routingGate(bootstrap: .completed, opensSession: false).isReady)
+        tracker.observeScene(active: false)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true).closedReason, .inactive)
+        tracker.observeScene(active: true)
+        tracker.finish(generation: current, outcome: .completed)
+        XCTAssertEqual(tracker.routingGate(bootstrap: .completed, opensSession: true), gate, "列表完成不能取消正在打开的通知")
+        XCTAssertTrue(tracker.routingGate(bootstrap: .completed, opensSession: false).isReady)
+        _ = tracker.begin()
+        XCTAssertFalse(tracker.routingGate(bootstrap: .completed, opensSession: true).isReady)
+    }
+
+    @MainActor
+    func testNotificationOpensWhileForegroundListIsBlockedAndSurvivesLateResponse() async {
+        let project = makeProject(id: "proj_resume_notice")
+        let previous = makeSession(id: "previous", projectID: project.id, title: "旧会话", status: "history", source: "codex")
+        let target = makeSession(id: "notice", projectID: project.id, title: "通知目标", status: "history", source: "codex")
+        let client = BlockingSessionListRefreshClient(projects: [project], page: SessionsPage(sessions: [previous, target]))
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.selectedProjectID = project.id
+        await store.refreshAll()
+        await store.selectSession(previous)
+        store.suspendForBackground()
+        var tracker = ForegroundResumeTracker()
+        tracker.observeScene(active: true)
+        let generation = tracker.begin()
+        let resume = Task {
+            await store.resumeFromForeground {
+                tracker.connectionReady(generation: generation)
+            }
+        }
+        await client.waitForBlockedSessionListRefresh()
+        XCTAssertTrue(tracker.routingGate(bootstrap: .completed, opensSession: true).isReady)
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id, sessionID: target.id
+        )
+        let result = await store.openSessionFromNotification(route)
+        XCTAssertEqual(result, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        client.releaseBlockedSessionListRefresh()
+        await resume.value
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.connectedSessionID, target.id)
+    }
+
+    @MainActor
+    func testNotificationDuringFailedBootstrapRetriesBeyondFirstPageWithFreshClient() async {
+        let project = makeProject(id: "proj_notice_recovery")
+        let target = makeSession(id: "deep", projectID: project.id, title: "较早的会话", status: "history", source: "codex")
+        let firstPage = PreparedConnectionGate()
+        let bootstrap = MockSessionStoreClient(projects: [project], sessions: [])
+        bootstrap.workspacePageHandler = { _, _ in
+            await firstPage.wait()
+            throw URLError(.cannotConnectToHost)
+        }
+        let read = expectation(description: "通知在首屏完成前开始直读")
+        let old = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionHandler: { _, _ in
+                read.fulfill()
+                throw CodexAppServerConnectionError.outcomeUnknown(
+                    method: "thread/read", id: .int(1), cause: URLError(.networkConnectionLost).localizedDescription
+                )
+            }, workspaceSessionsError: [project.id: URLError(.cannotConnectToHost)]
+        )
+        let recovered = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionResponses: [target.id: SessionResponse(session: target)]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        var client = bootstrap
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.selectedProjectID = project.id
+        // 隔离后台的全库索引刷新，只统计启动首屏和通知自身发起的查询。
+        store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+        let launch = Task { await store.bootstrap() }
+        await firstPage.waitUntilStarted()
+        client = old
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id,
+            sessionID: target.id, runtimeProvider: "codex"
+        )
+        let open = Task { await store.openSessionFromNotification(route) }
+        await fulfillment(of: [read], timeout: 2)
+        client = recovered
+        await firstPage.release()
+        await launch.value
+        let outcome = await open.value
+
+        XCTAssertEqual(outcome, .opened)
+        XCTAssertEqual(store.selectedSessionID, target.id)
+        XCTAssertEqual(store.conversationStore.messages(for: target.id).last?.content, "历史回答")
+        XCTAssertEqual(old.requestedSessionIDs, [target.id])
+        XCTAssertTrue(old.requestedWorkspaceIDs.isEmpty, "不能用失效的连接补查列表")
+        XCTAssertEqual(recovered.requestedWorkspaceIDs, [project.id], "通知不能中断正在进行的首屏重连")
+        XCTAssertEqual(recovered.requestedSessionIDs, [target.id])
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testCancellingNotificationWhileConnectingStopsBeforeRetry() async {
+        let project = makeProject(id: "proj_cancel_notice")
+        let read = expectation(description: "首读失败")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [], sessionHandler: { _, _ in
+                read.fulfill()
+                throw URLError(.timedOut)
+            }, workspaceSessionsError: [project.id: URLError(.cannotConnectToHost)]
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+        )
+        store.projects = [project]
+        let token = store.beginConnectionWarmUp()
+        let route = SessionNotificationRoute.current(
+            profileID: appStore.notificationRoutingProfileID, projectID: project.id,
+            sessionID: "cancelled", runtimeProvider: "codex"
+        )
+        let finished = expectation(description: "取消不等待连接恢复")
+        let open = Task {
+            defer { finished.fulfill() }
+            return await store.openSessionFromNotification(route)
+        }
+        await fulfillment(of: [read], timeout: 2)
+        open.cancel()
+        await fulfillment(of: [finished], timeout: 2)
+        store.endConnectionWarmUp(token)
+        let outcome = await open.value
+
+        XCTAssertEqual(outcome, .superseded)
+        XCTAssertEqual(client.requestedSessionIDs, [route.sessionID])
+        XCTAssertTrue(client.requestedWorkspaceIDs.isEmpty)
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.operationFeedback)
+    }
+
     func testClosedReasonFollowsLifecyclePriority() {
         XCTAssertEqual(
             NotificationRoutingGate(bootstrapped: false, sceneActive: false, foregroundResumeInFlight: true).closedReason,
@@ -188,5 +350,128 @@ final class NotificationRoutingGateTests: XCTestCase {
         // 用户切到另一台 Mac 后，旧失败不能再拦截新 Mac 的通知。
         XCTAssertNil(tracker.outcome(forActiveProfileID: "mac-b"))
         XCTAssertNil(tracker.outcome(forActiveProfileID: nil))
+    }
+
+    @MainActor
+    func testRetiredForegroundTaskCannotRestoreCredentialsAfterBackgroundDuringReconcile() async throws {
+        let suiteName = "NotificationRoutingGateTests.CredRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-a",
+            displayName: "Mac A",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil,
+            connectionRoute: .tailscale
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("secret-token-a", profileID: profile.id)
+
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        XCTAssertEqual(appStore.token, "secret-token-a")
+
+        // First background clears in-memory credentials.
+        appStore.suspendCredentialsForBackground()
+        XCTAssertEqual(appStore.token, "")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+
+        let reconcileGate = AsyncTestGate()
+        let scope = ForegroundCredentialRestoreScope(appStore)
+        let foregroundTask = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                scope: scope
+            ) {
+                await reconcileGate.enterAndWait()
+            }
+        }
+        await reconcileGate.waitUntilEntered()
+
+        // Scene returns to background while notification reconciliation is still suspended.
+        foregroundTask.cancel()
+        appStore.suspendCredentialsForBackground()
+        await reconcileGate.release()
+
+        do {
+            try await foregroundTask.value
+            XCTFail("retired foreground task must throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(appStore.token, "", "background-cleared token must stay empty")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended, "suspended flag must remain set in background")
+    }
+
+    @MainActor
+    func testCanceledRestoreTaskWithoutGenerationChangeDoesNotRepublishToken() async throws {
+        let suiteName = "NotificationRoutingGateTests.CancelRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-a",
+            displayName: "Mac A",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil,
+            connectionRoute: .tailscale
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("secret-token-a", profileID: profile.id)
+
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        appStore.suspendCredentialsForBackground()
+        let originGeneration = appStore.credentialLifecycleGeneration
+
+        // Cancel a task before restoreCredentialsForForeground runs (generation unchanged).
+        let canceledTask = Task { @MainActor in
+            try await appStore.restoreCredentialsForForeground(
+                expectedLifecycleGeneration: originGeneration
+            )
+        }
+        canceledTask.cancel()
+
+        do {
+            try await canceledTask.value
+            XCTFail("canceled restore task must throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(appStore.token, "")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+    }
+}
+
+private actor AsyncTestGate {
+    private var entered = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() async {
+        entered = true
+        let waiters = enterWaiters
+        enterWaiters = []
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { continuation in
+            releaseContinuation = continuation
+        }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { continuation in
+            enterWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
     }
 }

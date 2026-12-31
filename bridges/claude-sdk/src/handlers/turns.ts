@@ -6,7 +6,7 @@ import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.
 import { RpcError } from "../rpc/frames.ts";
 import { liveThreadStatus, ownerSummary, type SessionHolder } from "../runtime/holders.ts";
 import type { ThreadManager } from "../runtime/manager.ts";
-import { runSettingsFor } from "../runtime/settings.ts";
+import { permissionMetaFor, runSettingsFor } from "../runtime/settings.ts";
 import { TakeoverError } from "../runtime/takeover.ts";
 import type { ThreadRuntime } from "../runtime/threadRuntime.ts";
 import type { RequestContext } from "../server/router.ts";
@@ -59,8 +59,11 @@ function taskProposalOf(params: Params): { id: string; parentThreadId: string } 
 }
 
 /** thread/start 与 thread/resume 共用的响应：会话本体 + 当前生效的运行设置。 */
-function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime, params: Params) {
+function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime) {
   const settings = runtime.currentSettings;
+  // 复用已有运行时（如断线重连的被动 thread/resume）时，管理器不会用请求参数覆写当前运行设置；
+  // 响应必须从 runtime 实际生效的 permissionMode 与 executionPolicy 推导，避免误把 auto/bypass 回报成默认审批。
+  const meta = permissionMetaFor(settings);
   return {
     thread,
     model: settings.model ?? "",
@@ -69,9 +72,9 @@ function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime, params: 
     disabledPluginIds: [],
     cwd: runtime.cwd,
     instructionSources: [],
-    approvalPolicy: params.approvalPolicy ?? "on-request",
-    approvalsReviewer: params.approvalsReviewer ?? "user",
-    sandbox: settings.executionPolicy,
+    approvalPolicy: meta.approvalPolicy,
+    approvalsReviewer: meta.approvalsReviewer,
+    sandbox: meta.sandbox,
     reasoningEffort: settings.effort ?? null,
     permissionProfile: { type: "disabled" },
     activePermissionProfile: null,
@@ -94,6 +97,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
     const { record, runtime } = await openExisting(threadId, cwd, params);
     manager.subscribe(threadId, context.session);
     const holder = (await deps.holders()).get(threadId);
+    manager.noteExternalHolder(threadId, holder);
     // 刚 resume 的会话至少算 idle（本连接已附着）；持有方正在执行时与列表一致报 active。
     const status = liveThreadStatus({ ownTurnActive: runtime.activeTurnId !== undefined, ownProcessLive: true, holder });
     const thread = toThread(record, [], {
@@ -101,7 +105,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       status,
       ...(holder ? { claudeOwner: ownerSummary(holder) } : {}),
     });
-    return { ...sessionResponse(thread, runtime, params), collaborationMode: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
+    return { ...sessionResponse(thread, runtime), collaborationMode: null, turnsBackwardsCursor: null, itemsBackwardsCursor: null };
   }
 
   return {
@@ -145,7 +149,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
         status: runtime.activeTurnId ? { type: "active", activeFlags: [] } : { type: "idle" },
       });
       return {
-        ...sessionResponse(thread, runtime, params),
+        ...sessionResponse(thread, runtime),
         ...(taskProposal ? { mimiTaskProposal: { initialTurnStarted: proposalInitialTurnStarted } } : {}),
       };
     },

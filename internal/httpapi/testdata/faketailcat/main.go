@@ -42,6 +42,10 @@ func main() {
 	if failureErr == nil && string(failure) == *relay {
 		os.Exit(1)
 	}
+	// 模拟所有中继暂时不可达，验证回滚后的启动失败仍由退避重启接手。
+	if _, err := os.Stat(filepath.Join(*stateDir, "fail-every-start")); err == nil {
+		os.Exit(1)
+	}
 	// 模拟控制接口迟迟不就绪，验证等待就绪期间可以被取消。
 	if _, err := os.Stat(filepath.Join(*stateDir, "hang-before-ready")); err == nil {
 		select {}

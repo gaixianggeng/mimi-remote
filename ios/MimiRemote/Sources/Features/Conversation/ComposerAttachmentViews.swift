@@ -3,6 +3,104 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+extension ComposerView {
+    @ViewBuilder
+    var attachmentStrip: some View {
+        if !composerState.attachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    let ids = composerState.attachmentIDs
+                    ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
+                        attachmentChip(item, id: ids[index], index: index)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
+        switch item {
+        case .skill(let name, let path):
+            SkillAttachmentToken(
+                metadata: SkillVisualMetadata(
+                    name: name, path: path, skills: enabledSkillShortcuts, allowsNameFallback: composerRuntimeProvider != "claude"
+                ),
+                isUnlisted: sessionStore.isUnlistedClaudeSkill(name: name, path: path, for: composerSkillRequest),
+                onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .image(let url, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .dataURL(url),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .localImage(let path, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .localPath(path),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        default:
+            HStack(spacing: 6) {
+                Button {
+                    previewAttachment(item, at: index)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: attachmentSymbol(for: item))
+                        Text(item.previewText)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canPreviewAttachment(item))
+
+                Button {
+                    removeAttachment(item, at: index)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel(L10n.text("ui.remove"))
+                }
+                .buttonStyle(.plain)
+            }
+            .font(themeStore.uiFont(.caption))
+            .composerCapsule(horizontalPadding: 9)
+        }
+    }
+
+    func removeAttachment(_ item: CodexAppServerUserInput, at index: Int) {
+        composerState.removeAttachment(at: index)
+        if previewingAttachment?.id == item.id {
+            previewingAttachment = nil
+        }
+    }
+
+    @ViewBuilder
+    var attachmentErrorNotice: some View {
+        if let attachmentErrorMessage {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                Text(attachmentErrorMessage)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .font(themeStore.uiFont(.caption))
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct AttachmentPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var sessionStore: SessionStore
@@ -265,7 +363,7 @@ enum PhotoLibraryPickerError: LocalizedError {
         case .unsupportedImage:
             return L10n.text("ui.the_selected_item_is_not_a_supported_image")
         case .unreadableImage:
-            return L10n.text("ui.unable_to_read_selected_image")
+            return L10n.text("ui.photo_picker_select_again")
         }
     }
 }
@@ -458,10 +556,13 @@ struct FileImporterPresentationState: Equatable {
 struct AddContentPanel: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
     @State private var page: AddContentPanelPage = .root
     @State private var searchText = ""
 
@@ -475,6 +576,8 @@ struct AddContentPanel: View {
     let showsAttachmentActions: Bool
     let showsSkillActions: Bool
     let showsCameraAction: Bool
+    var showsInteractivePromptShortcut: Bool = false
+    var usesFloatingGlass: Bool = false
     let selectedSkillPaths: Set<String>
     let onPickFile: () -> Void
     let onCapturePhoto: () -> Void
@@ -485,6 +588,29 @@ struct AddContentPanel: View {
     let onRefreshCapabilities: () -> Void
     let onPermissionMode: (ComposerPermissionMode) -> Void
     let onShortcut: (String) -> Void
+    var skillCatalog: ConversationSkillCatalog?
+    var onRefreshSkills: (() -> Void)?
+
+    private var increasedContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var resolvedSurface: ComposerCardResolvedSurface {
+        ComposerCardResolvedSurface.resolve(
+            usesFloatingGlass: usesFloatingGlass,
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    private var usesTranslucentInnerChrome: Bool {
+        resolvedSurface != .solidCard
+    }
+
+    private var adaptsToSheet: Bool {
+        dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact
+    }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -505,15 +631,16 @@ struct AddContentPanel: View {
                     SkillSelectionContent(
                         skills: skillShortcuts,
                         selectedPaths: selectedSkillPaths,
-                        errorMessage: capabilityErrorMessage,
-                        isRefreshing: isRefreshingCapabilities,
+                        errorMessage: skillCatalog == nil ? capabilityErrorMessage : skillCatalog?.errorMessage,
+                        isRefreshing: skillCatalog == nil ? isRefreshingCapabilities : skillCatalog?.requestID != nil,
                         maxListHeight: 320,
+                        usesTranslucentChrome: usesTranslucentInnerChrome,
                         onBack: {
                             searchText = ""
                             page = .root
                         },
                         onToggle: onToggleSkill,
-                        onRefresh: onRefreshCapabilities,
+                        onRefresh: onRefreshSkills ?? onRefreshCapabilities,
                         onManualAdd: {
                             // 先让当前展示层退出，再交给外层打开手动添加 Sheet，
                             // 避免两个 presentation 在同一更新周期争抢宿主控制器。
@@ -547,17 +674,14 @@ struct AddContentPanel: View {
             reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.34, dampingFraction: 1),
             value: page
         )
-        // 整个 Sheet 只使用一层材质，避免内容区和底部留白分别落到不同的不透明背景上。
-        // “降低透明度”开启时改回主题实色，保证文字与控件对比度。
-        .presentationBackground {
-            if reduceTransparency {
-                tokens.surface
-            } else {
-                Rectangle()
-                    .fill(WorkbenchMaterial.surface)
-                    .overlay(tokens.surface.opacity(colorScheme == .light ? 0.28 : 0.20))
-            }
-        }
+        .modifier(
+            ComposerPopupPresentationBackgroundModifier(
+                resolvedSurface: resolvedSurface,
+                tokens: tokens,
+                colorScheme: colorScheme,
+                cornerRadius: resolvedSurface == .liquidGlass && !adaptsToSheet ? nil : 26
+            )
+        )
         .modifier(
             AddContentPanelPresentationSizing(
                 page: page,
@@ -565,8 +689,7 @@ struct AddContentPanel: View {
                 standardRootHeight: standardRootPanelHeight
             )
         )
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(28)
+        .presentationDragIndicator(adaptsToSheet ? .visible : .hidden)
     }
 
     private func panelHeader(tokens: ThemeTokens) -> some View {
@@ -698,6 +821,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.addContent.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -773,6 +897,7 @@ struct AddContentPanel: View {
                 title: L10n.text("ui.shortcut_phrase"),
                 subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
+                accessibilityIdentifier: "composer.addContent.shortcuts",
                 tokens: tokens
             ) {
                 page = .shortcuts
@@ -787,6 +912,36 @@ struct AddContentPanel: View {
         )
     }
 
+    private func innerCardFill(tokens: ThemeTokens) -> Color {
+        ComposerPopupPresentationSurface.innerCardFill(
+            tokens: tokens,
+            colorScheme: colorScheme,
+            usesTranslucentChrome: usesTranslucentInnerChrome,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    private func innerCardBorder(tokens: ThemeTokens) -> Color {
+        ComposerPopupPresentationSurface.innerCardBorder(
+            tokens: tokens,
+            colorScheme: colorScheme,
+            usesTranslucentChrome: usesTranslucentInnerChrome,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    private func innerIconCircleFill(tokens: ThemeTokens) -> Color {
+        usesTranslucentInnerChrome
+            ? ComposerEmbeddedPillPalette.fill(
+                tokens: tokens,
+                reduceTransparency: false,
+                increasedContrast: false
+            )
+            : tokens.selectionFill
+    }
+
     private func sourceActionButton(
         title: String,
         subtitle: String,
@@ -795,13 +950,14 @@ struct AddContentPanel: View {
         tokens: ThemeTokens,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+        return Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: systemImage)
                     .font(themeStore.uiFont(size: 17, weight: .semibold))
                     .foregroundStyle(tokens.accent)
                     .frame(width: 38, height: 38)
-                    .background(tokens.selectionFill, in: Circle())
+                    .background(innerIconCircleFill(tokens: tokens), in: Circle())
 
                 Text(title)
                     .font(themeStore.uiFont(.caption, weight: .semibold))
@@ -811,12 +967,14 @@ struct AddContentPanel: View {
             }
             // 视觉内容保持紧凑，但整个格子都能点击，避免牺牲触控命中区域。
             .frame(maxWidth: .infinity, minHeight: 80)
-            .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .background(innerCardFill(tokens: tokens), in: shape)
             .overlay {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(tokens.border.opacity(0.62), lineWidth: 0.75)
+                shape.strokeBorder(
+                    innerCardBorder(tokens: tokens),
+                    lineWidth: increasedContrast ? 1.0 : 0.75
+                )
             }
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .contentShape(shape)
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(title)
@@ -838,7 +996,7 @@ struct AddContentPanel: View {
                     .font(themeStore.uiFont(size: 16, weight: .semibold))
                     .foregroundStyle(tokens.accent)
                     .frame(width: 36, height: 36)
-                    .background(tokens.selectionFill, in: Circle())
+                    .background(innerIconCircleFill(tokens: tokens), in: Circle())
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
@@ -950,7 +1108,11 @@ struct AddContentPanel: View {
                                     }
                                 }
                                 .padding(10)
-                                .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                                }
                                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                             }
                             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1001,9 +1163,13 @@ struct AddContentPanel: View {
                         }
                         .padding(10)
                         .background(
-                            tokens.elevatedSurface,
+                            innerCardFill(tokens: tokens),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                         )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                        }
                         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1015,9 +1181,99 @@ struct AddContentPanel: View {
         .scrollIndicators(.hidden)
     }
 
+    private func interactiveShortcutButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        tokens: ThemeTokens,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(themeStore.uiFont(.callout, weight: .semibold))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 36, height: 36)
+                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(themeStore.uiFont(.callout, weight: .semibold))
+                        .foregroundStyle(tokens.primaryText)
+                    Text(subtitle)
+                        .font(themeStore.uiFont(.caption))
+                        .foregroundStyle(tokens.secondaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.leading)
+                Image(systemName: "plus.circle.fill")
+                    .foregroundStyle(tokens.accent)
+            }
+            .padding(10)
+            .frame(minHeight: 54)
+            .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+    }
+
     private func shortcutList(tokens: ThemeTokens) -> some View {
         ScrollView {
             LazyVStack(spacing: 7) {
+                if showsInteractivePromptShortcut {
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_generate"),
+                        subtitle: L10n.text("ui.a2ui_generate_subtitle"),
+                        icon: "wand.and.stars",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.generationPrompt())
+                    }
+                    .accessibilityIdentifier("composer.controls.generate")
+
+                    interactiveShortcutButton(
+                        title: L10n.text("ui.a2ui_shortcut_title"),
+                        subtitle: L10n.text("ui.a2ui_shortcut_subtitle"),
+                        icon: "slider.horizontal.3",
+                        tokens: tokens
+                    ) {
+                        onShortcut(A2UIP0Prompt.visiblePrompt())
+                    }
+                    .accessibilityIdentifier("composer.a2ui.prompt")
+
+                    Button {
+                        onShortcut(A2UIVisualExamples.prompt)
+                    } label: {
+                        HStack(spacing: 11) {
+                            Image(systemName: "circle.dashed")
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.accent)
+                                .frame(width: 36, height: 36)
+                                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            Text(L10n.text("ui.a2ui_scene_shortcut"))
+                                .font(themeStore.uiFont(.callout, weight: .semibold))
+                                .foregroundStyle(tokens.primaryText)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "plus.circle.fill")
+                                .foregroundStyle(tokens.accent)
+                        }
+                        .padding(10)
+                        .frame(minHeight: 54)
+                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                    .accessibilityIdentifier("composer.controls.visualPrompt")
+                }
+
                 ForEach(Self.shortcuts, id: \.self) { shortcut in
                     Button {
                         onShortcut(shortcut)
@@ -1037,7 +1293,11 @@ struct AddContentPanel: View {
                                 .foregroundStyle(tokens.accent)
                         }
                         .padding(10)
-                        .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(innerCardBorder(tokens: tokens), lineWidth: increasedContrast ? 1.0 : 0.75)
+                        }
                         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1073,7 +1333,10 @@ struct AddContentPanel: View {
         }
         .padding(.horizontal, 11)
         .frame(minHeight: 44)
-        .background(tokens.selectionFill.opacity(0.72), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            usesTranslucentInnerChrome ? innerIconCircleFill(tokens: tokens) : tokens.selectionFill.opacity(0.72),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
     }
 
     private func emptyCapabilities(title: String, detail: String, tokens: ThemeTokens) -> some View {

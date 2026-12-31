@@ -9,7 +9,7 @@ import type {
   AcpSessionSummary,
   AcpSessionUpdate,
 } from "../../src/acp/types.ts";
-import type { SpawnAgyAcpOptions, SpawnAgyTransport } from "../../src/agy/binary.ts";
+import type { SpawnAgyAcpOptions } from "../../src/agy/binary.ts";
 
 export interface FakeStoredSession {
   sessionId: string;
@@ -28,8 +28,16 @@ export interface FakeStoredSession {
 
 export interface FakeAgyBehavior {
   sessions?: FakeStoredSession[];
+  sessionCapabilities?: (appDataDirName: string) => Record<string, unknown> | undefined;
+  onResume?: (session: FakeStoredSession) =>
+    | { result: object }
+    | { error: { code: number; message: string } }
+    | "disconnect"
+    | "disconnectAfterReply";
   commands?: AcpAvailableCommand[];
-  sessionNewError?: { code: number; message: string };
+  beforeListReply?: (appDataDirName: string) => Promise<void>;
+  sessionNewMeta?: () => Promise<Record<string, unknown>>;
+  sessionNewError?: { code: number; message: string; data?: unknown };
   onPrompt?: (ctx: {
     session: FakeStoredSession;
     prompt: AcpContentBlock[];
@@ -108,6 +116,7 @@ const DEFAULT_COMMANDS: AcpAvailableCommand[] = [
 
 export class FakeAgyWorld {
   readonly sessions = new Map<string, FakeStoredSession>();
+  readonly calls: Array<{ appDataDirName: string; method: string; params: Record<string, unknown> }> = [];
   readonly spawns: SpawnAgyAcpOptions[] = [];
   readonly initializePayloads: Array<Record<string, unknown>> = [];
   private nextSessionNum = 1;
@@ -120,8 +129,9 @@ export class FakeAgyWorld {
     }
   }
 
-  readonly spawnTransport: SpawnAgyTransport = (options): AcpTransport => {
+  readonly spawnTransport = (options: SpawnAgyAcpOptions): AcpTransport => {
     this.spawns.push(options);
+    const appDataDirName = options.appDataDirName ?? "antigravity-cli";
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const pid = ++this.nextPid;
@@ -162,6 +172,7 @@ export class FakeAgyWorld {
       const id = msg.id as string | number | undefined;
       const method = String(msg.method ?? "");
       const params = (msg.params ?? {}) as Record<string, unknown>;
+      this.calls.push({ appDataDirName, method, params });
 
       if (method === "session/cancel") {
         const sid = String(params.sessionId ?? "");
@@ -180,7 +191,11 @@ export class FakeAgyWorld {
             result: {
               protocolVersion: 1,
               agentInfo: { name: "agy", version: "1.5.10" },
-              agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
+              agentCapabilities: {
+                loadSession: true,
+                promptCapabilities: { image: true, embeddedContext: true },
+                sessionCapabilities: this.behavior.sessionCapabilities?.(appDataDirName),
+              },
             },
           });
           return;
@@ -196,6 +211,7 @@ export class FakeAgyWorld {
               title: s.title,
               updatedAt: s.updatedAt,
             }));
+          await this.behavior.beforeListReply?.(currentAppDataDir);
           sendFrame({ jsonrpc: "2.0", id, result: { sessions: summaries } });
           return;
         }
@@ -218,6 +234,7 @@ export class FakeAgyWorld {
             replayUpdates: [],
           };
           this.sessions.set(sessionId, stored);
+          const meta = this.behavior.sessionNewMeta && await this.behavior.sessionNewMeta();
           sendFrame({
             jsonrpc: "2.0",
             id,
@@ -234,6 +251,7 @@ export class FakeAgyWorld {
                 ],
               },
               configOptions: structuredClone(DEFAULT_CONFIG_OPTIONS),
+              ...(meta ? { _meta: meta } : {}),
             },
           });
           queueMicrotask(() => {
@@ -250,11 +268,19 @@ export class FakeAgyWorld {
           return;
         }
 
+        case "session/resume":
         case "session/load": {
           const sessionId = String(params.sessionId ?? "");
           const stored = this.sessions.get(sessionId);
           if (!stored) {
             sendFrame({ jsonrpc: "2.0", id, error: { code: -32602, message: `Session not found: ${sessionId}` } });
+            return;
+          }
+          if (method === "session/resume") {
+            const response = this.behavior.onResume?.(stored) ?? { result: { modes: { currentModeId: stored.modeId } } };
+            if (response === "disconnect") stdout.end();
+            else if (response === "disconnectAfterReply") stdout.end(`${JSON.stringify({ jsonrpc: "2.0", id, result: {} })}\n`);
+            else sendFrame({ jsonrpc: "2.0", id, ...response });
             return;
           }
           for (const replay of stored.replayUpdates) {

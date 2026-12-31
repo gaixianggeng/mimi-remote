@@ -11,11 +11,14 @@ export interface OwnershipWatcherOptions {
   /** 需要关注的会话（有订阅或有常驻进程）。 */
   tracked(): Iterable<string>;
   read(): Promise<Map<string, SessionHolder>>;
+  /** 冷启动期间已经通知过的外部持有方，仍可能与随后就绪的本地进程冲突。 */
+  hasLiveProcess?(threadId: string): boolean;
   /**
    * `freshSince`：本轮读完登记时取的先后标记（nextFreshnessMark）。同一轮里的各个变化共用它：
    * 晚于它开始的 transcript 索引扫描已包含持有方报告空闲前写下的内容，不必每个变化各扫一次（#912）。
+   * 返回 false 表示这次观察尚未生效，后续扫描需要重新处理。
    */
-  onChange(threadId: string, holder: SessionHolder | undefined, freshSince: number): Promise<void> | void;
+  onChange(threadId: string, holder: SessionHolder | undefined, freshSince: number): Promise<false | void> | false | void;
   log(message: string): void;
   pollMs?: number;
 }
@@ -105,12 +108,13 @@ export class OwnershipWatcher {
     for (const threadId of candidates) {
       const holder = holders.get(threadId);
       const key = stateKey(holder);
-      if ((this.known.get(threadId) ?? "") === key) continue;
-      // 不再被关注、也没有持有方的会话不留记录，known 只随登记与订阅增长。
-      if (key === "" && !tracked.has(threadId)) this.known.delete(threadId);
-      else this.known.set(threadId, key);
+      const unchanged = (this.known.get(threadId) ?? "") === key;
+      if (unchanged && !(holder && this.options.hasLiveProcess?.(threadId))) continue;
       try {
-        await this.options.onChange(threadId, holder, freshSince);
+        if (await this.options.onChange(threadId, holder, freshSince) === false) continue;
+        // 只记住处理成功的观察。没有持有方时缺少缓存条目即代表空状态。
+        if (key === "") this.known.delete(threadId);
+        else this.known.set(threadId, key);
       } catch (error) {
         this.options.log(`ownership change for ${threadId.slice(0, 8)} failed: ${error instanceof Error ? error.message : String(error)}`);
       }

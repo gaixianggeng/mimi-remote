@@ -207,6 +207,7 @@ struct VoiceTranscriptionResponse: Decodable, Hashable {
 }
 
 struct CodexAppServerConfigResponse: Codable {
+    let configScope: String?
     let gatewayWSURL: String
     let runtime: CodexAppServerRuntimeMetadata
     let channels: [CodexAppServerChannelMetadata]
@@ -214,6 +215,7 @@ struct CodexAppServerConfigResponse: Codable {
     let policy: CodexAppServerPolicyMetadata
 
     enum CodingKeys: String, CodingKey {
+        case configScope = "config_scope"
         case gatewayWSURL = "gateway_ws_url"
         case runtime
         case channels
@@ -226,8 +228,10 @@ struct CodexAppServerConfigResponse: Codable {
         runtime: CodexAppServerRuntimeMetadata,
         channels: [CodexAppServerChannelMetadata] = [],
         projects: [AgentProject],
-        policy: CodexAppServerPolicyMetadata
+        policy: CodexAppServerPolicyMetadata,
+        configScope: String? = nil
     ) {
+        self.configScope = configScope
         self.gatewayWSURL = gatewayWSURL
         self.runtime = runtime
         self.channels = channels
@@ -237,6 +241,7 @@ struct CodexAppServerConfigResponse: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.configScope = try container.decodeIfPresent(String.self, forKey: .configScope)
         self.gatewayWSURL = try container.decode(String.self, forKey: .gatewayWSURL)
         self.runtime = try container.decode(CodexAppServerRuntimeMetadata.self, forKey: .runtime)
         self.channels = try container.decodeIfPresent([CodexAppServerChannelMetadata].self, forKey: .channels) ?? []
@@ -848,7 +853,11 @@ struct SkillCapability: Codable, Hashable, Identifiable {
             ?? description?.trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty
     }
 
-    static func parseAppServerListResult(_ result: CodexAppServerJSONValue?, cwd: String) -> [SkillCapability] {
+    static func parseAppServerListResult(
+        _ result: CodexAppServerJSONValue?,
+        cwd: String,
+        requiresExactCWD: Bool = false
+    ) -> [SkillCapability] {
         guard let entries = result?.objectValue?["data"]?.arrayValue else {
             return []
         }
@@ -860,7 +869,7 @@ struct SkillCapability: Codable, Hashable, Identifiable {
             // cwd 属于远端宿主；只比较清理空白后的原始字符串，不能让 iOS 改写 Windows 路径。
             return entryCWD.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedCWD
         }
-        let sourceEntries = matchingEntries.isEmpty ? entries : matchingEntries
+        let sourceEntries = matchingEntries.isEmpty && !requiresExactCWD ? entries : matchingEntries
         var seenPaths: Set<String> = []
         return sourceEntries
             .flatMap { $0.objectValue?["skills"]?.arrayValue ?? [] }
@@ -1381,6 +1390,7 @@ struct FileReadResponse: Codable, Hashable {
     let contentType: String
     let size: Int64
     let contentBase64: String
+    var originalByteCount: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -1388,6 +1398,7 @@ struct FileReadResponse: Codable, Hashable {
         case contentType = "content_type"
         case size
         case contentBase64 = "content_base64"
+        case originalByteCount = "original_byte_count"
     }
 }
 

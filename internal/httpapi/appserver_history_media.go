@@ -35,26 +35,32 @@ var (
 var appServerHistoryMediaMinRawBase64Chars = 16 << 10
 
 type appServerHistoryMediaStore struct {
-	mu             sync.Mutex
-	entries        map[string]appServerHistoryMediaEntry
-	idByHash       map[[32]byte]string
-	totalBytes     int64
-	accessSequence uint64
-	ttl            time.Duration
-	maxEntries     int
-	maxBytes       int64
-	maxItemBytes   int64
+	mu              sync.Mutex
+	entries         map[string]appServerHistoryMediaEntry
+	idByHash        map[[32]byte]string
+	hashDupIDs      map[[32]byte]map[string]struct{}
+	totalBytes      int64
+	reservedEntries int
+	reservedBytes   int64
+	accessSequence  uint64
+	ttl             time.Duration
+	maxEntries      int
+	maxBytes        int64
+	maxItemBytes    int64
+	nowFunc         func() time.Time
 }
 
 type appServerHistoryMediaEntry struct {
-	id          string
-	contentType string
-	data        []byte
-	hash        [32]byte
-	derived     map[string]appServerHistoryMediaVariant
-	createdAt   time.Time
-	lastAccess  time.Time
-	accessOrder uint64
+	id               string
+	contentType      string
+	data             []byte
+	hash             [32]byte
+	derived          map[string]appServerHistoryMediaVariant
+	createdAt        time.Time
+	lastAccess       time.Time
+	accessOrder      uint64
+	activeWritePins  int
+	gracePinExpiries []time.Time
 }
 
 type appServerHistoryMediaVariant struct {
@@ -82,11 +88,47 @@ func newAppServerHistoryBlobStore(ttl time.Duration, maxEntries int, maxBytes in
 	}
 }
 
+func (s *appServerHistoryMediaStore) now() time.Time {
+	if s != nil && s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (e appServerHistoryMediaEntry) isEffectivelyPinned(now time.Time) bool {
+	if e.activeWritePins > 0 {
+		return true
+	}
+	for _, exp := range e.gracePinExpiries {
+		if exp.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *appServerHistoryMediaEntry) pruneExpiredGracePins(now time.Time) {
+	if len(e.gracePinExpiries) == 0 {
+		return
+	}
+	kept := e.gracePinExpiries[:0]
+	for _, exp := range e.gracePinExpiries {
+		if exp.After(now) {
+			kept = append(kept, exp)
+		}
+	}
+	if len(kept) == 0 {
+		e.gracePinExpiries = nil
+		return
+	}
+	e.gracePinExpiries = kept
+}
+
 func (s *appServerHistoryMediaStore) put(contentType string, data []byte) (string, bool) {
 	if s == nil || len(data) == 0 || (s.maxItemBytes > 0 && int64(len(data)) > s.maxItemBytes) {
 		return "", false
 	}
-	now := time.Now()
+	now := s.now()
 	hash := sha256.Sum256(data)
 
 	s.mu.Lock()
@@ -103,6 +145,13 @@ func (s *appServerHistoryMediaStore) put(contentType string, data []byte) (strin
 		}
 		delete(s.idByHash, hash)
 	}
+	pinnedEntries, pinnedBytes := s.pinnedUsageLocked(now)
+	if s.maxEntries > 0 && pinnedEntries+s.reservedEntries+1 > s.maxEntries {
+		return "", false
+	}
+	if s.maxBytes > 0 && pinnedBytes+s.reservedBytes+int64(len(data)) > s.maxBytes {
+		return "", false
+	}
 	id, ok := randomHistoryMediaID()
 	if !ok {
 		return "", false
@@ -117,9 +166,12 @@ func (s *appServerHistoryMediaStore) put(contentType string, data []byte) (strin
 	}
 	s.touchEntryLocked(&entry, now)
 	s.entries[id] = entry
-	s.idByHash[hash] = id
+	s.indexHashLocked(hash, id)
 	s.totalBytes += entry.totalBytes()
 	s.enforceLimitsLocked(now)
+	if _, stillPresent := s.entries[id]; !stillPresent {
+		return "", false
+	}
 	return id, true
 }
 
@@ -131,7 +183,7 @@ func (s *appServerHistoryMediaStore) get(id string) (appServerHistoryMediaEntry,
 	if id == "" {
 		return appServerHistoryMediaEntry{}, false
 	}
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
@@ -153,7 +205,7 @@ func (s *appServerHistoryMediaStore) getDerived(id string, key string) (appServe
 	if id == "" || key == "" {
 		return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
 	}
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
@@ -175,7 +227,7 @@ func (s *appServerHistoryMediaStore) storeDerived(id string, key string, variant
 	if s == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(key) == "" || len(variant.data) == 0 {
 		return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
 	}
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked(now)
@@ -192,6 +244,20 @@ func (s *appServerHistoryMediaStore) storeDerived(id string, key string, variant
 		existing.data = append([]byte(nil), existing.data...)
 		return entry, existing, true
 	}
+	// 派生变体必须遵守预留字节与活跃 pin 上限：无法在不淘汰活跃 pin 或不超限的前提下容纳时放弃缓存。
+	deltaBytes := int64(len(variant.data))
+	if s.maxBytes > 0 {
+		_, pinnedBytes := s.pinnedUsageLocked(now)
+		requiredPinned := pinnedBytes
+		if !entry.isEffectivelyPinned(now) {
+			// 本条目若本身未被 pin，加入派生后仍受总上限约束（但绝不能挤掉活跃 pin + 预留）。
+			if pinnedBytes+s.reservedBytes+deltaBytes+entry.totalBytes() > s.maxBytes {
+				return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
+			}
+		} else if requiredPinned+s.reservedBytes+deltaBytes > s.maxBytes {
+			return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
+		}
+	}
 	copied := appServerHistoryMediaVariant{
 		contentType: variant.contentType,
 		data:        append([]byte(nil), variant.data...),
@@ -199,7 +265,7 @@ func (s *appServerHistoryMediaStore) storeDerived(id string, key string, variant
 	entry.derived[key] = copied
 	s.touchEntryLocked(&entry, now)
 	s.entries[id] = entry
-	s.totalBytes += int64(len(copied.data))
+	s.totalBytes += deltaBytes
 	s.enforceLimitsLocked(now)
 	copied.data = append([]byte(nil), copied.data...)
 	return entry, copied, true
@@ -215,12 +281,15 @@ func (s *appServerHistoryMediaStore) totalBytesForTest() int64 {
 }
 
 func (s *appServerHistoryMediaStore) pruneLocked(now time.Time) {
-	if s.ttl <= 0 {
-		return
-	}
 	for id, entry := range s.entries {
-		if now.Sub(entry.createdAt) > s.ttl {
+		before := len(entry.gracePinExpiries)
+		entry.pruneExpiredGracePins(now)
+		if s.ttl > 0 && now.Sub(entry.createdAt) > s.ttl && !entry.isEffectivelyPinned(now) {
 			s.deleteEntryLocked(id, entry)
+			continue
+		}
+		if len(entry.gracePinExpiries) != before {
+			s.entries[id] = entry
 		}
 	}
 	if s.totalBytes < 0 {
@@ -228,12 +297,29 @@ func (s *appServerHistoryMediaStore) pruneLocked(now time.Time) {
 	}
 }
 
+func (s *appServerHistoryMediaStore) pinnedUsageLocked(now time.Time) (int, int64) {
+	pinnedEntries := 0
+	pinnedBytes := int64(0)
+	for _, entry := range s.entries {
+		if entry.isEffectivelyPinned(now) {
+			pinnedEntries++
+			pinnedBytes += entry.totalBytes()
+		}
+	}
+	return pinnedEntries, pinnedBytes
+}
+
 func (s *appServerHistoryMediaStore) enforceLimitsLocked(now time.Time) {
-	for (s.maxEntries > 0 && len(s.entries) > s.maxEntries) ||
-		(s.maxBytes > 0 && s.totalBytes > s.maxBytes) {
+	for (s.maxEntries > 0 && len(s.entries)+s.reservedEntries > s.maxEntries) ||
+		(s.maxBytes > 0 && s.totalBytes+s.reservedBytes > s.maxBytes) {
 		oldestID := ""
 		var oldestOrder uint64
 		for id, entry := range s.entries {
+			entry.pruneExpiredGracePins(now)
+			s.entries[id] = entry
+			if entry.isEffectivelyPinned(now) {
+				continue
+			}
 			if oldestID == "" || entry.accessOrder < oldestOrder {
 				oldestID = id
 				oldestOrder = entry.accessOrder
@@ -256,10 +342,53 @@ func (s *appServerHistoryMediaStore) touchEntryLocked(entry *appServerHistoryMed
 	entry.accessOrder = s.accessSequence
 }
 
+func (s *appServerHistoryMediaStore) indexHashLocked(hash [32]byte, id string) {
+	if hash == ([32]byte{}) || id == "" {
+		return
+	}
+	if s.idByHash == nil {
+		s.idByHash = map[[32]byte]string{}
+	}
+	if prev, exists := s.idByHash[hash]; exists && prev != "" && prev != id {
+		if _, prevAlive := s.entries[prev]; prevAlive {
+			if s.hashDupIDs == nil {
+				s.hashDupIDs = map[[32]byte]map[string]struct{}{}
+			}
+			dups := s.hashDupIDs[hash]
+			if dups == nil {
+				dups = map[string]struct{}{}
+				s.hashDupIDs[hash] = dups
+			}
+			dups[prev] = struct{}{}
+			dups[id] = struct{}{}
+		}
+	} else if dups, hasDups := s.hashDupIDs[hash]; hasDups {
+		dups[id] = struct{}{}
+	}
+	s.idByHash[hash] = id
+}
+
 func (s *appServerHistoryMediaStore) deleteEntryLocked(id string, entry appServerHistoryMediaEntry) {
 	delete(s.entries, id)
-	if s.idByHash != nil && entry.hash != ([32]byte{}) {
-		delete(s.idByHash, entry.hash)
+	if entry.hash != ([32]byte{}) {
+		if dups, hasDups := s.hashDupIDs[entry.hash]; hasDups {
+			delete(dups, id)
+			if s.idByHash != nil && s.idByHash[entry.hash] == id {
+				delete(s.idByHash, entry.hash)
+				for otherID := range dups {
+					if _, alive := s.entries[otherID]; alive {
+						s.idByHash[entry.hash] = otherID
+						break
+					}
+					delete(dups, otherID)
+				}
+			}
+			if len(dups) <= 1 {
+				delete(s.hashDupIDs, entry.hash)
+			}
+		} else if s.idByHash != nil && s.idByHash[entry.hash] == id {
+			delete(s.idByHash, entry.hash)
+		}
 	}
 	s.totalBytes -= entry.totalBytes()
 }
@@ -319,12 +448,10 @@ func historyMediaOriginalRequested(req *http.Request) bool {
 
 func (r *Router) historyMediaValueForDefaultRead(id string) (appServerHistoryMediaEntry, appServerHistoryMediaVariant, bool) {
 	const key = "1600"
-	if entry, variant, ok := r.historyMedia.getDerived(id, key); ok {
-		return entry, variant, true
-	}
-	entry, ok := r.historyMedia.get(id)
-	if !ok {
-		return appServerHistoryMediaEntry{}, appServerHistoryMediaVariant{}, false
+	// 派生图未命中时 getDerived 仍返回并刷新原图，无需再次加锁和清理缓存。
+	entry, variant, ok := r.historyMedia.getDerived(id, key)
+	if ok || entry.id == "" {
+		return entry, variant, ok
 	}
 	variant, changed := deriveHistoryMediaVariant(entry)
 	if !changed {
@@ -337,19 +464,37 @@ func (r *Router) historyMediaValueForDefaultRead(id string) (appServerHistoryMed
 	return storedEntry, storedVariant, true
 }
 
-func historyMediaFileReadResponse(id string, contentType string, data []byte, originalByteCount int64) fileReadResponse {
-	return fileReadResponse{
+func historyMediaFileReadResponse(id string, contentType string, data []byte, originalByteCount int64) fileReadPayload {
+	return fileReadPayload{
 		Path:              appServerHistoryMediaURLPrefix + id,
 		Name:              historyMediaFilename(id, contentType),
 		ContentType:       contentType,
 		Size:              int64(len(data)),
-		ContentBase64:     base64.StdEncoding.EncodeToString(data),
+		Content:           fileReadContent(data),
 		OriginalByteCount: originalByteCount,
 	}
 }
 
 func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHistoryMediaVariant, bool) {
-	img, format, ok := decodeHistoryMediaImage(entry.contentType, entry.data)
+	config, format, err := image.DecodeConfig(bytes.NewReader(entry.data))
+	if err != nil || !withinImagePreviewBudget(config) {
+		return appServerHistoryMediaVariant{}, false
+	}
+	if format == "jpeg" && appServerHistoryMediaDerivedMaxDimension > 0 &&
+		max(config.Width, config.Height) <= appServerHistoryMediaDerivedMaxDimension {
+		contentType, _, _ := strings.Cut(entry.contentType, ";")
+		switch strings.ToLower(strings.TrimSpace(contentType)) {
+		case "image/jpeg", "image/jpg":
+			// JPEG 只有需要降采样时才生成衍生图。小图可直接走原始字节路径。
+			return appServerHistoryMediaVariant{}, false
+		}
+	}
+	return deriveImagePreview(entry.contentType, entry.data, nil)
+}
+
+// 调用方已从同一份数据检查过图片尺寸与解码预算。
+func deriveImagePreview(contentType string, source []byte, pngMetadata *filePNGPreviewMetadata) (appServerHistoryMediaVariant, bool) {
+	img, format, ok := decodeHistoryMediaImage(contentType, source)
 	if !ok {
 		return appServerHistoryMediaVariant{}, false
 	}
@@ -364,18 +509,27 @@ func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHisto
 	resized := false
 	if appServerHistoryMediaDerivedMaxDimension > 0 && max(width, height) > appServerHistoryMediaDerivedMaxDimension {
 		targetWidth, targetHeight := scaledHistoryMediaSize(width, height, appServerHistoryMediaDerivedMaxDimension)
-		dst := image.NewNRGBA(image.Rect(0, 0, targetWidth, targetHeight))
+		destinationRect := image.Rect(0, 0, targetWidth, targetHeight)
+		var dst draw.Image
+		if pngMetadata != nil && pngMetadata.depth == 16 {
+			dst = image.NewNRGBA64(destinationRect)
+		} else {
+			dst = image.NewNRGBA(destinationRect)
+		}
 		// 核心逻辑：降采样只发生在按需取图接口，WebSocket 主链路永远只传短 URL。
 		draw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, draw.Over, nil)
 		target = dst
 		resized = true
 	}
 
-	if imageHasTransparency(target) {
+	if (pngMetadata != nil && pngMetadata.keepPNG) || imageHasTransparency(target) {
 		if !resized {
 			return appServerHistoryMediaVariant{}, false
 		}
 		data, ok := encodeHistoryMediaPNG(target)
+		if ok && pngMetadata != nil {
+			data = pngMetadata.withColorChunks(data)
+		}
 		return appServerHistoryMediaVariant{contentType: "image/png", data: data}, ok
 	}
 
@@ -384,9 +538,9 @@ func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHisto
 		return appServerHistoryMediaVariant{contentType: "image/jpeg", data: data}, ok
 	}
 
-	if historyMediaIsPNG(entry.contentType, format) {
+	if historyMediaIsPNG(contentType, format) {
 		data, ok := encodeHistoryMediaJPEG(target)
-		if ok && len(data) < len(entry.data)*85/100 {
+		if ok && len(data) < len(source)*85/100 {
 			return appServerHistoryMediaVariant{contentType: "image/jpeg", data: data}, true
 		}
 	}
@@ -458,32 +612,56 @@ func historyMediaIsPNG(contentType string, format string) bool {
 }
 
 func (r *Router) redactInlineHistoryImagesInGatewayResponse(payload []byte) ([]byte, bool) {
-	if r == nil || r.historyMedia == nil {
-		return payload, false
-	}
-	// app-server 的历史协议里图片存在多种形态：image.url、image.data、
-	// 工具字段，以及嵌套在 _meta 中的 screenshot.url。先做廉价筛选，避免普通通知反复解析整段 JSON。
-	if !bytes.Contains(payload, []byte("data:image/")) &&
-		!bytes.Contains(payload, []byte(`"image"`)) &&
-		!bytes.Contains(payload, []byte(`"imageGeneration"`)) &&
-		!bytes.Contains(payload, []byte(`"mcpToolCall"`)) &&
-		!bytes.Contains(payload, []byte(`"dynamicToolCall"`)) {
-		return payload, false
+	rewritten, _, changed := r.redactHistoryImages(payload)
+	return rewritten, changed
+}
+
+func (r *Router) redactHistoryImages(payload []byte) ([]byte, any, bool) {
+	if r == nil || r.historyMedia == nil || !historyMayContainImages(payload) {
+		return payload, nil, false
 	}
 	var root any
 	decoder := json.NewDecoder(bytes.NewReader(payload))
 	decoder.UseNumber()
 	if err := decoder.Decode(&root); err != nil {
-		return payload, false
+		return payload, nil, false
 	}
 	if !r.redactInlineHistoryImagesValue(root) {
-		return payload, false
+		return payload, root, false
 	}
 	rewritten, err := json.Marshal(root)
 	if err != nil {
-		return payload, false
+		return payload, nil, false
 	}
-	return rewritten, true
+	return rewritten, root, true
+}
+
+// 仍匹配原有带双引号的完整类型名。一次定位相邻引号，避免对长正文逐个查找每种类型。
+// 这里只做预筛，字段的实际含义由解码后的对象决定。
+func historyHasItemType(payload []byte, types ...string) bool {
+	first := bytes.IndexByte(payload, '"')
+	if first < 0 {
+		return false
+	}
+	for payload = payload[first+1:]; len(payload) != 0; {
+		end := bytes.IndexByte(payload, '"')
+		if end < 0 {
+			return false
+		}
+		for _, name := range types {
+			if string(payload[:end]) == name {
+				return true
+			}
+		}
+		payload = payload[end+1:]
+	}
+	return false
+}
+
+func historyMayContainImages(payload []byte) bool {
+	// screenshot.url 也可能出现在没有 type 的 _meta 内。
+	return bytes.Contains(payload, []byte("data:image/")) ||
+		historyHasItemType(payload, "image", "imageGeneration", "mcpToolCall", "dynamicToolCall")
 }
 
 func (r *Router) redactInlineHistoryImagesValue(value any) bool {
@@ -647,11 +825,9 @@ func decodeHistoryRawBase64Image(value string) (string, []byte, bool) {
 
 func decodeHistoryImageDataURL(value string) (string, []byte, bool) {
 	trimmed := strings.TrimSpace(value)
-	if !strings.HasPrefix(strings.ToLower(trimmed), "data:image/") {
-		return "", nil, false
-	}
-	comma := strings.Index(trimmed, ",")
-	if comma <= len("data:") {
+	// 大小写转换只需覆盖元数据，避免复制和转换整段 base64。
+	comma := strings.IndexByte(trimmed, ',')
+	if comma <= len("data:") || !strings.HasPrefix(strings.ToLower(trimmed[:comma]), "data:image/") {
 		return "", nil, false
 	}
 	metadata := trimmed[len("data:"):comma]

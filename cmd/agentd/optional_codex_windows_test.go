@@ -40,6 +40,13 @@ func runManagedChildFixture(args []string, dir string) int {
 		fmt.Println("--listen --ws-auth --ws-token-file")
 		return 0
 	}
+	if dir == "executable-dir" {
+		executable, err := os.Executable()
+		if err != nil {
+			return 8
+		}
+		dir = filepath.Dir(executable)
+	}
 	listen, tokenIndex := slices.Index(args, "--listen"), slices.Index(args, "--ws-token-file")
 	if listen < 0 || listen+1 >= len(args) || tokenIndex < 0 || tokenIndex+1 >= len(args) {
 		return 2
@@ -99,6 +106,90 @@ func runManagedChildFixture(args []string, dir string) int {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return 7
+}
+
+func TestManagedCodexRediscoversAutomaticCLI(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"auto", "pinned"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateOnboardingCommandEnv(t)
+			dirA, dirB := t.TempDir(), t.TempDir()
+			binA := filepath.Join(dirA, "codex.exe")
+			binB := filepath.Join(dirB, "codex.exe")
+			if err := os.WriteFile(binA, contents, 0700); err != nil {
+				t.Fatal(err)
+			}
+			// 先准备副本，在 A 退出后才使 B 成为可发现的候选。
+			pendingB := filepath.Join(dirB, "pending.exe")
+			if err := os.WriteFile(pendingB, contents, 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AGENTD_CODEX_BIN", "")
+			cfg := config.Config{
+				AppServer: config.AppServerConfig{Transport: "ws", Managed: true, Listen: "ws://" + unusedCoreTestAddress(t), WSTokenFile: filepath.Join(t.TempDir(), "ws-token")},
+				Codex: config.CodexConfig{Bin: "codex", Env: map[string]string{
+					"PATH":                       strings.Join([]string{dirA, dirB}, string(os.PathListSeparator)),
+					"MIMI_TEST_CODEX_EXIT_DIR":   "executable-dir",
+					"MIMI_TEST_CODEX_EXIT_PHASE": "initialized",
+					"GORACE":                     "atexit_sleep_ms=0",
+				}},
+			}
+			if mode == "pinned" {
+				cfg.Codex.Bin = binA
+			}
+			configtest.CreatePrivateFile(t, cfg.AppServer.WSTokenFile, []byte("fixture-ws-secret-0123456789"))
+			s := startOptionalCodex(t.Context(), cfg, "")
+			t.Cleanup(s.Shutdown)
+			first := awaitManagedCodex(t, s, nil)
+			waitForCodex(t, func() bool {
+				_, err := os.Stat(filepath.Join(dirA, "child.pid"))
+				return err == nil
+			})
+			if err := os.WriteFile(filepath.Join(dirA, "exit"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-first.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("Codex A did not exit")
+			}
+			if err := os.Rename(pendingB, binB); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(binA); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "pinned" {
+				// 已退出的 runtime 会保留到下一次 prepare 结束，等待失败结果发布。
+				waitForCodex(t, func() bool {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					return s.runtime == nil
+				})
+				if _, err := os.Stat(filepath.Join(dirB, "child.pid")); !os.IsNotExist(err) {
+					t.Fatalf("pinned Codex A fell back to B: %v", err)
+				}
+				return
+			}
+			awaitManagedCodex(t, s, first)
+			waitForCodex(t, func() bool {
+				_, err := os.Stat(filepath.Join(dirB, "child.pid"))
+				return err == nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.EnsureReady(ctx); err != nil {
+				t.Fatalf("replacement Codex B is unavailable: %v", err)
+			}
+		})
+	}
 }
 
 func TestWindowsManagedChildExitPreservesCore(t *testing.T) {

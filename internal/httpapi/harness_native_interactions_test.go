@@ -153,7 +153,10 @@ func TestHarnessNativeClaimTreatsSettledEventAsNoop(t *testing.T) {
 		EventID: "event-1", SessionID: "session-a",
 		Event: harnessclient.WaterfallApprovalRequest, Generation: 1,
 	})
-	registry.settle("event-1")
+	claim, _, err := registry.claim("event-1", 1)
+	if err != nil || !registry.settle(claim) {
+		t.Fatalf("结算待应答交互失败：%v", err)
+	}
 
 	pending, result, err := registry.claim("event-1", 1)
 	if err != nil {
@@ -213,7 +216,10 @@ func TestHarnessNativeTerminalEventCannotBeRevivedByAnotherStream(t *testing.T) 
 		EventID: "event-1", SessionID: "session-a",
 		Event: harnessclient.WaterfallApprovalRequest, Generation: 1,
 	})
-	registry.settle("event-1")
+	claim, _, err := registry.claim("event-1", 1)
+	if err != nil || !registry.settle(claim) {
+		t.Fatalf("结算待应答交互失败：%v", err)
+	}
 
 	if registry.deliver(harnessNativeInteraction{
 		EventID: "event-1", SessionID: "session-a",
@@ -255,10 +261,11 @@ func TestHarnessNativeReleaseAllowsRetryAfterKnownFailure(t *testing.T) {
 		EventID: "event-1", SessionID: "session-a",
 		Event: harnessclient.WaterfallApprovalRequest, Generation: 1,
 	})
-	if _, _, err := registry.claim("event-1", 1); err != nil {
+	claim, _, err := registry.claim("event-1", 1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	registry.release("event-1")
+	registry.release(claim)
 	if _, result, err := registry.claim("event-1", 1); err != nil || result != harnessNativeClaimAccepted {
 		t.Fatalf("释放后应可重新认领，得到 %v/%v", result, err)
 	}

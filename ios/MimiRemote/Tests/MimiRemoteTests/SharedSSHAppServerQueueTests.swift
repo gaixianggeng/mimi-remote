@@ -286,11 +286,262 @@ extension ConversationDataFlowTests {
         try await assertOpeningIdleThreadValidatesWriter(transportName: "ssh")
     }
 
+    func testDesktopQueueSendsTextOnceWhileAnotherProcessOwnsWriter() async throws {
+        try await assertOpeningIdleThreadValidatesWriter(transportName: "local", exerciseDesktopQueue: true)
+    }
+
+    func testIdleWriterYieldsOnceAndConfirmsDesktopBeforeSwitchingToQueue() async throws {
+        try await exerciseIdleRelease(.desktop)
+    }
+
+    func testIdleWriterRapidSendWaitsForUnsubscribeThenResumesOnce() async throws {
+        try await exerciseIdleRelease(.send)
+    }
+
+    func testIdleWriterRetriesFailedReleaseAndResumesBeforeCompaction() async throws {
+        try await exerciseIdleRelease(.compact)
+    }
+
+    func testIdleWriterRebindsWhenSharedBackendBecomesActive() async throws {
+        try await exerciseIdleRelease(.rebound)
+        try await exerciseIdleRelease(.lostResponse)
+    }
+
+    func testIdleWriterRecoversWhenListUpdatesBeforeObservation() async throws {
+        try await exerciseIdleRelease(.listRunning)
+        try await exerciseIdleRelease(.listWaiting)
+        try await exerciseIdleRelease(.retryResume)
+        try await exerciseIdleRelease(.leaveWhileReading)
+    }
+
+    private enum AfterIdleRelease {
+        case desktop, send, compact, rebound, lostResponse
+        case listRunning, listWaiting, retryResume, leaveWhileReading
+    }
+
+    private func exerciseIdleRelease(_ action: AfterIdleRelease) async throws {
+        let rapidSend = action == .send
+        let project = AgentProject(id: "p", name: "P", path: "/tmp/handoff")
+        let pool = FakeCodexAppServerTransportPool()
+        let id = "thread-reconcile"
+        let idle = sharedIdleThreadJSON(id: id, cwd: project.path)
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "test", transportFactory: { pool.make() },
+            configProvider: { makeSharedSSHConfig(project: project, transportName: "local", idleRelease: !rapidSend) }
+        )
+        let transport = try await prepareEmptySharedThread(runtime: runtime, pool: pool, project: project)
+        let start = try await waitForFakeAppServerRequest(transport, method: "thread/start")
+        XCTAssertEqual(start.params?["mimiReleaseWriterWhenIdle"]?.boolValue, rapidSend ? nil : true)
+        let originalStream = action == .listWaiting ? await runtime.attachEvents(sessionID: id) : nil
+        var observer: Task<Void, Never>?
+        defer { observer?.cancel() }
+        let connected = Task { try await runtime.connectForEvents(sessionID: id) }
+        let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+        XCTAssertEqual(resume.params?["mimiReleaseWriterWhenIdle"]?.boolValue, rapidSend ? nil : true)
+        transportResponse(transport, id: resume.id, result: idle)
+        try await connected.value
+
+        func refreshList(_ response: String, expecting status: String) async throws {
+            let index = await transport.sentMessages().count
+            let pageTask = Task {
+                try await runtime.sessionsPage(workspace: AgentWorkspace(project: project), cursor: nil, limit: 20)
+            }
+            let list = try await waitForFakeAppServerRequest(transport, method: "thread/list", after: index)
+            let thread = try XCTUnwrap(
+                AgentAPIClient.decoder.decode(CodexAppServerJSONValue.self, from: Data(response.utf8))["thread"]
+            )
+            let result = CodexAppServerJSONValue.object(["data": .array([thread]), "nextCursor": .null])
+            transportResponse(transport, id: list.id, result: String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
+            let page = try await pageTask.value
+            XCTAssertEqual(page.sessions.first?.id, id)
+            XCTAssertEqual(page.sessions.first?.status, status)
+            let cached = await runtime.contextsBySessionID[id]?.session.status
+            XCTAssertEqual(cached, status)
+        }
+
+        func step(
+            read result: String,
+            queue: String? = nil,
+            hasPersistedHistory: Bool = false
+        ) async throws -> Task<IdleWriterStep, Error> {
+            let index = await transport.sentMessages().count
+            let task = Task {
+                try await runtime.idleWriterStep(sessionID: id, hasPersistedHistory: hasPersistedHistory)
+            }
+            let read = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: index)
+            transportResponse(transport, id: read.id, result: result)
+            if let queue {
+                let list = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list", after: index)
+                transportResponse(transport, id: list.id, result: queue)
+            }
+            return task
+        }
+
+        let blank = idle.replacingOccurrences(of: #""preview":"idle""#, with: #""preview":"""#)
+        let empty = try await step(read: blank).value
+        XCTAssertEqual(empty, .observing)
+        let blocked = try await step(read: idle, queue: #"{"data":[{"id":"pending"}]}"#).value
+        XCTAssertEqual(blocked, .busy)
+        let before = await appServerRequests(transport)
+        XCTAssertFalse(before.contains { $0.method == "thread/unsubscribe" })
+        if action == .compact {
+            let failed = try await step(read: idle, queue: #"{"data":[]}"#)
+            let first = try await waitForFakeAppServerRequest(transport, method: "thread/unsubscribe")
+            transportErrorResponse(transport, id: first.id, code: -32000, message: "busy")
+            if case .success = await failed.result { XCTFail("failed release was accepted") }
+            let blocked = try await step(read: idle, queue: #"{"data":[],"nextCursor":"next"}"#).value
+            XCTAssertEqual(blocked, .busy)
+        }
+        let after = await transport.sentMessages().count
+        // rebound 分支顺带覆盖纯图片首轮（preview 为空但已有确认历史）也能退订释放写锁。
+        let release = try await step(
+            read: action == .rebound ? blank : idle,
+            queue: #"{"data":[],"nextCursor":null}"#,
+            hasPersistedHistory: action == .rebound
+        )
+        let leave = try await waitForFakeAppServerRequest(transport, method: "thread/unsubscribe", after: after)
+        XCTAssertEqual(leave.params?["threadId"]?.stringValue, id)
+        let sent = await transport.sentMessages().count
+        if action == .compact {
+            transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
+            _ = try await release.value
+            let compact = Task { try await runtime.compactThread(threadID: id) }
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportResponse(transport, id: rebind.id, result: idle)
+            let operation = try await waitForFakeAppServerRequest(transport, method: "thread/compact/start")
+            let busy = try await runtime.idleWriterStep(sessionID: id)
+            XCTAssertEqual(busy, .busy)
+            transportResponse(transport, id: operation.id, result: #"{}"#)
+            try await compact.value
+        } else if rapidSend {
+            let send = Task {
+                try await runtime.createSession(CreateSessionRequest(
+                    projectID: project.id, prompt: "continue", resumeID: id, clientMessageID: "next"
+                ))
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            let messages = await transport.sentMessages()
+            XCTAssertEqual(messages.count, sent)
+            transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
+            _ = try await release.value
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportResponse(transport, id: rebind.id, result: idle)
+            let turn = try await waitForFakeAppServerRequest(transport, method: "turn/start")
+            transportResponse(transport, id: turn.id, result: #"{"turn":{"id":"next","status":"inProgress","items":[]}}"#)
+            _ = try await send.value
+            let busy = try await runtime.idleWriterStep(sessionID: id)
+            XCTAssertEqual(busy, .busy)
+        } else if action == .lostResponse {
+            transportResponse(transport, id: leave.id, result: #"{}"#)
+            if case .success = await release.result { XCTFail("missing release confirmation") }
+            let active = idle.replacingOccurrences(of: #""type":"idle""#, with: #""type":"active""#)
+            let check = try await step(read: active)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportResponse(transport, id: rebind.id, result: active)
+            let outcome = try await check.value
+            XCTAssertEqual(outcome, .rebound)
+        } else if action != .desktop {
+            transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
+            let released = try await release.value
+            XCTAssertEqual(released, .observing)
+            // 同共享后台另一客户端（如终端 / Desktop SSH）完成一轮后回到 idle，时间推进须触发历史对齐。
+            let newerIdle = idle.replacingOccurrences(of: #""updatedAt":2"#, with: #""updatedAt":4102444800"#)
+            if action == .listRunning {
+                try await refreshList(newerIdle, expecting: "history")
+            }
+            let advanced = try await step(read: newerIdle).value
+            XCTAssertEqual(advanced, .historyAdvanced)
+            if action == .listRunning {
+                let unchanged = try await step(read: newerIdle).value
+                XCTAssertEqual(unchanged, .observing)
+            }
+            // 随后另一客户端再次激活同一会话，Mimi 必须立刻恢复订阅（thread/resume）避免失聪。
+            let status = action == .listWaiting ? "waiting_for_approval" : "running"
+            let activeType = action == .listWaiting
+                ? #""type":"active","activeFlags":["waitingOnApproval"]"# : #""type":"active""#
+            let active = newerIdle.replacingOccurrences(of: #""type":"idle""#, with: activeType)
+            if action != .rebound {
+                try await refreshList(active, expecting: status)
+            }
+            if action == .leaveWhileReading {
+                let index = await transport.sentMessages().count
+                let check = Task { try await runtime.idleWriterStep(sessionID: id) }
+                let read = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: index)
+                _ = try await runtime.unsubscribeThread(threadID: id)
+                transportResponse(transport, id: read.id, result: active)
+                let stale = try await check.value
+                XCTAssertEqual(stale, .busy)
+                let requests = await appServerRequests(transport)
+                XCTAssertEqual(requests.filter { $0.method == "thread/resume" }.count, 1)
+                await runtime.shutdownForHostSwitch()
+                return
+            }
+            if action == .retryResume {
+                let first = try await step(read: active)
+                let attempted = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+                transportErrorResponse(transport, id: attempted.id, code: -32000, message: "temporarily busy")
+                if case .success = await first.result { XCTFail("failed resume was accepted") }
+            }
+            let beforeResume = await transport.sentMessages().count
+            let checkActive = try await step(read: active)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: beforeResume)
+            if action != .rebound {
+                let inFlight = try await runtime.idleWriterStep(sessionID: id)
+                XCTAssertEqual(inFlight, .busy)
+            }
+            transportResponse(transport, id: rebind.id, result: active)
+            let rebound = try await checkActive.value
+            XCTAssertEqual(rebound, .rebound)
+            if action != .rebound {
+                try await refreshList(active, expecting: status)
+                let attached = try await runtime.idleWriterStep(sessionID: id)
+                XCTAssertEqual(attached, .busy)
+            }
+            if let originalStream {
+                // 本地事件泵不能随上游退订一起丢失。恢复后原观察者应直接收到正文和待处理审批。
+                let message = expectation(description: "收到恢复后的正文")
+                let approval = expectation(description: "收到恢复后的审批")
+                observer = Task {
+                    for await event in originalStream {
+                        if case .assistantDelta(let delta, let metadata) = event,
+                           metadata.sessionID == id, delta.text == "continued" { message.fulfill() }
+                        if case .approvalRequest(let request, let metadata) = event,
+                           metadata.sessionID == id, request.id == "approval" { approval.fulfill() }
+                    }
+                }
+                transport.enqueue(#"{"method":"item/agentMessage/delta","params":{"threadId":"\#(id)","turnId":"next","itemId":"answer","delta":"continued"}}"#)
+                transport.enqueue(#"{"id":71,"method":"item/commandExecution/requestApproval","params":{"threadId":"\#(id)","turnId":"next","itemId":"approval","command":"pwd"}}"#)
+                await fulfillment(of: [message, approval], timeout: 3)
+            }
+        } else {
+            transportResponse(transport, id: leave.id, result: #"{"status":"unsubscribed"}"#)
+            let released = try await release.value
+            XCTAssertEqual(released, .observing)
+            let unloaded = idle.replacingOccurrences(of: #""type":"idle""#, with: #""type":"notLoaded""#)
+            let observing = try await step(read: unloaded).value
+            XCTAssertEqual(observing, .observing)
+            let held = unloaded.replacingOccurrences(of: #""turns":[]"#, with: #""turns":[],"writerHeldElsewhere":true"#)
+            let check = try await step(read: held)
+            let rebind = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: sent)
+            transportErrorResponse(transport, id: rebind.id, code: -32600, message: "thread already has an active writer")
+            let outcome = try await check.value
+            XCTAssertEqual(outcome, .desktop)
+        }
+        let requests = await appServerRequests(transport)
+        XCTAssertEqual(requests.filter { $0.method == "thread/unsubscribe" }.count, action == .compact ? 2 : 1)
+        XCTAssertEqual(requests.filter { $0.method == "thread/resume" }.count, action == .retryResume ? 3 : 2)
+        XCTAssertEqual(requests.filter { $0.method == "turn/start" }.count, rapidSend ? 1 : 0)
+        XCTAssertFalse(requests.contains { $0.method == "thread/queue/add" })
+        await runtime.shutdownForHostSwitch()
+    }
+
     func testSharedLocalOpeningIdleThreadResumesToValidateWriter() async throws {
         try await assertOpeningIdleThreadValidatesWriter(transportName: "local")
     }
 
-    private func assertOpeningIdleThreadValidatesWriter(transportName: String) async throws {
+    private func assertOpeningIdleThreadValidatesWriter(
+        transportName: String, exerciseDesktopQueue: Bool = false
+    ) async throws {
         let project = AgentProject(id: "shared-open", name: "Shared Open", path: "/tmp/shared-open")
         let transport = FakeCodexAppServerTransport()
         let runtime = CodexAppServerSessionRuntime(
@@ -339,6 +590,100 @@ extension ConversationDataFlowTests {
         }
         XCTAssertTrue(SessionStore.isCodexActiveWriterConflict(failureMessage))
         XCTAssertFalse(statuses.contains(.connected), "writer 冲突确认前不能把 Composer 误判为可发送")
+        guard exerciseDesktopQueue else { return }
+        let threadID = "thread-shared-open"
+        let baseline = await transport.sentMessages().count
+        let probe = Task { try await runtime.probeDesktopQueue(sessionID: threadID) }
+        let list = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list")
+        transportResponse(transport, id: list.id, result: #"{"data":[]}"#)
+        try await probe.value
+
+        // 明确 -32600 业务拒绝（例如会话已归档）应返回 .rejected 且不拆断当前连接。
+        let archivedAttempt = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "archived", id: "m0") }
+        let archivedAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: baseline)
+        transportErrorResponse(transport, id: archivedAdd.id, code: -32600, message: "session is archived")
+        let archivedOutcome = await archivedAttempt.value
+        XCTAssertEqual(archivedOutcome, .rejected)
+
+        // 若网关提示当前连接尚未授权该会话（-32080），自动补发一次 thread/read 后重试一次入队。
+        let beforeReauth = await transport.sentMessages().count
+        let reauthAttempt = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "reauth", id: "m1") }
+        let staleAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: beforeReauth)
+        transportErrorResponse(transport, id: staleAdd.id, code: -32080, message: "线程未由当前 gateway 连接授权")
+        let refresh = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: beforeReauth)
+        XCTAssertEqual(refresh.params?["includeTurns"]?.boolValue, false)
+        let afterRefresh = await transport.sentMessages().count
+        transportResponse(transport, id: refresh.id, result: sharedIdleThreadJSON(id: threadID, cwd: project.path))
+        let retryAdd = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: afterRefresh)
+        transportResponse(transport, id: retryAdd.id, result: #"{"queuedSubmission":{"id":"q1","clientUserMessageId":"m1"}}"#)
+        let reauthOutcome = await reauthAttempt.value
+        XCTAssertEqual(reauthOutcome, .queued)
+
+        // 授权已刷新且连接未重连时，后续直接发 thread/queue/add，省去多余的串行 thread/read。
+        let beforeSecondWrite = await transport.sentMessages().count
+        let write = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile") }
+        let add = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: beforeSecondWrite)
+        let params = try XCTUnwrap(add.params?.objectValue)
+        XCTAssertEqual(Set(params.keys), ["threadId", "input", "clientUserMessageId"])
+        XCTAssertEqual(params["threadId"]?.stringValue, threadID)
+        XCTAssertEqual(params["clientUserMessageId"]?.stringValue, "mobile")
+        XCTAssertEqual(params["input"]?.arrayValue?.first?["text"]?.stringValue, "hello")
+        let duplicate = await runtime.enqueueDesktopText(sessionID: threadID, text: "hello", id: "mobile")
+        XCTAssertEqual(duplicate, .rejected)
+        // 不匹配的回执不能当作失败，更不能再次提交。
+        transportResponse(transport, id: add.id, result: #"{"queuedSubmission":{"id":"q","clientUserMessageId":"other"}}"#)
+        let result = await write.value
+        XCTAssertEqual(result, .unconfirmed)
+        let offset = await transport.sentMessages().count
+        let check = Task { try await runtime.desktopDelivery(sessionID: threadID, id: "mobile") }
+        let checkList = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list", after: offset)
+        transportResponse(transport, id: checkList.id, result: #"{"data":[]}"#)
+        let items = try await waitForFakeAppServerRequest(transport, method: "thread/items/list", after: offset)
+        transportResponse(transport, id: items.id, result: #"{"data":[{"turnId":"t","item":{"type":"userMessage","clientId":"mobile"}}]}"#)
+        let status = try await check.value
+        XCTAssertEqual(status, .started)
+        let methods = await transport.sentMessages().dropFirst(baseline).compactMap { try? decodeAppServerRequest($0).method }
+        XCTAssertEqual(
+            methods,
+            ["thread/queue/list", "thread/queue/add", "thread/queue/add", "thread/read", "thread/queue/add", "thread/queue/add", "thread/queue/list", "thread/items/list"]
+        )
+        final class ObservedSessionBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var latest: AgentSession?
+            func record(_ session: AgentSession) { lock.withLock { latest = session } }
+            var value: AgentSession? { lock.withLock { latest } }
+        }
+        let observedSessions = ObservedSessionBox()
+        await runtime.setSessionIndexObserver { observedSessions.record($0) }
+        let settingsTask = Task { try await runtime.desktopQueueSettings(sessionID: threadID) }
+        let settingsRead = try await waitForFakeAppServerRequest(transport, method: "thread/read", after: offset)
+        let saved = sharedIdleThreadJSON(id: threadID, cwd: project.path)
+            .replacingOccurrences(of: #""turns":[]"#, with: #""turns":[],"writerHeldElsewhere":false,"model":"desktop","reasoningEffort":"high","mimiLastDesktopSettings":{"access":"readOnly"}"#)
+        transportResponse(transport, id: settingsRead.id, result: saved)
+        let settings = try await settingsTask.value
+        XCTAssertEqual(settings, DesktopQueueSettings(model: "desktop", access: .readOnly, reasoningEffort: .high))
+        XCTAssertEqual(observedSessions.value?.writerHeldElsewhere, false)
+
+        let startProbe = await transport.sentMessages().count
+        let oldServer = Task { try await runtime.probeDesktopQueue(sessionID: threadID) }
+        let unsupported = try await waitForFakeAppServerRequest(transport, method: "thread/queue/list", after: startProbe)
+        transportErrorResponse(transport, id: unsupported.id, code: -32601, message: "method not found")
+        do {
+            try await oldServer.value
+            XCTFail("unsupported queue was accepted")
+        } catch CodexAppServerSessionRuntimeError.serverQueueUnavailable(let method) {
+            XCTAssertEqual(method, "thread/queue/list")
+        }
+
+        let stale = Task { await runtime.enqueueDesktopText(sessionID: threadID, text: "retry", id: "m2") }
+        let last = try await waitForFakeAppServerRequest(transport, method: "thread/queue/add", after: startProbe)
+        transportErrorResponse(transport, id: last.id, code: -32600, message: "Not initialized")
+        let rejected = await stale.value
+        let ready = await runtime.hasReadyConnectionForTesting()
+        XCTAssertEqual(rejected, .rejected)
+        XCTAssertFalse(ready)
+        let writes = await appServerRequests(transport).filter { $0.method == "thread/queue/add" }
+        XCTAssertEqual(writes.count, 5)
     }
 
     func testSharedSSHResumeActiveThreadQueuesFirstPromptWithoutTurnStart() async throws {
@@ -1284,9 +1629,20 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.selectedSessionID, selected.id)
 
         let queueSocket = try await waitForSocketConnected(to: created.id, sockets: sockets)
+        func firstInput() -> ConversationMessage? {
+            store.conversationStore.messages(for: created.id).first { $0.clientMessageID == "client-create-switch" }
+        }
+        XCTAssertEqual(firstInput()?.sendStatus, .sending, "建会话还不是首条输入的回执")
         queueSocket.emitStatus(.connected)
         try await waitForSentTurnCount(1, socket: queueSocket)
         XCTAssertEqual(queueSocket.sentTurns.first?.clientMessageID, "client-create-switch")
+        XCTAssertEqual(firstInput()?.sendStatus, .sending)
+        XCTAssertEqual(firstInput()?.userDelivery, .queued)
+        store.handleTurnSendOutcome(
+            clientMessageID: "client-create-switch", sessionID: created.id,
+            outcome: .serverQueued(submissionID: "submission-first", startedTurnID: nil)
+        )
+        XCTAssertEqual(firstInput()?.sendStatus, .sent)
     }
 
     func testUnknownPrivateRequestAndResolutionDoNotCloseKnownApproval() async throws {
@@ -1375,8 +1731,16 @@ extension ConversationDataFlowTests {
     }
 }
 
-private func makeSharedSSHConfig(project: AgentProject, transportName: String = "ssh") -> CodexAppServerConfigResponse {
-    CodexAppServerConfigResponse(
+private func makeSharedSSHConfig(
+    project: AgentProject, transportName: String = "ssh", idleRelease: Bool = false
+) -> CodexAppServerConfigResponse {
+    let channel = CodexAppServerChannelMetadata(
+        id: "codex", runtimeID: "codex", title: "Codex", provider: "openai", type: "codex_app_server",
+        protocolName: nil, gatewayWSURL: "ws://127.0.0.1:7777/api/app-server/ws", gatewayAvailable: true,
+        managed: false, experimental: nil, lifecycle: nil, bridge: nil, methods: nil,
+        capabilities: ["release_writer_when_idle": true]
+    )
+    return CodexAppServerConfigResponse(
         gatewayWSURL: "ws://127.0.0.1:7777/api/app-server/ws",
         runtime: CodexAppServerRuntimeMetadata(
             type: "codex_app_server",
@@ -1388,10 +1752,11 @@ private func makeSharedSSHConfig(project: AgentProject, transportName: String = 
             initialized: false,
             pendingRequests: 0
         ),
+        channels: idleRelease ? [channel] : [],
         projects: [project],
         policy: CodexAppServerPolicyMetadata(
             allowedMethods: [
-                "initialize", "initialized", "thread/start", "thread/resume", "thread/read",
+                "initialize", "initialized", "thread/start", "thread/resume", "thread/read", "thread/unsubscribe",
                 "thread/turns/list", "thread/items/list", "thread/settings/update",
                 "thread/queue/add", "thread/queue/list"
             ],
@@ -1681,4 +2046,340 @@ private func prepareEmptySharedThread(
     transportResponse(transport, id: start.id, result: sharedIdleThreadJSON(id: id, cwd: project.path))
     _ = try await createTask.value
     return transport
+}
+
+extension SessionIndexDiskCacheTests {
+    func testForgottenWorkspaceCannotBeReinsertedByPendingPreviewRecovery() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "queue-recovery")
+        let workspace = AgentWorkspace(id: "root", name: "Root", path: "/tmp/root")
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profileID)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let id = "queued"
+        XCTAssertTrue(cache.save(profileID: profileID, records: [
+            makeCachedRecord(id: id, projectID: workspace.id, status: "running", recencyAt: Date())
+        ]))
+        let disk = FileQueuedTurnStore(directoryURL: makeTempDirectory())
+        let waiting = QueuedTurnEntry(
+            sessionID: id, projectID: workspace.id, payload: CodexAppServerTurnPayload(prompt: "next"),
+            clientMessageID: "queued-next", intent: .standard, expectedTurnID: "prior"
+        )
+        try disk.save(.init(profileID: app.notificationRoutingProfileID, queuesBySessionID: [id: [waiting]]))
+        var live = makeSession(id: id, projectID: workspace.id, title: "Live", status: "history", source: "codex")
+        live.canAcceptDirectInput = true
+        let socket = MockWebSocketClient()
+        // 忘记工作区只移除本地记录，服务器仍能返回详情。
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [], sessionResponses: [id: SessionResponse(session: live)]
+        )
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, queuedTurnStore: disk,
+            clientFactory: { client }, webSocketFactory: { socket },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied),
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        store.mergeSessionPage([live])
+        XCTAssertTrue(store.queuedPreviewRecoveryIDs.contains(id))
+        // 用户的移除操作已在主线程排队，先于本轮确认安排的恢复 Task 生效。
+        store.forgetWorkspace(workspace.project)
+        XCTAssertNil(store.sessionsByID[id])
+        await store.sessionIndexDiskCachePersistTask?.value
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while store.queuedPreviewRecoveryIDs.contains(id), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.queuedPreviewRecoveryIDs.contains(id))
+        XCTAssertNil(store.sessionsByID[id], "旧预览触发的恢复不应重新插入已忘记的会话")
+        XCTAssertTrue(client.requestedSessionIDs.isEmpty)
+        XCTAssertTrue(socket.connectedSessionIDs.isEmpty)
+        XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+    }
+
+    func testPreviewQueueIgnoresAccountQuotaUntilThreadStatusPush() async throws {
+        try await checkPreviewQueueMetadata(.background)
+    }
+
+    func testPreviewQueueIgnoresBufferedQuotaAfterFailedHistory() async throws {
+        try await checkPreviewQueueMetadata(.buffered)
+    }
+
+    func testPreviewQueueIgnoresQuotaWhileSubscribed() async throws {
+        try await checkPreviewQueueMetadata(.subscribed)
+    }
+
+    func testPreviewQueueIgnoresClearedGoalUntilThreadStatusPush() async throws {
+        try await checkPreviewQueueMetadata(.background, .goalLookup)
+    }
+
+    func testPreviewQueueIgnoresRenamedThreadUntilThreadStatusPush() async throws {
+        try await checkPreviewQueueMetadata(.background, .title)
+    }
+
+    func testPreviewQueueAppliesBufferedNameWithoutConfirmingSession() async throws {
+        try await checkPreviewQueueMetadata(.buffered, .title)
+    }
+
+    func testPreviewQueueAppliesSubscribedGoalWithoutConfirmingSession() async throws {
+        try await checkPreviewQueueMetadata(.subscribed, .goalUpdate)
+    }
+
+    func testRenamingOnlineThreadWithoutDirectoryDoesNotReplayIdleContext() async throws {
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
+        )
+        let live = makeSession(
+            id: "rename-thread", projectID: "shown", title: "Before", status: "running",
+            source: "codex", runtimeProvider: "codex", activeTurnID: "current"
+        )
+        store.sessions = [live]
+        let runtime = CodexAppServerSessionRuntime(endpoint: "", token: "")
+        await runtime.rememberForkedSession(AgentSession(
+            id: live.id, projectID: "original", project: "Fixture", dir: "", title: "Before",
+            status: "history", source: "codex", runtimeProvider: "codex", resumeID: live.id,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 2)
+        ))
+        await runtime.handle(CodexAppServerNotification(method: "thread/name/updated", params: .object([
+            "threadId": .string(live.id), "threadName": .string("After")
+        ])))
+        let subscription = await runtime.attachEvents(sessionID: live.id)
+        defer { subscription.cancel() }
+        let events = subscription.takeOpeningEvents()
+        XCTAssertFalse(events.isEmpty)
+        await store.applyRuntimeEventBatch(
+            events, lease: HostSessionLease(hostScope: app.activeHostScope, sessionID: live.id)
+        )
+        let row = try XCTUnwrap(store.sessionsByID[live.id])
+        XCTAssertEqual(row.title, "After")
+        XCTAssertEqual(row.projectID, live.projectID)
+        XCTAssertEqual(row.dir, live.dir)
+        XCTAssertTrue(row.isRunning)
+        XCTAssertEqual(row.activeTurnID, live.activeTurnID)
+        await runtime.shutdownForHostSwitch()
+    }
+
+    func testSubscribedPreviewAcceptsRootProjectInMatchingChildDirectory() async throws {
+        let (app, profileID) = try await makeConfiguredAppStore(profileID: "child-preview")
+        let root = makeProject(id: "root")
+        let ws = AgentWorkspace(
+            id: "child", name: "Nested", path: root.path + "/nested",
+            rootProjectID: root.id, rootProjectName: root.name, rootProjectPath: root.path, lastOpenedAt: Date()
+        )
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([ws], profileID: profileID)
+        let disk = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        let id = "nested-session"
+        XCTAssertTrue(disk.save(profileID: profileID, records: [
+            makeCachedRecord(id: id, projectID: ws.id, recencyAt: Date())
+        ], capturedAt: Date()))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            sessionIndexDiskCache: disk, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        store.selectedSessionID = id
+        store.connectedSessionID = id
+        let lease = HostSessionLease(hostScope: app.activeHostScope, sessionID: id)
+        let row = AgentSession(
+            id: id, projectID: root.id, project: root.name, dir: ws.path, title: "Nested session",
+            status: "history", source: "codex", runtimeProvider: "codex", resumeID: id,
+            createdAt: nil, updatedAt: Date()
+        )
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        await store.applyRuntimeEvent(.session(row), lease: lease, sendsNotification: false)
+        XCTAssertFalse(store.isCachedPreviewSession(id))
+        let confirmed = try XCTUnwrap(store.sessionsByID[id])
+        XCTAssertEqual(confirmed.projectID, ws.id)
+        XCTAssertEqual(confirmed.dir, ws.path)
+        XCTAssertEqual(confirmed.title, "Nested session")
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
+
+    func testSubscribedIdleFromAnotherDirectoryCannotWakePreviewQueue() async throws {
+        try await checkPreviewQueueMetadata(.subscribed, .foreignIdle)
+    }
+
+    func testSubscribedRowFromAnotherDirectoryCannotWakePreviewQueue() async throws {
+        try await checkPreviewQueueMetadata(.subscribed, .foreignRow)
+    }
+
+    private enum MetadataDelivery { case background, buffered, subscribed }
+    private enum PreviewMetadata { case quota, goalLookup, goalUpdate, title, foreignIdle, foreignRow }
+
+    private func checkPreviewQueueMetadata(
+        _ delivery: MetadataDelivery, _ metadata: PreviewMetadata = .quota
+    ) async throws {
+        // 走真实 bundle、列表观察者与恢复流程，只替换 RPC 传输。
+        let app = makeIsolatedAppStore()
+        let project = makeProject(id: "quota-root")
+        let workspace = AgentWorkspace(project: project)
+        let profile = "quota-host"
+        let id = "quota-preview"
+        let endpoint = "https://preview.example.test"
+        let credential = UUID().uuidString
+        let target = PreparedConnectionProfileTarget.newProfile(id: profile, displayName: "Fixture")
+        let transport = FakeCodexAppServerTransport()
+        let bundle = AppServerRuntimeBundle(
+            endpoint: endpoint, token: credential,
+            preparedConfig: makeDirectAppServerConfig(project: project, allowedMethods: [
+                "initialize", "initialized", "thread/list", "thread/read", "thread/resume", "account/rateLimits/read", "turn/start"
+            ] + (metadata == .goalLookup ? ["thread/goal/get", "thread/goal/set", "thread/goal/clear"] : [])),
+            transportFactory: { transport }
+        )
+        let lease = PreparedHostLease(
+            endpoint: endpoint, installationID: profile, profileTarget: target,
+            profileRevision: nil, tokenFingerprint: connectionCredentialFingerprint(credential)
+        )
+        try await app.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: endpoint, activeEndpoint: endpoint, token: credential, profileTarget: target,
+            installationID: profile,
+            hostContext: PreparedHostContext(lease: lease, runtimeBundle: bundle, expiresAt: Date().addingTimeInterval(60)),
+            capabilityNegotiation: .init(wasNegotiated: true, declared: [], statuses: [])
+        ))
+        addTeardownBlock { await bundle.shutdownForHostSwitch() }
+        let recent = RecentWorkspaceStore(defaults: makeIsolatedDefaults())
+        recent.save([workspace], profileID: profile)
+        let cache = SessionIndexDiskCache(directoryURL: makeTempDirectory())
+        XCTAssertTrue(cache.save(profileID: profile, records: [
+            makeCachedRecord(id: id, projectID: workspace.id, status: "running", recencyAt: Date())
+        ], capturedAt: Date()))
+        let disk = FileQueuedTurnStore(directoryURL: makeTempDirectory())
+        let waiting = QueuedTurnEntry(
+            sessionID: id, projectID: workspace.id, payload: CodexAppServerTurnPayload(prompt: "next"),
+            clientMessageID: "queued", intent: .standard, expectedTurnID: "prior"
+        )
+        try disk.save(.init(profileID: app.notificationRoutingProfileID, queuesBySessionID: [id: [waiting]]))
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: recent, queuedTurnStore: disk,
+            clientFactory: { CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle) },
+            webSocketFactory: { MultiRuntimeSessionWebSocketClient(bundle: bundle) },
+            sessionIndexDiskCache: cache, sessionIndexDiskCacheDebounceNanoseconds: 0
+        )
+        XCTAssertTrue(app.activeRuntimeBundle === bundle)
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        let recovery = Task { @MainActor in await store.reconcilePersistedQueuedTurns() }
+        try await initializeFakeTransport(transport)
+        let read = try await waitForFakeAppServerRequest(transport, method: "thread/read")
+        let foreignPath = makeProject(id: "another-root").path
+        let thread = appServerThreadJSON(
+            id: id, cwd: metadata == .foreignIdle ? foreignPath : project.path,
+            source: "appServer", updatedAt: 1_780_490_700
+        )
+        transportResponse(transport, id: read.id, result: #"{"thread":\#(thread)}"#)
+        let quota = try await waitForFakeAppServerRequest(transport, method: "account/rateLimits/read")
+        await recovery.value
+        let observer = await bundle.codex.sessionIndexObserver
+        XCTAssertNotNil(observer)
+        XCTAssertTrue(store.isCachedPreviewSession(id))
+        XCTAssertNil(store.queuedSessionSockets[id])
+        // 历史读取失败时会订阅并回放全部事件；也覆盖先订阅、后收到额度的顺序。
+        func subscribe() async throws -> CodexAppServerEventStream {
+            _ = store.commitSelection(projectID: workspace.id, sessionID: id, reason: .userOpen)
+            let events = await bundle.codex.attachEvents(sessionID: id, replayPolicy: .all)
+            try await bundle.codex.connectForEvents(sessionID: id)
+            return events
+        }
+        var subscription: CodexAppServerEventStream?
+        defer { subscription?.cancel() }
+        if delivery == .subscribed { subscription = try await subscribe() }
+        let refresh = await bundle.codex.rateLimitRefreshTask
+        transportResponse(transport, id: quota.id, result: #"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}}"#)
+        let summary = await refresh?.value
+        XCTAssertEqual(summary?.primaryUsedPercent, 42)
+        switch metadata {
+        case .quota, .foreignRow:
+            break
+        case .foreignIdle:
+            await bundle.codex.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+                "threadId": .string(id), "status": .object(["type": .string("idle")])
+            ])))
+        case .goalLookup:
+            let lookup = Task { try await bundle.codex.threadGoal(threadID: id) }
+            let request = try await waitForFakeAppServerRequest(transport, method: "thread/goal/get")
+            transportResponse(transport, id: request.id, result: #"{"goal":null}"#)
+            let goal = try await lookup.value
+            XCTAssertNil(goal)
+        case .goalUpdate:
+            await bundle.codex.handle(CodexAppServerNotification(method: "thread/goal/updated", params: .object([
+                "threadId": .string(id),
+                "goal": .object([
+                    "threadId": .string(id), "objective": .string("Fixture goal"), "status": .string("active"),
+                    "tokensUsed": .int(0), "timeUsedSeconds": .int(0), "createdAt": .int(1), "updatedAt": .int(2)
+                ])
+            ])))
+        case .title:
+            await bundle.codex.handle(CodexAppServerNotification(method: "thread/name/updated", params: .object([
+                "threadId": .string(id), "threadName": .string("Fixture title")
+            ])))
+        }
+        // 等待上面已经投递的主线程列表回调执行，再打开真正的状态推送。
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        if delivery == .buffered { subscription = try await subscribe() }
+        if let subscription {
+            var opening = subscription.takeOpeningEvents()
+            if metadata == .foreignIdle {
+                XCTAssertTrue(opening.contains { event in
+                    guard case let .session(row) = event else { return false }
+                    return row.id == id && row.dir == foreignPath && row.eventContent == .snapshot
+                })
+            } else if metadata == .foreignRow {
+                let row = try JSONDecoder().decode(DataFlowSessionRow.self, from: JSONSerialization.data(
+                    withJSONObject: ["id": id, "project_id": workspace.id, "project_path": foreignPath]
+                ))
+                opening.append(.sessionRow(row, AgentEventMetadata(
+                    seq: 1, sessionID: id, turnID: nil, itemID: nil, messageID: nil,
+                    clientMessageID: nil, revision: nil, createdAt: nil
+                )))
+            }
+            XCTAssertTrue(opening.contains { event in
+                guard case let .session(row) = event else { return false }
+                return row.id == id && row.rateLimit?.primaryUsedPercent == 42
+            })
+            let requests = await appServerRequests(transport)
+            XCTAssertEqual(requests.filter { $0.method == "thread/read" }.count, 1)
+            XCTAssertFalse(requests.contains { $0.method == "thread/resume" || $0.method == "thread/list" })
+            await store.applyRuntimeEventBatch(
+                opening, lease: HostSessionLease(hostScope: app.activeHostScope, sessionID: id)
+            )
+            if metadata == .title {
+                XCTAssertEqual(store.sessionsByID[id]?.title, "Fixture title")
+            } else if metadata == .goalUpdate {
+                XCTAssertEqual(store.sessionsByID[id]?.goal?.objective, "Fixture goal")
+            }
+            if metadata == .foreignRow || metadata == .foreignIdle {
+                XCTAssertNil(store.queuedSessionSockets[id])
+                let after = await appServerRequests(transport)
+                XCTAssertFalse(after.contains { $0.method == "thread/resume" || $0.method == "turn/start" })
+            }
+            XCTAssertTrue(store.isCachedPreviewSession(id), "局部事件或异目录通知不能确认待同步行")
+            XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+            return
+        }
+        // 只在局部更新没有误唤醒队列时补发真正的线程状态，否则一路观察是否已经发出 turn/start。
+        let stillPreview = store.isCachedPreviewSession(id)
+        if stillPreview {
+            XCTAssertNil(store.queuedSessionSockets[id])
+            XCTAssertEqual(store.queuedTurns(sessionID: id).first?.expectedTurnID, "prior")
+            transport.enqueue(#"{"method":"thread/status/changed","params":{"threadId":"\#(id)","status":{"type":"idle"}}}"#)
+        }
+        let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+        transportResponse(transport, id: resume.id, result: #"{"thread":\#(thread)}"#)
+        let turn = try await waitForFakeAppServerRequest(transport, method: "turn/start")
+        XCTAssertEqual(turn.params?["threadId"]?.stringValue, id)
+        XCTAssertEqual(turn.params?["clientUserMessageId"]?.stringValue, waiting.clientMessageID)
+        transportResponse(transport, id: turn.id, result: #"{"turn":{"id":"next-turn","status":"inProgress","items":[]}}"#)
+        try await waitForSessionReplay("恢复项已收到发送回执", id) { store.queuedTurns(sessionID: id).isEmpty }
+        let requests = await appServerRequests(transport)
+        XCTAssertEqual(requests.filter { $0.method == "turn/start" }.count, 1)
+        XCTAssertFalse(requests.contains { $0.method == "thread/list" })
+        XCTAssertTrue(stillPreview, "仅收到局部更新、还没有线程状态推送时已触发 turn/start")
+        XCTAssertFalse(store.isCachedPreviewSession(id))
+        await store.sessionIndexDiskCachePersistTask?.value
+    }
 }

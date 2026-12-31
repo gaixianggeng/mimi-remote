@@ -18,10 +18,12 @@ GO_BIN="${TAILCAT_MOBILE_GO_BIN:-go}"
 XCRUN_BIN="${TAILCAT_MOBILE_XCRUN_BIN:-xcrun}"
 NM_BIN="${TAILCAT_MOBILE_NM_BIN:-nm}"
 LOCK_WAIT_SECONDS="${TAILCAT_MOBILE_LOCK_WAIT_SECONDS:-300}"
+CACHE_STAGE=""
 TEMPORARY_DIR=""
 LOCK_HELD=0
 
 cleanup() {
+  [[ -z "$CACHE_STAGE" ]] || rm -rf "$CACHE_STAGE"
   [[ -z "$TEMPORARY_DIR" ]] || rm -rf "$TEMPORARY_DIR"
   if [[ "$LOCK_HELD" == "1" ]]; then
     rm -f "$LOCK_DIR/pid"
@@ -44,10 +46,11 @@ require_command() {
 framework_is_complete() {
   local framework_root="${1:-$OUTPUT}"
   local slice framework binary
+  [[ -s "$framework_root/Info.plist" ]] || return 1
   for slice in ios-arm64 ios-arm64_x86_64-simulator; do
     framework="$framework_root/$slice/TailcatMobile.framework"
     binary="$framework/TailcatMobile"
-    [[ -f "$framework/Headers/TailcatMobile.h" && -f "$binary" ]] || return 1
+    [[ -s "$framework/Headers/TailcatMobile.h" && -s "$binary" ]] || return 1
     "$NM_BIN" -g "$binary" 2>/dev/null | grep -F '_TailcatmobileStartProxy' >/dev/null \
       || return 1
   done
@@ -93,7 +96,7 @@ source_fingerprint() (
     "$GO_BIN" version
     (
       cd "$MODULE_DIR"
-      GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" "$GO_BIN" env GOVERSION GOHOSTOS GOHOSTARCH
+      GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" "$GO_BIN" env GOVERSION GOHOSTOS GOHOSTARCH GOFLAGS GOEXPERIMENT GOARM64 GOAMD64 CGO_CFLAGS CGO_LDFLAGS
     )
     "$XCRUN_BIN" --sdk iphoneos --show-sdk-build-version
     "$XCRUN_BIN" --sdk iphonesimulator --show-sdk-build-version
@@ -163,10 +166,15 @@ done
 # go list 返回规范化目录；先统一符号链接和重复斜杠，才能稳定剥离绝对路径。
 MODULE_DIR="$(cd "$MODULE_DIR" && pwd -P)"
 
-fingerprint="$(source_fingerprint)"
-if framework_is_complete && [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" == "$fingerprint" ]]; then
-  echo "Tailcat iOS 框架未变化，复用缓存：$OUTPUT"
-  exit 0
+ARTIFACTS="$(bash "$SCRIPT_DIR/development-cache-path.sh" go/tailcat-mobile/artifacts)"
+# 命中本地产物时不等待其他构建。所有共享缓存的读取、发布和淘汰都在同一个系统锁内。
+if [[ "${1:-}" != "--artifact-lock-held" ]]; then
+  fingerprint="$(source_fingerprint)"
+  if [[ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" == "$fingerprint" ]] && framework_is_complete; then
+    echo "Tailcat iOS 框架未变化，复用缓存：$OUTPUT"
+    exit 0
+  fi
+  exec bash "$SCRIPT_DIR/development-cache-lock.sh" "$ARTIFACTS/cache.lock" -- bash "$0" --artifact-lock-held
 fi
 
 acquire_lock
@@ -180,11 +188,37 @@ mkdir -p "$TOOL_DIR/bin" "$OUTPUT_DIR"
 export PATH="$TOOL_DIR/bin:$PATH"
 TEMPORARY_DIR="$(mktemp -d "$OUTPUT_DIR/.tailcat-mobile.XXXXXX")"
 TEMPORARY_OUTPUT="$TEMPORARY_DIR/TailcatMobile.xcframework"
-# Apple 环境由 bind 自行准备；init 还会清理全局 gomobile 目录并安装 gobind@latest。
-build_framework "$TEMPORARY_OUTPUT"
+[[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || fail "无效的构建指纹"
+cached="$ARTIFACTS/$fingerprint/TailcatMobile.xcframework"
+if framework_is_complete "$cached"; then
+  echo "Tailcat iOS 命中共享缓存：$fingerprint"
+else
+  CACHE_STAGE="$(mktemp -d "$ARTIFACTS/.build.XXXXXX")"
+  build_framework "$CACHE_STAGE/TailcatMobile.xcframework"
+  framework_is_complete "$CACHE_STAGE/TailcatMobile.xcframework" \
+    || fail "生成的 XCFramework 缺少必要 slice、header 或原生符号"
+  [[ "$(source_fingerprint)" == "$fingerprint" ]] || fail "构建期间输入已改变，请重试"
+  rm -rf "${ARTIFACTS:?}/$fingerprint"
+  mv "$CACHE_STAGE" "$ARTIFACTS/$fingerprint"
+  CACHE_STAGE=""
+fi
 
-framework_is_complete "$TEMPORARY_OUTPUT" \
-  || fail "生成的 XCFramework 缺少必要 slice、header 或原生符号"
+# APFS 优先写时复制。跨卷或不支持克隆时复制独立文件，避免修改共享成品。
+if [[ "$(uname -s)" != Darwin ]] || ! cp -cR "$cached" "$TEMPORARY_OUTPUT" 2>/dev/null; then
+  rm -rf "$TEMPORARY_OUTPUT"
+  cp -R "$cached" "$TEMPORARY_OUTPUT"
+fi
+framework_is_complete "$TEMPORARY_OUTPUT" || fail "复制后的 XCFramework 不完整"
+touch "$ARTIFACTS/$fingerprint"
+# 每套约 150 MB，仅保留最近使用的三套，跳过锁和非指纹目录。
+count=1
+while IFS= read -r key; do
+  [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" != "$fingerprint" ]] || continue
+  count=$((count + 1))
+  if (( count > 3 )) && [[ -d "$ARTIFACTS/$key/TailcatMobile.xcframework" ]]; then
+    rm -rf "${ARTIFACTS:?}/$key"
+  fi
+done < <(LC_ALL=C ls -1t "$ARTIFACTS")
 rm -rf "$OUTPUT"
 mv "$TEMPORARY_OUTPUT" "$OUTPUT"
 printf '%s\n' "$fingerprint" > "$FINGERPRINT_FILE.tmp"

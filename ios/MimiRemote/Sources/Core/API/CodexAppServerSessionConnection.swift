@@ -1,31 +1,96 @@
 import Foundation
 
 extension CodexAppServerSessionRuntime {
+    func checkConnectionLifetime() throws {
+        guard !isRetired, !Task.isCancelled else { throw CancellationError() }
+    }
+
+    func hasVerifiedLiveConnection(freshWindow: TimeInterval = 5, pingTimeout: TimeInterval = 3) async -> Bool {
+        guard !isRetired, let connection else { return false }
+        return await connection.isRecentlyActiveOrAlive(freshWindow: freshWindow, pingTimeout: pingTimeout)
+    }
+
+    func probeLiveConnectionIfReady(timeout: TimeInterval = 3) async {
+        guard !isRetired, let connection, await connection.isReadyForRequests() else { return }
+        _ = await connection.checkLiveness(timeout: timeout)
+    }
+
+    func fetchConfigSnapshot() async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
+        let snapshot = try await configProvider()
+        try checkConnectionLifetime()
+        return snapshot
+    }
+
+    func installConfigSnapshot(_ snapshot: CodexAppServerConfigResponse, ifGenerationMatches generation: UInt64) -> Bool {
+        guard !isRetired, configInvalidationSequence == generation, !Task.isCancelled else { return false }
+        // 选中会话可能已经读到同代次的完整配置，迟到的局部发现不能覆盖它。
+        if snapshot.configScope != nil, let config, config.configScope == nil { return true }
+        installConfigSnapshot(snapshot)
+        return true
+    }
+
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
-    func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
+    func ensureConnection(
+        handshakeTimeout: TimeInterval? = nil,
+        redirectAgyReads: Bool = false
+    ) async throws -> CodexAppServerConnection {
+        try checkConnectionLifetime()
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
-        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
+
+        if let beforeConnectCapabilitySync {
+            await beforeConnectCapabilitySync()
+            try checkConnectionLifetime()
+            if let connection {
+                let ready = await connection.isReadyForRequests()
+                let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+                if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
+                await retireConnection(connection)
+            }
+            if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
+        }
 
         let config = try await connectionConfig()
         // 配置读取会让 actor 重入；恢复后必须重新检查，避免并发冷启动创建第二条连接。
         if let connection {
-            if await connection.isReadyForRequests() { return connection }
+            let ready = await connection.isReadyForRequests()
+            let capabilitiesMatch = await connection.negotiatedAllowsA2UI() == allowsA2UIArtifact
+            if ready && (capabilitiesMatch || hasActiveTurnOrInteraction()) { return connection }
             await retireConnection(connection)
         }
-        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt) }
+        if let connectionAttempt { return try await awaitConnectionAttempt(connectionAttempt, read: redirectAgyReads) }
         guard runtimeGatewayAvailable(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
 
-        let gatewayURL = try gatewayURL(from: config)
+        let gatewayURL = try gatewayURL(from: config, purpose: isAgyReader ? .agyRead : .resident)
+        let attemptID = UUID()
+        let watchReplay = runtimeProvider == "agy" && !isAgyReader
         let next = CodexAppServerConnection(transport: transportFactory(), requestTimeout: requestTimeout)
-        let task = Task { [next, gatewayURL, token] in
-            let notifications = await next.notifications()
+        let allowsA2UI = allowsA2UIArtifact
+        let task = Task { [weak self, next, gatewayURL, token, allowsA2UI] in
+            if watchReplay {
+                await next.watchHandshakeReplay { [weak self] in
+                    Task { await self?.redirectWaitingAgyReads(attemptID: attemptID) }
+                }
+            }
+            let notifications = await next.notificationDeliveries(orderAgySnapshots: watchReplay)
             let serverRequests = await next.serverRequests()
-            try await next.connect(url: gatewayURL, token: token, initializeTimeout: handshakeTimeout)
+            await next.setA2UIEventHandler { [weak self, weak next] event in
+                Task { await self?.forwardA2UIEvent(event, from: next) }
+            }
+            try await next.connect(
+                url: gatewayURL,
+                token: token,
+                initializeTimeout: handshakeTimeout,
+                allowsA2UIArtifact: allowsA2UI
+            )
             return CodexAppServerPreparedConnection(
                 connection: next,
                 notifications: notifications,
@@ -33,22 +98,26 @@ extension CodexAppServerSessionRuntime {
             )
         }
         let attempt = CodexAppServerConnectionAttempt(
-            id: UUID(),
+            id: attemptID,
             connection: next,
             task: task,
             waiterIDs: []
         )
         connectionAttempt = attempt
-        return try await awaitConnectionAttempt(attempt)
+        return try await awaitConnectionAttempt(attempt, read: redirectAgyReads)
     }
 
     func awaitConnectionAttempt(
-        _ snapshot: CodexAppServerConnectionAttempt
+        _ snapshot: CodexAppServerConnectionAttempt, read: Bool
     ) async throws -> CodexAppServerConnection {
         let waiterID = UUID()
         guard var current = connectionAttempt, current.id == snapshot.id else {
             if let connection, await connection.isReadyForRequests() { return connection }
             throw CancellationError()
+        }
+        if read {
+            if current.replayingBacklog { throw AgyReplayBacklog() }
+            current.readWaiters.insert(waiterID)
         }
         current.waiterIDs.insert(waiterID)
         connectionAttempt = current
@@ -124,6 +193,7 @@ extension CodexAppServerSessionRuntime {
     func releaseConnectionAttemptWaiter(attemptID: UUID, waiterID: UUID) async {
         guard var attempt = connectionAttempt, attempt.id == attemptID else { return }
         attempt.waiterIDs.remove(waiterID)
+        attempt.readWaiters.remove(waiterID)
         guard attempt.waiterIDs.isEmpty else {
             connectionAttempt = attempt
             return
@@ -159,23 +229,43 @@ extension CodexAppServerSessionRuntime {
         threadResumeTasksBySessionID.values.forEach { $0.task.cancel() }
         threadResumeTasksBySessionID.removeAll(keepingCapacity: true)
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
+        pendingA2UICapabilityRecycle = false
         connection = prepared.connection
         notificationPumpTask = Task { [weak self, notifications = prepared.notifications, installedConnection = prepared.connection] in
-            for await notification in notifications {
-                await self?.handle(notification, from: installedConnection)
+            for await delivery in notifications {
+                switch delivery {
+                case .notification(let notification):
+                    await self?.handle(notification, from: installedConnection)
+                case .orderedResponse(let id, let pageID):
+                    if let pageID { await self?.recordAgyHistoryBoundary(pageID, from: installedConnection) }
+                    await installedConnection.releaseOrderedResponse(id)
+                }
             }
             guard !Task.isCancelled else { return }
             await self?.handleNotificationStreamEnded(for: installedConnection)
         }
-        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests] in
-            for await request in serverRequests { await self?.handle(request) }
+        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests, source = prepared.connection] in
+            for await request in serverRequests { await self?.handle(request, from: source) }
         }
     }
 
+    func handle(_ request: CodexAppServerServerRequest, from source: CodexAppServerConnection) {
+        guard !isAgyReader, connection === source else { return }
+        handle(request)
+    }
+
     func handle(_ notification: CodexAppServerNotification, from source: CodexAppServerConnection) {
-        // 取消旧 pump 后仍可能有已排队的尾包；建议不能跨连接代次进入当前草稿。
-        if notification.method == "_mimi/turn/promptSuggestion", connection !== source { return }
+        // Old pumps may still deliver queued resolutions or ownership after a reconnect.
+        guard !isAgyReader, connection === source else { return }
         handle(notification)
+        if pendingA2UICapabilityRecycle,
+           notification.method == "turn/completed" || notification.method == "thread/closed",
+           !hasActiveTurnOrInteraction() {
+            Task { await self.recycleConnectionIfA2UICapabilityMismatched() }
+        }
     }
 
     func handleNotificationStreamEnded(for endedConnection: CodexAppServerConnection) async {
@@ -188,8 +278,12 @@ extension CodexAppServerSessionRuntime {
         serverRequestPumpTask = nil
         cancelThreadResumeTasks(for: endedConnection)
         connection = nil
+        pendingA2UICapabilityRecycle = false
         invalidateConfigSnapshot()
         threadsResumedOnConnection.removeAll(keepingCapacity: true)
+        pendingIdleUnsubscribes.removeAll(keepingCapacity: true)
+        idleWriterObservedAt.removeAll(keepingCapacity: true)
+        desktopQueueAuthorizedThreads.removeAll(keepingCapacity: true)
         threadUnsubscribeRetryTasksBySessionID.values.forEach { $0.task.cancel() }
         threadUnsubscribeRetryTasksBySessionID.removeAll(keepingCapacity: true)
         let affected = clearAllPendingServerRequests()
@@ -198,6 +292,8 @@ extension CodexAppServerSessionRuntime {
             emitUserInputResolved(sessionID: sessionID, skipped: false)
         }
         finishAttachedEventStreams()
+        a2uiArtifactObserver?(.cleared(runtimeProvider: runtimeProvider))
+        unexpectedDisconnectObserver?()
         await endedConnection.disconnect()
     }
 
@@ -245,6 +341,10 @@ extension CodexAppServerSessionRuntime {
         threadRuntimeOwnerLookup = lookup
     }
 
+    func setThreadCWDLookup(_ lookup: (@Sendable (SessionID) -> String?)?) {
+        threadCWDLookup = lookup
+    }
+
     /// 用列表让网关在当前连接上重新授权这个会话。同一连接、同一列表范围（目录或全局）同时只翻一次：
     /// 网关会把参数相同的并发列表当成重复请求拒绝；后到的会话先等前一次翻完，已被翻到（即已授权）就直接成功。
     func reauthorizeThread(_ threadID: SessionID, on connection: CodexAppServerConnection) async -> Bool {
@@ -253,7 +353,9 @@ extension CodexAppServerSessionRuntime {
             // 别的 Runtime 的会话不会出现在本通道列表里，翻满也找不到，只会拖慢回前台（#784）。
             return false
         }
-        let scopedCWD = contextsBySessionID[threadID]?.cwd
+        let scopedCWD = [contextsBySessionID[threadID]?.cwd, threadCWDLookup?(threadID)]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
         let key = "\(ObjectIdentifier(connection).hashValue)|\(scopedCWD ?? "")"
         while let running = threadReauthorizationTasks[key] {
             if await running.value.contains(threadID) {
@@ -263,7 +365,11 @@ extension CodexAppServerSessionRuntime {
                 threadReauthorizationTasks.removeValue(forKey: key)
             }
         }
-        let task = Task { await self.listUntilThreadAuthorized(threadID, cwd: scopedCWD) }
+        let task = Task {
+            await AgyReplayReads.$reauthorizing.withValue(runtimeProvider == "agy" ? connection : nil) {
+                await self.listUntilThreadAuthorized(threadID, cwd: scopedCWD)
+            }
+        }
         threadReauthorizationTasks[key] = task
         let seen = await task.value
         if threadReauthorizationTasks[key] == task {
@@ -297,25 +403,58 @@ extension CodexAppServerSessionRuntime {
             }
             for nextPage in runtimeProvider == "codex" ? [indexed, scanned] : [indexed] {
                 var cursor: String?
+                var observedPageIndex = 0
                 for _ in 0..<Self.threadReauthorizationMaxPages {
-                    guard let page = try? await nextPage(cursor) else { break }
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        pageIndex: observedPageIndex,
+                        attemptKind: .reauth
+                    )
+                    guard let page = try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                        try await nextPage(cursor)
+                    }) else { break }
                     seen.formUnion(page.sessions.map(\.id))
                     if seen.contains(threadID) { return seen }
                     guard let next = page.nextCursor, !next.isEmpty else { break }
+                    observedPageIndex &+= SessionListMeta.observedPageIndexDelta(
+                        listMeta: page.listMeta,
+                        previousCursor: cursor,
+                        nextCursor: next,
+                        hasMore: page.hasMore,
+                        isControlledGlobal: false,
+                        observedAdvancedPageCount: page.observedAdvancedPageCount
+                    )
                     cursor = next
                 }
             }
             return seen
         }
         var cursor: String?
+        var observedPageIndex = 0
         for _ in 0..<Self.threadReauthorizationMaxPages {
             let request = builder.controlledGlobalThreadList(limit: limit, cursor: cursor)
-            guard let object = (try? await sendControlledGlobalThreadList(request, cursor: cursor))??.objectValue else {
+            let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                runtime: runtimeProvider,
+                mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                pageIndex: observedPageIndex,
+                attemptKind: .reauth
+            )
+            guard let object = (try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                try await sendControlledGlobalThreadList(request, cursor: cursor)
+            }))??.objectValue else {
                 break
             }
             seen.formUnion((object["data"]?.arrayValue ?? []).compactMap { $0.objectValue?["id"]?.stringValue })
             if seen.contains(threadID) { break }
             guard let next = object["nextCursor"]?.stringValue, !next.isEmpty else { break }
+            observedPageIndex &+= SessionListMeta.observedPageIndexDelta(
+                listMeta: SessionListMeta(json: object["listMeta"]),
+                previousCursor: cursor,
+                nextCursor: next,
+                hasMore: true,
+                isControlledGlobal: true
+            )
             cursor = next
         }
         return seen
@@ -340,7 +479,7 @@ extension CodexAppServerSessionRuntime {
         cursor: String?
     ) async throws -> CodexAppServerJSONValue? {
         let issuer = cursor.flatMap { globalListCursorIssuers[$0] }
-        if let issuer, issuer.connection.map({ $0 !== connection }) ?? true {
+        if let issuer, issuer.connection.map({ !currentReadConnection($0) }) ?? true {
             throw ControlledGlobalListCursorExpiredError()
         }
         var servingConnection: CodexAppServerConnection?
@@ -386,12 +525,18 @@ extension CodexAppServerSessionRuntime {
     /// 冷启动读历史即可拿回。以前只在回合结束时提交，长回合进行中每次重开都会把整轮重放
     /// 一遍，其中已答复的补充信息请求会再弹出一次。流式增量不算，否则冷启动只能收到一条
     /// 消息的后半段。
+    // 三个常驻 bridge 共享回放协议。Agy 只在回合结束或会话关闭后确认，
+    // 中间的 item/completed 尚不能保证由原生历史完整恢复。
+    static func supportsGatewayReplayCursor(_ runtime: String) -> Bool {
+        runtime == "claude" || runtime == "agy" || runtime == "pi"
+    }
+
     func isReplayBoundaryNotification(_ notification: CodexAppServerNotification) -> Bool {
         switch notification.method {
         case "turn/completed", "thread/closed":
             return true
         case "item/completed":
-            return runtimeProvider == "claude" && notification.replaySequence != nil
+            return (runtimeProvider == "claude" || runtimeProvider == "pi") && notification.replaySequence != nil
         default:
             return false
         }

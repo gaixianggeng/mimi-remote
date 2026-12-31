@@ -37,97 +37,76 @@ final class HostStatusStoreTests: XCTestCase {
         XCTAssertTrue(HostSwitcherMenu.needsPlatformRefresh([unknownProfile]))
     }
 
-    func testToolbarConnectionBadgeHidesHealthyStateAndUsesExplicitExceptions() {
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .connected("ok")
-            ),
-            .hidden
+    func testHostSwitcherOnlyDisablesCurrentAndPendingTargets() {
+        let current = HostSwitchMenuOption(
+            isCurrent: true, isSwitching: false, networkUnavailable: false, probe: .unknown
         )
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .testing
-            ),
-            .progress
+        let pending = HostSwitchMenuOption(
+            isCurrent: false, isSwitching: true, networkUnavailable: false, probe: .available
         )
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: true,
-                connectionStatus: .connected("cached")
-            ),
-            .offline
+        let other = HostSwitchMenuOption(
+            isCurrent: false, isSwitching: false, networkUnavailable: false, probe: .unavailable
         )
+        XCTAssertTrue(current.isDisabled)
+        XCTAssertEqual(current.systemImage, "checkmark.circle.fill")
+        XCTAssertTrue(pending.isDisabled)
+        XCTAssertEqual(pending.systemImage, "clock")
+        XCTAssertFalse(other.isDisabled, "上次不可达的电脑也允许用户主动重试")
+        XCTAssertEqual(other.systemImage, "wifi.slash")
+        XCTAssertTrue(other.subtitle(method: "LAN").contains(L10n.text("ui.connection_check_detail_unreachable")))
+    }
+
+    func testHostSwitcherPreservesMethodWithoutInventingReachability() {
+        func option(_ probe: HostProbeState, offline: Bool = false) -> HostSwitchMenuOption {
+            HostSwitchMenuOption(
+                isCurrent: false, isSwitching: false, networkUnavailable: offline, probe: probe
+            )
+        }
+        XCTAssertEqual(option(.unknown).subtitle(method: "LAN"), "LAN")
+        XCTAssertEqual(option(.available).subtitle(method: "LAN"), L10n.text("ui.available") + " · LAN")
         XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .failed("timeout")
-            ),
-            .failed
-        )
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .idle
-            ),
-            .unknown
-        )
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: true,
-                isNetworkUnavailable: true,
-                connectionStatus: .failed("old failure")
-            ),
-            .progress,
-            "主动切换期间沿用即时进度反馈，结束后再显示最终异常状态"
+            option(.available, offline: true).subtitle(method: "LAN"),
+            L10n.text("ui.offline") + " · LAN",
+            "断网后不能继续显示缓存的可达状态"
         )
     }
 
-    func testToolbarConnectionBadgeDefersProgressToThePageThatAlreadyShowsIt() {
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: true,
-                isNetworkUnavailable: false,
-                connectionStatus: .idle,
-                pageShowsConnectionProgress: true
-            ),
-            .hidden,
-            "正文的连接过渡已经在表达进行中，顶栏不再叠第二枚转圈"
+    func testCompactSwitchMenuOnlyHidesSharedConnectionMethods() {
+        func profile(_ id: String, route: ConnectionProfileRoute) -> ConnectionProfile {
+            ConnectionProfile(
+                id: id, displayName: id, endpoint: "https://host.example.invalid",
+                lastSuccessfulAt: nil, connectionRoute: route
+            )
+        }
+        let relay = [profile("one", route: .managedTailcat), profile("two", route: .managedTailcat)]
+        XCTAssertFalse(HostSwitchMenuOption.hasDifferentMethods(relay))
+        XCTAssertTrue(HostSwitchMenuOption.hasDifferentMethods(relay + [profile("three", route: .https)]))
+
+        let current = HostSwitchMenuOption(
+            isCurrent: true, isSwitching: false, networkUnavailable: false, probe: .unknown
         )
+        let selected = current.menuDetail(compact: true, method: nil)
+        XCTAssertEqual(selected.symbol, "checkmark")
+        XCTAssertNil(selected.subtitle)
+        XCTAssertEqual(current.menuDetail(compact: true, method: "HTTPS").subtitle, "HTTPS")
         XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .testing,
-                pageShowsConnectionProgress: true
-            ),
-            .hidden
+            current.menuDetail(compact: false, method: "HTTPS").subtitle,
+            L10n.text("ui.current_label") + " · HTTPS"
         )
-        // 结论型状态不属于"正在进行"，正文那一处不表达它们，徽标必须继续出现。
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: true,
-                connectionStatus: .connected("cached"),
-                pageShowsConnectionProgress: true
-            ),
-            .offline
-        )
-        XCTAssertEqual(
-            HostToolbarConnectionBadge.resolve(
-                isSwitching: false,
-                isNetworkUnavailable: false,
-                connectionStatus: .failed("timeout"),
-                pageShowsConnectionProgress: true
-            ),
-            .failed
-        )
+    }
+
+    func testCompactSwitchMenuKeepsUsefulStatusWhenMethodIsHidden() {
+        func detail(_ state: HostProbeState, offline: Bool = false, pending: Bool = false) -> (symbol: String?, subtitle: String?) {
+            HostSwitchMenuOption(
+                isCurrent: false, isSwitching: pending, networkUnavailable: offline, probe: state
+            ).menuDetail(compact: true, method: nil)
+        }
+        XCTAssertNil(detail(.unknown).symbol)
+        XCTAssertNil(detail(.unknown).subtitle)
+        XCTAssertEqual(detail(.unknown, pending: true).subtitle, L10n.text("ui.connecting"))
+        XCTAssertEqual(detail(.available, offline: true).subtitle, L10n.text("ui.offline"))
+        XCTAssertEqual(detail(.unavailable).subtitle, L10n.text("ui.connection_check_detail_unreachable"))
+        XCTAssertEqual(detail(.identityMismatch).symbol, "exclamationmark.shield")
     }
 
     func testLoadingOrbitArcRevolvesAndBreathesWithinBounds() {
@@ -193,6 +172,30 @@ final class HostStatusStoreTests: XCTestCase {
         fixture.statusStore.refreshIfNeeded(appStore: fixture.appStore, sessionStore: fixture.sessionStore)
         await fixture.statusStore.waitForRefreshForTesting()
         XCTAssertEqual(HostStatusURLProtocol.requestedHosts(), ["100.64.0.20"])
+    }
+
+    func testProbeQueuedOnRetiredRouteWaitsForRefreshOnCurrentGeneration() async throws {
+        let fixture = try makeFixture(
+            inactiveExpectedInstallationID: "installation-b",
+            returnedInstallationID: "installation-b"
+        )
+        let app = fixture.appStore
+        let status = fixture.statusStore
+        let host = app.activeHostScope
+        let old = ConnectionProbeScope(app)
+        status.refreshIfNeeded(appStore: app, sessionStore: fixture.sessionStore)
+        // 主线程还没让出执行权，此时队列中的探活仍属于旧路由。
+        app.setTailcatExperimentModeEnabled(true)
+        XCTAssertEqual(host, app.activeHostScope)
+        XCTAssertNotEqual(old, ConnectionProbeScope(app))
+        await status.waitForRefreshForTesting()
+        XCTAssertTrue(HostStatusURLProtocol.requestedHosts().isEmpty)
+        XCTAssertEqual(status.status(for: fixture.inactiveProfile).state, .unknown)
+
+        status.refreshIfNeeded(appStore: app, sessionStore: fixture.sessionStore)
+        await status.waitForRefreshForTesting()
+        XCTAssertEqual(HostStatusURLProtocol.requestedPaths(), ["/api/version"])
+        XCTAssertEqual(status.status(for: fixture.inactiveProfile).state, .available)
     }
 
     func testIdentityMismatchBecomesTerminalForUnchangedProfile() async throws {

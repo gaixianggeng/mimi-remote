@@ -26,6 +26,7 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
     private readonly Dictionary<string, OnboardingResolvedDiagnostic> diagnostics = new(StringComparer.Ordinal);
 
     private OnboardingPreflightReport? report;
+    private bool reportCurrent;
     private IReadOnlyList<OnboardingTransportItem> transports = [];
     private IReadOnlyList<OnboardingWizardRow> blockingRows = [];
     private string selectedTransport = "tailscale";
@@ -44,6 +45,7 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
     private PairingTicketReceipt? pendingVerifiedTicket;
     private string? pendingVerifiedTicketNetwork;
     private CancellationTokenSource? issueCts;
+    private CancellationTokenSource? refreshCts;
 
     private TailcatStatus? tailcatStatus;
     private int relayChoice;
@@ -150,7 +152,8 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
     public bool HasActiveTicket => !string.IsNullOrWhiteSpace(issuedPairUrl) && !IsExpired;
     public bool IsExpired => issuedExpiresAt is DateTimeOffset expiry && backend.Now() >= expiry;
 
-    private bool Confirmed => Report is { Stage: "pair" } && OnboardingNavigationGate.Evaluate(Report) == OnboardingGateState.Confirmed;
+    private bool Confirmed => reportCurrent && Report is { Stage: "pair" }
+        && OnboardingNavigationGate.Evaluate(Report) == OnboardingGateState.Confirmed;
 
     private bool RouteReady => Confirmed && Report?.Ok == true && SelectedTransportItem is { Ready: true };
 
@@ -216,6 +219,8 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
         active = isActive;
         if (!isActive)
         {
+            reportCurrent = false;
+            refreshCts?.Cancel();
             Clear();
         }
         else
@@ -253,18 +258,23 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
-        if (disposed)
+        if (disposed || !active || IsBusy)
         {
             return;
         }
+        // 预检会更新全局导航。在页面退役时也要取消该读，不能只清空二维码。
+        using var refresh = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        refreshCts = refresh;
+        var token = refresh.Token;
         IsBusy = true;
         try
         {
-            var latest = await backend.PreflightPairAsync(cancellationToken);
-            if (disposed || cancellationToken.IsCancellationRequested)
+            var latest = await backend.PreflightPairAsync(token);
+            if (disposed || !active || token.IsCancellationRequested)
             {
                 return;
             }
+            reportCurrent = true;
             ApplyReport(latest);
             if (SelectedTransportItem is { Id: "lan", Ready: true })
             {
@@ -279,8 +289,11 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
             UpdateIdleNote();
             if (latest.Configured)
             {
-                await RefreshTailcatRelayAsync(cancellationToken);
-                TickCountdown();
+                await RefreshTailcatRelayAsync(token);
+                if (!disposed && active && !token.IsCancellationRequested)
+                {
+                    TickCountdown();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -289,6 +302,11 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
         catch (Exception error) when (error is InvalidOperationException or InvalidDataException
             or IOException or TimeoutException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
+            if (disposed || !active || token.IsCancellationRequested)
+            {
+                return;
+            }
+            reportCurrent = false;
             Report = null;
             Transports = [];
             BlockingRows = [];
@@ -301,6 +319,7 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
         }
         finally
         {
+            refreshCts = null;
             IsBusy = false;
         }
     }
@@ -764,7 +783,12 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
     {
         try
         {
-            tailcatStatus = await backend.ReadTailcatStatusAsync(cancellationToken);
+            var latest = await backend.ReadTailcatStatusAsync(cancellationToken);
+            if (disposed || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            tailcatStatus = latest;
             if (!relayEdited)
             {
                 syncingRelay = true;
@@ -905,6 +929,7 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
             return;
         }
         disposed = true;
+        refreshCts?.Cancel();
         ClearPendingVerifiedTicket();
         Clear();
     }

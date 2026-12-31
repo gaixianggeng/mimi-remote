@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/websocket"
@@ -19,10 +20,14 @@ You are now in Default mode. Any previous instructions for other modes (e.g. Pla
 Your active mode changes only when new developer instructions with a different <collaboration_mode> change it; user requests or tool descriptions do not change mode by themselves.`
 
 func (p *appServerGatewayPolicy) validateClientFrame(messageType int, payload []byte) ([]byte, *appServerGatewayPolicyError) {
-	return p.validateClientFrameContext(context.Background(), messageType, payload)
+	return p.validateClientFrameForSink(context.Background(), messageType, payload, 0)
 }
 
 func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context, messageType int, payload []byte) ([]byte, *appServerGatewayPolicyError) {
+	return p.validateClientFrameForSink(ctx, messageType, payload, 0)
+}
+
+func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context, messageType int, payload []byte, clientSinkGen uint64) ([]byte, *appServerGatewayPolicyError) {
 	if p.isClosed() {
 		return nil, &appServerGatewayPolicyError{message: "app-server gateway 连接已关闭"}
 	}
@@ -71,7 +76,7 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 	if err != nil {
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: err.Error()}
 	}
-	if err := p.validateThreadCapability(&frame, method, params, validated); err != nil {
+	if err := p.validateThreadCapability(&frame, method, params, validated, clientSinkGen); err != nil {
 		p.router.releaseManagedWorktreePendingUse(validated.pendingManagedWorktreePath)
 		return nil, gatewayPolicyErrorFromAdmission(frame.ID, err)
 	}
@@ -91,7 +96,13 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 	}
 	if frame.ID != nil {
-		p.rememberPendingClientRequest(frame.ID, method)
+		if method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params) {
+			if !p.rememberAgySearchClientRequest(frame.ID) {
+				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
+			}
+		} else {
+			p.rememberPendingClientRequest(frame.ID, method, params)
+		}
 	}
 	if method == "initialize" {
 		// 只有完整通过策略校验并即将转发的 initialize 才能更新连接能力。
@@ -99,6 +110,9 @@ func (p *appServerGatewayPolicy) validateClientFrameContext(ctx context.Context,
 		p.setMimiTaskToolsEnabled(requestedMimiTaskTools)
 	}
 	logGatewayForwardedClientTurnSummary(method, rewritten)
+	if params["mimiStatusProbe"] != true {
+		p.observeCodexClientThreadWatch(method, params)
+	}
 	return rewritten, nil
 }
 
@@ -115,15 +129,33 @@ func gatewayPolicyErrorFromAdmission(id *json.RawMessage, err error) *appServerG
 
 func (p *appServerGatewayPolicy) methodAllowed(method string) bool {
 	_, ok := appServerAllowedMethodsForRuntime(p.runtimeID)[method]
+	if ok && method == "skills/list" && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID {
+		return p.router != nil && p.router.claudeBridgeProbe().supportsClaudeSkillsList()
+	}
 	return ok
 }
 
-func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewayFrame, method string, params map[string]any, validated appServerGatewayValidatedParams) error {
+func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewayFrame, method string, params map[string]any, validated appServerGatewayValidatedParams, clientSinkGen uint64) error {
 	cwd := validated.cwd
 	scope := validated.cwdScope
 	scopeOK := validated.cwdScopeOK
 
+	// 续聊预览只需要 App Server 的状态。不读本地占用信息，也不改变旁观监听。
+	// 标记只留在本次请求的 pending 上，发往上游时由参数白名单去掉。
+	value, appServerOnly := params["mimiAppServerOnly"]
+	if appServerOnly && (value != true || p.runtimeID != appServerRuntimeCodexID ||
+		(method != "thread/list" && method != "thread/read")) {
+		return fmt.Errorf("mimiAppServerOnly 仅允许 Codex thread/list 或 thread/read 使用 true")
+	}
+
+	if _, present := params["mimiStatusProbe"]; present {
+		if method != "thread/turns/list" || !p.validDesktopProbe(params, clientSinkGen) {
+			return fmt.Errorf("无效的会话状态查询")
+		}
+	}
 	switch method {
+	case "thread/readState/update":
+		return p.validateReadStateEdit(params, clientSinkGen)
 	case "thread/list", "thread/start":
 		if method == "thread/start" {
 			proposal, err := gatewayMimiTaskProposalParam(p.runtimeID, method, params)
@@ -135,7 +167,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				if !ok || normalizeAppServerRuntimeID(parent.runtimeID) != appServerRuntimeClaudeID {
 					return fmt.Errorf("thread/start.mimiTaskProposal.parentThreadId 未由当前 Claude gateway 连接授权")
 				}
-				if parent.readOnly {
+				if parent.readOnly || parent.pushSeededOnly {
 					return fmt.Errorf("thread/start.mimiTaskProposal.parentThreadId 是只读子会话")
 				}
 				// proposal 在 adapter 内还会按随机 ID 与原 cwd 复验；gateway 先把它绑定到
@@ -146,32 +178,108 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if method == "thread/list" {
+			var readStateIDs map[string]struct{}
+			if _, present := params["includedThreadIds"]; present {
+				readStateIDs = p.readStateBatchIDs(params, clientSinkGen)
+				if readStateIDs == nil {
+					return fmt.Errorf("thread/list.includedThreadIds 只允许复核当前连接已授权的会话")
+				}
+			}
+			agySearch := agyThreadListUsesSearchTransaction(p.runtimeID, params)
+			explicitAgySearch := agySearch && params["cwd"] != nil
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
-			if !validated.hasCWD {
+			if err := validateGatewayThreadListSearchTerm(p.runtimeID, params); err != nil {
+				return err
+			}
+			if direction, ok := gatewayStringParam(params, "sortDirection"); ok {
+				if direction == "asc" && !explicitAgySearch {
+					return fmt.Errorf("thread/list.sortDirection 不支持：%s", params["sortDirection"])
+				}
+				if explicitAgySearch {
+					params["sortDirection"] = direction
+				}
+			}
+			var search *agyGlobalListSearch
+			if agySearch {
+				var authorizedDirs []string
+				if validated.hasCWD {
+					authorizedDirs = []string{scope.realPath}
+				} else if rawDirs := params["cwd"]; rawDirs != nil {
+					dirs, ok := rawDirs.([]any)
+					if !ok || len(dirs) == 0 {
+						return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+					}
+					for _, dir := range dirs {
+						path, ok := dir.(string)
+						if !ok || strings.TrimSpace(path) == "" {
+							return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+						}
+						allowed, ok := p.router.gatewayReadOnlyScopeForHistoryPath(path)
+						if !ok {
+							return fmt.Errorf("thread/list.cwd 必须来自 projects allowlist 或 browse_roots")
+						}
+						authorizedDirs = append(authorizedDirs, allowed.realPath)
+					}
+					slices.Sort(authorizedDirs)
+					authorizedDirs = slices.Compact(authorizedDirs)
+				}
+				search = &agyGlobalListSearch{
+					term:          adapterThreadListSearchLower(agyGlobalThreadListSearchTerm(p.runtimeID, params)),
+					query:         gatewayAgyGlobalListQuery(p.runtimeID, params, authorizedDirs),
+					dirs:          authorizedDirs,
+					worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
+				}
+			}
+			if search != nil || !validated.hasCWD {
 				// 受控全局发现只依赖 cwd → 项目 / browse-root / git common-dir 的映射
 				// （见 sanitizeThreadListResponse），与 runtime 无关：Claude 的 thread
 				// 载荷同样带 cwd 与 gitInfo，裁剪逻辑逐字适用。此前限定 codex 是保守
 				// 起见，代价是 Claude 会话在「会话」tab 完全不可见，只能逐目录去翻。
-				if err := p.resolveGlobalListCursor(params); err != nil {
+				if err := p.resolveGlobalListCursorForSearch(params, search); err != nil {
 					return err
 				}
 				limit := int64(appServerGatewayThreadListMaxLimit)
 				if value, ok := params["limit"]; ok && value != nil {
 					limit, _ = gatewayJSONNumberInt64(value)
+				} else if search != nil {
+					// 省略 limit 时沿用 Antigravity 适配器的客户端页长。
+					limit = 25
 				}
 				upstreamCursor, _ := params["cursor"].(string)
+				if search != nil {
+					search.startCursor = upstreamCursor
+					search.params = sanitizedGatewayThreadListParams(p.runtimeID, params)
+				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+					appServerOnly:    appServerOnly,
+					readStateIDs:     readStateIDs,
 					method:           method,
+					cwd:              cwd,
+					scopeID:          scope.id,
 					responseLimit:    limit,
 					responseLimitSet: true,
-					globalDiscovery:  true,
+					globalDiscovery:  search == nil || len(search.dirs) == 0,
 					upstreamCursor:   upstreamCursor,
+					agySearch:        search,
+					clientSinkGen:    clientSinkGen,
 				})
 			}
+			// 普通单目录列表仍透传适配器游标，网关签发的游标只能通过上面的授权查询解析。
+			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID &&
+				strings.HasPrefix(gatewayOptionalStringParam(params, "cursor"), gatewayGlobalListTokenPrefix) {
+				return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
+			}
 		}
-		if err := p.rememberPendingThreadResponseWithManagedUse(frame.ID, method, cwd, scope.id, validated.pendingManagedWorktreePath); err != nil {
+		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+			appServerOnly:       appServerOnly,
+			method:              method,
+			cwd:                 cwd,
+			scopeID:             scope.id,
+			managedWorktreePath: validated.pendingManagedWorktreePath,
+			clientSinkGen:       clientSinkGen,
+		}); err != nil {
 			return err
 		}
 	case "thread/search":
@@ -202,6 +310,9 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		if !scopeOK || scope.id != thread.scopeID {
 			return fmt.Errorf("%s.cwd 必须匹配已授权 thread 的工作区", method)
 		}
+		if validated.releaseWriterWhenIdle && gatewayThreadRejectsWrites(thread) {
+			return fmt.Errorf("%s 不能用于只读会话", gatewayReleaseWriterWhenIdleParam)
+		}
 		if err := p.rememberPendingThreadResponseWithManagedUse(frame.ID, method, cwd, scope.id, validated.pendingManagedWorktreePath); err != nil {
 			return err
 		}
@@ -215,9 +326,13 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			return fmt.Errorf("%s.threadId 未由当前 gateway 连接授权", method)
 		}
 		// 接管的对象恰好是 canAcceptDirectInput=false 的会话，所以不套
-		// gatewayThreadRejectsWrites；但 browse / 子会话这类协议只读线程仍不能接管。
+		// gatewayThreadRejectsWrites；但 browse / 子会话这类协议只读线程，以及仅靠推送定位补种的
+		// pushSeededOnly 会话（缺少当前运行时写权限证据）均不能接管。
 		if thread.readOnly {
 			return fmt.Errorf("%s.threadId 是只读子会话，不能接管", method)
+		}
+		if thread.pushSeededOnly {
+			return fmt.Errorf("%s.threadId 当前仅由推送定位恢复只读访问，请先调用 thread/read 读取会话后再接管", method)
 		}
 		if !scopeOK || scope.id != thread.scopeID {
 			return fmt.Errorf("%s.cwd 必须匹配已授权 thread 的工作区", method)
@@ -248,7 +363,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		}); err != nil {
 			return err
 		}
-	case "thread/read", "thread/turns/list", "thread/items/list", "thread/queue/list", "thread/settings/update",
+	case "thread/read", "thread/turns/list", "thread/items/list", "thread/queue/list", "thread/queue/start", "thread/settings/update",
 		"thread/name/set", "thread/compact/start", "thread/unsubscribe", "thread/goal/get", "thread/goal/set",
 		"thread/goal/clear", "review/start":
 		threadID, ok := gatewayStringParam(params, "threadId")
@@ -262,9 +377,25 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		if gatewayMethodMutatesThread(method) && gatewayThreadRejectsWrites(thread) {
 			return gatewayWriteRejectionError(method, thread, "不能执行写操作")
 		}
+		if method == "thread/queue/start" {
+			// 上游允许省略 id 启动队首，但用户确认后队列可能已经变化。
+			id, valid := gatewayStringParam(params, "queuedSubmissionId")
+			if !valid || len(id) > 256 || len(threadID) > 256 || strings.ContainsAny(id+threadID, "\x00\r\n") ||
+				id != params["queuedSubmissionId"] || threadID != params["threadId"] {
+				return fmt.Errorf("%s 必须明确指定会话和已确认的排队消息", method)
+			}
+			if scope, ok := p.router.gatewayScopeForPath(thread.cwd); !ok || thread.cwdMissing || scope.id != thread.scopeID {
+				return fmt.Errorf("%s.threadId 不在当前授权工作区内", method)
+			}
+		}
 		if method == "thread/read" {
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
-				method: method, threadID: threadID,
+				appServerOnly:          appServerOnly,
+				method:                 method,
+				threadID:               threadID,
+				requireReadValidation:  appServerOnly || thread.readOnly || thread.pushSeededOnly,
+				expectedReadScopeID:    thread.scopeID,
+				expectedReadCWDMissing: thread.cwdMissing,
 			}); err != nil {
 				return err
 			}
@@ -275,6 +406,9 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 				method: method, threadID: threadID,
+				scopeID: thread.scopeID, clientSinkGen: clientSinkGen,
+				historyPageChunks: params["mimiHistoryChunks"] == true,
+				statusProbe:       params["mimiStatusProbe"] == true,
 			}); err != nil {
 				return err
 			}
@@ -294,6 +428,14 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				if text, ok := direction.(string); !ok || (text != "asc" && text != "desc") {
 					return fmt.Errorf("thread/items/list.sortDirection 只支持 asc/desc")
 				}
+			}
+			turnID, _ := params["turnId"].(string)
+			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+				method: method, threadID: threadID, itemsTurnID: turnID,
+				scopeID: thread.scopeID, clientSinkGen: clientSinkGen,
+				historyPageChunks: params["mimiHistoryChunks"] == true,
+			}); err != nil {
+				return err
 			}
 		}
 		if method == "thread/settings/update" {
@@ -426,16 +568,20 @@ func gatewayMimiTaskProposalParam(runtimeID string, method string, params map[st
 }
 
 func gatewayThreadRejectsWrites(thread appServerGatewayAllowedThread) bool {
-	return thread.readOnly || (thread.directInputKnown && !thread.canAcceptDirectInput)
+	return thread.readOnly || thread.pushSeededOnly || (thread.directInputKnown && !thread.canAcceptDirectInput)
 }
 
-// gatewayWriteRejectionError 区分三类只读拒绝原因（C11/C14）：
+// gatewayWriteRejectionError 区分四类只读/禁写拒绝原因（C11/C14）：
 // 1) 原工作目录已移动或删除（cwdMissing）；
-// 2) 结构性只读子会话 / browse 只读（readOnly）；
-// 3) 电脑端其他进程正在持有或运行该会话（!readOnly && directInputKnown && !canAcceptDirectInput）。
+// 2) 仅由推送定位补种、缺少当前运行时写权限证据（pushSeededOnly）；
+// 3) 结构性只读子会话 / browse 只读（readOnly）；
+// 4) 电脑端其他进程正在持有或运行该会话（!readOnly && directInputKnown && !canAcceptDirectInput）。
 func gatewayWriteRejectionError(method string, thread appServerGatewayAllowedThread, action string) error {
 	if thread.cwdMissing {
 		return fmt.Errorf("%s.threadId 原工作目录已移动或删除，当前仅支持只读查看，%s", method, action)
+	}
+	if thread.pushSeededOnly {
+		return fmt.Errorf("%s.threadId 当前仅由推送定位恢复只读访问，请先通过 thread/read 读取会话后再尝试，%s", method, action)
 	}
 	if thread.readOnly {
 		return fmt.Errorf("%s.threadId 是只读子会话，%s", method, action)
@@ -445,7 +591,7 @@ func gatewayWriteRejectionError(method string, thread appServerGatewayAllowedThr
 
 func gatewayMethodMutatesThread(method string) bool {
 	switch method {
-	case "thread/name/set", "thread/compact/start", "thread/goal/set", "thread/goal/clear", "thread/settings/update", "review/start":
+	case "thread/name/set", "thread/compact/start", "thread/goal/set", "thread/goal/clear", "thread/settings/update", "thread/queue/start", "review/start":
 		return true
 	default:
 		return false
@@ -523,7 +669,7 @@ func (p *appServerGatewayPolicy) validateClientResponse(payload []byte, frame *a
 	}
 	// 只有 response 结构和必要改写全部成功后才消费 pending。
 	// 坏帧或策略拒绝仍可重试，且断线重放仍对应真实 outstanding request。
-	if _, ok := p.consumePendingServerRequest(frame.ID); !ok {
+	if !p.submitPendingRequest(frame.ID, request) {
 		return nil, fmt.Errorf("JSON-RPC response id 已被处理")
 	}
 	if request.method == "item/tool/call" && p.router != nil {
@@ -809,8 +955,15 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayPluginInstalledParams(validated.cwd)
 	case "thread/list":
 		sanitized = sanitizedGatewayThreadListParams(runtimeID, params)
+		// 只有已逐条验权的 Codex 回执补查会保留 includedThreadIds。
+		// 省略提供方会漏掉非默认来源的会话，显式空数组仍受这些 ID 限制。
+		if _, batch := sanitized["includedThreadIds"]; batch {
+			sanitized["modelProviders"] = []string{}
+		}
 	case "thread/search":
 		sanitized = sanitizedGatewayThreadSearchParams(params)
+	case "thread/readState/update":
+		sanitized = copyGatewayParams(params, "threadId", "expectedRevision", "operation")
 	case "thread/read":
 		sanitized = map[string]any{"threadId": params["threadId"], "includeTurns": false}
 	case "thread/turns/list":
@@ -819,6 +972,8 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = copyGatewayParams(params, "threadId", "turnId", "cursor", "limit", "sortDirection")
 	case "thread/queue/list":
 		sanitized = copyGatewayParams(params, "threadId", "cursor", "limit")
+	case "thread/queue/start":
+		sanitized = copyGatewayParams(params, "threadId", "queuedSubmissionId")
 	case "thread/queue/add":
 		sanitized = copyGatewayParams(params, "threadId", "input", "clientUserMessageId")
 	case "thread/settings/update":
@@ -837,6 +992,11 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 		sanitized = sanitizedGatewayReviewStartParams(params)
 	case "thread/start", "thread/resume", "thread/fork":
 		sanitized = sanitizedGatewayThreadParams(runtimeID, method, params)
+		if validated.releaseWriterWhenIdle {
+			// Only shorten the final subscriber's idle grace period for this load.
+			// Never forward client-supplied Codex configuration.
+			sanitized["config"] = map[string]any{"thread_unload_delay_secs": 0}
+		}
 	case "thread/takeover":
 		// 历史另走分页接口，接管响应只需要 thread 本体。
 		sanitized = copyGatewayParams(params, "threadId", "cwd")
@@ -1027,12 +1187,24 @@ func sanitizedGatewayThreadTurnsListParams(runtimeID string, params map[string]a
 
 func sanitizedGatewayThreadListParams(runtimeID string, params map[string]any) map[string]any {
 	keys := []string{"cwd", "limit", "cursor", "sortKey", "sortDirection", "sourceKinds", "archived", "useStateDbOnly"}
-	if normalizeAppServerRuntimeID(runtimeID) == "claude" {
-		// Claude bridge 没有独立的 thread/search，搜索走 thread/list 的 searchTerm。
-		// Codex 有 thread/search，这里不放行以免同一能力出现两条语义不同的入口。
-		keys = append(keys, "refreshHistory", "searchTerm")
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	if spec.ID == appServerRuntimeCodexID && params["mimiAppServerOnly"] == true {
+		keys = append(keys, "includedThreadIds")
 	}
-	return copyGatewayParams(params, keys...)
+	search := agyGlobalThreadListSearchTerm(runtimeID, params) != ""
+	if spec.ThreadListSearch && !search {
+		keys = append(keys, "searchTerm")
+	}
+	if spec.ID == appServerRuntimeClaudeID {
+		keys = append(keys, "refreshHistory")
+	}
+	safe := copyGatewayParams(params, keys...)
+	if search {
+		// 内部扫描使用固定页长，客户端 limit 只限制最终授权命中。
+		delete(safe, "cwd")
+		safe["limit"] = appServerGatewayThreadListMaxLimit
+	}
+	return safe
 }
 
 func sanitizedGatewayThreadSearchParams(params map[string]any) map[string]any {
@@ -1187,9 +1359,8 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if !ok {
 			return fmt.Errorf("thread/list.sortDirection 必须是字符串")
 		}
-		switch strings.TrimSpace(text) {
-		case "desc":
-		default:
+		direction := strings.TrimSpace(text)
+		if direction != "desc" && direction != "asc" {
 			return fmt.Errorf("thread/list.sortDirection 不支持：%s", text)
 		}
 	}
@@ -1227,16 +1398,6 @@ func validateGatewayThreadListParams(params map[string]any) error {
 			return fmt.Errorf("thread/list.useStateDbOnly 必须是布尔值")
 		}
 	}
-	if value, ok := params["searchTerm"]; ok && value != nil {
-		// 与 thread/search 共用同一套上限，避免两条搜索入口的边界不一致。
-		text, ok := value.(string)
-		if !ok || strings.TrimSpace(text) == "" {
-			return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
-		}
-		if len(strings.TrimSpace(text)) > appServerGatewayThreadSearchTermMaxBytes {
-			return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
-		}
-	}
 	refreshHistory := false
 	if value, ok := params["refreshHistory"]; ok && value != nil {
 		var valid bool
@@ -1253,6 +1414,27 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if useStateDBOnly, ok := params["useStateDbOnly"].(bool); ok && useStateDBOnly {
 			return fmt.Errorf("thread/list.refreshHistory 不能与 useStateDbOnly=true 同时使用")
 		}
+	}
+	return nil
+}
+
+func validateGatewayThreadListSearchTerm(runtimeID string, params map[string]any) error {
+	if params["searchTerm"] == nil {
+		return nil
+	}
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	var term string
+	if spec.ThreadListSearch {
+		term = adapterThreadListSearchTerm(params)
+	} else {
+		term = gatewayOptionalStringParam(params, "searchTerm")
+	}
+	if term == "" {
+		return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
+	}
+	// 与 thread/search 共用上限，在小写转换前按取词后的字节数校验。
+	if len(term) > appServerGatewayThreadSearchTermMaxBytes {
+		return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
 	}
 	return nil
 }

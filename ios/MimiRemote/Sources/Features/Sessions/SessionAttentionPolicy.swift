@@ -9,7 +9,13 @@ import Foundation
 enum SessionAttentionPolicy {
     static let failedAttentionWindow: TimeInterval = WorkspaceSessionAgeBoundary.staleInterval
 
-    static func needsAttention(_ session: AgentSession, now: Date = Date()) -> Bool {
+    static func needsAttention(
+        _ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()
+    ) -> Bool {
+        if members[session] == .attention { return true }
+        if session.writerHeldElsewhere == true && session.externalWaitingReason != nil {
+            return true
+        }
         let state = session.activityState
         if state.needsYou {
             return true

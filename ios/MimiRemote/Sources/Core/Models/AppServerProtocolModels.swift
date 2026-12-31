@@ -357,6 +357,8 @@ extension CodexAppServerMessage: Decodable {
 struct CodexAppServerRequestSpec: Hashable {
     let method: String
     let params: CodexAppServerJSONValue?
+    /// 仅关联本地分块下载与匹配的 WS 清单，不进入 JSON-RPC 参数。
+    var localTurnPageID: UUID?
 
     init(method: String, params: CodexAppServerJSONValue? = .object([:])) {
         self.method = method
@@ -507,15 +509,16 @@ struct CodexAppServerRequestBuilder {
 
     /// 无 cwd 列表只用于 agentd 的受控全局发现。客户端不携带项目过滤器，也不
     /// 依赖 experimental parent/ancestor API；路径与仓库身份裁剪完全由 gateway 完成。
-    /// Claude bridge 没有 thread/search，搜索走 thread/list 的 searchTerm
-    /// （bridge 早已支持，gateway 也已放行）。这里不带 cursor：搜索按单页返回，
-    /// 翻页仍由 Codex 的 thread/search 驱动，避免引入跨 Runtime 的分页状态机。
+    /// Claude 和 Agy 使用 thread/list 的 searchTerm。Agy 的 cursor 用于重取同页，
+    /// 对外翻页仍由 Codex 的 thread/search 驱动。
     func searchThreadListGlobally(
         query: String,
-        limit: Int? = 50
+        limit: Int? = 50,
+        cursor: String? = nil
     ) -> CodexAppServerRequestSpec {
         CodexAppServerRequestSpec(method: "thread/list", params: CodexAppServerJSONValue.objectValue([
             "limit": limit.map { .int(Int64($0)) },
+            "cursor": cursor.map { .string($0) },
             "searchTerm": .string(query),
             "sortKey": .string("updated_at"),
             "sortDirection": .string("desc"),
@@ -527,9 +530,11 @@ struct CodexAppServerRequestBuilder {
     func controlledGlobalThreadList(
         limit: Int? = 50,
         cursor: String? = nil,
-        useStateDBOnly: Bool = false
+        useStateDBOnly: Bool = false,
+        appServerOnly: Bool = false
     ) -> CodexAppServerRequestSpec {
         CodexAppServerRequestSpec(method: "thread/list", params: CodexAppServerJSONValue.objectValue([
+            "mimiAppServerOnly": appServerOnly ? .bool(true) : nil,
             "limit": limit.map { .int(Int64($0)) },
             "cursor": cursor.map { .string($0) },
             "sortKey": .string("updated_at"),
@@ -809,8 +814,9 @@ struct CodexAppServerRequestBuilder {
         return CodexAppServerRequestSpec(method: "thread/takeover", params: .object(params))
     }
 
-    func threadRead(threadID: String, includeTurns: Bool = false) -> CodexAppServerRequestSpec {
+    func threadRead(threadID: String, includeTurns: Bool = false, appServerOnly: Bool = false) -> CodexAppServerRequestSpec {
         CodexAppServerRequestSpec(method: "thread/read", params: CodexAppServerJSONValue.objectValue([
+            "mimiAppServerOnly": appServerOnly ? .bool(true) : nil,
             "threadId": .string(threadID),
             "includeTurns": .bool(includeTurns)
         ]))
@@ -1069,14 +1075,19 @@ struct CodexAppServerRequestBuilder {
         expectedTurnID: TurnID
     ) throws -> CodexAppServerRequestSpec {
         let path = try allowlistedPath(cwd)
-        let params: [String: CodexAppServerJSONValue?] = [
+        var params: [String: CodexAppServerJSONValue?] = [
             "threadId": .string(threadID),
             "input": payload.appServerInput,
             "clientUserMessageId": clientMessageID.map { .string($0) },
             "expectedTurnId": .string(expectedTurnID)
         ]
-        // steer 是对当前 active turn 的补充输入，不携带模型/权限等 turn 启动参数；
-        // 这里只复用结构化输入校验，确保附件路径仍然来自 allowlist。
+        // Pi 的当前回合可能由终端发起。网关先确认手机也已选择完全访问，
+        // 再剥离这两个字段，避免通过 steer 更改正在运行的回合配置。
+        if RuntimeFeatureSupport.isPi(payload.options.runtimeProvider) {
+            let options = payload.options.sanitizedForRuntimePolicy().turnParams(projectPath: path)
+            params["approvalPolicy"] = options["approvalPolicy"]
+            params["sandboxPolicy"] = options["sandboxPolicy"]
+        }
         try validateRemoteSafeParams(params, projectPath: path)
         return CodexAppServerRequestSpec(method: "turn/steer", params: .object(params.compactMapValues { $0 }))
     }

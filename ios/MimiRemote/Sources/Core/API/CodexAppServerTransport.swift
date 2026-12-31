@@ -99,6 +99,8 @@ struct ControlCommandFailure: Equatable {
 
 protocol SessionWebSocketClient: AnyObject {
     var turnDeliveryMode: TurnDeliveryMode { get }
+    /// 紧接着会在同一 MainActor 任务内按序交付订阅时积压的事件。
+    var onWillReplayEvents: (@MainActor () -> Void)? { get set }
     var onEvent: (@MainActor (AgentEvent) -> Void)? { get set }
     var onStatus: ((WebSocketStatus) -> Void)? { get set }
     var onSendAccepted: ((ClientMessageID?) -> Void)? { get set }
@@ -130,6 +132,10 @@ protocol SessionWebSocketClient: AnyObject {
 
 extension SessionWebSocketClient {
     var turnDeliveryMode: TurnDeliveryMode { .direct }
+    var onWillReplayEvents: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
 
     func connect(sessionID: SessionID, replayBufferedEvents: Bool) {
         connect(sessionID: sessionID)
@@ -157,14 +163,66 @@ enum WebSocketMessageLimits {
 
 protocol CodexAppServerTransport: AnyObject {
     func connect(url: URL, token: String) async throws
+    func connect(url: URL, token: String, htmlBinding: String?) async throws
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws
     func send(_ text: String) async throws
     func receive() async throws -> String?
+    func sendPing(timeout: TimeInterval) async throws
     func close() async
+}
+
+extension CodexAppServerTransport {
+    func connect(url: URL, token: String, htmlBinding: String?) async throws {
+        try await connect(url: url, token: token)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws {
+        try await connect(url: url, token: token, htmlBinding: htmlBinding)
+    }
+
+    func sendPing(timeout: TimeInterval) async throws {}
+}
+
+/// 将 WebSocket `sendPing` 的回调、本地超时与任务取消收敛到单次续体恢复。
+private final class CodexWebSocketPingResumer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var outcome: Result<Void, Error>?
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    func park(_ continuation: CheckedContinuation<Void, Error>) {
+        let readyOutcome: Result<Void, Error>?
+        lock.lock()
+        if let outcome {
+            readyOutcome = outcome
+        } else {
+            self.continuation = continuation
+            readyOutcome = nil
+        }
+        lock.unlock()
+        if let readyOutcome {
+            continuation.resume(with: readyOutcome)
+        }
+    }
+
+    func finish(_ result: Result<Void, Error>) {
+        let parked: CheckedContinuation<Void, Error>?
+        lock.lock()
+        guard outcome == nil else {
+            lock.unlock()
+            return
+        }
+        outcome = result
+        parked = continuation
+        continuation = nil
+        lock.unlock()
+        parked?.resume(with: result)
+    }
 }
 
 final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     private let session: URLSession
     private let maximumMessageSize: Int
+    private let stateLock = NSLock()
     private var task: URLSessionWebSocketTask?
     private var credentialFingerprint: String?
 
@@ -176,45 +234,74 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         self.maximumMessageSize = max(1, maximumMessageSize)
     }
 
-    func connect(url: URL, token: String) async throws {
+    private func activeTaskSnapshot() -> (task: URLSessionWebSocketTask, credentialFingerprint: String?)? {
+        stateLock.withLock {
+            guard let task else { return nil }
+            return (task, credentialFingerprint)
+        }
+    }
+
+    static func makeConnectRequest(url: URL, token: String) -> URLRequest {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         MimiProtocolContract.applyClientHeaders(to: &request)
-        credentialFingerprint = connectionCredentialFingerprint(token)
+        MimiClientPresence.apply(to: &request, token: token)
+        return request
+    }
+
+    func connect(url: URL, token: String) async throws {
+        try await connect(url: url, token: token, htmlBinding: nil, artifactCapabilities: nil)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?) async throws {
+        try await connect(url: url, token: token, htmlBinding: htmlBinding, artifactCapabilities: nil)
+    }
+
+    func connect(url: URL, token: String, htmlBinding: String?, artifactCapabilities: String?) async throws {
+        var request = Self.makeConnectRequest(url: url, token: token)
+        request.setValue(htmlBinding, forHTTPHeaderField: CodexHTMLAccess.header)
+        request.setValue(artifactCapabilities, forHTTPHeaderField: CodexHTMLAccess.capabilitiesHeader)
+        let nextFingerprint = connectionCredentialFingerprint(token)
         let nextTask = session.webSocketTask(with: request)
         WebSocketMessageLimits.apply(to: nextTask, maximumMessageSize: maximumMessageSize)
-        task = nextTask
+        let replacedTask = stateLock.withLock { () -> URLSessionWebSocketTask? in
+            let previous = task
+            task = nextTask
+            credentialFingerprint = nextFingerprint
+            return previous
+        }
+        replacedTask?.cancel(with: .goingAway, reason: nil)
         nextTask.resume()
     }
 
     func send(_ text: String) async throws {
-        guard let task else {
+        guard let snapshot = activeTaskSnapshot() else {
             throw CodexAppServerConnectionError.disconnected
         }
         do {
-            try await task.send(.string(text))
+            try await snapshot.task.send(.string(text))
         } catch {
             throw Self.mappedTaskError(
                 error,
-                response: task.response,
-                credentialFingerprint: credentialFingerprint
+                response: snapshot.task.response,
+                credentialFingerprint: snapshot.credentialFingerprint
             )
         }
     }
 
     func receive() async throws -> String? {
-        guard let task else {
+        guard let snapshot = activeTaskSnapshot() else {
             throw CodexAppServerConnectionError.disconnected
         }
         let message: URLSessionWebSocketTask.Message
         do {
-            message = try await task.receive()
+            message = try await snapshot.task.receive()
         } catch {
             throw Self.mappedTaskError(
                 error,
-                response: task.response,
-                credentialFingerprint: credentialFingerprint
+                response: snapshot.task.response,
+                credentialFingerprint: snapshot.credentialFingerprint
             )
         }
         switch message {
@@ -227,10 +314,54 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         }
     }
 
+    /// 有界 WebSocket Ping 探活。半开 NAT/DERP 链路下 `sendPing` 回调可能永不触发，
+    /// 必须与本地超时和 Task 取消竞态收敛，避免探测本身形成新的挂起点。
+    func sendPing(timeout: TimeInterval) async throws {
+        guard let snapshot = activeTaskSnapshot() else {
+            throw CodexAppServerConnectionError.disconnected
+        }
+        let currentTask = snapshot.task
+        let capturedFingerprint = snapshot.credentialFingerprint
+        let boundedTimeout = max(0.05, timeout)
+        let resumer = CodexWebSocketPingResumer()
+        let timeoutWorkItem = DispatchWorkItem {
+            resumer.finish(.failure(URLError(.timedOut)))
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + boundedTimeout, execute: timeoutWorkItem)
+        defer { timeoutWorkItem.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                resumer.park(continuation)
+                if Task.isCancelled {
+                    resumer.finish(.failure(CancellationError()))
+                    return
+                }
+                currentTask.sendPing { error in
+                    if let error {
+                        resumer.finish(.failure(Self.mappedTaskError(
+                            error,
+                            response: currentTask.response,
+                            credentialFingerprint: capturedFingerprint
+                        )))
+                    } else {
+                        resumer.finish(.success(()))
+                    }
+                }
+            }
+        } onCancel: {
+            timeoutWorkItem.cancel()
+            resumer.finish(.failure(CancellationError()))
+        }
+    }
+
     func close() async {
-        task?.cancel(with: .goingAway, reason: nil)
-        task = nil
-        credentialFingerprint = nil
+        let existingTask = stateLock.withLock { () -> URLSessionWebSocketTask? in
+            let current = task
+            task = nil
+            credentialFingerprint = nil
+            return current
+        }
+        existingTask?.cancel(with: .goingAway, reason: nil)
     }
 
     static func mappedTaskError(
@@ -320,17 +451,68 @@ enum CodexAppServerConnectionError: LocalizedError, CredentialInvalidatingError 
 
 private enum PendingCodexAppServerResponsePhase {
     case registered
-    case writeStarted
+    case writeStarted(at: ContinuousClock.Instant)
+
+    var writeStartedAt: ContinuousClock.Instant? {
+        guard case .writeStarted(let instant) = self else { return nil }
+        return instant
+    }
+}
+
+/// URLSession 只在一整帧到齐后才交给 receive。网关写大帧期间无法插入 Pong，
+/// 首次漏掉 Pong 时按最早在途请求固定上界，后续请求不能滚动延长同一段静默。
+struct CodexAppServerFrameGrace {
+    private var deadline: ContinuousClock.Instant?
+
+    mutating func protectsPendingFrame(
+        oldestWrite: ContinuousClock.Instant?,
+        now: ContinuousClock.Instant
+    ) -> Bool {
+        guard let oldestWrite else { return false }
+        // 与 appServerGatewayLargeFrameMaxWriteWindow 一致；不修改 RPC 自身的超时。
+        let limit = deadline ?? oldestWrite.advanced(by: .seconds(75))
+        deadline = limit
+        return now < limit
+    }
+
+    func retryDelay(interval: Duration, now: ContinuousClock.Instant) -> Duration {
+        guard let deadline, now < deadline else { return .zero }
+        return min(interval, now.duration(to: deadline))
+    }
+}
+
+/// 仅观测：`thread/list` RPC 的发送与归因状态盒子（仅在编码成功进入 `transport.send` 时创建，
+/// 由 `pendingResponses` 与 `sendEncodedRequest` 共同持有，随两者生命周期自动释放，无需持久化字典）。
+private final class ThreadListObservationBox {
+    enum State {
+        case sendingInFlight
+        case sendCompleted
+        case awaitingSendResult
+        case settled
+    }
+
+    var state: State
+
+    init(state: State) {
+        self.state = state
+    }
 }
 
 private struct PendingCodexAppServerResponse {
     let method: String
+    let threadID: String?
+    let localTurnPageID: UUID?
     let continuation: CheckedContinuation<CodexAppServerJSONValue?, Error>
     let timeoutTask: Task<Void, Never>
+    let preservesCancellation: Bool
     var phase: PendingCodexAppServerResponsePhase
     var expectedThreadSettings: [String: CodexAppServerJSONValue]? = nil
     var settingsApplied = false
     var acknowledgedResponse: CodexAppServerResponse? = nil
+    var rpcContext: WorkspaceSwipeSignpost.RPCContext? = nil
+    var rpcSignpostToken: WorkspaceSwipeSignpost.IntervalToken? = nil
+    /// `nil` 表示尚未真正进入 `transport.send`（未发送）。
+    var threadListObservation: ThreadListObservationBox? = nil
 }
 
 /// JSON-RPC 请求 id 的全进程分配器：每条连接都从上一条连接用完的地方继续，
@@ -357,45 +539,105 @@ private enum CodexAppServerRequestIDAllocator {
     }
 }
 
+/// 仅供本地通知泵使用。网络帧只能解码成普通通知，无法伪造响应屏障。
+enum CodexAppServerNotificationDelivery {
+    case notification(CodexAppServerNotification)
+    case orderedResponse(CodexAppServerRequestID, pageID: UUID?)
+}
+
 actor CodexAppServerConnection {
+    nonisolated let stateID = UUID()
+    nonisolated let stateCreatedAt = DispatchTime.now().uptimeNanoseconds
+    private var htmlCatalog: CodexHTMLCatalog?
+    private struct ChunkedTurnPage {
+        let id: UUID
+        let sessionID: SessionID
+        var newerTurns: Set<TurnID> = []
+    }
+    private var chunkedTurnPages: [ChunkedTurnPage] = []
+    private var artifactReadOwner: UUID?
+    private var cancelActiveArtifactRead: (() -> Void)?
+    private var artifactReadWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var a2uiEventHandler: (@Sendable (A2UIArtifactEvent) -> Void)?
     private let transport: CodexAppServerTransport
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let requestTimeoutNanoseconds: UInt64
+    private let heartbeatInterval: TimeInterval?
+    private let pingTimeout: TimeInterval
+    private let readOnlyTimeoutProbeTimeout: TimeInterval
     private var pendingResponses: [CodexAppServerRequestID: PendingCodexAppServerResponse] = [:]
     private var confirmedThreadSettings: [String: [String: CodexAppServerJSONValue]] = [:]
     private var receiveTask: Task<Void, Never>?
+    private var heartbeatTask: Task<Void, Never>?
+    private enum ProbeResult { case verified, deferred, failed }
+    private var activeLivenessProbe: (id: UInt64, task: Task<ProbeResult, Never>)?
+    private var nextLivenessProbeID: UInt64 = 0
+    private var connectionEpoch: UInt64 = 0
+    private var frameGrace = CodexAppServerFrameGrace()
+    private var lastInboundActivity: ContinuousClock.Instant = .now {
+        didSet { frameGrace = CodexAppServerFrameGrace() }
+    }
     private var isConnected = false
     private var isInitialized = false
-    private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
+    private var handshakeReplayHandler: (@Sendable () -> Void)?
+    private var handshakeReplayFrames = 0
+    private var handshakeReplayBytes = 0
+    private var notificationContinuation: AsyncStream<CodexAppServerNotificationDelivery>.Continuation?
+    private var ordersAgySnapshots = false
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
+    private static let readOnlyTimeoutProbeMethods: Set<String> = [
+        "thread/list",
+        "thread/read",
+        "model/list",
+        "skills/list",
+        "thread/turns/list",
+        "thread/items/list"
+    ]
+    #if DEBUG
+    var queuedArtifactReadCountForTesting: Int { artifactReadWaiters.count }
+    private var beforeBeginSendingHookForTesting: (@Sendable () async -> Void)?
+    private var onThreadListSendHandledForTesting: (@Sendable () -> Void)?
+    #endif
 
     init(
         transport: CodexAppServerTransport = URLSessionCodexAppServerTransport(),
         encoder: JSONEncoder = JSONEncoder(),
         decoder: JSONDecoder = AgentAPIClient.decoder,
-        requestTimeout: TimeInterval = 20
+        requestTimeout: TimeInterval = 20,
+        heartbeatInterval: TimeInterval? = 25,
+        pingTimeout: TimeInterval = 5,
+        readOnlyTimeoutProbeTimeout: TimeInterval = 3
     ) {
         self.transport = transport
         self.encoder = encoder
         self.decoder = decoder
         self.requestTimeoutNanoseconds = UInt64(max(0.1, requestTimeout) * 1_000_000_000)
+        self.heartbeatInterval = heartbeatInterval.flatMap { $0 > 0 ? $0 : nil }
+        self.pingTimeout = max(0.05, pingTimeout)
+        self.readOnlyTimeoutProbeTimeout = max(0.05, readOnlyTimeoutProbeTimeout)
     }
 
     deinit {
+        heartbeatTask?.cancel()
+        activeLivenessProbe?.task.cancel()
         receiveTask?.cancel()
         notificationContinuation?.finish()
         serverRequestContinuation?.finish()
     }
 
-    func notifications() -> AsyncStream<CodexAppServerNotification> {
-        var continuation: AsyncStream<CodexAppServerNotification>.Continuation?
-        // app-server 通知包含 delta、完成态和审批状态，任何一条被丢都会让 iPad 时间线和真实
-        // thread 状态不一致；这里宁可让连接级队列短暂增大，也不静默丢旧事件。
-        let stream = AsyncStream<CodexAppServerNotification>(bufferingPolicy: .unbounded) {
-            continuation = $0
+    func notifications() -> AsyncCompactMapSequence<AsyncStream<CodexAppServerNotificationDelivery>, CodexAppServerNotification> {
+        notificationDeliveries(orderAgySnapshots: false).compactMap { delivery in
+            guard case .notification(let notification) = delivery else { return nil }
+            return notification
         }
+    }
+
+    func notificationDeliveries(orderAgySnapshots: Bool) -> AsyncStream<CodexAppServerNotificationDelivery> {
+        // delta、完成态、审批状态和快照屏障都不能丢弃。
+        let (stream, continuation) = AsyncStream<CodexAppServerNotificationDelivery>.makeStream(bufferingPolicy: .unbounded)
         notificationContinuation = continuation
+        ordersAgySnapshots = orderAgySnapshots
         return stream
     }
 
@@ -416,24 +658,164 @@ actor CodexAppServerConnection {
         return isConnected && isInitialized && !receiveTask.isCancelled
     }
 
+    /// 网关按连接限制并发数。HTML 与 A2UI 共用一个位置，轮到时再查授权，
+    /// 等待 HTTP 响应期间仍可接收新授权、撤销和其他 WebSocket 消息。
+    func withArtifactReadSlot<Value: Sendable>(
+        _ read: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            guard isReadyForRequests() else { throw CodexAppServerConnectionError.disconnected }
+            if artifactReadOwner == nil {
+                artifactReadOwner = id
+            } else {
+                try await withCheckedThrowingContinuation { continuation in
+                    artifactReadWaiters.append((id, continuation))
+                }
+            }
+            defer { finishArtifactRead(id) }
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+
+            let task = Task {
+                try Task.checkCancellation()
+                return try await read()
+            }
+            cancelActiveArtifactRead = { task.cancel() }
+            let result = await task.result
+            try Task.checkCancellation()
+            guard artifactReadOwner == id else { throw CodexAppServerConnectionError.disconnected }
+            return try result.get()
+        } onCancel: {
+            Task { await self.cancelArtifactRead(id) }
+        }
+    }
+
+    private func cancelArtifactRead(_ id: UUID) {
+        if id == artifactReadOwner {
+            // 请求真正退出后再交接，避免取消与下一次读取重叠。
+            cancelActiveArtifactRead?()
+        } else if let index = artifactReadWaiters.firstIndex(where: { $0.id == id }) {
+            artifactReadWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func finishArtifactRead(_ id: UUID) {
+        guard artifactReadOwner == id else { return }
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = artifactReadWaiters.first?.id
+        if artifactReadOwner != nil {
+            artifactReadWaiters.removeFirst().continuation.resume()
+        }
+    }
+
+    private func invalidateArtifactReads() {
+        chunkedTurnPages.removeAll()
+        cancelActiveArtifactRead?()
+        cancelActiveArtifactRead = nil
+        artifactReadOwner = nil
+        for waiter in artifactReadWaiters {
+            waiter.continuation.resume(throwing: CodexAppServerConnectionError.disconnected)
+        }
+        artifactReadWaiters.removeAll()
+    }
+
+    func htmlAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.access(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func a2uiAccess(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLAccess? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.a2uiAccess(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    func a2uiAccessRecord(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) -> CodexHTMLCatalog.A2UIAccessRecord? {
+        guard isReadyForRequests() else { return nil }
+        return htmlCatalog?.a2uiAccessRecord(sessionID: sessionID, item: item, blockID: blockID)
+    }
+
+    @discardableResult
+    func evictA2UIAccess(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        matchingArtifactID artifactID: String
+    ) -> Bool {
+        htmlCatalog?.evictA2UIAccess(
+            sessionID: sessionID,
+            item: item,
+            blockID: blockID,
+            matchingArtifactID: artifactID
+        ) ?? false
+    }
+
+    func setA2UIEventHandler(_ handler: (@Sendable (A2UIArtifactEvent) -> Void)?) {
+        a2uiEventHandler = handler
+    }
+
+    func clearA2UIGrants() {
+        chunkedTurnPages.removeAll()
+        guard let provider = htmlCatalog?.runtimeProvider else { return }
+        _ = htmlCatalog?.clearA2UI()
+        a2uiEventHandler?(.cleared(runtimeProvider: provider))
+    }
+
+    func negotiatedAllowsA2UI() -> Bool {
+        htmlCatalog?.allowsA2UI == true
+    }
+
+    /// 只观察旧版 agy 在握手前补发的通知，既不丢帧，也不把已收取误作已消费。
+    func watchHandshakeReplay(_ handler: @escaping @Sendable () -> Void) {
+        handshakeReplayHandler = handler
+        handshakeReplayFrames = 0
+        handshakeReplayBytes = 0
+    }
+
+    private func observeHandshakeReplay(bytes: Int) {
+        guard !isInitialized, let handler = handshakeReplayHandler else { return }
+        handshakeReplayFrames += 1
+        handshakeReplayBytes += bytes
+        guard handshakeReplayFrames >= 64 || handshakeReplayBytes >= 128 * 1024 else { return }
+        handshakeReplayHandler = nil
+        handler()
+    }
+
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
-    func connect(url: URL, token: String, initializeTimeout: TimeInterval? = nil) async throws {
+    func connect(
+        url: URL, token: String, initializeTimeout: TimeInterval? = nil,
+        preservesInitializeCancellation: Bool = false,
+        allowsA2UIArtifact: Bool = false
+    ) async throws {
+        defer { handshakeReplayHandler = nil }
+        invalidateArtifactReads()
+        cancelLivenessTasks()
+        connectionEpoch &+= 1
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
         isInitialized = false
         failAllPending(with: CodexAppServerConnectionError.disconnected)
+        htmlCatalog = CodexHTMLCatalog(gateway: url, allowsA2UI: allowsA2UIArtifact)
         do {
-            try await transport.connect(url: url, token: token)
+            try await transport.connect(
+                url: url,
+                token: token,
+                htmlBinding: htmlCatalog?.binding,
+                artifactCapabilities: htmlCatalog?.capabilitiesHeader
+            )
             // connect() 是 actor 的可重入点：候选切换可能在这里先执行 disconnect()。
             // 必须在恢复后检查原任务取消态，避免已关闭的 candidate 又继续 initialize。
             try Task.checkCancellation()
         } catch {
+            htmlCatalog = nil
             await transport.close()
             throw error
         }
         isConnected = true
         isInitialized = false
+        lastInboundActivity = .now
         receiveTask = Task { [weak self] in
             await self?.receiveLoop()
         }
@@ -455,10 +837,13 @@ actor CodexAppServerConnection {
             _ = try await sendRequestEnvelope(
                 CodexAppServerRequest(id: nextRequestID(), method: "initialize", params: initializeParams),
                 allowBeforeInitialized: true,
-                timeout: initializeTimeout
+                timeout: initializeTimeout,
+                preservesCancellation: preservesInitializeCancellation
             )
             try await sendNotification(CodexAppServerNotification(method: "initialized", params: .object([:])))
             isInitialized = true
+            lastInboundActivity = .now
+            startHeartbeatLoopIfNeeded(epoch: connectionEpoch)
         } catch {
             receiveTask?.cancel()
             receiveTask = nil
@@ -469,6 +854,11 @@ actor CodexAppServerConnection {
     }
 
     func disconnect() async {
+        invalidateArtifactReads()
+        cancelLivenessTasks()
+        connectionEpoch &+= 1
+        let clearedProvider = htmlCatalog?.runtimeProvider
+        htmlCatalog = nil
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
@@ -476,6 +866,27 @@ actor CodexAppServerConnection {
         await transport.close()
         failAllPending(with: CodexAppServerConnectionError.disconnected)
         finishInboundStreams()
+        if let clearedProvider {
+            a2uiEventHandler?(.cleared(runtimeProvider: clearedProvider))
+        }
+    }
+
+    /// 主动探测只认实际 Pong。大帧宽限不延长调用方等待，也不冒充探活成功。
+    func checkLiveness(timeout: TimeInterval? = nil) async -> Bool {
+        guard isReadyForRequests() else { return false }
+        return await runSingleFlightLivenessProbe(
+            epoch: connectionEpoch,
+            timeout: timeout ?? pingTimeout
+        ) == .verified
+    }
+
+    /// 近期已有入站活动时直接确认连接健康；否则复用当前连接做一次有界 Ping，避免额外建新 socket。
+    func isRecentlyActiveOrAlive(freshWindow: TimeInterval = 5, pingTimeout: TimeInterval = 3) async -> Bool {
+        guard isReadyForRequests() else { return false }
+        if lastInboundActivity.duration(to: .now) < .seconds(max(0, freshWindow)) {
+            return true
+        }
+        return await runSingleFlightLivenessProbe(epoch: connectionEpoch, timeout: pingTimeout) == .verified
     }
 
     func send(
@@ -489,12 +900,23 @@ actor CodexAppServerConnection {
         guard isInitialized else {
             throw CodexAppServerConnectionError.notInitialized
         }
-        return try await sendRequestEnvelope(
+        let started = DispatchTime.now().uptimeNanoseconds
+        let result = try await sendRequestEnvelope(
             request.request(id: nextRequestID()),
             allowBeforeInitialized: false,
             timeout: timeout,
+            localTurnPageID: request.localTurnPageID,
             confirmThreadPermissions: confirmThreadPermissions
         )
+        guard request.method == "thread/list" || request.method == "thread/read",
+              var object = result?.objectValue, object["readStates"] != nil || object["readState"] != nil else {
+            return result
+        }
+        // Stamp locally before crossing back into the runtime actor. An older
+        // list may complete after a readState/changed notification.
+        object["_mimiReadRequest"] = .int(Int64(started))
+        object["_mimiReadConnection"] = .string(stateID.uuidString)
+        return .object(object)
     }
 
     func sendNotification(_ notification: CodexAppServerNotification) async throws {
@@ -512,6 +934,16 @@ actor CodexAppServerConnection {
     func ingestTextForTesting(_ text: String) {
         handleInboundText(text)
     }
+
+    #if DEBUG
+    func setBeforeBeginSendingHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeBeginSendingHookForTesting = hook
+    }
+
+    func setOnThreadListSendHandledForTesting(_ hook: (@Sendable () -> Void)?) {
+        onThreadListSendHandledForTesting = hook
+    }
+    #endif
 
     private func receiveLoop() async {
         while !Task.isCancelled {
@@ -534,11 +966,145 @@ actor CodexAppServerConnection {
         }
     }
 
+    private func startHeartbeatLoopIfNeeded(epoch: UInt64) {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        guard let interval = heartbeatInterval else { return }
+        let timeout = pingTimeout
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let sleepDuration = await self?.nextHeartbeatSleepDuration(epoch: epoch, interval: interval) else {
+                    return
+                }
+                if sleepDuration > .zero {
+                    do {
+                        try await Task.sleep(for: sleepDuration)
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                guard let shouldContinue = await self?.performHeartbeatCheckIfIdle(
+                    epoch: epoch,
+                    interval: interval,
+                    timeout: timeout
+                ), shouldContinue else {
+                    return
+                }
+            }
+        }
+    }
+
+    private func nextHeartbeatSleepDuration(epoch: UInt64, interval: TimeInterval) -> Duration? {
+        guard isConnected, isInitialized, connectionEpoch == epoch else {
+            return nil
+        }
+        let now = ContinuousClock.Instant.now
+        let elapsed = lastInboundActivity.duration(to: now)
+        let target = Duration.seconds(interval)
+        if elapsed < target { return target - elapsed }
+        // 漏 Pong 后上次活动时间仍然过期，必须留出重试间隔，避免空转。
+        return frameGrace.retryDelay(interval: target, now: now)
+    }
+
+    private func performHeartbeatCheckIfIdle(epoch: UInt64, interval: TimeInterval, timeout: TimeInterval) async -> Bool {
+        guard isConnected, isInitialized, connectionEpoch == epoch else {
+            return false
+        }
+        if lastInboundActivity.duration(to: .now) < .seconds(interval) {
+            return true
+        }
+        return await runSingleFlightLivenessProbe(epoch: epoch, timeout: timeout) != .failed
+    }
+
+    private func triggerReadOnlyTimeoutLivenessProbe() {
+        guard isConnected, isInitialized else { return }
+        let epoch = connectionEpoch
+        let timeout = readOnlyTimeoutProbeTimeout
+        if activeLivenessProbe != nil { return }
+        Task { [weak self] in
+            _ = await self?.runSingleFlightLivenessProbe(epoch: epoch, timeout: timeout)
+        }
+    }
+
+    private func runSingleFlightLivenessProbe(epoch: UInt64, timeout: TimeInterval) async -> ProbeResult {
+        guard isConnected, isInitialized, connectionEpoch == epoch else { return .failed }
+        if let existing = activeLivenessProbe {
+            return await existing.task.value
+        }
+        nextLivenessProbeID &+= 1
+        let probeID = nextLivenessProbeID
+        let transport = self.transport
+        let activity = lastInboundActivity
+        let probeTask = Task<ProbeResult, Never> { [weak self] in
+            do {
+                try await transport.sendPing(timeout: timeout)
+                guard !Task.isCancelled else { return .failed }
+                return await self?.recordLivenessProbeSucceeded(epoch: epoch, probeID: probeID) ?? .failed
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError) else { return .failed }
+                return await self?.handleProbeFailure(error, epoch: epoch, activity: activity) ?? .failed
+            }
+        }
+        activeLivenessProbe = (id: probeID, task: probeTask)
+        let result = await probeTask.value
+        if activeLivenessProbe?.id == probeID {
+            activeLivenessProbe = nil
+        }
+        return result
+    }
+
+    private func recordLivenessProbeSucceeded(epoch: UInt64, probeID: UInt64) -> ProbeResult {
+        guard isConnected, isInitialized, connectionEpoch == epoch else { return .failed }
+        if activeLivenessProbe?.id == probeID {
+            activeLivenessProbe = nil
+        }
+        lastInboundActivity = .now
+        return .verified
+    }
+
+    private func handleProbeFailure(
+        _ error: Error, epoch: UInt64, activity: ContinuousClock.Instant
+    ) -> ProbeResult {
+        guard isConnected, connectionEpoch == epoch else { return .failed }
+        if (error as? URLError)?.code == .timedOut {
+            // 探测期间可能已收到完整帧，或刚开始新的请求。取消、超时、已收到 ACK 的请求不再保护。
+            if lastInboundActivity != activity { return .deferred }
+            let oldestWrite = pendingResponses.values.compactMap { pending in
+                pending.acknowledgedResponse == nil ? pending.phase.writeStartedAt : nil
+            }.min()
+            if frameGrace.protectsPendingFrame(oldestWrite: oldestWrite, now: .now) { return .deferred }
+        }
+        receiveTask?.cancel()
+        receiveTask = nil
+        let wrapped = (error as? CodexAppServerConnectionError) ?? .transport(error)
+        markDisconnected(with: wrapped)
+        let disconnectedEpoch = connectionEpoch
+        Task { [weak self] in
+            await self?.closeTransportIfStillAtEpoch(disconnectedEpoch)
+        }
+        return .failed
+    }
+
+    private func closeTransportIfStillAtEpoch(_ epoch: UInt64) async {
+        guard connectionEpoch == epoch, !isConnected else { return }
+        await transport.close()
+    }
+
+    private func cancelLivenessTasks() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        activeLivenessProbe?.task.cancel()
+        activeLivenessProbe = nil
+    }
+
     private func sendRequestEnvelope(
         _ request: CodexAppServerRequest,
         allowBeforeInitialized: Bool,
         timeout: TimeInterval? = nil,
-        confirmThreadPermissions: Bool = false
+        localTurnPageID: UUID? = nil,
+        confirmThreadPermissions: Bool = false,
+        preservesCancellation: Bool = false
     ) async throws -> CodexAppServerJSONValue? {
         guard isConnected else {
             throw CodexAppServerConnectionError.disconnected
@@ -551,7 +1117,20 @@ actor CodexAppServerConnection {
         }
 
         let timeoutNanoseconds = timeout.map { UInt64(max(0.1, $0) * 1_000_000_000) } ?? requestTimeoutNanoseconds
-        try Task.checkCancellation()
+        let isSessionListRPC = request.method == "thread/list"
+        let capturedRPCContext = isSessionListRPC ? WorkspaceSwipeSignpost.rpcContext : nil
+        if Task.isCancelled {
+            if isSessionListRPC {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .pageTask,
+                    mode: capturedRPCContext?.mode,
+                    workspaceID: capturedRPCContext?.workspaceID,
+                    runtime: capturedRPCContext?.runtime,
+                    cause: .cancelledBeforeSend
+                )
+            }
+            throw CancellationError()
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let timeoutTask = Task { [timeoutNanoseconds] in
@@ -560,8 +1139,11 @@ actor CodexAppServerConnection {
                 }
                 pendingResponses[request.id] = PendingCodexAppServerResponse(
                     method: request.method,
+                    threadID: request.params?["threadId"]?.stringValue,
+                    localTurnPageID: localTurnPageID,
                     continuation: continuation,
                     timeoutTask: timeoutTask,
+                    preservesCancellation: preservesCancellation,
                     phase: .registered,
                     expectedThreadSettings: confirmThreadPermissions ? request.params?.objectValue : nil,
                     // 上游不为相同设置重复发通知。已有服务端快照匹配时只需等待 ACK，
@@ -570,7 +1152,8 @@ actor CodexAppServerConnection {
                         guard let threadID = expected["threadId"]?.stringValue,
                               let settings = confirmedThreadSettings[threadID] else { return false }
                         return threadPermissionsMatch(expected: expected, settings: settings)
-                    } == true
+                    } == true,
+                    rpcContext: capturedRPCContext
                 )
                 // cancellation handler 可能先于 actor 上的注册任务执行。注册后再读一次当前
                 // Task 状态，封住“handler 已返回、随后仍发送”的窗口。
@@ -579,6 +1162,11 @@ actor CodexAppServerConnection {
                     return
                 }
                 Task {
+                    #if DEBUG
+                    if let hook = self.beforeBeginSendingHookForTesting {
+                        await hook()
+                    }
+                    #endif
                     guard self.beginSendingRequest(id: request.id) else {
                         return
                     }
@@ -602,9 +1190,93 @@ actor CodexAppServerConnection {
         guard var pending = pendingResponses[id] else {
             return false
         }
-        pending.phase = .writeStarted
+        pending.phase = .writeStarted(at: .now)
         pendingResponses[id] = pending
         return true
+    }
+
+    private func markThreadListRPCSending(
+        id: CodexAppServerRequestID,
+        method: String
+    ) -> (
+        token: WorkspaceSwipeSignpost.IntervalToken?,
+        rpcContext: WorkspaceSwipeSignpost.RPCContext?,
+        observationBox: ThreadListObservationBox?
+    ) {
+        guard method == "thread/list" else { return (nil, nil, nil) }
+        if var pending = pendingResponses[id] {
+            let token = WorkspaceSwipeSignpost.beginRPC(
+                method: pending.method,
+                context: pending.rpcContext,
+                fallbackRuntime: "unknown"
+            )
+            let box = ThreadListObservationBox(state: .sendingInFlight)
+            pending.rpcSignpostToken = token
+            pending.threadListObservation = box
+            pendingResponses[id] = pending
+            return (token, pending.rpcContext, box)
+        }
+        let token = WorkspaceSwipeSignpost.beginRPC(
+            method: method,
+            context: nil,
+            fallbackRuntime: "unknown"
+        )
+        return (token, nil, nil)
+    }
+
+    private static func underlyingCancellationError(from error: Error) -> Error? {
+        if isCancellationError(error) {
+            return error
+        }
+        if case CodexAppServerConnectionError.transport(let underlying) = error,
+           isCancellationError(underlying) {
+            return underlying
+        }
+        return nil
+    }
+
+    /// 识别底层明确返回的取消，保留同时到达的真实失败和已发送请求的未知结果。
+    nonisolated static func isExplicitCancellation(_ error: Error) -> Bool {
+        var current = error
+        for _ in 0..<8 {
+            if isCancellationError(current) { return true }
+            if case CodexAppServerConnectionError.transport(let underlying) = current {
+                current = underlying
+            } else if let underlying = (current as NSError).userInfo[NSUnderlyingErrorKey] as? Error {
+                current = underlying
+            } else {
+                return false
+            }
+        }
+        return isCancellationError(current)
+    }
+
+    private static func recordThreadListTransportCancel(
+        token: WorkspaceSwipeSignpost.IntervalToken?,
+        context: WorkspaceSwipeSignpost.RPCContext?,
+        cancellationError: Error
+    ) {
+        WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+            token: token,
+            mode: context?.mode,
+            workspaceID: context?.workspaceID,
+            runtime: context?.runtime ?? "unknown",
+            cause: cancellationError is CancellationError ? .requestCancelled : .transportAborted
+        )
+    }
+
+    private static func recordThreadListDeferredTransportCancel(
+        token: WorkspaceSwipeSignpost.IntervalToken?,
+        context: WorkspaceSwipeSignpost.RPCContext?,
+        cancellationError: Error
+    ) {
+        WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: token,
+            mode: context?.mode,
+            workspaceID: context?.workspaceID,
+            runtime: context?.runtime ?? "unknown",
+            cause: cancellationError is CancellationError ? .requestCancelled : .transportAborted
+        )
     }
 
     private func cancelPendingRequest(id: CodexAppServerRequestID) {
@@ -612,21 +1284,101 @@ actor CodexAppServerConnection {
             return
         }
         pending.timeoutTask.cancel()
+        if pending.method == "thread/list", pending.threadListObservation?.state != .settled {
+            pending.threadListObservation?.state = .settled
+            // 仅移除本地 pending 并恢复等待者，未取消底层 `transport.send` 任务，故归类为 `local_wait`。
+            let wasWriteStarted = pending.phase.writeStartedAt != nil
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .localWait,
+                mode: pending.rpcContext?.mode,
+                workspaceID: pending.rpcContext?.workspaceID,
+                runtime: pending.rpcContext?.runtime,
+                cause: wasWriteStarted ? .localWaitCancelled : .cancelledBeforeSend
+            )
+            WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .localWaitCancelled)
+        }
         switch pending.phase {
-        case .registered:
-            pending.continuation.resume(throwing: CancellationError())
-        case .writeStarted:
+        case .writeStarted where !pending.preservesCancellation:
             pending.continuation.resume(throwing: CodexAppServerConnectionError.outcomeUnknown(
                 method: pending.method,
                 id: id,
                 cause: L10n.text("ui.request_cancelled_after_sending")
             ))
+        case .registered, .writeStarted:
+            pending.continuation.resume(throwing: CancellationError())
         }
     }
 
     private func sendEncodedRequest(_ request: CodexAppServerRequest) async throws {
         let data = try encoder.encode(request)
-        try await transport.send(String(decoding: data, as: UTF8.self))
+        let payload = String(decoding: data, as: UTF8.self)
+        // 仅在编码成功、真正调用 `transport.send` 时计入实发 RPC，编码失败不得计入。
+        let isThreadList = request.method == "thread/list"
+        let sendMark = markThreadListRPCSending(id: request.id, method: request.method)
+        #if DEBUG
+        defer {
+            if isThreadList {
+                onThreadListSendHandledForTesting?()
+            }
+        }
+        #endif
+        do {
+            try await transport.send(payload)
+            guard isThreadList else { return }
+            if let box = sendMark.observationBox {
+                switch box.state {
+                case .sendingInFlight:
+                    box.state = .sendCompleted
+                case .awaitingSendResult:
+                    // 连接已因非取消错误先收口并结束区间；send 正常返回时补记普通错误一次。
+                    box.state = .settled
+                    WorkspaceSwipeSignpost.recordDeferredRPCOutcome(sendMark.token, outcome: .err)
+                case .sendCompleted, .settled:
+                    break
+                }
+            } else {
+                WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
+            }
+        } catch {
+            if isThreadList {
+                if let box = sendMark.observationBox {
+                    switch box.state {
+                    case .sendingInFlight:
+                        box.state = .settled
+                        if let cancelError = Self.underlyingCancellationError(from: error) {
+                            Self.recordThreadListTransportCancel(
+                                token: sendMark.token,
+                                context: sendMark.rpcContext,
+                                cancellationError: cancelError
+                            )
+                        } else {
+                            WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
+                        }
+                    case .awaitingSendResult:
+                        // 连接已因非取消错误先收口并立即结束区间（activeIntervalCount 已归零）；
+                        // 结合 send 的最终结果一次性补记归因，不再次结束区间。
+                        box.state = .settled
+                        if let cancelError = Self.underlyingCancellationError(from: error) {
+                            Self.recordThreadListDeferredTransportCancel(
+                                token: sendMark.token,
+                                context: sendMark.rpcContext,
+                                cancellationError: cancelError
+                            )
+                        } else {
+                            WorkspaceSwipeSignpost.recordDeferredRPCOutcome(sendMark.token, outcome: .err)
+                        }
+                    case .sendCompleted, .settled:
+                        // 已由响应、超时、local_wait 或明确取消断连收口，不得覆写或重复计数。
+                        break
+                    }
+                } else {
+                    WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
+                }
+            } else {
+                WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
+            }
+            throw error
+        }
     }
 
     private func sendResponse(_ response: CodexAppServerResponse) async throws {
@@ -650,19 +1402,148 @@ actor CodexAppServerConnection {
     }
 
     private func handleInboundText(_ text: String) {
+        lastInboundActivity = .now
         do {
-            let message = try decoder.decode(CodexAppServerMessage.self, from: Data(text.utf8))
-            switch message {
+            let frame = try decoder.decode(CodexInboundFrame.self, from: Data(text.utf8))
+            switch frame.message {
             case .response(let response):
+                if let pending = pendingResponses[response.id] {
+                    revokeNonCompletedHistoryTurnsIfNeeded(response: response, pending: pending)
+                    if !frame.blocks.isEmpty {
+                        recordArtifactBlocks(frame, method: pending.method)
+                    }
+                }
                 resolve(response)
             case .notification(let notification):
+                if handshakeReplayHandler != nil, notification.replaySequence != nil {
+                    observeHandshakeReplay(bytes: text.utf8.count)
+                }
+                revokeA2UITurnIfNeeded(for: notification)
+                if !frame.blocks.isEmpty { recordArtifactBlocks(frame, method: nil) }
                 confirmAppliedThreadPermissions(notification)
-                notificationContinuation?.yield(notification)
+                notificationContinuation?.yield(.notification(notification))
             case .serverRequest(let request):
                 serverRequestContinuation?.yield(request)
             }
         } catch {
             failProtocolConnection(CodexAppServerConnectionError.decoding(error))
+        }
+    }
+
+    private func recordArtifactBlocks(_ frame: CodexInboundFrame, method: String?) {
+        guard let provider = htmlCatalog?.runtimeProvider,
+              let granted = htmlCatalog?.record(frame, method: method),
+              !granted.isEmpty else {
+            return
+        }
+        for descriptor in granted {
+            noteNewerTurn(sessionID: descriptor.sessionID, turnID: descriptor.item.turnID)
+        }
+        a2uiEventHandler?(.granted(runtimeProvider: provider, descriptors: granted))
+    }
+
+    /// 镜像网关的实时吊销：回合进入 failed/interrupted 或收到非重试 error 时立即作废该回合的 A2UI 授权。
+    private func revokeA2UITurnIfNeeded(for notification: CodexAppServerNotification) {
+        guard let provider = htmlCatalog?.runtimeProvider,
+              htmlCatalog?.allowsA2UI == true,
+              let params = notification.params?.objectValue else { return }
+        let threadID = params["threadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let turnID = (params["turn"]?["id"]?.stringValue ?? params["turnId"]?.stringValue)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !threadID.isEmpty, !turnID.isEmpty else { return }
+
+        switch notification.method {
+        case "turn/started":
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+        case "error":
+            guard params["willRetry"]?.boolValue != true else { return }
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+            _ = htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID)
+            a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
+        case "turn/completed":
+            let rawStatus = params["turn"]?["status"]?.stringValue ?? params["status"]?.stringValue
+            let status = rawStatus?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !status.isEmpty else { return }
+            noteNewerTurn(sessionID: threadID, turnID: turnID)
+            guard status != "completed" else { return }
+            _ = htmlCatalog?.revokeA2UITurn(sessionID: threadID, turnID: turnID)
+            a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: threadID, turnID: turnID))
+        default:
+            break
+        }
+    }
+
+    private func revokeNonCompletedHistoryTurnsIfNeeded(
+        response: CodexAppServerResponse,
+        pending: PendingCodexAppServerResponse
+    ) {
+        guard response.error == nil,
+              let provider = htmlCatalog?.runtimeProvider,
+              htmlCatalog?.allowsA2UI == true,
+              let threadID = pending.threadID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !threadID.isEmpty,
+              let result = response.result else { return }
+        let turns: [CodexAppServerJSONValue]?
+        switch pending.method {
+        case "thread/turns/list":
+            // 分页响应没有 threadId，按匹配的请求限定撤销范围。
+            if let id = pending.localTurnPageID, result["mimiHistoryPage"] != nil {
+                // 清单是状态的时间边界；REST 下载结束时可能已收到新授权。
+                if chunkedTurnPages.count == 32 { chunkedTurnPages.removeFirst() }
+                chunkedTurnPages.append(ChunkedTurnPage(id: id, sessionID: threadID))
+                return
+            }
+            turns = result["data"]?.arrayValue
+        case "thread/read", "thread/resume":
+            if let id = result["thread"]?["id"]?.stringValue, !id.isEmpty, id != threadID { return }
+            turns = result["thread"]?["turns"]?.arrayValue
+        default:
+            return
+        }
+        guard let turns else { return }
+        for turn in turns {
+            applyHistoryTurn(turn, sessionID: threadID, provider: provider)
+        }
+    }
+
+    /// 分块页只用于撤销；不能从正文或重组结果中补造授权。清单按 WS 到达顺序登记，
+    /// 后到的页先下载完时，只覆盖同一会话、同一回合的更早清单。
+    func finishChunkedTurnPage(_ id: UUID, value: CodexAppServerJSONValue?) {
+        guard let index = chunkedTurnPages.firstIndex(where: { $0.id == id }) else { return }
+        let page = chunkedTurnPages.remove(at: index)
+        guard !Task.isCancelled, isReadyForRequests(), let provider = htmlCatalog?.runtimeProvider,
+              let object = value?.objectValue, let turns = object["data"]?.arrayValue, turns.count == 1,
+              (try? CodexAppServerSessionRuntime.validatedHistoryTurnsPage(object)) != nil else { return }
+        let turn = turns[0]
+        for scope in [object["threadId"], turn["threadId"]] {
+            if let scope, scope != .null, scope != .string(""), scope != .string(page.sessionID) { return }
+        }
+        applyHistoryTurn(turn, sessionID: page.sessionID, provider: provider, page: page, before: index)
+    }
+
+    private func applyHistoryTurn(
+        _ turn: CodexAppServerJSONValue, sessionID: SessionID, provider: String,
+        page: ChunkedTurnPage? = nil, before index: Int? = nil
+    ) {
+        guard let turnID = turn["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !turnID.isEmpty, page?.newerTurns.contains(turnID) != true,
+              let status = turn["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !status.isEmpty else { return }
+        noteNewerTurn(sessionID: sessionID, turnID: turnID, before: index)
+        guard status != "completed" else { return }
+        // 即使底层授权已因过期被驱逐，上层仍可能保留已加载的卡片或确认预览。
+        htmlCatalog?.revokeA2UITurn(sessionID: sessionID, turnID: turnID)
+        a2uiEventHandler?(.revokedTurn(runtimeProvider: provider, sessionID: sessionID, turnID: turnID))
+    }
+
+    private func noteNewerTurn(sessionID: SessionID, turnID: TurnID, before index: Int? = nil) {
+        for i in (0..<(index ?? chunkedTurnPages.count)).reversed() where chunkedTurnPages[i].sessionID == sessionID {
+            // 超出目录容量就放弃旧清单，不能遗忘较新的授权后再按旧状态撤销。
+            if turnID.utf8.count > 256 || chunkedTurnPages[i].newerTurns.count >= 256 {
+                chunkedTurnPages.remove(at: i)
+            } else {
+                chunkedTurnPages[i].newerTurns.insert(turnID)
+            }
         }
     }
 
@@ -687,10 +1568,10 @@ actor CodexAppServerConnection {
             var params = error.data?.objectValue ?? [:]
             params["requestId"] = requestID
             params["message"] = .string(error.message)
-            notificationContinuation?.yield(CodexAppServerNotification(
+            notificationContinuation?.yield(.notification(CodexAppServerNotification(
                 method: "_mimi/serverRequestResponse/rejected",
                 params: .object(params)
-            ))
+            )))
             return
         }
         guard var pending = pendingResponses[response.id] else {
@@ -713,11 +1594,40 @@ actor CodexAppServerConnection {
             pendingResponses[response.id] = pending
             return
         }
-        pendingResponses.removeValue(forKey: response.id)
+        // 具名 AGY 连接可能在 initialize 前收到数千条积压通知。RPC 已有回包时，
+        // 通知泵仍可能在投影旧回合。按接收顺序排入屏障，沿用原请求的超时、取消和断线清理。
+        if ordersAgySnapshots, pending.method == "thread/resume" || pending.method == "thread/turns/list" {
+            guard pending.acknowledgedResponse == nil else { return }
+            pending.acknowledgedResponse = response
+            pendingResponses[response.id] = pending
+            let pageID = response.error == nil ? pending.localTurnPageID : nil
+            guard case .enqueued = notificationContinuation?.yield(.orderedResponse(response.id, pageID: pageID)) else {
+                failPendingRequest(id: response.id, error: CodexAppServerConnectionError.disconnected)
+                return
+            }
+            return
+        }
+        completeResponse(response)
+    }
+
+    func releaseOrderedResponse(_ id: CodexAppServerRequestID) {
+        guard isConnected, !Task.isCancelled,
+              let response = pendingResponses[id]?.acknowledgedResponse else { return }
+        completeResponse(response)
+    }
+
+    private func completeResponse(_ response: CodexAppServerResponse) {
+        guard let pending = pendingResponses.removeValue(forKey: response.id) else { return }
+        pending.threadListObservation?.state = .settled
         pending.timeoutTask.cancel()
         if let error = response.error {
+            WorkspaceSwipeSignpost.endRPC(
+                pending.rpcSignpostToken,
+                outcome: error.code == -32080 ? .rateLimited : .err
+            )
             pending.continuation.resume(throwing: CodexAppServerConnectionError.appServer(error))
         } else {
+            WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .ok)
             pending.continuation.resume(returning: response.result)
         }
     }
@@ -774,6 +1684,8 @@ actor CodexAppServerConnection {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
+        pending.threadListObservation?.state = .settled
+        WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         switch pending.phase {
         case .registered:
             pending.continuation.resume(throwing: CodexAppServerConnectionError.timeout(method: pending.method, id: id))
@@ -784,13 +1696,18 @@ actor CodexAppServerConnection {
                 cause: L10n.text("ui.request_timed_out_after_sending")
             ))
         }
+        if Self.readOnlyTimeoutProbeMethods.contains(pending.method) {
+            triggerReadOnlyTimeoutLivenessProbe()
+        }
     }
 
     private func failPendingRequest(id: CodexAppServerRequestID, error: Error) {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
+        pending.threadListObservation?.state = .settled
         pending.timeoutTask.cancel()
+        WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         pending.continuation.resume(throwing: failureForPending(pending, id: id, underlying: error))
     }
 
@@ -800,6 +1717,57 @@ actor CodexAppServerConnection {
         pendingResponses.removeAll(keepingCapacity: false)
         for (id, item) in pending {
             item.timeoutTask.cancel()
+            if item.method == "thread/list" {
+                guard let box = item.threadListObservation else {
+                    // 尚未进入 `transport.send`（实发数为 0），不得记 `transport` 取消，亦不误报 `page_task`；
+                    // 明确取消错误按发送前取消（`cancelled_before_send`）归类并以非 transport 结果收口。
+                    if Self.underlyingCancellationError(from: error) != nil {
+                        WorkspaceSwipeSignpost.recordCancel(
+                            layer: .localWait,
+                            mode: item.rpcContext?.mode,
+                            workspaceID: item.rpcContext?.workspaceID,
+                            runtime: item.rpcContext?.runtime ?? "unknown",
+                            cause: .cancelledBeforeSend
+                        )
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .localWaitCancelled)
+                    } else {
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+                    }
+                    item.continuation.resume(throwing: failureForPending(item, id: id, underlying: error))
+                    continue
+                }
+                switch box.state {
+                case .sendingInFlight:
+                    if let cancelError = Self.underlyingCancellationError(from: error) {
+                        box.state = .settled
+                        Self.recordThreadListTransportCancel(
+                            token: item.rpcSignpostToken,
+                            context: item.rpcContext,
+                            cancellationError: cancelError
+                        )
+                    } else {
+                        // 发送仍在途且断连错误非取消：立即结束区间（activeIntervalCount 归零），
+                        // 暂不累加结果计数，待 send 返回/抛错后通过共享盒子一次性归因。
+                        box.state = .awaitingSendResult
+                        WorkspaceSwipeSignpost.endRPCDeferringOutcome(item.rpcSignpostToken)
+                    }
+                case .sendCompleted:
+                    box.state = .settled
+                    if let cancelError = Self.underlyingCancellationError(from: error) {
+                        Self.recordThreadListTransportCancel(
+                            token: item.rpcSignpostToken,
+                            context: item.rpcContext,
+                            cancellationError: cancelError
+                        )
+                    } else {
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+                    }
+                case .awaitingSendResult, .settled:
+                    break
+                }
+            } else {
+                WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+            }
             item.continuation.resume(throwing: failureForPending(item, id: id, underlying: error))
         }
     }
@@ -818,6 +1786,21 @@ actor CodexAppServerConnection {
         if isCredentialInvalidatingError(error) {
             return error
         }
+        // 在 initialize 阶段，网关可能以 id=null 明确拒绝建立通道。
+        // 保留 bridgeStatus 等结构化原因，已开始写入的业务请求仍须按结果未知处理。
+        if pending.method == "initialize", case CodexAppServerConnectionError.appServer = error {
+            return error
+        }
+        // URLSession 可能在 initialize 已开始发送后才报告 HTTP Upgrade 被拒。
+        // 426 明确表示握手未建立，保留类型供预检拦住迟到的业务响应。
+        if pending.method == "initialize",
+           case CodexAppServerConnectionError.transport(let underlying) = error,
+           case AgentAPIError.server(status: 426, message: _) = underlying {
+            return error
+        }
+        if pending.preservesCancellation, Self.isExplicitCancellation(error) {
+            return error
+        }
         return CodexAppServerConnectionError.outcomeUnknown(
             method: pending.method,
             id: id,
@@ -833,10 +1816,18 @@ actor CodexAppServerConnection {
     }
 
     private func markDisconnected(with error: Error) {
+        invalidateArtifactReads()
+        cancelLivenessTasks()
+        connectionEpoch &+= 1
+        let clearedProvider = htmlCatalog?.runtimeProvider
+        htmlCatalog = nil
         isConnected = false
         isInitialized = false
         failAllPending(with: error)
         finishInboundStreams()
+        if let clearedProvider {
+            a2uiEventHandler?(.cleared(runtimeProvider: clearedProvider))
+        }
     }
 
     private func finishInboundStreams() {

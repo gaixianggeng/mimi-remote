@@ -15,6 +15,7 @@ enum UserFacingErrorCategory: String, Equatable, Sendable {
     /// 链路断开且已经在自动重连：这是进行中的状态，不是需要用户处理的错误。
     case reconnecting
     case timedOut
+    case sessionListUnavailable
     case authenticationExpired
     case permissionDenied
     /// 电脑端版本过旧或当前通道不支持这项操作。
@@ -209,6 +210,8 @@ extension UserFacingError {
             return L10n.text("ui.error_reconnecting")
         case .timedOut:
             return L10n.text("ui.error_timed_out")
+        case .sessionListUnavailable:
+            return L10n.text("ui.error_session_list_unavailable")
         case .authenticationExpired:
             return ConnectionTerminationStatus.credentialsInvalid.message
         case .permissionDenied:
@@ -270,6 +273,9 @@ extension UserFacingError {
         if error is DecodingError {
             return .invalidResponse
         }
+        if case CodexAppServerSessionRuntimeError.forkResultUnconfirmed = error {
+            return .outcomeUnknown
+        }
         if let apiError = error as? AgentAPIError {
             switch apiError {
             case .invalidEndpoint, .insecurePublicHTTPEndpoint:
@@ -288,6 +294,8 @@ extension UserFacingError {
                 return .connectionLost
             case .duplicateRequestID:
                 return .unknown
+            case .timeout("thread/list", _), .outcomeUnknown("thread/list", _, _):
+                return .sessionListUnavailable
             case .timeout:
                 return .timedOut
             case .outcomeUnknown:
@@ -464,6 +472,12 @@ extension UserFacingError {
         let code = data?["code"]?.stringValue?.lowercased()
         let bridgeStatus = data?["bridgeStatus"]?.stringValue?.lowercased()
         let loweredMessage = appServerError.message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if code == "agy_adapter_start_failed", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_adapter_start_failed")
+        }
+        if code == "agy_adapter_limit_exceeded", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_limit")
+        }
         if code == "agy_authentication_required" || bridgeStatus == "agy_signed_out" {
             return L10n.text("ui.runtime_diagnostic_agy_signed_out_message")
         }
@@ -482,6 +496,9 @@ extension UserFacingError {
         }
         if loweredMessage.contains("authentication required") {
             return L10n.text("ui.error_runtime_authentication_required")
+        }
+        if code == "agy_adapter_unavailable", appServerError.code == -32081 {
+            return L10n.text("ui.workspace_agy_connection_failed")
         }
         return nil
     }

@@ -5,13 +5,21 @@ import type { AgyCatalog, AgyHistoryStore, SessionRecord } from "../agy/catalog.
 import { appDataDirForOrigin } from "../agy/env.ts";
 import { directoryExists } from "../agy/git.ts";
 import type { AgyOverlay } from "../agy/overlay.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
 import type { ThreadManager } from "../runtime/manager.ts";
-import { runSettingsFor } from "../runtime/settings.ts";
+import {
+  collaborationModeName,
+  hasExplicitPermissionParams,
+  permissionMetaFor,
+  persistedPermissionsFor,
+  runSettingsFor,
+} from "../runtime/settings.ts";
 import type { ThreadRuntime } from "../runtime/threadRuntime.ts";
 import { errorText } from "../util/logging.ts";
 import { desktopOwnerSummary, toThread, type AdapterThread } from "./threads.ts";
 
 function normalizeAcpAuthError(error: unknown): unknown {
+  if (isAgySuspension(error)) return error;
   const text = errorText(error).toLowerCase();
   if (
     text.includes("authentication required")
@@ -36,6 +44,7 @@ export interface TurnHandlerDeps {
   history: AgyHistoryStore;
   overlay: AgyOverlay;
   agyGate: { ensure(): Promise<string> };
+  assertNewSessionAvailable?: () => void;
   env?: () => NodeJS.ProcessEnv;
 }
 
@@ -64,6 +73,8 @@ function newRecord(threadId: string, cwd: string): SessionRecord {
 
 function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime, params: Params) {
   const settings = runtime.currentSettings;
+  const meta = permissionMetaFor(settings.executionPolicy, runtime.effectiveMode);
+  const hasExplicit = hasExplicitPermissionParams(params);
   return {
     thread,
     model: settings.model ?? "",
@@ -72,9 +83,9 @@ function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime, params: 
     disabledPluginIds: [],
     cwd: runtime.cwd,
     instructionSources: [],
-    approvalPolicy: params.approvalPolicy ?? "on-request",
-    approvalsReviewer: params.approvalsReviewer ?? "user",
-    sandbox: settings.executionPolicy,
+    approvalPolicy: hasExplicit ? (params.approvalPolicy ?? meta.approvalPolicy) : meta.approvalPolicy,
+    approvalsReviewer: hasExplicit ? (params.approvalsReviewer ?? meta.approvalsReviewer) : meta.approvalsReviewer,
+    sandbox: meta.sandbox,
     reasoningEffort: settings.effort ?? null,
     permissionProfile: { type: "disabled" },
     activePermissionProfile: null,
@@ -85,18 +96,40 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
   const { manager, catalog, history, overlay } = deps;
 
   async function openExisting(threadId: string, cwd: string | undefined, params: Params) {
+    await overlay.load();
     const existingRuntime = manager.get(threadId);
-    const record = (await catalog.get(threadId)) ?? (existingRuntime ? newRecord(threadId, existingRuntime.cwd) : undefined);
+    const env = deps.env?.() ?? process.env;
+    // 活跃回合可能持有正在回收的 CLI 进程。恢复必须先能接手待审批请求。
+    const record = (existingRuntime?.isBusy()
+      ? await catalog.getForRuntime(
+          threadId,
+          existingRuntime,
+          existingRuntime.appDataDirName === appDataDirForOrigin("other", env) ? "other" : "cli",
+        )
+      : await catalog.get(threadId)) ?? (existingRuntime ? newRecord(threadId, existingRuntime.cwd) : undefined);
     if (!record) {
       throw RpcError.invalidParams(`找不到 Antigravity 会话 ${threadId}`);
     }
+    const explicitPermissions = hasExplicitPermissionParams(params);
+    const savedPermissions = overlay.get(threadId)?.permissions;
+    const baseSettings = runSettingsFor(params);
+    const initialSettings =
+      !explicitPermissions && savedPermissions
+        ? {
+            ...baseSettings,
+            mode: savedPermissions.mode,
+            executionPolicy: savedPermissions.executionPolicy,
+          }
+        : baseSettings;
+    const preserveExistingMode = !explicitPermissions && !savedPermissions;
     const runtime = manager.openExisting(
       threadId,
       cwd ?? record.cwd,
-      runSettingsFor(params),
+      initialSettings,
       record.name,
-      appDataDirForOrigin(record.origin, deps.env?.() ?? process.env),
+      appDataDirForOrigin(record.origin, env),
       { createdAt: record.createdAt, updatedAt: record.updatedAt },
+      preserveExistingMode,
     );
     return { record, runtime };
   }
@@ -105,10 +138,12 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
     async threadStart(raw: unknown, context: RequestContext) {
       const params = asParams(raw);
       const cwd = requireString(params, "cwd", "thread/start");
+      deps.assertNewSessionAvailable?.();
       await deps.agyGate.ensure();
+      const startSettings = runSettingsFor(params);
       let runtime: ThreadRuntime;
       try {
-        runtime = await manager.createNew(cwd, runSettingsFor(params));
+        runtime = await manager.createNew(cwd, startSettings);
       } catch (error) {
         throw normalizeAcpAuthError(error);
       }
@@ -117,6 +152,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
         cwd,
         createdAt: runtime.createdAt,
         updatedAt: runtime.updatedAt,
+        permissions: persistedPermissionsFor(params, startSettings.executionPolicy),
       });
       manager.subscribe(runtime.threadId, context.session);
       const thread = toThread(newRecord(runtime.threadId, cwd), [], {
@@ -131,8 +167,8 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       const threadId = requireString(params, "threadId", "thread/resume");
       const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
       const { record, runtime } = await openExisting(threadId, cwd, params);
-      manager.subscribe(threadId, context.session);
       const ext = runtime.activeTurnId ? undefined : await catalog.externalActivity(threadId, { bypassProcessCache: true });
+      manager.subscribe(threadId, context.session, ext);
       const live = runtime.activeTurnId
         ? { canAcceptDirectInput: true, status: { type: "active" as const, activeFlags: [] } }
         : ext?.externallyBusy
@@ -142,7 +178,8 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
               claudeOwner: desktopOwnerSummary(ext.mtimeMs, ext.holderPid ?? null),
             }
           : { canAcceptDirectInput: true, status: { type: "idle" as const } };
-      const thread = toThread(record, [], live);
+      const preview = await catalog.resolveListPreview(record);
+      const thread = toThread(preview === record.preview ? record : { ...record, preview }, [], live);
       return {
         ...sessionResponse(thread, runtime, params),
         collaborationMode: null,
@@ -173,23 +210,60 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       }
       manager.subscribe(threadId, context.session);
       const settings = runSettingsFor(params);
+      const explicitPermissions = hasExplicitPermissionParams(params);
+      const persisted = explicitPermissions ? persistedPermissionsFor(params, settings.executionPolicy) : undefined;
+      const planMode = collaborationModeName(params.collaborationMode) === "plan";
       try {
         const turn = await runtime.startTurn({
           input,
           clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,
+          preservePermissions: !explicitPermissions,
+          planMode,
           settings: {
             ...(settings.model ? { model: settings.model } : {}),
             ...(settings.effort ? { effort: settings.effort } : {}),
-            ...("approvalPolicy" in params || "sandboxPolicy" in params || "sandbox" in params || "collaborationMode" in params
-              ? { mode: settings.mode }
-              : {}),
-            ...("sandboxPolicy" in params || "sandbox" in params ? { executionPolicy: settings.executionPolicy } : {}),
+            ...(persisted ? { mode: persisted.mode, executionPolicy: persisted.executionPolicy } : {}),
           },
         });
+        if (persisted) {
+          await overlay.recordSession(threadId, { permissions: persisted });
+        }
         history.invalidate(threadId);
         return { turn };
       } catch (error) {
         history.invalidate(threadId);
+        throw normalizeAcpAuthError(error);
+      }
+    },
+
+    async turnSteer(raw: unknown, context: RequestContext) {
+      const params = asParams(raw);
+      const threadId = requireString(params, "threadId", "turn/steer");
+      const expectedTurnId = requireString(params, "expectedTurnId", "turn/steer");
+      const input = inputOf(params, "turn/steer");
+      const runtime = manager.get(threadId);
+      if (!runtime?.isBusy()) {
+        const ext = await catalog.externalActivity(threadId, { bypassProcessCache: true });
+        if (ext?.externallyBusy) {
+          throw new RpcError(
+            ErrorCode.invalidParams,
+            "Another Antigravity process on this computer is currently active on this session and cannot be steered remotely. Wait for it to finish and refresh.",
+            { accepted: false, reason: "owned_elsewhere" },
+          );
+        }
+        throw new RpcError(ErrorCode.invalidParams, `Antigravity 会话 ${threadId} 当前没有运行中的回合`, {
+          accepted: false,
+          reason: "no_active_turn",
+        });
+      }
+      manager.subscribe(threadId, context.session);
+      try {
+        return await runtime.steerTurn({
+          expectedTurnId,
+          input,
+          clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,
+        });
+      } catch (error) {
         throw normalizeAcpAuthError(error);
       }
     },

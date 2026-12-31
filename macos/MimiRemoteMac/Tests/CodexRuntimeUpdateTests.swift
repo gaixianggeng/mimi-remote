@@ -19,6 +19,72 @@ final class CodexRuntimeUpdateTests: XCTestCase {
         featureMismatch: false
     )
 
+    func testAgentInspectorDistinguishesSwitchFromConnectionRepair() {
+        XCTAssertEqual(WorkspacePage.assistants.title, "代理")
+        XCTAssertEqual(HostModuleGroup.agents.title, "AI 编程代理")
+        XCTAssertFalse(Self.pending.versionsMatch)
+        XCTAssertEqual(Self.pending.recoveryAction, "切换到 0.161.0")
+        XCTAssertTrue(Self.featureMismatch.versionsMatch)
+        XCTAssertEqual(Self.featureMismatch.recoveryAction, "修复连接")
+        XCTAssertTrue(Self.current.versionsMatch)
+        XCTAssertNil(Self.current.recoveryAction)
+        let olderInstall = CodexRuntimeVersions(
+            installedVersion: "0.155.1", runningVersion: "0.161.0", updateAvailable: false
+        )
+        XCTAssertFalse(olderInstall.versionsMatch)
+        XCTAssertNil(olderInstall.recoveryAction)
+    }
+
+    func testRuntimeCommandMapsKnownFailureWithoutExposingUnexpectedOutput() async throws {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: script) }
+        let contents = """
+        #!/bin/sh
+        if [ "$1 $2 $3" = "codex-front update --restart" ]; then
+            echo '错误：未能确认 Codex 后台已安全退出，暂不启动新的后台。请重新检查或运行诊断。' >&2
+        else
+            echo '错误：请先启动 Mimi 的 Codex 服务，再检查版本。' >&2
+            echo 'private-test-output' >&2
+        fi
+        exit 1
+        """
+        try contents.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let client = AgentCommandClient.live(executor: ProcessExecutor(), binaryOverride: script)
+        do {
+            _ = try await client.updateCodexRuntime(true)
+            XCTFail("切换失败必须显示原因")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("已停止切换"))
+            XCTAssertFalse(error.localizedDescription.contains("退出码"))
+        }
+        do {
+            _ = try await client.codexRuntimeVersions()
+            XCTFail("检查失败必须提示重试")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("暂时无法读取"))
+            XCTAssertFalse(error.localizedDescription.contains("private-test-output"))
+        }
+    }
+
+    func testFailedRecheckClearsPreviousSuccessAndStaleVersion() async {
+        let reads = UpdateReadSequence()
+        var agent = AgentCommandClient.live()
+        agent.codexRuntimeVersions = {
+            if await reads.next() == 1 { return Self.pending }
+            throw AgentClientError.commandFailed("无法读取版本")
+        }
+        agent.updateCodexRuntime = { _ in Self.current }
+        let store = CodexRuntimeUpdateStore(agent: agent)
+        await store.refresh()
+        await store.update()
+        XCTAssertNotNil(store.notice)
+        await store.refresh()
+        XCTAssertNil(store.versions)
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(store.error, "无法读取版本")
+    }
+
     func testReportsSuccessOnlyAfterVerifiedVersionSwitch() async {
         var agent = AgentCommandClient.live()
         agent.codexRuntimeVersions = { Self.pending }

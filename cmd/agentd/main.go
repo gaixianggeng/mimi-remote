@@ -34,11 +34,15 @@ var version = "devel"
 
 var runAgentSetup = agentsetup.Run
 
+var issuePairingForCommand = requestPairIssue
+
 // managedServicePlatform 默认等于编译目标，只作为平台命令选择的窄测试缝隙；
 // 生产代码不修改它，也不根据配置或环境变量伪装操作系统。
 var managedServicePlatform = runtime.GOOS
 
 const serveHTTPDrainTimeout = 5 * time.Second
+
+const agentdCommands = "preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version"
 
 func main() {
 	if onboardingJSONCommand(os.Args) {
@@ -54,6 +58,12 @@ func run(args []string) error {
 }
 
 func runCommand(args []string, stdout, stderr, notice io.Writer) error {
+	if len(args) == 2 && (args[1] == "help" || isCommandHelpFlag(args[1])) {
+		fmt.Fprintln(stdout, "用法：agentd <命令> [选项]")
+		fmt.Fprintln(stdout, "可用命令："+agentdCommands)
+		fmt.Fprintln(stdout, "查看子命令选项：agentd <命令> --help")
+		return nil
+	}
 	cmd := "serve"
 	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 		cmd = args[1]
@@ -87,7 +97,7 @@ func runCommand(args []string, stdout, stderr, notice io.Writer) error {
 	case "stop":
 		return runStop(args)
 	case "status":
-		return runStatus(args)
+		return runStatusWithWriters(args, stdout, notice)
 	case "logs":
 		return runLogs(args)
 	case "pair":
@@ -115,8 +125,12 @@ func runCommand(args []string, stdout, stderr, notice io.Writer) error {
 	case "serve":
 		return runServe(args)
 	default:
-		return fmt.Errorf("未知命令 %q，可用命令：preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version", cmd)
+		return fmt.Errorf("未知命令 %q，可用命令：%s", cmd, agentdCommands)
 	}
+}
+
+func isCommandHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "-help" || arg == "--help"
 }
 
 func runSetup(args []string) error {
@@ -397,23 +411,37 @@ func runManagedServiceCommand(args []string, stdout, stderr io.Writer, copy mana
 	if err := manageCoreService(context.Background(), managedServicePlatform, copy.serviceAction, result.Endpoint, result.Token, version, *waitTimeout, serviceOutput, serviceErrors); err != nil {
 		return err
 	}
+	var pairErr error
 	if !*noPair {
-		result, err = requestPairIssue(context.Background(), *configPath, agentsetup.PairingNetworkAuto)
+		pairResult, err := issuePairingForCommand(context.Background(), *configPath, agentsetup.PairingNetworkAuto)
 		if err != nil {
-			return err
+			// 服务已经启动或重启成功；配对属于可选交接步骤，失败时降级为警告而不是让启停命令返回非零。
+			pairErr = err
+		} else {
+			result = pairResult
 		}
 	}
 	if *asJSON {
+		payload := map[string]any{"ok": true, "service_ok": true, "version": version}
 		if *waitTimeout <= 0 {
-			return printJSONTo(stdout, map[string]any{"ok": true, "start_submitted": true})
+			payload = map[string]any{"ok": true, "start_submitted": true}
 		}
-		return printJSONTo(stdout, map[string]any{"ok": true, "service_ok": true, "version": version})
+		if pairErr != nil {
+			payload["pair_ok"] = false
+			payload["pair_error"] = publicStatusError(pairErr, result.ConnectURL, result.PairURL, result.Token, result.Endpoint)
+		}
+		return printJSONTo(stdout, payload)
 	}
 	if *waitTimeout > 0 {
 		fmt.Fprintln(stdout, copy.readyMessage)
 	}
 	if !*noPair {
-		printServeConnection(stdout, result)
+		if pairErr != nil {
+			safePairError := publicStatusError(pairErr, result.ConnectURL, result.PairURL, result.Token, result.Endpoint)
+			printManagedServicePairingFailure(stderr, *configPath, setupLegacyPath(fs), managedServicePlatform, safePairError, *waitTimeout > 0)
+		} else {
+			printServeConnection(stdout, result)
+		}
 	}
 	return nil
 }
@@ -442,14 +470,28 @@ func runStop(args []string) error {
 }
 
 func runStatus(args []string) error {
+	return runStatusWithWriters(args, os.Stdout, os.Stderr)
+}
+
+func runStatusWithWriters(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	configPath := fs.String("config", config.DefaultPath(), "配置文件路径")
 	asJSON := fs.Bool("json", false, "输出 JSON")
+	pairingOnly := fs.Bool("pairing", false, "只输出配对前提检查结果")
 	includeRuntime := fs.Bool("runtime", false, "附加本机 Codex / Claude 运行时状态")
 	refreshRuntime := fs.Bool("runtime-refresh", false, "强制刷新并等待本机运行时状态")
 	inspectNetworkPolicy := fs.Bool("network-policy", false, "附加 Windows 防火墙和默认网络类别检查")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if *pairingOnly {
+		if *asJSON || *includeRuntime || *refreshRuntime || *inspectNetworkPolicy {
+			return errors.New("status --pairing 仅支持人类可读输出，不能与 --json、--runtime 或 --network-policy 同时使用")
+		}
+		// 诊断命令保持只读：交由 preflight 的只读 legacy 预览读取旧配置，避免复制迁移或在旧配置异常时提前退出。
+		readiness := inspectPairingReadiness(context.Background(), *configPath, setupLegacyPath(fs), managedServicePlatform)
+		printPairingReadiness(stdout, readiness)
+		return nil
 	}
 	if *includeRuntime && !*asJSON {
 		return errors.New("status --runtime 只能与 --json 一起使用")
@@ -467,7 +509,7 @@ func runStatus(args []string) error {
 			return err
 		}
 	}
-	if err := prepareDefaultConfigMigration(fs, *configPath, os.Stderr); err != nil {
+	if err := prepareDefaultConfigMigration(fs, *configPath, stderr); err != nil {
 		return err
 	}
 
@@ -509,7 +551,10 @@ func runStatus(args []string) error {
 	}
 	var runtimeStatusCh chan runtimeStatusResult
 	if *refreshRuntime && !serviceStatus.Ready() {
-		return fmt.Errorf("强制刷新运行时状态失败：%w", serviceStatus.ReadyErr)
+		return statusReadinessError{
+			message: "强制刷新运行时状态失败：" + publicStatusError(serviceStatus.ReadyErr, result.Token),
+			cause:   serviceStatus.ReadyErr,
+		}
 	}
 	if *includeRuntime && serviceStatus.Ready() {
 		runtimeStatusCh = make(chan runtimeStatusResult, 1)
@@ -529,30 +574,24 @@ func runStatus(args []string) error {
 	if networkStatusCh != nil {
 		networkStatus = <-networkStatusCh
 	}
-	doctorResults := doctor.Results{
-		OK:      false,
-		Version: version,
-		Checks: []doctor.Check{{
-			Name:    "service-readiness",
-			OK:      false,
-			Level:   "error",
-			Message: "agentd readyz 暂不可用或版本不匹配",
-			Fix:     "运行 agentd logs 查看服务与 Codex app-server 状态",
-		}},
+	logAdvice := "查看启动此实例的终端，或查看 --log-file 指定的文件或重定向的日志"
+	if managed {
+		logAdvice = "运行 agentd logs 查看服务与 Codex app-server 状态"
 	}
+	readinessCheck := doctor.Check{
+		Name:    "service-readiness",
+		Level:   "error",
+		Message: "agentd readyz 暂不可用或版本不匹配",
+		Fix:     logAdvice,
+	}
+	doctorResults := doctor.Results{Version: version, Checks: []doctor.Check{readinessCheck}}
 	if serviceStatus.ReadinessResults != nil {
 		doctorResults = *serviceStatus.ReadinessResults
 	}
 	if !serviceStatus.Ready() && doctorResults.OK {
 		// 失败 HTTP 理论上会携带 ok=false；若旧服务返回了矛盾结构，仍以探测结果为准。
 		doctorResults.OK = false
-		doctorResults.Checks = append(doctorResults.Checks, doctor.Check{
-			Name:    "service-readiness",
-			OK:      false,
-			Level:   "error",
-			Message: "agentd readyz 暂不可用或版本不匹配",
-			Fix:     "运行 agentd logs 查看服务与 Codex app-server 状态",
-		})
+		doctorResults.Checks = append(doctorResults.Checks, readinessCheck)
 	}
 	if check := networkPolicyDoctorCheck(networkStatus); check.Name != "" {
 		doctorResults.OK = false
@@ -583,25 +622,41 @@ func runStatus(args []string) error {
 		}
 	}
 	if *asJSON {
-		return printJSON(status)
+		return printJSONTo(stdout, status)
 	}
 
-	fmt.Fprintln(os.Stdout, "Mimi Remote 助手状态")
-	fmt.Fprintf(os.Stdout, "\n版本：%s\n", version)
-	fmt.Fprintf(os.Stdout, "配置：%s\n", result.ConfigPath)
-	fmt.Fprintf(os.Stdout, "Endpoint：%s\n", result.Endpoint)
-	fmt.Fprintf(os.Stdout, "项目数：%d\n", len(registry.List()))
-	printServiceStatus(os.Stdout, serviceStatus, result.Token)
+	fmt.Fprintln(stdout, "Mimi Remote 助手状态")
+	fmt.Fprintf(stdout, "\n版本：%s\n", version)
+	fmt.Fprintf(stdout, "配置：%s\n", result.ConfigPath)
+	fmt.Fprintf(stdout, "Endpoint：%s\n", result.Endpoint)
+	fmt.Fprintf(stdout, "项目数：%d\n", len(registry.List()))
+	printServiceStatus(stdout, serviceStatus, result.Token)
 	if doctorResults.OK {
-		fmt.Fprintln(os.Stdout, "环境：检查通过")
+		fmt.Fprintln(stdout, "环境：检查通过")
 	} else {
-		fmt.Fprintln(os.Stdout, "环境：需要处理")
-		printDoctorActions(os.Stdout, doctorResults)
+		fmt.Fprintln(stdout, "环境：需要处理")
+		printDoctorActions(stdout, doctorResults)
 	}
-	fmt.Fprintln(os.Stdout, "\n下一步：")
-	fmt.Fprintln(os.Stdout, "  agentd pair         刷新配对二维码")
-	fmt.Fprintln(os.Stdout, "  agentd doctor --fix 自动检查并修复常见问题")
-	fmt.Fprintln(os.Stdout, "  agentd logs         查看最近日志")
+	readiness := inspectPairingReadiness(context.Background(), *configPath, setupLegacyPath(fs), managedServicePlatform)
+	fmt.Fprintln(stdout, "\n配对前提：")
+	printPairingReadiness(stdout, readiness)
+	fmt.Fprintln(stdout, "\n下一步：")
+	pairingCmds := newPairingCommandContext(*configPath, managedServicePlatform)
+	if readiness.Ready {
+		pairCmd := readiness.PairCommand
+		if pairCmd == "" {
+			pairCmd = pairingCmds.cmd("pair", "--qr-only")
+		}
+		fmt.Fprintf(stdout, "  %-23s 显示短期配对二维码\n", pairCmd)
+	} else {
+		fmt.Fprintf(stdout, "  %-23s 查看配对前提与修复命令\n", pairingCmds.cmd("status", "--pairing"))
+	}
+	fmt.Fprintf(stdout, "  %-23s 自动检查并修复常见问题\n", pairingCmds.cmd("doctor", "--fix"))
+	if managed {
+		fmt.Fprintln(stdout, "  agentd logs             查看最近日志")
+	} else {
+		fmt.Fprintln(stdout, "  "+logAdvice)
+	}
 	return nil
 }
 
@@ -684,6 +739,14 @@ func printServiceStatus(w io.Writer, status agentServiceStatus, token string) {
 		fmt.Fprintf(w, "后台服务就绪：否（%s）\n", publicStatusError(status.ReadyErr, token))
 	}
 }
+
+type statusReadinessError struct {
+	message string
+	cause   error
+}
+
+func (e statusReadinessError) Error() string { return e.message }
+func (e statusReadinessError) Unwrap() error { return e.cause }
 
 func publicStatusError(err error, secrets ...string) string {
 	if err == nil {
@@ -1041,7 +1104,7 @@ func serve(cfg config.Config, registry *projects.Registry, checker *doctor.Check
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, len(listeners)+1)
+	errCh := make(chan error, len(listeners))
 	for _, listener := range listeners {
 		listener := listener
 		go func() {

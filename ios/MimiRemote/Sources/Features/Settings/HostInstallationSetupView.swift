@@ -486,19 +486,150 @@ struct RouteStatusRow: View {
     }
 }
 
-/// 诊断页的一条连接失败：标题是失败阶段，值是原因、当时网络和时间。完整时间在复制内容里。
+/// 连接失败的归因提示：主文案说明应该排查手机网络、中转还是电脑端，
+/// 下面附一行轻量的三段链路检查状态（本机网络 → 中转服务 → 电脑端），不套娃卡片。
+struct ConnectionFailureDiagnosisView: View {
+    enum PresentationStyle {
+        case settingsRow
+        case centeredCompact
+    }
+
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    let diagnosis: ConnectionFailureDiagnosis
+    let tokens: ThemeTokens
+    var style: PresentationStyle = .settingsRow
+    var summaryAccessibilityIdentifier = "settings.connection.error"
+    var stepsAccessibilityIdentifier = "settings.connection.diagnosisSteps"
+
+    var body: some View {
+        switch style {
+        case .settingsRow:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(diagnosis.summary)
+                    .foregroundStyle(tokens.warning)
+                    .font(themeStore.uiFont(.footnote))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(summaryAccessibilityIdentifier)
+
+                if !diagnosis.steps.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        stepStrip(horizontal: true)
+                        stepStrip(horizontal: false)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(stepsAccessibilityIdentifier)
+                }
+            }
+            .settingsRow(.descriptive)
+        case .centeredCompact:
+            VStack(spacing: 12) {
+                Text(diagnosis.summary)
+                    .foregroundStyle(tokens.secondaryText)
+                    .font(themeStore.uiFont(.subheadline))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 420)
+                    .accessibilityIdentifier(summaryAccessibilityIdentifier)
+
+                if !diagnosis.steps.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        stepStrip(horizontal: true)
+                        stepStrip(horizontal: false)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(tokens.elevatedSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(tokens.border.opacity(0.65), lineWidth: 1)
+                    )
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(stepsAccessibilityIdentifier)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stepStrip(horizontal: Bool) -> some View {
+        if horizontal {
+            HStack(spacing: 6) {
+                ForEach(Array(diagnosis.steps.enumerated()), id: \.element.id) { index, step in
+                    if index > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tokens.secondaryText)
+                            .accessibilityHidden(true)
+                    }
+                    stepLabel(step, singleLine: true)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(diagnosis.steps) { step in
+                    stepLabel(step, singleLine: false)
+                }
+            }
+        }
+    }
+
+    private func stepLabel(_ step: ConnectionFailureCheckStep, singleLine: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: iconName(for: step.status))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(iconColor(for: step.status))
+                .accessibilityHidden(true)
+            Text("\(step.label)·\(step.detail)")
+                .font(themeStore.uiFont(.caption))
+                .foregroundStyle(step.status == .failed ? tokens.warning : tokens.secondaryText)
+                .lineLimit(singleLine ? 1 : nil)
+                .fixedSize(horizontal: singleLine, vertical: true)
+        }
+    }
+
+    private func iconName(for status: ConnectionFailureCheckStep.Status) -> String {
+        switch status {
+        case .ok:
+            return "checkmark.circle.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .failed:
+            return "xmark.circle.fill"
+        case .unknown:
+            return "minus.circle"
+        }
+    }
+
+    private func iconColor(for status: ConnectionFailureCheckStep.Status) -> Color {
+        switch status {
+        case .ok:
+            return tokens.success
+        case .warning, .failed:
+            return tokens.warning
+        case .unknown:
+            return tokens.secondaryText
+        }
+    }
+}
+
+/// 诊断页的一条连接失败：标题是失败阶段，值是归因/原因、当时网络（含 VPN/代理标记）和时间。完整时间在复制内容里。
 struct TailcatConnectionFailureRow: View {
     let failure: TailcatConnectionFailure
     let warningTint: Color
 
     var body: some View {
-        ConnectionRowLabel(
+        var parts = [failure.resolvedCause.title ?? failure.reason.title, failure.network.title]
+        if failure.vpnOrProxyActive == true {
+            parts.append(L10n.text("ui.tailcat_failure_vpn_proxy_badge"))
+        }
+        parts.append(ConnectionRouteFormatting.timeText(failure.occurredAt))
+        return ConnectionRowLabel(
             title: failure.stage.title,
-            value: [
-                failure.reason.title,
-                failure.network.title,
-                ConnectionRouteFormatting.timeText(failure.occurredAt)
-            ].joined(separator: " · "),
+            value: parts.joined(separator: " · "),
             systemImage: "exclamationmark.triangle",
             valueTint: warningTint
         )
@@ -602,6 +733,56 @@ enum ConnectionRouteFormatting {
             return L10n.text("ui.tailscale_path_unknown")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// 首页「连接线路」单行摘要：合并连接方式与实时探测结果（如 `Tailscale · 直连 14 ms`、`局域网 · 12 ms`、`Tailscale`）。
+    /// 未探测时不附带「未检测」，保持行尾干净只展示方式名；连接中或失败则明确写出状态。
+    static func connectionRouteSummary(
+        methodTitle: String,
+        pendingTitle: String? = nil,
+        probeDetail: String? = nil
+    ) -> String {
+        let trimmedMethod = methodTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pending = pendingTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !pending.isEmpty {
+            return trimmedMethod.isEmpty ? pending : "\(trimmedMethod) · \(pending)"
+        }
+        if let detail = probeDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            return trimmedMethod.isEmpty ? detail : "\(trimmedMethod) · \(detail)"
+        }
+        return trimmedMethod
+    }
+
+    /// 首页「连接线路」拼接在方式名之后的紧凑探测明细（路径与延迟用空格隔开，避免双中点过长）。
+    static func inlineProbeDetail(_ diagnostic: TailcatPathDiagnostic) -> String {
+        guard diagnostic.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(diagnostic.path)
+        if diagnostic.requestSucceeded == false {
+            return "\(pathText) · \(L10n.text("ui.tailcat_request_failed"))"
+        }
+        if let millis = diagnostic.latencyMillis ?? diagnostic.requestLatencyMillis {
+            return "\(pathText) \(latencyText(millis))"
+        }
+        return pathText
+    }
+
+    static func inlineProbeDetail(_ probe: FallbackRouteProbe) -> String? {
+        guard probe.succeeded else {
+            return L10n.text("ui.route_probe_failed")
+        }
+        let pathText = briefPathText(probe.pathKind)
+        let latency = probe.httpMillis.map(latencyText)
+        switch (pathText, latency) {
+        case let (path?, ms?):
+            return "\(path) \(ms)"
+        case let (path?, nil):
+            return path
+        case let (nil, ms?):
+            return ms
+        case (nil, nil):
+            return nil
+        }
     }
 
     /// 「连接方式」页的完整摘要：路径 · 延迟 · HTTP 耗时 · 时间。数字只代表探测那一刻。

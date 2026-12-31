@@ -20,3 +20,4 @@ cd "$PACKAGE_DIR"
 bun install --frozen-lockfile --omit optional
 ./node_modules/.bin/tsc --noEmit
 bun test
+bun test ../appserver-kit/test

@@ -55,7 +55,7 @@ Swift Package Manager 依赖：
 
 随附的连接组件：
 
-- 实验性 Tailcat 连接。Mac 安装包与 Linux 归档随附 Tailcat 辅助程序 `mimi-tailcat-experiment`，iOS App 内置 Tailcat 客户端框架；两者源码位于本仓库 `experiments/tailcat`，依赖 Tailscale 发布的 `github.com/tailscale/tailcat`（BSD-3-Clause）与 `tailscale.com` 等模块。这些依赖的许可证正文尚未并入 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，补齐前以各上游仓库的许可证文件为准。Tailcat 默认使用 Tailscale 运营的公共 DERP 中继，数据处理说明见[隐私政策](docs/privacy-policy.md)。
+- Tailcat 连接。Mac 安装包与 Linux 归档随附 Tailcat 辅助程序 `mimi-tailcat-experiment`，iOS App 内置 Tailcat 客户端框架；两者源码位于本仓库 `experiments/tailcat`，依赖 Tailscale 发布的 `github.com/tailscale/tailcat`（BSD-3-Clause）与 `tailscale.com` 等模块。这些依赖的许可证正文尚未并入 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，补齐前以各上游仓库的许可证文件为准。Tailcat 默认使用 Tailscale 运营的公共 DERP 中继，数据处理说明见[隐私政策](docs/privacy-policy.md)。
 
 本仓库不打包用户的 Codex 凭证，也不托管第三方服务账号。
 
@@ -68,6 +68,8 @@ Swift Package Manager 依赖：
 iOS 与 macOS 菜单栏中的 Codex 运行时标识使用 OpenAI 官方品牌资源包 `OpenAI-Logos-2025.zip`（https://cdn.openai.com/brand/OpenAI-Logos-2025.zip ）中的 `OpenAI-black-monoblossom.svg` 与 `OpenAI-white-monoblossom.svg`。两个文件均为官方原件，未做裁切、改绘或改色，浅色与深色界面分别使用官方黑、白两版；界面中只按显示尺寸等比缩放，标记自带的品牌留白通过外层布局盒保留。该标记用于帮助用户识别其自有的 Codex 运行时。相关标识和商标归 OpenAI 所有，不代表 OpenAI 对本项目的赞助或背书。
 
 iOS 与 macOS 菜单栏中的 Claude 运行时标识取自 Simple Icons（https://github.com/simple-icons/simple-icons ，仓库按 CC0-1.0 发布）的 `icons/claude.svg`，图形路径与上游逐字节一致，仅按该项目元数据中登记的品牌色 `#D97757` 补充填充色并重新换行，未改动图形本身。CC0-1.0 覆盖的是路径数据，`Claude`、`Anthropic` 相关标识和商标仍归 Anthropic 所有，不代表 Anthropic 对本项目的赞助或背书。
+
+iOS 与 macOS 的 Antigravity 运行时标识使用 [Google Antigravity 官网提供的透明底 PNG 原件](https://antigravity.google/assets/image/antigravity-logo.png)，仅在显示时等比缩放，未裁切、改绘或改色。该标识仅用于识别用户自行安装的 Antigravity 运行时。相关标识和商标归 Google 所有，不代表 Google 对本项目的赞助或背书。
 
 iOS 中的 DeepSeek 运行时标识使用深度求索在其官方 API 文档站发布的矢量标记原件（https://api-docs.deepseek.com/img/favicon.svg ），未做裁切、改绘或改色。macOS 菜单栏中的 DeepSeek 标识取自 Simple Icons（https://github.com/simple-icons/simple-icons ，仓库按 CC0-1.0 发布）的 `icons/deepseek.svg`，图形路径与上游逐字节一致，仅按该项目元数据中登记的品牌色 `#5786FE` 补充填充色并重新换行，未改动图形本身。两处标识只用于帮助用户识别其自行安装运行的可选 DeepSeek Harness 运行时；Mimi Remote 不提供 DeepSeek 模型、账号或 API 服务。CC0-1.0 只覆盖 Simple Icons 的路径数据，`DeepSeek`、`深度求索` 相关标识和商标仍归其权利人所有，不代表其对本项目的赞助或背书。
 

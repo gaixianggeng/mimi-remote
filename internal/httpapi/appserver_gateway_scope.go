@@ -25,21 +25,43 @@ import (
 const (
 	gatewayLocalImageMaxBytes             int64 = 20 << 20
 	gatewayLocalImageMaxPixels            int64 = 50_000_000
+	gatewayReleaseWriterWhenIdleParam           = "mimiReleaseWriterWhenIdle"
 	gatewayPreserveThreadPermissionsParam       = "mimiPreserveThreadPermissions"
 )
 
+func (r *Router) supportsCodexIdleRelease() bool {
+	return strings.EqualFold(strings.TrimSpace(r.cfg.AppServer.Transport), "local") &&
+		strings.TrimSpace(r.cfg.AppServer.SharedCodexHome) == ""
+}
+
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {
 	validated := appServerGatewayValidatedParams{}
+	claudeSkillList := runtimeID == appServerRuntimeClaudeID && method == "skills/list"
 	committedPendingUse := false
 	defer func() {
 		if !committedPendingUse {
 			r.releaseManagedWorktreePendingUse(validated.pendingManagedWorktreePath)
 		}
 	}()
+	if value, exists := params[gatewayReleaseWriterWhenIdleParam]; exists {
+		optIn, _ := value.(bool)
+		if !optIn || runtimeID != appServerRuntimeCodexID || !r.supportsCodexIdleRelease() ||
+			(method != "thread/start" && method != "thread/resume") {
+			return validated, fmt.Errorf("%s 仅允许本机 Codex thread/start 或 thread/resume 使用 true", gatewayReleaseWriterWhenIdleParam)
+		}
+		validated.releaseWriterWhenIdle = true
+	}
 	if value, exists := params[gatewayPreserveThreadPermissionsParam]; exists {
 		preserve, ok := value.(bool)
-		if !ok || !preserve || runtimeID != "codex" || (method != "thread/resume" && method != "thread/fork" && method != "turn/start") {
-			return validated, fmt.Errorf("%s 只允许 Codex thread/resume、thread/fork 或 turn/start 使用 true", gatewayPreserveThreadPermissionsParam)
+		allowedCodex := runtimeID == appServerRuntimeCodexID && (method == "thread/resume" || method == "thread/fork" || method == "turn/start")
+		allowedAgy := runtimeID == appServerRuntimeAgyID && (method == "thread/resume" || method == "turn/start")
+		if !ok || !preserve || (!allowedCodex && !allowedAgy) {
+			return validated, fmt.Errorf("%s 只允许 Codex thread/resume、thread/fork、turn/start 或 Antigravity thread/resume、turn/start 使用 true", gatewayPreserveThreadPermissionsParam)
+		}
+		if allowedAgy {
+			if probe := r.agyAdapterProbeSnapshot(); !probe.preserveThreadPermissionsAvailable() {
+				return validated, fmt.Errorf("当前 Antigravity 适配器尚不支持沿用已有会话权限")
+			}
 		}
 		for _, key := range []string{"approvalPolicy", "approvalsReviewer", "permissions", "sandbox", "sandboxPolicy"} {
 			if override, present := params[key]; present && override != nil {
@@ -60,6 +82,13 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	}
 	if hasDangerousConfigSandbox(params["config"]) {
 		return validated, fmt.Errorf("dangerFullAccess 不允许通过 config 使用")
+	}
+	// A Pi turn can originate on the desktop. Require mobile consent even
+	// for steering; sanitizedGatewayTurnSteerParams strips it before forwarding.
+	if runtimeID == appServerRuntimePiID && (method == "thread/start" || method == "turn/start" || method == "turn/steer") {
+		if !gatewayAllowsNoApproval(runtimeID, method, params) || params["approvalPolicy"] != "never" {
+			return validated, fmt.Errorf("Pi 仅支持显式完全访问，请确认电脑端的 Pi 工具权限")
+		}
 	}
 	if runtimeID == "claude" && gatewayAllowsNoApproval(runtimeID, method, params) {
 		if probe := r.claudeBridgeProbe(); !probe.fullAccessAvailable() {
@@ -113,6 +142,10 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 		validated.cwd = cwd
+		if claudeSkillList {
+			// Forward the authorized target, so a client path alias cannot change before the adapter reads it.
+			validated.cwd = scope.realPath
+		}
 		validated.hasCWD = true
 		validated.cwdScope = scope
 		validated.cwdScopeOK = true
@@ -155,7 +188,7 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 	}
-	if cwd, ok := gatewayStringParam(params, "cwd"); ok {
+	if cwd, ok := gatewayStringParam(params, "cwd"); ok && !claudeSkillList {
 		scope, pendingManagedPath, scopeOK := r.gatewayScopeForPathWithPendingUse(cwd, gatewayMethodNeedsManagedPendingUse(method))
 		if !scopeOK && method == "thread/list" {
 			scope, scopeOK = r.gatewayReadOnlyScopeForHistoryPath(cwd)
@@ -176,7 +209,7 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 	allowsControlledGlobalList := method == "thread/list" &&
 		(runtimeID == appServerRuntimeCodexID ||
 			runtimeID == appServerRuntimeClaudeID ||
-			runtimeID == appServerRuntimeAgyID)
+			runtimeID == appServerRuntimeAgyID || runtimeID == appServerRuntimePiID)
 	if requiresGatewayCWD(method) && !allowsControlledGlobalList {
 		if !validated.hasCWD {
 			return validated, fmt.Errorf("%s.cwd 必须来自 projects allowlist 或 browse_roots", method)
@@ -552,7 +585,7 @@ func (r *Router) projectForGatewayPathWithRealPath(raw string) (projects.Project
 	if err != nil {
 		return projects.Project{}, "", false
 	}
-	project, ok := r.projects.FindByPath(realPath)
+	project, ok := r.projects.FindByPathVerifyingMatch(realPath)
 	return project, realPath, ok
 }
 
@@ -564,7 +597,11 @@ func (r *Router) gatewayScopeForPath(raw string) (gatewayScope, bool) {
 }
 
 func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse bool) (gatewayScope, string, bool) {
-	path := strings.TrimSpace(raw)
+	return r.gatewayScopeForExactPathWithPendingUse(strings.TrimSpace(raw), acquirePendingUse)
+}
+
+// 文件系统返回的名字可能以空白结尾。只分离输入清理，所有入口仍共用同一套路径解析和授权。
+func (r *Router) gatewayScopeForExactPathWithPendingUse(path string, acquirePendingUse bool) (gatewayScope, string, bool) {
 	if path == "" {
 		return gatewayScope{}, "", false
 	}
@@ -576,7 +613,7 @@ func (r *Router) gatewayScopeForPathWithPendingUse(raw string, acquirePendingUse
 	if err != nil {
 		return gatewayScope{}, "", false
 	}
-	if project, ok := r.projects.FindByPath(realPath); ok {
+	if project, ok := r.projects.FindByPathVerifyingMatch(realPath); ok {
 		return gatewayScope{id: project.ID, realPath: realPath, project: project}, "", true
 	}
 
@@ -799,8 +836,8 @@ func hasApprovalPolicyNever(value any) bool {
 
 func gatewayAllowsNoApproval(runtimeID string, method string, params map[string]any) bool {
 	runtimeID = normalizeAppServerRuntimeID(runtimeID)
-	// Codex、Claude 与 Antigravity 同规则：只有显式完全访问才携带 approvalPolicy=never。
-	if runtimeID != appServerRuntimeCodexID && runtimeID != appServerRuntimeClaudeID && runtimeID != appServerRuntimeAgyID {
+	// 只有显式完全访问才携带 approvalPolicy=never。
+	if runtimeID != appServerRuntimeCodexID && runtimeID != appServerRuntimeClaudeID && runtimeID != appServerRuntimeAgyID && runtimeID != appServerRuntimePiID {
 		return false
 	}
 	if profileID, ok := gatewayPermissionProfileID(params["permissions"]); ok && runtimeID == "codex" {
@@ -810,6 +847,11 @@ func gatewayAllowsNoApproval(runtimeID string, method string, params map[string]
 	case "thread/start", "thread/resume", "thread/fork":
 		sandbox, ok := gatewayStringParam(params, "sandbox")
 		return ok && normalizePolicyValue(sandbox) == "dangerfullaccess"
+	case "turn/steer":
+		if runtimeID != appServerRuntimePiID {
+			return false
+		}
+		fallthrough
 	case "turn/start", "thread/settings/update":
 		sandbox, _ := params["sandboxPolicy"].(map[string]any)
 		sandboxType, ok := gatewayStringParam(sandbox, "type")
@@ -884,6 +926,11 @@ func normalizePolicyValue(value string) string {
 }
 
 func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *appServerGatewayPolicyError) bool {
+	payload, err := gatewayPolicyErrorPayload(policyErr)
+	return err == nil && writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
+}
+
+func gatewayPolicyErrorPayload(policyErr *appServerGatewayPolicyError) ([]byte, error) {
 	id := json.RawMessage("null")
 	if policyErr.id != nil && len(*policyErr.id) > 0 {
 		id = *policyErr.id
@@ -895,14 +942,10 @@ func writeGatewayPolicyError(conn *websocket.Conn, mu *sync.Mutex, policyErr *ap
 	if len(policyErr.data) > 0 {
 		errorBody["data"] = policyErr.data
 	}
-	payload, err := json.Marshal(map[string]any{
+	return json.Marshal(map[string]any{
 		"id":    id,
 		"error": errorBody,
 	})
-	if err != nil {
-		return false
-	}
-	return writeWebSocketFrame(conn, mu, websocket.TextMessage, payload) == nil
 }
 
 func sanitizeGatewayURL(raw string) string {

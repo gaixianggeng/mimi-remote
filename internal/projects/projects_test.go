@@ -173,3 +173,30 @@ func TestRegistryAllowsMissingRegisteredProjectAsReadOnlyMissingState(t *testing
 		t.Fatalf("目录再次移走后 Get 应立即报告 Missing=true，实际 %+v ok=%v", missingAgain, ok)
 	}
 }
+
+func BenchmarkRegistryListExistingDirectories(b *testing.B) {
+	for _, count := range []int{100, 1000} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			root := b.TempDir()
+			var configs []config.ProjectConfig
+			for i := 0; i < count; i++ {
+				id := "project-" + strconv.Itoa(i)
+				path := filepath.Join(root, id)
+				if err := os.Mkdir(path, 0o755); err != nil {
+					b.Fatal(err)
+				}
+				configs = append(configs, config.ProjectConfig{ID: id, Path: path})
+			}
+			registry, err := NewRegistry(configs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if len(registry.List()) != count {
+					b.Fatal("incomplete project list")
+				}
+			}
+		})
+	}
+}

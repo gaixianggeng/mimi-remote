@@ -1,14 +1,50 @@
 import SnapshotTesting
 import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
 /// 共享表单的内容基线覆盖首次配置、已保存电脑和辅助功能字号。
 @MainActor
 final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
-    override func setUpWithError() throws {
-        try super.setUpWithError()
-        try SnapshotTestEnvironment.requireFixedSimulator()
+    private let snapshotDate = Date(timeIntervalSince1970: 1_785_105_600)
+
+    func testAssistantDefaultsAndPinnedModelOnCompactWidth() {
+        let fixture = makeFixture(profiles: [], connectionStatus: nil)
+        let current = CodexAppServerModelOption(
+            id: "gpt-6.3-astra", title: "GPT-6.3-Astra", runtimeProvider: "codex", isDefault: true
+        )
+        let previous = CodexAppServerModelOption(id: "gpt-6-astra", title: "GPT-6-Astra", runtimeProvider: "codex")
+        fixture.sessionStore.appServerModelOptions = [
+            current, previous,
+            .init(id: "opus", title: "Claude Opus 5", runtimeProvider: "claude", isDefault: true,
+                  supportedReasoningEfforts: ["medium", "high", "xhigh"]),
+            .init(id: "gemini", title: "Gemini Carbon", runtimeProvider: "agy", isDefault: true,
+                  supportedReasoningEfforts: ["low", "medium", "high"]),
+            .init(id: "shared", title: "DeepSeek Chat", provider: "A", runtimeProvider: "deepseek"),
+            .init(id: "shared", title: "DeepSeek Chat", provider: "B", runtimeProvider: "deepseek",
+                  isDefault: true, supportedReasoningEfforts: ["high"])
+        ]
+        let size = CGSize(width: 393, height: 852)
+        let cases = DefaultModelRuntime.allCases.map { ($0, "") } + [(.codex, previous.id)]
+        for (runtime, pin) in cases {
+            let name = runtime.rawValue + "-model-" + (pin.isEmpty ? "follow" : "pin")
+            fixture.defaults.set(pin, forKey: DefaultModelPreferences.modelOptionIDKey(for: runtime.rawValue))
+            let view = NavigationStack {
+                DefaultRuntimeModelDetailView(
+                    runtime: runtime, isRefreshing: false, isCatalogUnavailable: false, onRefreshCatalog: {}
+                )
+            }
+            .defaultAppStorage(fixture.defaults)
+            .environmentObject(fixture.sessionStore)
+            .environmentObject(fixture.themeStore)
+            .environment(\.colorScheme, .light)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.dynamicTypeSize, .large)
+            .frame(width: size.width, height: size.height)
+
+            assertPageSnapshot(UIHostingController(rootView: view), size: size, precision: 1, named: name)
+        }
     }
 
     func testUnconfiguredConnectionSettingsOnCompactWidth() {
@@ -46,6 +82,19 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             height: 1_000,
             colorScheme: .dark,
             named: "unconfigured-wide-dark"
+        )
+    }
+
+    func testSavedComputerStartsConnectingWithStaleHTTPFailure() {
+        assertConnectionSettings(
+            profiles: [makeProfile(
+                id: "test-mac", name: "测试电脑", endpoint: "http://100.64.0.10:8787",
+                dnsName: "test.tail.example.ts.net", deviceName: "test", platform: .apple
+            )], width: 393, height: 852, connectionStatus: .failed("HTTP 请求失败"),
+            routeProbe: FallbackRouteProbe(
+                checkedAt: snapshotDate, pathKind: .direct, relayRegion: nil, httpMillis: nil, succeeded: false
+            ),
+            phase: .startup, named: "saved-computer-connecting"
         )
     }
 
@@ -142,7 +191,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             height: 852,
             connectionStatus: .connected("snapshot"),
             routeProbe: FallbackRouteProbe(
-                checkedAt: Date(timeIntervalSince1970: 1_785_105_600),
+                checkedAt: snapshotDate,
                 pathKind: .derp,
                 relayRegion: nil,
                 httpMillis: 61,
@@ -180,6 +229,34 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    func testLongComputerNamesAtCompactAccessibilitySize() {
+        assertConnectionSettings(
+            profiles: [
+                makeProfile(
+                    id: "studio-mac",
+                    name: "工作室 Mac Studio 渲染主机",
+                    endpoint: "http://100.64.0.10:8787",
+                    dnsName: "studio-mac.tail.example.ts.net",
+                    deviceName: "studio-mac",
+                    platform: .apple
+                ),
+                makeProfile(
+                    id: "windows-pc",
+                    name: "Windows 工作站 · 备用电脑",
+                    endpoint: "http://100.64.0.20:8787",
+                    dnsName: "windows-pc.tail.example.ts.net",
+                    deviceName: "windows-pc",
+                    platform: .windows
+                )
+            ],
+            width: 393,
+            height: 1_360,
+            dynamicTypeSize: .accessibility2,
+            connectionStatus: .failed("快照中的电脑当前不可用"),
+            named: "long-names-compact-accessibility"
+        )
+    }
+
     private func assertConnectionSettings(
         profiles: [ConnectionProfile],
         width: CGFloat,
@@ -188,6 +265,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         colorScheme: ColorScheme = .light,
         connectionStatus: ConnectionStatus? = nil,
         routeProbe: FallbackRouteProbe? = nil,
+        phase: DeviceConnectionPhase = .settled,
         named name: String,
         file: StaticString = #file,
         testName: String = #function,
@@ -201,8 +279,13 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 线路自动探测依赖网络耗时且结果带时间戳，快照里必须关掉，让线路行停在「未检测」；
         // 需要看线路结论时直接给草稿塞一条记在当前电脑名下的探测结果。
         let navigation = SettingsNavigationState()
+        if phase == .startup, case .failed(let message) = connectionStatus {
+            fixture.appStore.lastError = message
+        }
         if let routeProbe {
             navigation.connectionDraft.routeProbeProfileID = profiles.first?.id
+            navigation.connectionDraft.measuredRouteGeneration = fixture.appStore.connectionGeneration
+            navigation.connectionDraft.measuredStatusRevision = fixture.appStore.connectionStatusRevision
             navigation.connectionDraft.fallbackRouteProbe = routeProbe
         }
         let view = ConnectionSettingsView(
@@ -222,20 +305,45 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             storeKit: LiveManagedConnectionStoreKitClient(),
             entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
         ))
+        .environment(\.deviceConnectionPhase, phase)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
+        let host = UIHostingController(rootView: view)
+        if phase == .startup {
+            let presentation = DeviceConnectionPresentation(appStore: fixture.appStore, sessionStore: fixture.sessionStore, phase: phase)
+            XCTAssertEqual(presentation.title, "连接中")
+            XCTAssertEqual(presentation.pendingRouteTitle, "等待中")
+            XCTAssertNil(presentation.terminalExplanation)
+            // 保留真实的连接中指示器，只冻结这个宿主的动画时钟，不靠延时猜测转圈帧。
+            host.view.layer.speed = 0
+        }
+        // iOS 27 在窄屏引导中使用不同的中文断行位置，辅助字号的行高也有变化。
+        let baseline: String
+        if #available(iOS 27.0, *), dynamicTypeSize.isAccessibilitySize || (profiles.isEmpty && width < 600) {
+            baseline = name + "-ios27"
+        } else {
+            baseline = name
+        }
+        assertPageSnapshot(
+            host, size: CGSize(width: width, height: height), precision: 0.98, named: baseline,
+            file: file, testName: testName, line: line
+        )
+    }
+
+    private func assertPageSnapshot(
+        _ host: UIViewController,
+        size: CGSize,
+        precision: Float,
+        named name: String,
+        file: StaticString = #file,
+        testName: String = #function,
+        line: UInt = #line
+    ) {
         if let failure = verifySnapshot(
-            of: view,
-            as: .wait(
-                for: 0.5,
-                on: .image(
-                    drawHierarchyInKeyWindow: true,
-                    precision: 0.98,
-                    layout: .fixed(width: width, height: height)
-                )
-            ),
+            of: host,
+            as: .image(drawHierarchyInKeyWindow: true, precision: precision, size: size),
             named: name,
             snapshotDirectory: referenceSnapshotDirectory,
             file: file,
@@ -318,7 +426,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             endpoint: endpoint,
             tailscaleDNSName: dnsName,
             tailscaleDeviceName: deviceName,
-            lastSuccessfulAt: Date(timeIntervalSince1970: 1_785_105_600),
+            lastSuccessfulAt: snapshotDate,
             installationID: "installation-\(id)",
             hostPlatform: platform
         )

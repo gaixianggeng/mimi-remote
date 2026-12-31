@@ -18,15 +18,16 @@ type PreflightOptions struct {
 }
 
 type PreflightHost struct {
-	LANPolicyCode  *string           `json:"lan_policy_code,omitempty"`
-	Generation     string            `json:"generation,omitempty"`
-	Version        string            `json:"version"`
-	Ready          bool              `json:"ready"`
-	Assistants     map[string]bool   `json:"assistants"`
-	Networks       map[string]bool   `json:"networks"`
-	Accounts       map[string]string `json:"accounts"`
-	FolderDenied   bool              `json:"folder_denied"`
-	TailcatRunning bool              `json:"tailcat_running"`
+	LANPolicyCode     *string           `json:"lan_policy_code,omitempty"`
+	Generation        string            `json:"generation,omitempty"`
+	AppliedGeneration *string           `json:"applied_generation,omitempty"`
+	Version           string            `json:"version"`
+	Ready             bool              `json:"ready"`
+	Assistants        map[string]bool   `json:"assistants"`
+	Networks          map[string]bool   `json:"networks"`
+	Accounts          map[string]string `json:"accounts"`
+	FolderDenied      bool              `json:"folder_denied"`
+	TailcatRunning    bool              `json:"tailcat_running"`
 }
 
 type PreflightCandidate struct {
@@ -39,7 +40,17 @@ type PreflightObservation struct {
 	Available                                 *bool
 	Code, Source, DetectedVersion, MinVersion string
 	Candidates                                []PreflightCandidate
+	// A closed set of fixed hints keeps raw probe output out of the report.
+	codexAccountHint codexPreflightHint
 }
+
+type codexPreflightHint uint8
+
+const (
+	codexPreflightNoHint codexPreflightHint = iota
+	codexPreflightAPIKeyUnverified
+	codexPreflightLoginUnknown
+)
 
 type PreflightProbes struct {
 	Platform      string
@@ -58,6 +69,9 @@ type PreflightCheck struct {
 	Code     string         `json:"code,omitempty"`
 	Fix      *OnboardingFix `json:"fix,omitempty"`
 	Enabled  *bool          `json:"enabled,omitempty"`
+	// Pi is configured outside onboarding. Carry its pairing evidence on
+	// assistant_any without changing the fixed v1 checklist or its actions.
+	PiReady bool `json:"pi_ready,omitempty"`
 	// A member with unknown availability must emit JSON null. Aggregate and
 	// structural rows omit this field entirely.
 	Available       **bool                `json:"available,omitempty"`
@@ -81,6 +95,9 @@ type PreflightReport struct {
 	RecommendedNext      string           `json:"recommended_next"`
 	RecommendedTransport *string          `json:"recommended_transport"`
 	Checks               []PreflightCheck `json:"checks"`
+	// ConfigRestartRequired 表示运行中的后台服务尚未应用当前已保存的配置代次；
+	// 不序列化到 JSON 以保持 mimi.onboarding.preflight/v1 契约兼容，供 CLI 配对诊断复用。
+	ConfigRestartRequired bool `json:"-"`
 }
 
 var preflightTitles = map[string]string{

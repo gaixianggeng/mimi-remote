@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { sanitizeAgyEnv } from "../src/agy/env.ts";
-import { catalogAgyCommands } from "../src/agy/commands.ts";
+import { CommandCatalog, catalogAgyCommands } from "../src/agy/commands.ts";
 import { catalogAgyModels } from "../src/agy/models.ts";
 import {
   detectExternalConcurrentWrite,
@@ -100,6 +100,80 @@ describe("agy env & settings & catalogs", () => {
       { name: "custom-skill", description: "Project skill" },
     ]);
     expect(entries.map((c) => c.name)).toEqual(["goal", "grill-me", "custom-skill"]);
+  });
+
+  test("CommandCatalog releases inflight slot after transient failure so normal and forced retries recover", async () => {
+    let calls = 0;
+    const catalog = new CommandCatalog({
+      discover: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("transient discovery failure");
+        }
+        return [{ name: "custom-skill", description: "Recovered skill" }];
+      },
+    });
+
+    const first = await catalog.list("/workspace", false);
+    expect(first).toEqual([]);
+    expect(calls).toBe(1);
+
+    // Subsequent ordinary list must not stay pinned to the settled failed flight.
+    const second = await catalog.list("/workspace", false);
+    expect(second.map((c) => c.name)).toEqual(["custom-skill"]);
+    expect(calls).toBe(2);
+
+    // Force reload after a second failure must also trigger a fresh discovery.
+    let failNext = true;
+    const catalog2 = new CommandCatalog({
+      discover: async () => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("temporary failure");
+        }
+        return [{ name: "reloaded-skill", description: "Reloaded" }];
+      },
+    });
+    expect(await catalog2.list("/workspace", false)).toEqual([]);
+    const forced = await catalog2.list("/workspace", false, true);
+    expect(forced.map((c) => c.name)).toEqual(["reloaded-skill"]);
+  });
+
+  test("CommandCatalog slow discovery does not overwrite newer observeLiveCommands or forced reload", async () => {
+    let resolveSlow: ((value: { name: string; description: string }[]) => void) | undefined;
+    let notifySlowStarted: (() => void) | undefined;
+    const slowStarted = new Promise<void>((resolve) => {
+      notifySlowStarted = resolve;
+    });
+    let calls = 0;
+    const catalog = new CommandCatalog({
+      discover: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            resolveSlow = resolve;
+            notifySlowStarted?.();
+          });
+        }
+        return [{ name: "fresh-force", description: "From forced reload" }];
+      },
+    });
+
+    const slowPromise = catalog.list("/workspace", false);
+    await slowStarted;
+    // Live commands arrive before the slow discovery completes.
+    catalog.observeLiveCommands("/workspace", [{ name: "live-skill", description: "Authoritative live" }]);
+    resolveSlow?.([{ name: "stale-skill", description: "Stale discovery" }]);
+
+    const slowResult = await slowPromise;
+    expect(slowResult.map((c) => c.name)).toEqual(["live-skill"]);
+
+    const cached = await catalog.list("/workspace", false);
+    expect(cached.map((c) => c.name)).toEqual(["live-skill"]);
+
+    // Forced reload starts a fresh revision instead of joining an old flight.
+    const reloaded = await catalog.list("/workspace", false, true);
+    expect(reloaded.map((c) => c.name)).toEqual(["fresh-force"]);
   });
 
   test("runSettingsFor maps Mimi permission modes & Plan toggle to Antigravity native modes (D2)", () => {

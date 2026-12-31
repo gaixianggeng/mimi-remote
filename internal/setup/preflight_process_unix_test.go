@@ -3,7 +3,9 @@
 package setup
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
+	"github.com/gaixianggeng/mimi-remote/internal/claudebridge"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
+	"github.com/gaixianggeng/mimi-remote/internal/config/configtest"
 )
 
 // A shim can leave both a grandchild and an inherited output descriptor.
@@ -96,9 +101,137 @@ func TestPreflightChecksAgyAdapterVersion(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
 			t.Fatal(err)
 		}
-		_, got := preflightAdapter(t.Context(), "agy", config.Config{Agy: config.AgyConfig{AdapterBin: path}})
+		_, got := preflightAdapter(t.Context(), "agy", config.Config{Agy: config.AgyConfig{AdapterBin: path}}, "", "linux")
 		if got != tc.want {
 			t.Errorf("version %q: got %q, want %q", tc.version, got, tc.want)
 		}
+	}
+}
+
+func TestPreflightCodexAccountGuidanceReachesReport(t *testing.T) {
+	for _, tc := range []struct {
+		name, hostAccount, code, detail string
+		available                       *bool
+		fileKey, ssh                    bool
+	}{
+		{name: "missing file leaves Keychain uncertainty", code: "runtime_probe_failed", detail: "codex login status"},
+		{name: "stored API key", available: knownAvailability(true), detail: "尚未验证密钥", fileKey: true},
+		{name: "cached API key", hostAccount: PreflightCodexAPIKeyUnverified, available: knownAvailability(true), detail: "尚未验证密钥"},
+		{name: "confirmed signed out", hostAccount: "signed_out", available: knownAvailability(false), code: "codex_signed_out", detail: "请按说明登录 Codex", fileKey: true},
+		{name: "SSH does not borrow local key", code: "codex_upstream_unavailable", detail: "无法连接 Codex 服务", fileKey: true, ssh: true},
+		{name: "cached SSH API key", hostAccount: PreflightCodexAPIKeyUnverified, available: knownAvailability(true), detail: "尚未验证密钥", ssh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := preflightSandbox(t)
+			t.Setenv("CODEX_HOME", "")
+			const secret = "private-fixture-only-api-key"
+			const binaryName = "private-codex-fixture-path"
+			binary := filepath.Join(home, binaryName)
+			t.Setenv("AGENTD_CODEX_BIN", binary)
+			script := "#!/bin/sh\n[ \"$#:$1\" = '1:--version' ] || exit 1\necho 'codex-cli 0.155.0'\n"
+			if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fileKey {
+				dir := filepath.Join(home, ".codex")
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				configtest.CreatePrivateFile(t, filepath.Join(dir, "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"`+secret+`"}`))
+			}
+			var progressRow PreflightCheck
+			report := InspectPreflight(t.Context(), PreflightOptions{ConfigPath: filepath.Join(home, "absent-config.json"), ScanRoot: home}, PreflightProbes{
+				Platform: "linux",
+				Member: func(ctx context.Context, id string, _ config.Config, _ string, _ PreflightHost) PreflightObservation {
+					if id == "assistant_claude" {
+						return PreflightObservation{Code: "runtime_probe_failed", codexAccountHint: codexPreflightLoginUnknown}
+					}
+					if id != "assistant_codex" {
+						return unavailable("probe_timeout")
+					}
+					cfg := config.Config{AppServer: config.AppServerConfig{Transport: "local"}}
+					if tc.ssh {
+						cfg.AppServer.Transport = "ssh"
+					}
+					return inspectPreflightRuntime(ctx, "codex", cfg, "", PreflightHost{Accounts: map[string]string{"codex": tc.hostAccount}})
+				},
+			}, func(row PreflightCheck) {
+				if row.ID == "assistant_codex" {
+					progressRow = row
+				}
+				if row.ID == "assistant_claude" && strings.Contains(row.Detail, "codex login") {
+					t.Fatal("another assistant received the Codex hint")
+				}
+			})
+			raw, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte(secret)) || bytes.Contains(raw, []byte(binaryName)) {
+				t.Fatal("report exposed credential or candidate path")
+			}
+			for _, row := range report.Checks {
+				if row.ID != "assistant_codex" {
+					continue
+				}
+				if row.Code != tc.code || !strings.Contains(row.Detail, tc.detail) || row.Available == nil {
+					t.Fatalf("unexpected report row: %+v", row)
+				}
+				if row.Detail != progressRow.Detail || row.State != progressRow.State {
+					t.Fatal("the final streamed check disagrees with the report")
+				}
+				if tc.code == "" && (row.State != "ok" || row.Fix != nil) {
+					t.Fatal("available, unverified authentication changed the report contract")
+				}
+				got := *row.Available
+				if (got == nil) != (tc.available == nil) || got != nil && *got != *tc.available {
+					t.Fatal("incorrect account availability")
+				}
+				return
+			}
+			t.Fatal("missing Codex row")
+		})
+	}
+}
+
+func TestPreflightLinuxUnbundledAdapterIsOptional(t *testing.T) {
+	for _, tc := range []struct{ name, standard, missing string }{
+		{"agy", agybridge.AdapterName, "agy_adapter_missing"},
+		{"claude", claudebridge.BinaryName, "claude_bridge_missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := preflightSandbox(t)
+			t.Setenv(agybridge.AgyBinaryEnvKey, "")
+			t.Setenv(claudeBinaryEnvKey, "")
+			cfg := config.Config{
+				Agy:    config.AgyConfig{AdapterBin: agybridge.AdapterName},
+				Claude: config.ClaudeConfig{BridgeBin: claudebridge.BinaryName},
+			}
+			assertCode := func(platform, override, want string) {
+				t.Helper()
+				if _, got := preflightAdapter(t.Context(), tc.name, cfg, override, platform); got != want {
+					t.Fatalf("platform %s: code %q, want %q", platform, got, want)
+				}
+			}
+			assertCode("linux", "", "runtime_unsupported_platform")
+			assertCode("darwin", "", tc.missing)
+			assertCode("linux", filepath.Join(dir, "selected-cli"), tc.missing)
+			row := PreflightCheck{ID: "assistant_" + tc.name, Enabled: knownAvailability(true)}
+			row.finish(&PreflightReport{Stage: "setup"}, "runtime_unsupported_platform")
+			if row.State != "optional" || row.Blocking || row.Fix == nil || row.Fix.Kind != "skip" || row.Fix.URL != "" {
+				t.Fatal("unbundled platform did not offer a nonblocking skip")
+			}
+			noAdapter := cfg
+			noAdapter.Agy.AdapterBin = filepath.Join(dir, "explicit-missing-adapter")
+			noAdapter.Claude.BridgeBin = noAdapter.Agy.AdapterBin
+			if _, got := preflightAdapter(t.Context(), tc.name, noAdapter, "", "linux"); got != tc.missing {
+				t.Fatalf("explicit adapter failure was hidden: %q", got)
+			}
+			// A present default adapter with wrong permissions is broken, not absent.
+			if err := os.WriteFile(filepath.Join(dir, tc.standard), []byte("unusable"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			assertCode("linux", "", tc.missing)
+		})
 	}
 }

@@ -1,132 +1,108 @@
 import SwiftUI
 
-/// 名额属于中转服务，不属于当前电脑；只在服务管理页展示。
+/// 名额属于订阅，不属于当前电脑。只显示服务端登记的设备类型和时间，名称序号仅用于本次列表。
 struct ManagedConnectionDeviceListSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var deviceStore: ManagedConnectionDeviceStore
-    @State private var pendingRemoval: ManagedConnectionDevice?
+    @EnvironmentObject private var entitlementStore: ManagedConnectionEntitlementStore
+    @State private var pendingRemoval: Removal?
+    @State private var removedName: String?
+
+    private struct Removal {
+        let device: ManagedConnectionDevice
+        let name: String
+        let entitlementID: String
+    }
+
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
+
     var body: some View {
-        Section {
-            HStack(spacing: 16) {
-                deviceUsageLabel(
-                    title: L10n.text("ui.managed_devices_mac"),
-                    systemImage: "laptopcomputer",
-                    count: deviceStore.macCount,
-                    limit: ManagedConnectionDeviceStore.macLimit
-                )
-                Spacer(minLength: 8)
-                deviceUsageLabel(
-                    title: L10n.text("ui.managed_devices_mobile"),
-                    systemImage: "iphone.and.arrow.forward",
-                    count: deviceStore.mobileCount,
-                    limit: ManagedConnectionDeviceStore.mobileLimit
-                )
-            }
-            .accessibilityElement(children: .contain)
-
-            if deviceStore.isRefreshing, deviceStore.devices.isEmpty {
-                HStack(spacing: 12) {
-                    ProgressView()
-                    Text(L10n.text("ui.managed_devices_loading"))
-                }
-                .accessibilityElement(children: .combine)
-            } else if deviceStore.devices.isEmpty {
-                Text(L10n.text("ui.managed_devices_empty"))
-                    .foregroundStyle(tokens.secondaryText)
-            } else {
-                ForEach(deviceStore.devices) { device in
-                    deviceRow(device)
-                }
-            }
-
-            if let message = deviceStore.errorMessage {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(message, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(tokens.warning)
-                    Button(L10n.text("ui.retry")) {
-                        Task { await deviceStore.refreshDevices() }
+        Group {
+            Section {
+                Text(L10n.format(
+                    "ui.relay_offer_limits", ManagedConnectionDeviceStore.macLimit, ManagedConnectionDeviceStore.mobileLimit
+                ))
+                .settingsRow(.descriptive)
+                if deviceStore.isRefreshing && deviceStore.devices.isEmpty {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text(L10n.text("ui.managed_devices_loading"))
                     }
-                    .disabled(deviceStore.isRefreshing)
+                } else if let error = deviceStore.errorMessage {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(tokens.warning)
+                        Button(L10n.text("ui.retry")) { Task { await deviceStore.refreshDevices() } }
+                            .disabled(deviceStore.isRefreshing)
+                    }
+                    .settingsRow(.descriptive)
+                } else if let removedName {
+                    Label(L10n.format("ui.relay_device_removed", removedName), systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(tokens.success)
+                        .settingsRow(.descriptive)
+                } else if deviceStore.devices.isEmpty {
+                    Text(L10n.text("ui.managed_devices_empty")).foregroundStyle(tokens.secondaryText)
                 }
+            } header: {
+                SettingsGroupHeader(title: L10n.text("ui.relay_devices_intro"), showsDivider: false)
+            } footer: {
+                Text(L10n.text("ui.relay_quota_notice")).settingsSectionFooterStyle()
             }
-        } header: {
-            SettingsGroupHeader(title: L10n.text("ui.managed_devices_title"))
-        } footer: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.text("ui.relay_quota_notice"))
-                Text(L10n.text("ui.managed_devices_privacy_notice"))
+            .settingsGroupRowStyle()
+
+            if !deviceStore.devices.isEmpty {
+                devices(.mac, limit: ManagedConnectionDeviceStore.macLimit)
+                devices(.mobile, limit: ManagedConnectionDeviceStore.mobileLimit)
             }
-            .settingsSectionFooterStyle()
         }
-        .settingsGroupRowStyle()
         .task { await deviceStore.refreshDevices() }
         .confirmationDialog(
-            L10n.text("ui.managed_devices_remove_title"),
-            isPresented: Binding(
-                get: { pendingRemoval != nil },
-                set: { if !$0 { pendingRemoval = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
+            L10n.format("ui.relay_device_title", pendingRemoval?.name ?? ""),
+            isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
+            titleVisibility: .visible, presenting: pendingRemoval
+        ) { target in
             Button(L10n.text("ui.managed_devices_remove_action"), role: .destructive) {
-                guard let device = pendingRemoval else { return }
-                pendingRemoval = nil
-                Task { await deviceStore.removeDevice(device) }
+                Task { await remove(target) }
             }
-            Button(L10n.text("ui.cancel"), role: .cancel) {
-                pendingRemoval = nil
-            }
-        } message: {
-            Text(L10n.text("ui.managed_devices_remove_message"))
+            Button(L10n.text("ui.cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L10n.text(entitlementStore.isRedemptionEntitlement
+                ? "ui.relay_device_legacy_removal" : "ui.relay_device_removal"))
         }
     }
 
-    private func deviceUsageLabel(
-        title: String,
-        systemImage: String,
-        count: Int,
-        limit: Int
-    ) -> some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(themeStore.uiFont(.subheadline))
-                Text(L10n.format("ui.managed_devices_usage", count, limit))
-                    .font(themeStore.uiFont(.footnote))
-                    .foregroundStyle(tokens.secondaryText)
-                    .monospacedDigit()
+    private func devices(_ type: ManagedConnectionDeviceType, limit: Int) -> some View {
+        let list = deviceStore.devices.filter { $0.deviceType == type }
+        let label = L10n.text(type == .mac ? "ui.managed_devices_mac" : "ui.managed_devices_mobile")
+        return Section {
+            ForEach(Array(list.enumerated()), id: \.element.id) { index, device in
+                let name = device.id == deviceStore.currentDeviceID
+                    ? L10n.text("ui.managed_devices_this_device")
+                    : L10n.format("ui.relay_device_index", label, index + 1)
+                deviceRow(device, name: name)
             }
-        } icon: {
-            Image(systemName: systemImage)
+            if list.isEmpty { Text(L10n.text("ui.managed_devices_empty")).foregroundStyle(tokens.secondaryText) }
+        } header: {
+            SettingsGroupHeader(title: "\(label) · \(list.count)/\(limit)")
+        } footer: {
+            if type == .mobile {
+                Text(L10n.text("ui.relay_device_privacy")).settingsSectionFooterStyle()
+            }
         }
+        .settingsGroupRowStyle()
     }
 
-    private func deviceRow(_ device: ManagedConnectionDevice) -> some View {
+    private func deviceRow(_ device: ManagedConnectionDevice, name: String) -> some View {
         HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
             Image(systemName: device.deviceType == .mac ? "laptopcomputer" : "iphone")
-                .font(.system(size: SettingsLayoutMetrics.symbolPointSize, weight: .regular))
                 .frame(width: SettingsLayoutMetrics.iconSlot)
                 .foregroundStyle(tokens.settingsIconTint)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(device.deviceType == .mac
-                        ? L10n.text("ui.managed_devices_mac")
-                        : L10n.text("ui.managed_devices_mobile"))
-                    if device.id == deviceStore.currentDeviceID {
-                        Text(L10n.text("ui.managed_devices_this_device"))
-                            .font(.caption)
-                            .foregroundStyle(tokens.secondaryText)
-                    }
-                }
-                Text(
-                    L10n.format(
-                        "ui.managed_devices_added_detail",
-                        device.createdAt.formatted(date: .abbreviated, time: .shortened),
-                        String(device.id.suffix(4)).uppercased()
-                    )
-                )
+                Text(name)
+                Text(L10n.format(
+                    "ui.relay_device_joined", device.createdAt.formatted(date: .abbreviated, time: .shortened)
+                ))
                 .font(themeStore.uiFont(.footnote))
                 .foregroundStyle(tokens.secondaryText)
             }
@@ -135,18 +111,28 @@ struct ManagedConnectionDeviceListSection: View {
                 ProgressView()
             } else {
                 Button(role: .destructive) {
-                    pendingRemoval = device
+                    guard let id = entitlementStore.currentGrant?.entitlement.id else { return }
+                    pendingRemoval = Removal(device: device, name: name, entitlementID: id)
                 } label: {
-                    Image(systemName: "trash")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                    Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L10n.text("ui.managed_devices_remove_action"))
+                .disabled(deviceStore.removingDeviceID != nil || deviceStore.isRefreshing || entitlementStore.isBusy)
+                .accessibilityLabel(L10n.format("ui.relay_device_title", name))
             }
         }
         .settingsRow(.descriptive)
         .accessibilityElement(children: .contain)
     }
 
+    private func remove(_ target: Removal) async {
+        guard entitlementStore.currentGrant?.entitlement.id == target.entitlementID,
+              deviceStore.devices.contains(target.device) else { return }
+        removedName = nil
+        await deviceStore.removeDevice(target.device)
+        guard entitlementStore.currentGrant?.entitlement.id == target.entitlementID,
+              deviceStore.errorMessage == nil,
+              !deviceStore.devices.contains(where: { $0.id == target.device.id }) else { return }
+        removedName = target.name
+    }
 }

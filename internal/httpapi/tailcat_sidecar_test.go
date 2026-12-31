@@ -192,6 +192,68 @@ func TestTailcatSupervisorPairRetryRegeneratesWhenReclaimedNodeNearlyExpired(t *
 	}
 }
 
+func TestTailcatSupervisorPairReclaimsNodeFinishedAfterCallerCancellation(t *testing.T) {
+	fake := &fakePairingSidecar{delay: 150 * time.Millisecond, ttl: 10 * time.Minute}
+	socket := startFakeTailcatControl(t, fake)
+	supervisor := &tailcatSidecarSupervisor{controlPath: socket, pairTimeout: 2 * time.Second}
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		reqCancel()
+	}()
+	if _, err := supervisor.Pair(reqCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("调用方取消应返回 context.Canceled，got %v", err)
+	}
+
+	// 等辅助程序把节点建完后再次配对，应直接取回而不拆掉重建。
+	time.Sleep(180 * time.Millisecond)
+	status, err := supervisor.Pair(context.Background())
+	if err != nil {
+		t.Fatalf("取消后建好的配对节点应可取回：%v", err)
+	}
+	if status.PairAddress != "pair-1.example.invalid" {
+		t.Fatalf("应复用取消后建好的节点，got %q", status.PairAddress)
+	}
+	if got := fake.pairCalls.Load(); got != 1 {
+		t.Fatalf("不应重发 /pair 拆掉刚建好的节点：calls=%d", got)
+	}
+}
+
+func TestTailcatSupervisorCancelledReclaimPreservesPendingNodeWithoutReissuingPair(t *testing.T) {
+	fake := &fakePairingSidecar{delay: 200 * time.Millisecond, ttl: 10 * time.Minute}
+	socket := startFakeTailcatControl(t, fake)
+	supervisor := &tailcatSidecarSupervisor{controlPath: socket, pairTimeout: 50 * time.Millisecond}
+
+	if _, err := supervisor.Pair(context.Background()); err == nil {
+		t.Fatal("首次配对应超时返回")
+	}
+
+	// 节点尚未建完时发起第二次取回，但调用方在 /status 等待期间取消：
+	// 不能清除 pairTimedOut，更不能 fall through 重发 /pair。
+	reclaimCtx, reclaimCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		reclaimCancel()
+	}()
+	if _, err := supervisor.Pair(reclaimCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消取回应返回 context.Canceled，got %v", err)
+	}
+	if got := fake.pairCalls.Load(); got != 1 {
+		t.Fatalf("取消取回时绝不能 fall through 重发 /pair：calls=%d", got)
+	}
+
+	time.Sleep(220 * time.Millisecond)
+	supervisor.pairTimeout = 2 * time.Second
+	status, err := supervisor.Pair(context.Background())
+	if err != nil {
+		t.Fatalf("后续重试应仍能取回首次建好的节点：%v", err)
+	}
+	if status.PairAddress != "pair-1.example.invalid" || fake.pairCalls.Load() != 1 {
+		t.Fatalf("应复用首次建好的节点且仅调用一次 /pair：status=%+v calls=%d", status, fake.pairCalls.Load())
+	}
+}
+
 func TestTailcatSupervisorPairKeepsSidecarFailureMessage(t *testing.T) {
 	socket := startFakeTailcatControl(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "启动短期 Tailcat 配对服务：中继拒绝"})
@@ -211,7 +273,7 @@ func TestTailcatSidecarLogWriterForwardsCompleteLines(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(previous) })
 
 	writer := &tailcatSidecarLogWriter{}
-	if _, err := writer.Write([]byte("Tailcat 实验失败：中继不可达\r\npair: 短期")); err != nil {
+	if _, err := writer.Write([]byte("Tailcat 失败：中继不可达\r\npair: 短期")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := writer.Write([]byte("配对节点启动耗时 6.2s\n\n")); err != nil {
@@ -220,7 +282,7 @@ func TestTailcatSidecarLogWriterForwardsCompleteLines(t *testing.T) {
 
 	output := captured.String()
 	for _, want := range []string{
-		"tailcat sidecar: Tailcat 实验失败：中继不可达",
+		"tailcat sidecar: Tailcat 失败：中继不可达",
 		"tailcat sidecar: pair: 短期配对节点启动耗时 6.2s",
 	} {
 		if !strings.Contains(output, want) {

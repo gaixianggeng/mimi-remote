@@ -1,6 +1,7 @@
 package pushbridge
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,14 +17,18 @@ const (
 	// 终态只用于空闲时显示「刚完成 / 失败」的那一条，保留到活动结束为止即可。
 	activityTerminalRetention  = 30 * time.Minute
 	maxTrackedActivitySessions = 256
+	activityRetiredTurnCount   = 16
 )
 
 type trackedSession struct {
-	runtime   string
-	threadID  string
-	tag       string
-	active    bool
-	startedAt time.Time
+	runtime         string
+	threadID        string
+	tag             string
+	active          bool
+	startedAt       time.Time
+	turnID          string
+	retiredTurns    [activityRetiredTurnCount]string
+	nextRetiredTurn int
 	// pending 是该线程尚未应答的审批 / 输入请求 ID；waiting 来自 thread/status 的等待标记。
 	pending       map[string]struct{}
 	waiting       bool
@@ -114,6 +119,7 @@ func (s *trackedSession) begin(now time.Time) bool {
 		return false
 	}
 	s.active = true
+	s.turnID = ""
 	s.startedAt = now
 	s.terminal = ""
 	s.endedAt = time.Time{}
@@ -123,18 +129,42 @@ func (s *trackedSession) begin(now time.Time) bool {
 	return true
 }
 
+// rememberRetiredTurn 按运行时和线程留存近期回合，丢弃这些回合的迟到事件。
+func (s *trackedSession) rememberRetiredTurn(turnID string) {
+	if turnID == "" || slices.Contains(s.retiredTurns[:], turnID) {
+		return
+	}
+	s.retiredTurns[s.nextRetiredTurn] = turnID
+	s.nextRetiredTurn = (s.nextRetiredTurn + 1) % len(s.retiredTurns)
+}
+
 // TurnStarted 幂等：重复的 turn/started 不会重置开始时间。
-func (t *activityTracker) TurnStarted(runtime, threadID string, now time.Time) bool {
+func (t *activityTracker) TurnStarted(runtime, threadID, turnID string, now time.Time) bool {
 	session := t.lookup(runtime, threadID, true, now)
 	if session == nil {
 		return false
 	}
-	return session.begin(now)
+	turnID = strings.TrimSpace(turnID)
+	if turnID != "" {
+		if slices.Contains(session.retiredTurns[:], turnID) {
+			return false
+		}
+		if session.active && session.turnID != "" && session.turnID != turnID {
+			// 新回合开始时，上一轮的完成事件可能尚未到达。
+			session.rememberRetiredTurn(session.turnID)
+			session.active = false
+		}
+	}
+	changed := session.begin(now)
+	if turnID != "" {
+		session.turnID = turnID
+	}
+	return changed
 }
 
 // TurnEnded 记录终态。没跟踪过的会话也记下来：agentd 重启后错过了 turn/started，
 // 已有的活动仍应能显示「已完成」。
-func (t *activityTracker) TurnEnded(runtime, threadID, status string, now time.Time) bool {
+func (t *activityTracker) TurnEnded(runtime, threadID, turnID, status string, now time.Time) bool {
 	if status != LiveActivityStatusCompleted && status != LiveActivityStatusFailed {
 		return false
 	}
@@ -142,11 +172,24 @@ func (t *activityTracker) TurnEnded(runtime, threadID, status string, now time.T
 	if session == nil {
 		return false
 	}
+	turnID = strings.TrimSpace(turnID)
+	differentTurn := turnID != "" && session.turnID != "" && session.turnID != turnID
+	if turnID != "" && turnID != session.turnID {
+		if slices.Contains(session.retiredTurns[:], turnID) {
+			return false
+		}
+		if session.active && differentTurn {
+			session.rememberRetiredTurn(turnID)
+			return false
+		}
+		session.turnID = turnID
+	}
+	session.rememberRetiredTurn(session.turnID)
 	session.lastSeen = now
-	if !session.active && session.terminal == status {
+	if !session.active && session.terminal == status && !differentTurn {
 		return false
 	}
-	if session.startedAt.IsZero() {
+	if session.startedAt.IsZero() || differentTurn {
 		session.startedAt = now
 	}
 	session.active = false
@@ -237,13 +280,13 @@ func (t *activityTracker) ThreadStatus(runtime, threadID, statusType string, wai
 		if session == nil || !session.active {
 			return false
 		}
-		return t.TurnEnded(runtime, threadID, LiveActivityStatusCompleted, now)
+		return t.TurnEnded(runtime, threadID, "", LiveActivityStatusCompleted, now)
 	case "systemError":
 		session := t.lookup(runtime, threadID, false, now)
 		if session == nil || !session.active {
 			return false
 		}
-		return t.TurnEnded(runtime, threadID, LiveActivityStatusFailed, now)
+		return t.TurnEnded(runtime, threadID, "", LiveActivityStatusFailed, now)
 	}
 	return false
 }

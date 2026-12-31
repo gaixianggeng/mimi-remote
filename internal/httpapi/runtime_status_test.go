@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -314,13 +316,20 @@ IFS= read -r initialize
 printf '{"id":1,"result":{"userAgent":"fake-claude"}}\n'
 IFS= read -r initialized
 IFS= read -r rate_limit
-sleep 4
+remaining=100
+while [ ! -f "$MIMI_TEST_RELEASE" ]; do
+    [ "$remaining" -gt 0 ] || exit 1
+    remaining=$((remaining - 1))
+    sleep 0.05
+done
 printf '{"id":2,"result":{"rateLimits":{"limitId":"claude","availability":"available"}}}\n'
 while IFS= read -r line; do :; done
 `)
+	release := bridgePath + ".release"
 	handler, router := appServerGatewayRouterFixtureWithRouter(t, upstreamURL, func(cfg *config.Config) {
 		cfg.Claude.Enabled = true
 		cfg.Claude.BridgeBin = bridgePath
+		cfg.Claude.Env = map[string]string{"MIMI_TEST_RELEASE": release}
 		cfg.Claude.MaxConcurrentBridges = 3
 	})
 
@@ -334,6 +343,10 @@ while IFS= read -r line; do :; done
 		claude.Version != "fake-claude" ||
 		claude.Reason != "quota_refresh_in_progress" {
 		t.Fatalf("额度超时时应先保留 Claude 连接与版本：%+v", claude)
+	}
+	// 菜单返回前不能收到额度；返回后让同一次后台查询立即完成。
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -822,35 +835,40 @@ func TestRuntimeRefreshTimeoutCannotPublishLateEvidence(t *testing.T) {
 }
 
 func TestSlowAssistantCannotDiscardTimelyAccountEvidence(t *testing.T) {
-	var workers runtimeProbeWorkers
-	release := make(chan struct{})
-	var slowCalls atomic.Int32
-	probes := map[string]runtimeMemberProbe{
-		"deepseek": {time.Second, func(context.Context) runtimeAccountStatus {
-			return runtimeAccountStatus{ID: "deepseek", Enabled: true, State: runtimeStateConnected}
-		}},
-		"agy": {time.Second, func(context.Context) runtimeAccountStatus {
-			slowCalls.Add(1)
-			<-release
-			return runtimeAccountStatus{ID: "agy", Enabled: true, State: runtimeStateConnected}
-		}},
-	}
-	placeholder := func() runtimeStatusResponse {
-		return runtimeStatusResponse{Runtimes: []runtimeAccountStatus{
-			{ID: "deepseek", Enabled: true, State: runtimeStateUnavailable},
-			{ID: "agy", Enabled: true, State: runtimeStateUnavailable},
-		}}
-	}
-	cache := newRuntimeStatusSnapshotCache(func(ctx context.Context) runtimeStatusResponse {
-		return workers.collect(ctx, placeholder(), probes)
-	}, placeholder)
-	defer func() { close(release); cache.Close(); workers.wg.Wait() }()
-	cache.timeout = 150 * time.Millisecond
-	for range 3 {
-		result := cache.Refresh(t.Context())
-		if result.Stale || result.Runtimes[1].State != runtimeStateUnavailable ||
-			cache.preflightAccounts()["deepseek"] != "connected" || slowCalls.Load() != 1 {
-			t.Fatalf("mixed generation %+v, slow workers %d", result, slowCalls.Load())
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the immediate probe timely independently of runner contention.
+		var workers runtimeProbeWorkers
+		release := make(chan struct{})
+		var fastCalls, slowCalls atomic.Int32
+		probes := map[string]runtimeMemberProbe{
+			"deepseek": {time.Second, func(context.Context) runtimeAccountStatus {
+				fastCalls.Add(1)
+				return runtimeAccountStatus{ID: "deepseek", Enabled: true, State: runtimeStateConnected}
+			}},
+			"agy": {time.Second, func(context.Context) runtimeAccountStatus {
+				slowCalls.Add(1)
+				<-release
+				return runtimeAccountStatus{ID: "agy", Enabled: true, State: runtimeStateConnected}
+			}},
 		}
-	}
+		placeholder := func() runtimeStatusResponse {
+			return runtimeStatusResponse{Runtimes: []runtimeAccountStatus{
+				{ID: "deepseek", Enabled: true, State: runtimeStateUnavailable},
+				{ID: "agy", Enabled: true, State: runtimeStateUnavailable},
+			}}
+		}
+		cache := newRuntimeStatusSnapshotCache(func(ctx context.Context) runtimeStatusResponse {
+			return workers.collect(ctx, placeholder(), probes)
+		}, placeholder)
+		defer func() { close(release); cache.Close(); workers.wg.Wait() }()
+		cache.timeout = 150 * time.Millisecond
+		for i := range 3 {
+			result := cache.Refresh(t.Context())
+			if result.Stale || !result.timelyRows || fastCalls.Load() != int32(i+1) ||
+				result.Runtimes[1].State != runtimeStateUnavailable ||
+				cache.preflightAccounts()["deepseek"] != "connected" || slowCalls.Load() != 1 {
+				t.Fatalf("refresh %d: %+v, fast calls %d, slow calls %d", i+1, result, fastCalls.Load(), slowCalls.Load())
+			}
+		}
+	})
 }

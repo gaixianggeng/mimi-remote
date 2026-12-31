@@ -238,6 +238,31 @@ func TestTailcatRestartDelayKeepsGrowingAcrossQuickCrashes(t *testing.T) {
 	}
 }
 
+// TLA+ TailcatReconfigurationRecovery：候选中继和回滚启动都失败后，
+// 原配置仍为开启，必须由退避重启接手，网络恢复后自行拉起原中继。
+func TestTailcatSidecarRecoversAfterFailedRelayRollback(t *testing.T) {
+	s, _ := newRestartTestHost(t, 10*time.Millisecond, 50*time.Millisecond)
+	before := s.Status(context.Background())
+	failure := filepath.Join(s.stateDir, "fail-every-start")
+	if err := os.WriteFile(failure, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.ConfigureDERPMap(context.Background(), "https://other.example.invalid/map")
+	if err == nil || !strings.Contains(err.Error(), "恢复原中继也失败") {
+		t.Fatalf("候选与回滚启动都失败时应报告恢复失败：%v", err)
+	}
+	if status := s.Status(context.Background()); status.Running {
+		t.Fatalf("回滚启动失败时不应报告运行：%+v", status)
+	}
+	if err := os.Remove(failure); err != nil {
+		t.Fatal(err)
+	}
+	after := waitForRestartTestStatus(t, s, func(status tailcatStatus) bool { return status.Running })
+	if after.DERPMapURL != restartTestRelay || after.PublicKey != before.PublicKey {
+		t.Fatalf("恢复后应运行原中继和原身份：before=%+v after=%+v", before, after)
+	}
+}
+
 // 启用失败要回滚配置，启动期间的退出不能被自动重启接管。
 func TestTailcatSidecarFailedDirectStartIsNotRestarted(t *testing.T) {
 	s, _ := newModeTestHost(t, buildModeTestSidecar(t), restartTestRelay, false)

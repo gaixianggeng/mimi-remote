@@ -348,6 +348,10 @@ while IFS= read -r line; do :; done
 	if err := conn.WriteMessage(websocket.TextMessage, pretty); err != nil {
 		t.Fatal(err)
 	}
+	// Claude 网关在首个连接上才探测 CLI 并启动常驻 bridge；Windows/macOS 上
+	// 本机进程启动与 shell 拉起可能超过响应的 2 秒读取预算。先等脚本记录
+	// 收到转发请求，再把首个响应交给 readGatewayRaw，避免把启动耗时当成转发失败。
+	readTestFileWithin(t, receivedPath, 10*time.Second)
 	want := []byte(`{"jsonrpc":"2.0","id":99,"result":{"data":[{"id":"claude-future-9","model":"claude-future-9","displayName":"Claude Future 9 Preview","supportedReasoningEfforts":[{"reasoningEffort":"adaptive","description":"Bridge-defined adaptive effort","futureEffortField":{"budget":123}}],"defaultReasoningEffort":"adaptive","futureModelField":{"contextWindow":123456}}],"nextCursor":"future-page-2","futureResultField":{"source":"cli-initialize"}},"futureEnvelopeField":"keep-me"}`)
 	if raw := readGatewayRaw(t, conn); !bytes.Equal(raw, want) {
 		t.Fatalf("Claude model/list 必须原样转发 bridge 的动态目录：\ngot =%s\nwant=%s", raw, want)
@@ -564,9 +568,7 @@ func TestResolveClaudeBridgeFallsBackToTheBundledCopy(t *testing.T) {
 }
 
 // A bridge that starts but never binds its socket must fail the start and
-// leave the supervisor usable. ensure() holds the supervisor lock across
-// start(), so anything in there that waits on the reaper — which takes the
-// same lock — wedges every later connection, not just this one.
+// leave the supervisor usable for the next connection.
 func TestClaudeBridgeStartTimeoutDoesNotWedgeSupervisor(t *testing.T) {
 	previous := claudeBridgeStartTimeout
 	claudeBridgeStartTimeout = 200 * time.Millisecond
@@ -588,8 +590,8 @@ func TestClaudeBridgeStartTimeoutDoesNotWedgeSupervisor(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("bridge 从未监听 socket，ensure 应当失败")
+		if err == nil || !strings.Contains(err.Error(), "未监听本地端点") {
+			t.Fatalf("silent bridge error = %v, want listener timeout", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("ensure 在启动超时后卡死，supervisor 锁没有释放")
@@ -941,7 +943,7 @@ while IFS= read -r line; do
   printf '%%s\n' "$line" >> %q
   case "$line" in
   *'"method":"thread/list"'*)
-    printf '{"jsonrpc":"2.0","id":81,"result":{"data":[{"id":"thr-danger"}]}}\n'
+    printf '{"jsonrpc":"2.0","id":81,"result":{"data":[{"id":"thr-danger"}],"nextCursor":null}}\n'
     ;;
   esac
 done
@@ -1661,7 +1663,7 @@ func TestAppServerGatewayAuthorizesThreadIDsFromThreadListResponse(t *testing.T)
 			return
 		}
 		response := fmt.Sprintf(
-			`{"id":%s,"result":{"data":[{"id":"thread-authorized","cwd":%q}]}}`,
+			`{"id":%s,"result":{"data":[{"id":"thread-authorized","cwd":%q}],"nextCursor":null}}`,
 			string(*frame.ID),
 			projectDir,
 		)
@@ -2827,7 +2829,7 @@ func TestAppServerGatewayObservesThreadResponseOnlyWithPendingRequest(t *testing
 		allowedThreads:        map[string]appServerGatewayAllowedThread{},
 	}
 	payload := []byte(fmt.Sprintf(
-		`{"id":42,"result":{"data":[{"id":"thread-pending","cwd":%q}]}}`,
+		`{"id":42,"result":{"data":[{"id":"thread-pending","cwd":%q}],"nextCursor":null}}`,
 		projectDir,
 	))
 
@@ -2884,7 +2886,7 @@ func respondToThreadListAuthorization(t *testing.T, conn *websocket.Conn, payloa
 		return
 	}
 	response := fmt.Sprintf(
-		`{"id":%s,"result":{"data":[{"id":%q,"cwd":%q}]}}`,
+		`{"id":%s,"result":{"data":[{"id":%q,"cwd":%q}],"nextCursor":null}}`,
 		string(*frame.ID),
 		threadID,
 		projectDir,
@@ -3058,6 +3060,7 @@ func writeTestBridge(t *testing.T, body string) string {
 	if err := os.WriteFile(bodyPath, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	checkFreshTestExecutable(t, path)
 	return path
 }
 
@@ -3175,7 +3178,12 @@ func waitForGatewayConnectionCount(t *testing.T, connections *atomic.Int64, want
 
 func readTestFileEventually(t *testing.T, path string) []byte {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	return readTestFileWithin(t, path, 2*time.Second)
+}
+
+func readTestFileWithin(t *testing.T, path string, timeout time.Duration) []byte {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		raw, err := os.ReadFile(path)
 		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
@@ -3183,7 +3191,7 @@ func readTestFileEventually(t *testing.T, path string) []byte {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("等待测试文件写入超时：%s", path)
+	t.Fatalf("等待测试文件写入超时（%s）：%s", timeout, path)
 	return nil
 }
 

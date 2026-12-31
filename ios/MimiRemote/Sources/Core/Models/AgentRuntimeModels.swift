@@ -783,6 +783,11 @@ struct ApprovalSummary: Codable, Hashable {
     let persistentPermissionRules: [String]?
     let alwaysAllowLabel: String?
     let alwaysAllowScopeUncertain: Bool?
+    /// 真正发起审批的 thread；子 Agent 审批挂在父会话目录时仍指向子 thread。
+    let owningSessionID: SessionID?
+    let parentSessionID: SessionID?
+    let sourceSubagentNickname: String?
+    let sourceSubagentRole: String?
 
     init(
         id: String,
@@ -794,11 +799,19 @@ struct ApprovalSummary: Codable, Hashable {
         availableDecisions: [String]? = nil,
         persistentPermissionRules: [String]? = nil,
         alwaysAllowLabel: String? = nil,
-        alwaysAllowScopeUncertain: Bool? = nil
+        alwaysAllowScopeUncertain: Bool? = nil,
+        owningSessionID: SessionID? = nil,
+        parentSessionID: SessionID? = nil,
+        sourceSubagentNickname: String? = nil,
+        sourceSubagentRole: String? = nil
     ) {
         let normalizedBody = body?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let normalizedRisk = risk?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let normalizedAlwaysLabel = alwaysAllowLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedNickname = sourceSubagentNickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedRole = sourceSubagentRole?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedOwning = owningSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedParent = parentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.id = id
         self.title = title
         self.body = normalizedBody.isEmpty ? nil : normalizedBody
@@ -809,6 +822,46 @@ struct ApprovalSummary: Codable, Hashable {
         self.persistentPermissionRules = persistentPermissionRules
         self.alwaysAllowLabel = normalizedAlwaysLabel.isEmpty ? nil : normalizedAlwaysLabel
         self.alwaysAllowScopeUncertain = alwaysAllowScopeUncertain
+        self.owningSessionID = normalizedOwning.isEmpty ? nil : normalizedOwning
+        self.parentSessionID = normalizedParent.isEmpty ? nil : normalizedParent
+        self.sourceSubagentNickname = normalizedNickname.isEmpty ? nil : normalizedNickname
+        self.sourceSubagentRole = normalizedRole.isEmpty ? nil : normalizedRole
+    }
+
+    var isFromSubagent: Bool {
+        parentSessionID != nil || sourceSubagentNickname != nil || sourceSubagentRole != nil
+    }
+
+    var sourceSubagentDisplayName: String? {
+        if let sourceSubagentNickname, !sourceSubagentNickname.isEmpty {
+            return sourceSubagentNickname
+        }
+        if let sourceSubagentRole, !sourceSubagentRole.isEmpty { return sourceSubagentRole }
+        return isFromSubagent ? L10n.text("ui.sub_agent") : nil
+    }
+
+    func attributed(
+        owningSessionID: SessionID?,
+        parentSessionID: SessionID?,
+        nickname: String?,
+        role: String?
+    ) -> ApprovalSummary {
+        ApprovalSummary(
+            id: id,
+            title: title,
+            body: body,
+            kind: kind,
+            risk: risk,
+            count: count,
+            availableDecisions: availableDecisions,
+            persistentPermissionRules: persistentPermissionRules,
+            alwaysAllowLabel: alwaysAllowLabel,
+            alwaysAllowScopeUncertain: alwaysAllowScopeUncertain,
+            owningSessionID: owningSessionID ?? self.owningSessionID,
+            parentSessionID: parentSessionID ?? self.parentSessionID,
+            sourceSubagentNickname: nickname ?? sourceSubagentNickname,
+            sourceSubagentRole: role ?? sourceSubagentRole
+        )
     }
 
     var hasDecisionContext: Bool {
@@ -875,6 +928,12 @@ struct AgentUserInputRequest: Identifiable, Codable, Hashable {
     let turnID: TurnID?
     let itemID: AgentItemID
     let questions: [AgentUserInputQuestion]
+    // Presentation only. The coordinator owns the form and its response.
+    var sourceMemberID: SessionID?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, threadID, turnID, itemID, questions
+    }
 
     var title: String {
         if let first = questions.first {
@@ -1030,6 +1089,8 @@ struct MessagePage: Codable, Hashable {
 }
 
 struct AgentMessage: Identifiable, Codable, Hashable {
+    // Ephemeral protocol snapshot. Plain .plan text remains a normal message.
+    var turnPlan: TurnPlanSnapshot?
     let id: MessageID
     let sessionID: SessionID
     let clientMessageID: ClientMessageID?
@@ -1224,6 +1285,16 @@ struct AgentDelta: Codable, Hashable {
     let text: String
     let role: MessageRole?
     let kind: MessageKind?
+    /// Pi 的流式增量与历史快照共享同一个 item 内的 UTF-8 结束位置。
+    var utf8End: Int? = nil
+
+    func canAppend(_ next: AgentDelta) -> Bool {
+        guard role == next.role, kind == next.kind else { return false }
+        guard let end = utf8End, let nextEnd = next.utf8End else {
+            return utf8End == nil && next.utf8End == nil
+        }
+        return end >= 0 && nextEnd >= end && nextEnd - end == next.text.utf8.count
+    }
 }
 
 struct LogDelta: Codable, Hashable {
@@ -1276,6 +1347,13 @@ struct AgentErrorPayload: Codable, Hashable {
     let message: String
     let code: String?
     let retryable: Bool?
+
+    var isNonBlockingClaudeRateLimitWarning: Bool {
+        message
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasPrefix("claude rate-limit status: allowed_warning")
+    }
 }
 
 enum ClaudeAuthenticationRecovery {
@@ -1362,7 +1440,20 @@ enum WebSocketStatus: Equatable {
     case connecting
     case connected
     case failed(String)
+    case agyAdapterFailed(String)
     case terminated(ConnectionTerminationStatus)
+
+    var requiresAgyRetry: Bool {
+        if case .agyAdapterFailed = self { return true }
+        return false
+    }
+
+    var failureMessage: String? {
+        switch self {
+        case .failed(let message), .agyAdapterFailed(let message): return message
+        default: return nil
+        }
+    }
 
     var title: String {
         switch self {
@@ -1372,7 +1463,7 @@ enum WebSocketStatus: Equatable {
             return L10n.text("ui.connecting_699ade16")
         case .connected:
             return L10n.text("ui.live_connection")
-        case .failed:
+        case .failed, .agyAdapterFailed:
             return L10n.text("ui.connection_failed")
         case .terminated(let reason):
             return reason.title

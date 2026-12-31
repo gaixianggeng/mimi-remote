@@ -4,6 +4,7 @@ import Network
 enum AgentSessionForkReason: String, Hashable, Sendable {
     case worktreeHandoff = "worktree_handoff"
     case duplicate = "duplicate"
+    case desktopContinuation = "desktop_continuation"
 }
 
 // API 外观、网络状态源与事件批处理从 SessionStore 生命周期实现中解耦。
@@ -13,17 +14,99 @@ enum NetworkReachabilityStatus: Equatable, Sendable {
     case unsatisfied
 }
 
+/// 轻量网络路径指纹，用于识别 `status` 持续为 `.satisfied` 时的网卡、VPN 或网关切换。
+struct NetworkPathSignature: Equatable, Hashable, Sendable {
+    let status: NetworkReachabilityStatus
+    let usesWiFi: Bool
+    let usesCellular: Bool
+    let usesWired: Bool
+    let usesOther: Bool
+    let isExpensive: Bool
+    let isConstrained: Bool
+    let interfaceIdentifiers: [String]
+    let gatewayIdentifiers: [String]
+
+    init(
+        status: NetworkReachabilityStatus,
+        usesWiFi: Bool = false,
+        usesCellular: Bool = false,
+        usesWired: Bool = false,
+        usesOther: Bool = false,
+        isExpensive: Bool = false,
+        isConstrained: Bool = false,
+        interfaceIdentifiers: [String] = [],
+        gatewayIdentifiers: [String] = []
+    ) {
+        self.status = status
+        self.usesWiFi = usesWiFi
+        self.usesCellular = usesCellular
+        self.usesWired = usesWired
+        self.usesOther = usesOther
+        self.isExpensive = isExpensive
+        self.isConstrained = isConstrained
+        self.interfaceIdentifiers = Array(Set(interfaceIdentifiers)).sorted()
+        self.gatewayIdentifiers = Array(Set(gatewayIdentifiers)).sorted()
+    }
+
+    init(path: NWPath) {
+        let status: NetworkReachabilityStatus = path.status == .satisfied ? .satisfied : .unsatisfied
+        let interfaces = path.availableInterfaces
+            .filter { $0.type != .loopback }
+            .map { "\($0.name)#\($0.index)" }
+        let gateways = path.gateways.map { String(describing: $0) }
+        self.init(
+            status: status,
+            usesWiFi: path.usesInterfaceType(.wifi),
+            usesCellular: path.usesInterfaceType(.cellular),
+            usesWired: path.usesInterfaceType(.wiredEthernet),
+            usesOther: path.usesInterfaceType(.other),
+            isExpensive: path.isExpensive,
+            isConstrained: path.isConstrained,
+            interfaceIdentifiers: interfaces,
+            gatewayIdentifiers: gateways
+        )
+    }
+
+    /// 仅当出口网卡、VPN/隧道、资费属性、活动接口或本地网关发生变化时视为有效链路切换。
+    /// 单独的低数据模式（`isConstrained`）波动不会破坏现有 TCP/UDP 套接字。
+    func hasMeaningfulRouteChange(to other: NetworkPathSignature) -> Bool {
+        usesWiFi != other.usesWiFi
+            || usesCellular != other.usesCellular
+            || usesWired != other.usesWired
+            || usesOther != other.usesOther
+            || isExpensive != other.isExpensive
+            || interfaceIdentifiers != other.interfaceIdentifiers
+            || gatewayIdentifiers != other.gatewayIdentifiers
+    }
+}
+
 struct NetworkPathStatusUpdate: Equatable, Sendable {
     let sequence: UInt64
     let status: NetworkReachabilityStatus
+    let pathSignature: NetworkPathSignature?
+
+    init(
+        sequence: UInt64,
+        status: NetworkReachabilityStatus,
+        pathSignature: NetworkPathSignature? = nil
+    ) {
+        self.sequence = sequence
+        self.status = status
+        self.pathSignature = pathSignature
+    }
 }
 
 protocol NetworkPathStatusSource: AnyObject {
     var currentStatus: NetworkReachabilityStatus { get }
+    var currentPathSignature: NetworkPathSignature? { get }
     var onStatusChange: ((NetworkPathStatusUpdate) -> Void)? { get set }
 
     func start()
     func stop()
+}
+
+extension NetworkPathStatusSource {
+    var currentPathSignature: NetworkPathSignature? { nil }
 }
 
 /// 生产环境的 Network.framework 适配层。SessionStore 只依赖精简状态协议，测试可以注入确定性事件源。
@@ -32,6 +115,7 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
     let queue: DispatchQueue
     let lock = NSLock()
     var statusStorage: NetworkReachabilityStatus = .unknown
+    var pathSignatureStorage: NetworkPathSignature?
     var handlerStorage: ((NetworkPathStatusUpdate) -> Void)?
     var sequenceStorage: UInt64 = 0
     var started = false
@@ -43,6 +127,10 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
 
     var currentStatus: NetworkReachabilityStatus {
         lock.withLock { statusStorage }
+    }
+
+    var currentPathSignature: NetworkPathSignature? {
+        lock.withLock { pathSignatureStorage }
     }
 
     var onStatusChange: ((NetworkPathStatusUpdate) -> Void)? {
@@ -58,7 +146,8 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
         }
         guard shouldStart else { return }
         monitor.pathUpdateHandler = { [weak self] path in
-            self?.publish(path.status == .satisfied ? .satisfied : .unsatisfied)
+            let signature = NetworkPathSignature(path: path)
+            self?.publish(signature.status, pathSignature: signature)
         }
         monitor.start(queue: queue)
     }
@@ -74,13 +163,21 @@ final class NWNetworkPathStatusSource: NetworkPathStatusSource {
         monitor.cancel()
     }
 
-    func publish(_ status: NetworkReachabilityStatus) {
+    func publish(_ status: NetworkReachabilityStatus, pathSignature: NetworkPathSignature? = nil) {
         let delivery = lock.withLock { () -> (((NetworkPathStatusUpdate) -> Void)?, NetworkPathStatusUpdate) in
             statusStorage = status
+            pathSignatureStorage = pathSignature
             // 序号必须在 NWPathMonitor 的串行回调里生成，不能等 MainActor Task 开始后再编号；
             // 否则快速断网再联网时，晚执行的旧 Task 仍可能拿到更大的序号并覆盖新状态。
             sequenceStorage &+= 1
-            return (handlerStorage, NetworkPathStatusUpdate(sequence: sequenceStorage, status: status))
+            return (
+                handlerStorage,
+                NetworkPathStatusUpdate(
+                    sequence: sequenceStorage,
+                    status: status,
+                    pathSignature: pathSignature
+                )
+            )
         }
         delivery.0?(delivery.1)
     }
@@ -99,7 +196,17 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
     func stop() { onStatusChange = nil }
 }
 
-protocol SessionStoreAPIClient {
+protocol SessionStoreAPIClient: FileImageReading {
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)?
+    func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
     /// 发送准备只读取目标 Runtime；模型菜单仍使用无参数入口聚合全部目录。
@@ -108,11 +215,17 @@ protocol SessionStoreAPIClient {
     /// 常驻适配器会话 `/` 菜单的命令目录；不支持的主机抛出 ClaudeSlashCommandCatalogError.unsupported。
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
     func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
+    func refreshRuntimeConfiguration() async throws
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool
     func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic]
     /// 该 Runtime 的通道是否声明了目标任务（thread/goal/*）；决定是否展示目标入口（#791）。
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool
+    /// 该 Runtime 的通道是否声明支持沿用已有会话权限（preserve_thread_permissions，#1177）。
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool
+    /// 该 Runtime 的通道是否声明了当前回合引导（turn/steer）；决定是否开放引导入口（#1172）。
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability]
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse
     func worktreeBranches(path: String) async throws -> WorktreeBranchListResponse
@@ -122,7 +235,6 @@ protocol SessionStoreAPIClient {
     func previewWorktreeCleanup() async throws -> WorktreeCleanupResponse
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse
     func listDirectories(path: String) async throws -> DirectoryListResponse
-    func readFile(path: String) async throws -> FileReadResponse
     func readHistoryMedia(id: String) async throws -> FileReadResponse
     func readHistoryOutput(id: String) async throws -> FileReadResponse
     func commandActions(path: String) async throws -> [AgentCommandAction]
@@ -198,6 +310,24 @@ protocol SessionStoreAPIClient {
 }
 
 extension SessionStoreAPIClient {
+    func readHTMLVisualization(sessionID: SessionID, item: HTMLArtifact.Item, blockID: String) async throws -> HTMLPreviewDocument {
+        throw HTMLPreviewFailure.unavailable
+    }
+
+    func readA2UIArtifact(
+        sessionID: SessionID,
+        item: HTMLArtifact.Item,
+        blockID: String,
+        knownContentVersion: String?,
+        allowHistoryRefresh: Bool
+    ) async throws -> A2UIArtifactFetchResult {
+        throw A2UIArtifactFetchFailure.unavailable
+    }
+
+    func desktopQueue(for sessionID: SessionID) throws -> (any DesktopQueueClient)? { nil }
+
+    func prepareForegroundRuntime() async throws -> String? { nil }
+
     /// 默认实现只服务单一 Runtime 的客户端与测试替身：没有路由表可写，也不声称知道 runtime。
     func rememberRuntimeRoute(_ runtimeProvider: String?, forSessionID sessionID: SessionID) {}
 
@@ -249,6 +379,8 @@ extension SessionStoreAPIClient {
         try await controlledGlobalSessionsPage(cursor: cursor, limit: limit)
     }
 
+    func refreshRuntimeConfiguration() async throws {}
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         let value = runtimeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return value.isEmpty || value == "codex" || value == "openai"
@@ -260,6 +392,16 @@ extension SessionStoreAPIClient {
 
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) == "codex"
+    }
+
+    func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return normalized == "codex" || normalized == "agy"
+    }
+
+    func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
+        let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
+        return normalized == "codex" || normalized == "claude"
     }
 
     func refreshRateLimit(sessionID: String?) async throws -> RateLimitSummary? {
@@ -302,6 +444,10 @@ extension SessionStoreAPIClient {
 
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         throw AgentAPIError.invalidResponse
+    }
+
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
+        throw ClaudeSkillCatalogError.unsupported
     }
 
     func capabilities(path: String?) async throws -> CapabilityListResponse {
@@ -609,7 +755,7 @@ final class TerminalStreamStore {
             switch event {
             case .assistantDelta(let delta, let metadata):
                 return .assistantDelta(
-                    AgentDelta(text: text, role: delta.role, kind: delta.kind),
+                    AgentDelta(text: text, role: delta.role, kind: delta.kind, utf8End: delta.utf8End),
                     metadata
                 )
             case .logDelta(let delta, let metadata):
@@ -681,8 +827,7 @@ final class TerminalStreamStore {
         switch (event, next) {
         case let (.assistantDelta(previousDelta, previousMetadata), .assistantDelta(nextDelta, nextMetadata)):
             return sameItem(previousMetadata, nextMetadata)
-                && previousDelta.role == nextDelta.role
-                && previousDelta.kind == nextDelta.kind
+                && previousDelta.canAppend(nextDelta)
         case let (.logDelta(previousDelta, previousMetadata), .logDelta(nextDelta, nextMetadata)):
             return sameItem(previousMetadata, nextMetadata)
                 && previousDelta.stream == nextDelta.stream
@@ -690,6 +835,7 @@ final class TerminalStreamStore {
             return previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && sameItem(previousMetadata, nextMetadata)
         default:

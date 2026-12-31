@@ -2,6 +2,16 @@ import Foundation
 
 // 历史状态只用于恢复消息，不合成实时完成事件或完成反馈。
 extension CodexAppServerSessionRuntime {
+    func agyHistoryPlan<Items: Sequence>(_ items: Items) -> TurnPlanSnapshot?
+    where Items.Element == [String: CodexAppServerJSONValue] {
+        guard runtimeProvider == "agy" else { return nil }
+        var latest: TurnPlanSnapshot?
+        for item in items where item["agyPlan"] != nil {
+            if let plan = TurnPlanSnapshot.agyItem(item) { latest = plan }
+        }
+        return latest
+    }
+
     func historyMessages(
         from thread: [String: CodexAppServerJSONValue],
         sessionID: SessionID,
@@ -218,6 +228,8 @@ extension CodexAppServerSessionRuntime {
             let completed = itemCompletedAt ?? completedAt
             return CodexHistoryMessage(id: messageID, role: "assistant", content: text, activityPayload: question?.activityPayload, createdAt: completed ?? itemCreatedAt ?? estimatedAt ?? startedAt, updatedAt: completed ?? liveSnapshotUpdatedAt, turnID: turnID, itemID: itemID, sendStatus: isStreaming ? .sending : .confirmed, timelineOrdinal: timelineOrdinal, isTimestampFallback: completed == nil && itemCreatedAt == nil && estimatedAt != nil)
         case "plan":
+            if runtimeProvider == "agy", CodexSubagentItemProjection.validID(turnID) != nil,
+               TurnPlanSnapshot.agyItem(item) != nil { return nil }
             guard let payload = ConversationActivityPayload(item: item) else {
                 return nil
             }

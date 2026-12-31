@@ -44,6 +44,9 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 | `github.com/skip2/go-qrcode` | `v0.0.0-20200617195104-da1b6568686e` | Go 运行时 |
 | `golang.org/x/image` | `v0.41.0` | Go 运行时 |
 | `golang.org/x/text` | `v0.37.0` | Go 间接依赖（未编入当前 `agentd`） |
+| `a2ui` | `bce719f454de76b5d2c9108f2eb76b180088e9ce` | iOS 运行时（Google A2UI Swift `v0.14.0+swift`） |
+| `swift-json-schema` | `0.13.2` | iOS 运行时（`a2ui` 间接依赖） |
+| `swift-collections` | `1.7.8` | iOS 运行时（`swift-json-schema` / `a2ui` 间接依赖） |
 | `swift-markdown` | `0.8.0` | iOS 运行时 |
 | `swift-markdown NOTICE` | `0.8.0` | iOS 运行时归属声明 |
 | `swift-cmark` | `0.8.0` | iOS 运行时 |
@@ -51,9 +54,10 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 | `swift-snapshot-testing` | `1.19.2` | iOS 测试 |
 | `swift-custom-dump` | `1.6.0` | iOS 测试 |
 | `xctest-dynamic-overlay` | `1.9.0` | iOS 测试 |
+| `Tailwind CSS Play CDN` | `3.4.17` | iOS 与 Mac Catalyst 本地 agy HTML 预览 |
 | `Simple Icons Linux / Tux SVG` | `16.27.0` | iOS 运行时资源 |
 | `Simple Icons DeepSeek SVG` | `16.27.0` | macOS 运行时资源 |
-| `@anthropic-ai/claude-agent-sdk` | `0.3.296` | Claude 适配器（Mac App 与 Windows 安装包内的 `mimi-claude-adapter`） |
+| `@anthropic-ai/claude-agent-sdk` | `0.3.353` | Claude 适配器（Mac App 与 Windows 安装包内的 `mimi-claude-adapter`） |
 | `zod` | `4.1.12` | Claude 适配器 |
 | `Bun runtime` | `1.2.22` | Claude 适配器单文件内嵌的运行时 |
 
@@ -72,8 +76,8 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 两个直接上游均为 BSD-3-Clause：
 
-- `github.com/tailscale/tailcat` v0.7.0：<https://github.com/tailscale/tailcat/blob/v0.7.0/LICENSE>
-- `tailscale.com`（提交 `a2263542f260`）：<https://github.com/tailscale/tailscale/blob/a2263542f260/LICENSE>
+- `github.com/tailscale/tailcat` v0.8.0：<https://github.com/tailscale/tailcat/blob/v0.8.0/LICENSE>
+- `tailscale.com`（提交 `6a92f86aceb2`）：<https://github.com/tailscale/tailscale/blob/6a92f86aceb2/LICENSE>
 
 许可证正文逐字取自 Go 模块代理分发、经 `experiments/tailcat/go.sum` 校验的模块源码；上述两个上游的正文已与 GitHub 对应版本的 LICENSE 文件核对一致。`golang.org/x/*` 与 `tailscale.com` 另附 PATENTS 专利授权文件，它不是再分发条件，未在此复制，见各模块源码。
 
@@ -81,56 +85,57 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 | 依赖 | 版本 | 许可证 | 编入的发布产物 |
 | --- | --- | --- | --- |
-| `Go standard library/runtime` | `go1.27.1` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `Go standard library/runtime` | `go1.27.4` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `filippo.io/edwards25519` | `v1.2.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/alexbrainman/sspi` | `v0.0.0-20250919150558-7d374ff0d59e` | BSD-3-Clause | Windows 安装包 sidecar |
 | `github.com/anmitsu/go-shlex` | `v0.0.0-20200514113438-38f4b401e2be` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/coder/websocket` | `v1.8.14` | ISC | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
-| `github.com/creachadair/msync` | `v0.8.1` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/coder/websocket` | `v1.8.15` | ISC | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/creachadair/msync` | `v0.10.1` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/creack/pty` | `v1.1.24` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架；正文见上文同版本条目 |
-| `github.com/dblohm7/wingoes` | `v0.0.0-20240119213807-a09d6be7affa` | BSD-3-Clause | Windows 安装包 sidecar |
-| `github.com/fxamacker/cbor/v2` | `v2.9.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/gaissmai/bart` | `v0.26.1` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/go-json-experiment/json` | `v0.0.0-20260623181947-01eb4420fa68` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/dblohm7/wingoes` | `v0.0.0-20260526185140-fb298caac7ca` | BSD-3-Clause | Windows 安装包 sidecar |
+| `github.com/fxamacker/cbor/v2` | `v2.9.3` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/gaissmai/bart` | `v0.29.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/go-json-experiment/json` | `v0.0.0-20260820222146-c27c302e5fc3` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/godbus/dbus/v5` | `v5.2.2` | BSD-2-Clause | Linux 归档 sidecar；正文见上文同版本条目 |
 | `github.com/golang/groupcache` | `v0.0.0-20241129210726-2c02b8208cf8` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/google/btree` | `v1.1.3` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/hdevalence/ed25519consensus` | `v0.2.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/jsimonetti/rtnetlink` | `v1.4.1` | MIT | Linux 归档 sidecar |
-| `github.com/klauspost/compress` | `v1.19.1` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/jsimonetti/rtnetlink` | `v1.4.2` | MIT | Linux 归档 sidecar |
+| `github.com/klauspost/compress` | `v1.20.2` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/kr/fs` | `v0.1.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/mdlayher/netlink` | `v1.7.3-0.20250113171957-fbb4dce95f42` | MIT | Linux 归档 sidecar |
-| `github.com/mdlayher/socket` | `v0.5.1` | MIT | Linux 归档 sidecar |
+| `github.com/mdlayher/netlink` | `v1.11.2` | MIT | Linux 归档 sidecar |
+| `github.com/mdlayher/socket` | `v0.7.0` | MIT | Linux 归档 sidecar |
 | `github.com/mitchellh/go-ps` | `v1.0.0` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
-| `github.com/pires/go-proxyproto` | `v0.8.1` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/pkg/sftp` | `v1.13.6` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/safchain/ethtool` | `v0.3.0` | Apache-2.0 | Linux 归档 sidecar |
+| `github.com/pires/go-proxyproto` | `v0.15.0` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/pkg/sftp` | `v1.13.11` | BSD-2-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/safchain/ethtool` | `v0.7.0` | Apache-2.0 | Linux 归档 sidecar |
 | `github.com/tailscale/certstore` | `v0.1.1-0.20260409135935-3638fb84b77d` | MIT | Windows 安装包 sidecar |
-| `github.com/tailscale/gliderssh` | `v0.3.4-0.20260716005906-1a0f895faf28` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/gliderssh` | `v0.3.4-0.20261026144310-31f7cf365d3a` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `github.com/tailscale/go-winio` | `v0.0.0-20231025203758-c4f33415bf55` | MIT | Windows 安装包 sidecar |
-| `github.com/tailscale/hujson` | `v0.0.0-20260302212456-ecc657c15afd` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
+| `github.com/tailscale/hujson` | `v0.0.0-20260727124030-b80ff77dac4f` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar |
 | `github.com/tailscale/peercred` | `v0.0.0-20250107143737-35a0c7bd7edc` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
-| `github.com/tailscale/tailcat` | `v0.7.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/tailscale/web-client-prebuilt` | `v0.0.0-20250124233751-d4cd19a26976` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/tailscale/wireguard-go` | `v0.0.0-20260911194433-e3222a3340cd` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/u-root/u-root` | `v0.14.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
+| `github.com/tailscale/tailcat` | `v0.8.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/web-client-prebuilt` | `v0.0.0-20260917222731-e0ed2d0d0fea` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/tailscale/wireguard-go` | `v0.0.0-20261117232807-a1800e9c5305` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/u-root/u-root` | `v0.16.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架 |
 | `github.com/x448/float16` | `v0.8.4` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `go4.org/mem` | `v0.0.0-20240501181205-ae6ca9944745` | Apache-2.0 | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `go4.org/netipx` | `v0.0.0-20260823151212-3075585bcbeb` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/crypto` | `v0.57.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/exp` | `v0.0.0-20260410095643-746e56fc9e2f` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/crypto` | `v0.59.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/exp` | `v0.0.0-20260908205506-85c1c2202aba` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `golang.org/x/mobile` | `v0.0.0-20260821190718-4776eadac327` | BSD-3-Clause | iOS App 框架 |
-| `golang.org/x/net` | `v0.59.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/sync` | `v0.23.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/sys` | `v0.48.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/term` | `v0.46.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/text` | `v0.42.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `golang.org/x/time` | `v0.15.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/net` | `v0.62.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/sync` | `v0.25.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/sys` | `v0.50.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/term` | `v0.48.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/text` | `v0.44.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `golang.org/x/time` | `v0.16.0` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
 | `golang.zx2c4.com/wintun` | `v0.0.0-20230126152724-0fa3db229ce2` | MIT | Windows 安装包 sidecar |
-| `golang.zx2c4.com/wireguard/windows` | `v0.5.3` | MIT | Windows 安装包 sidecar |
-| `gvisor.dev/gvisor` | `v0.0.0-20260915211658-a6f909f08a72` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `tailscale.com` | `v1.103.0-pre.0.20260916030321-a2263542f260` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
-| `github.com/klauspost/compress/internal/snapref/LICENSE` | `v1.19.1` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
-| `github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt` | `v1.19.1` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
+| `golang.zx2c4.com/wireguard/windows` | `v1.0.1` | MIT | Windows 安装包 sidecar |
+| `gvisor.dev/gvisor` | `v0.0.0-20261117040555-0303b2605d5e` | Apache-2.0 / BSD-3-Clause / MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `tailscale.com` | `v1.105.0-pre.0.20261118173401-6a92f86aceb2` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架 |
+| `github.com/klauspost/compress/internal/snapref/LICENSE` | `v1.20.2` | BSD-3-Clause | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
+| `github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt` | `v1.20.2` | MIT | Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架（模块子目录自带的许可证） |
 
 ## 公共领域视觉素材
 
@@ -159,7 +164,50 @@ Go 依赖版本以 `go.mod`、`go.sum` 为准；源码树包含 iOS 客户端时
 
 公共领域状态仅覆盖本节列出的名画图像，不覆盖 App 内的其他角色资源；The Met 的名称和链接仅用于来源记录，不表示其为本产品背书。
 
+## macOS 工作区航天照片
+
+照片来自 [NASA Image and Video Library](https://images.nasa.gov/)。App 仅在本地取景显示，未改绘原片。照片中的机构标志归相应权利人所有。NASA 及摄影者未为本产品背书。另见 [NASA 影像使用指南](https://www.nasa.gov/nasa-brand-center/images-and-media/)。
+
+| 资源 | 任务及署名 | 影像记录 |
+| --- | --- | --- |
+| OrbitRollout | STS-117 · NASA / Kim Shiflett | [KSC-07pd0395](https://images.nasa.gov/details/KSC-07pd0395) |
+| OrbitMoonlit | STS-86 · NASA / Kennedy Space Center | [KSC-97PC1249](https://images.nasa.gov/details/KSC-97PC1249) |
+| OrbitHorizon | STS-130 · NASA / Johnson Space Center | [ISS022-E-062674](https://images.nasa.gov/details/iss022e062674) |
+| OrbitAtlantis | STS-129 · NASA / Nicole Stott | [ISS021-E-030517](https://images.nasa.gov/details/iss021e030517) |
+| OrbitBahamas | STS-135 · NASA / Ron Garan | [ISS028-E-015815](https://images.nasa.gov/details/iss028e015815) |
+| OrbitDiscovery | STS-131 · NASA / Johnson Space Center | [ISS023-E-022356](https://images.nasa.gov/details/iss023e022356) |
+| OrbitHarmony | STS-120 · NASA / Johnson Space Center | [ISS016-E-006327](https://images.nasa.gov/details/iss016e006327) |
+| OrbitNightFlight | STS-135 · NASA / Johnson Space Center | [ISS028-E-015561](https://images.nasa.gov/details/iss028e015561) |
+
 ## 许可证正文
+
+### Tailwind CSS Play CDN 3.4.17
+
+[官方运行时](https://cdn.tailwindcss.com/3.4.17)随 iOS 和 Mac Catalyst 应用分发，仅用于预览 agy 的 HTML。文件保留了原始版权声明。对应的 [Tailwind CSS 许可证](https://github.com/tailwindlabs/tailwindcss/blob/v3.4.17/LICENSE)如下。
+
+```text
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ### Go standard library/runtime go1.25.0
 
@@ -1762,6 +1810,486 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+### a2ui bce719f454de76b5d2c9108f2eb76b180088e9ce
+
+使用范围：iOS 运行时（Google A2UI Swift `v0.14.0+swift`）
+
+```text
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+--------------------------------------------------------------------------------
+The file eval/bin/transcrypt is licensed under the MIT License:
+
+Copyright (c) 2019-2025 James Murty <james@murty.co>
+Copyright (c) 2014-2020 Aaron Bull Schaefer <aaron@elasticdog.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+--------------------------------------------------------------------------------
+```
+
+### swift-json-schema 0.13.2
+
+使用范围：iOS 运行时（`a2ui` 间接依赖）
+
+```text
+MIT License
+
+Copyright (c) 2024 Austin Evans
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### swift-collections 1.7.8
+
+使用范围：iOS 运行时（`swift-json-schema` / `a2ui` 间接依赖）
+
+```text
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+    1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+    2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+    3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+    4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+    5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+    6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+    7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+    8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+    9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+    END OF TERMS AND CONDITIONS
+
+    APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+    Copyright [yyyy] [name of copyright owner]
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+
+
+## Runtime Library Exception to the Apache 2.0 License: ##
+
+
+    As an exception, if you use this Software to compile your source code and
+    portions of this Software are embedded into the binary product as a result,
+    you may redistribute such product without providing attribution as would
+    otherwise be required by Sections 4(a), 4(b) and 4(d) of the License.
+```
+
 ### swift-markdown 0.8.0
 
 使用范围：iOS 运行时
@@ -2567,7 +3095,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### @anthropic-ai/claude-agent-sdk 0.3.296
+### @anthropic-ai/claude-agent-sdk 0.3.353
 
 Anthropic 专有许可，不是开源许可；随安装包正式发布前由维护者确认许可（#660）。适配器只驱动用户自己安装、未修改的 Claude Code，由用户用自己的账号登录，不读取 Claude 的登录凭据。
 
@@ -2607,7 +3135,7 @@ SOFTWARE.
 
 ## Tailcat 连接组件许可证正文
 
-### Go standard library/runtime go1.27.1
+### Go standard library/runtime go1.27.4
 
 使用范围：Tailcat 组件的 Go 运行时（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2675,6 +3203,40 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+### github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e
+
+使用范围：Tailcat（Windows 安装包 sidecar）
+
+```text
+Copyright (c) 2012 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
@@ -2702,9 +3264,9 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/coder/websocket v1.8.14
+### github.com/coder/websocket v1.8.15
 
-使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar）
+使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
 ```text
 Copyright (c) 2025 Coder
@@ -2722,7 +3284,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-### github.com/creachadair/msync v0.8.1
+### github.com/creachadair/msync v0.10.1
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2755,7 +3317,7 @@ IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
 OF SUCH DAMAGE.
 ```
 
-### github.com/dblohm7/wingoes v0.0.0-20240119213807-a09d6be7affa
+### github.com/dblohm7/wingoes v0.0.0-20260526185140-fb298caac7ca
 
 使用范围：Tailcat（Windows 安装包 sidecar）
 
@@ -2791,7 +3353,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/fxamacker/cbor/v2 v2.9.0
+### github.com/fxamacker/cbor/v2 v2.9.3
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -2819,14 +3381,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/gaissmai/bart v0.26.1
+### github.com/gaissmai/bart v0.29.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
 ```text
 MIT License
 
-Copyright (c) 2024 Karl Gaissmaier
+Copyright (c) 2026 Karl Gaissmaier
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2847,7 +3409,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/go-json-experiment/json v0.0.0-20260623181947-01eb4420fa68
+### github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3323,7 +3885,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/jsimonetti/rtnetlink v1.4.1
+### github.com/jsimonetti/rtnetlink v1.4.2
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -3340,7 +3902,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/klauspost/compress v1.19.1
+### github.com/klauspost/compress v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3685,14 +4247,14 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/mdlayher/netlink v1.7.3-0.20250113171957-fbb4dce95f42
+### github.com/mdlayher/netlink v1.11.2
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
 ```text
 # MIT License
 
-Copyright (C) 2016-2022 Matt Layher
+Copyright (C) 2016-2026 Matt Layher
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -3701,7 +4263,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### github.com/mdlayher/socket v0.5.1
+### github.com/mdlayher/socket v0.7.0
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -3745,7 +4307,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### github.com/pires/go-proxyproto v0.8.1
+### github.com/pires/go-proxyproto v0.15.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3953,7 +4515,7 @@ THE SOFTWARE.
    limitations under the License.
 ```
 
-### github.com/pkg/sftp v1.13.6
+### github.com/pkg/sftp v1.13.11
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -3969,7 +4531,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/safchain/ethtool v0.3.0
+### github.com/safchain/ethtool v0.7.0
 
 使用范围：Tailcat（Linux 归档 sidecar）
 
@@ -4162,7 +4724,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
       same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright {yyyy} {name of copyright owner}
+   Copyright (c) 2015 The Ethtool Authors
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -4205,7 +4767,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/tailscale/gliderssh v0.3.4-0.20260716005906-1a0f895faf28
+### github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4267,7 +4829,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/tailscale/hujson v0.0.0-20260302212456-ecc657c15afd
+### github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar）
 
@@ -4337,7 +4899,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/tailcat v0.7.0
+### github.com/tailscale/tailcat v0.8.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4372,7 +4934,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976
+### github.com/tailscale/web-client-prebuilt v0.0.0-20260917222731-e0ed2d0d0fea
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4407,7 +4969,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/tailscale/wireguard-go v0.0.0-20260911194433-e3222a3340cd
+### github.com/tailscale/wireguard-go v0.0.0-20261117232807-a1800e9c5305
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4431,7 +4993,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### github.com/u-root/u-root v0.14.0
+### github.com/u-root/u-root v0.16.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、iOS App 框架）
 
@@ -4737,7 +5299,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/crypto v0.57.0
+### golang.org/x/crypto v0.59.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4771,7 +5333,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/exp v0.0.0-20260410095643-746e56fc9e2f
+### golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4839,7 +5401,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/net v0.59.0
+### golang.org/x/net v0.62.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4873,7 +5435,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/sync v0.23.0
+### golang.org/x/sync v0.25.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4907,7 +5469,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/sys v0.48.0
+### golang.org/x/sys v0.50.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4941,7 +5503,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/term v0.46.0
+### golang.org/x/term v0.48.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -4975,7 +5537,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/text v0.42.0
+### golang.org/x/text v0.44.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5009,7 +5571,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### golang.org/x/time v0.15.0
+### golang.org/x/time v0.16.0
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5067,12 +5629,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### golang.zx2c4.com/wireguard/windows v0.5.3
+### golang.zx2c4.com/wireguard/windows v1.0.1
 
 使用范围：Tailcat（Windows 安装包 sidecar）
 
 ```text
-Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+Copyright (C) 2018-2026 WireGuard LLC. All Rights Reserved.
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the "Software"),
@@ -5093,7 +5655,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### gvisor.dev/gvisor v0.0.0-20260915211658-a6f909f08a72
+### gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5354,7 +5916,7 @@ Some files carry the "BSD" license, noted at the top of each file:
    POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### tailscale.com v1.103.0-pre.0.20260916030321-a2263542f260
+### tailscale.com v1.105.0-pre.0.20261118173401-6a92f86aceb2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架）
 
@@ -5389,7 +5951,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/klauspost/compress/internal/snapref/LICENSE v1.19.1
+### github.com/klauspost/compress/internal/snapref/LICENSE v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架），模块内被编入的子目录自带的许可证
 
@@ -5423,7 +5985,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt v1.19.1
+### github.com/klauspost/compress/zstd/internal/xxhash/LICENSE.txt v1.20.2
 
 使用范围：Tailcat（Mac 安装包 sidecar、Linux 归档 sidecar、Windows 安装包 sidecar、iOS App 框架），模块内被编入的子目录自带的许可证
 

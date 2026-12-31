@@ -108,6 +108,29 @@ actor HarnessSessionRuntime {
         var attemptID: String?
     }
 
+    /// 单次事件驱动取帧结果。
+    ///
+    /// 由 `HarnessSessionRuntime` 在 actor 内原子判定丢帧、缓冲、订阅存续与连接代次，
+    /// 避免消费端通过 `Task.sleep` 轮询拼凑状态。
+    enum StreamFrameDelivery {
+        /// 正常按 FIFO 顺序取到一帧载体。
+        case frame(HarnessCarrierFrame)
+        /// 本地有界缓冲发生过溢出，连续性已破坏，必须重建订阅。
+        case continuityLost(dropped: Int)
+        /// 连接已断开/换代，或订阅已取消/结束且缓冲已排空。
+        case closed
+    }
+
+    /// 单次批量取帧结果（用于高频流减少跨 actor 往返）。
+    enum StreamFrameBatchDelivery {
+        /// 按 FIFO 顺序取到的一批载体帧（非空）。
+        case frames([HarnessCarrierFrame])
+        /// 本地有界缓冲发生过溢出，连续性已破坏，必须重建订阅。
+        case continuityLost(dropped: Int)
+        /// 连接已断开/换代，或订阅已取消/结束且缓冲已排空。
+        case closed
+    }
+
     // MARK: - 状态
 
     private var configuration: Configuration
@@ -120,12 +143,19 @@ actor HarnessSessionRuntime {
     /// ready 帧所在代次。只记代次，不记 clientId。
     private(set) var readyGeneration: UInt64?
 
+    private struct FrameWaiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<StreamFrameDelivery, Error>
+    }
+
     private struct Subscription {
         var endpoint: String
         var generation: UInt64
         var buffer: HarnessStreamBuffer
         /// 已收到载体 end。此后不再收新帧，但必须等消费者读走 end 才真正删除。
         var isEnded = false
+        /// 缓冲为空时挂起等待到达/溢出/关闭的消费者续体队列（按 FIFO 唤醒）。
+        var waiters: [FrameWaiter] = []
     }
 
     private var subscriptions: [String: Subscription] = [:]
@@ -135,17 +165,33 @@ actor HarnessSessionRuntime {
 
     private var readerTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    /// 在途建连。合并在途请求，避免同一连接出现两个 reader 与两个心跳。
-    private var connectTask: Task<UInt64, Error>?
-    /// 在途建连的序号，用于"只清自己那一次"。
-    private var connectSequence: UInt64 = 0
+    /// 同一个传输最多有一次在途建连。换宿主可以使用另一个传输，回切则仍须等旧尝试清理。
+    private struct ConnectionAttempt {
+        let lifecycle: UInt64
+        let task: Task<UInt64, Error>
+    }
+    private var connectAttempts: [ObjectIdentifier: ConnectionAttempt] = [:]
+    private struct TransportRetirement {
+        let generation: UInt64
+        let task: Task<Void, Never>
+    }
+    private var transportRetirement: TransportRetirement?
     private var rpcSequence: UInt64 = 0
     private var streamSequence: UInt64 = 0
+    private var waiterSequence: UInt64 = 0
 
     init(configuration: Configuration, transports: TransportPair) {
         self.configuration = configuration
         self.rpcTransport = transports.rpc
         self.streamTransport = transports.stream
+    }
+
+    deinit {
+        for subscription in subscriptions.values {
+            for waiter in subscription.waiters {
+                waiter.continuation.resume(returning: .closed)
+            }
+        }
     }
 
     // MARK: - 连接
@@ -167,46 +213,59 @@ actor HarnessSessionRuntime {
     /// 不一致就丢弃结果并释放资源，不发布在线状态。
     @discardableResult
     func connect() async throws -> UInt64 {
+        // 代次先退休，物理关闭随后完成。恢复必须等到传输不再持有旧 Socket。
+        while let retirement = transportRetirement {
+            await waitForTransportRetirement(retirement)
+            try Task.checkCancellation()
+        }
         if isConnected { return connectionGeneration }
 
         // 已有一次建连在途：等它，并返回**它产生的代次**。
         // 返回自己当时读到的 `connectionGeneration` 是错的——那时它还没被推进，
         // 调用方会拿到一个不属于任何连接的旧值。
-        if let inFlight = connectTask {
-            return try await inFlight.value
+        let transport = streamTransport
+        let transportID = ObjectIdentifier(transport)
+        if let inFlight = connectAttempts[transportID] {
+            guard inFlight.lifecycle == connectionGeneration else { throw HarnessTransportError.closed }
+            let generation = try await inFlight.task.value
+            guard isCurrent(generation: generation) else { throw HarnessTransportError.closed }
+            return generation
         }
 
         // 生命周期标识：任何退役都会推进它，用来判断"这次建连还算不算数"。
         let lifecycle = connectionGeneration
-        connectSequence &+= 1
-        let sequence = connectSequence
         let task = Task { [weak self] () throws -> UInt64 in
             guard let self else { throw HarnessTransportError.cancelled }
-            return try await self.performConnect(lifecycle: lifecycle)
+            return try await self.performConnect(lifecycle: lifecycle, transport: transport)
         }
-        connectTask = task
-        defer {
-            // 只清自己那一次：期间可能有新调用已经登记了新的在途任务。
-            if connectSequence == sequence { connectTask = nil }
-        }
-        return try await task.value
+        connectAttempts[transportID] = ConnectionAttempt(lifecycle: lifecycle, task: task)
+        defer { connectAttempts.removeValue(forKey: transportID) }
+        let generation = try await task.value
+        guard isCurrent(generation: generation) else { throw HarnessTransportError.closed }
+        return generation
     }
 
     /// 真正执行一次建连。抽出来是为了让"在途任务返回它产生的代次"成为可能——
     /// 合并在途请求时，等待者必须拿到同一个结果，而不是各自再算一遍。
-    private func performConnect(lifecycle: UInt64) async throws -> UInt64 {
+    private func performConnect(lifecycle: UInt64, transport: HarnessStreamTransport) async throws -> UInt64 {
         do {
-            try await streamTransport.connect()
-        } catch let error as HarnessTransportError {
-            record(.transport(error))
-            recoveryAction = Self.action(for: error)
+            try await transport.connect()
+        } catch {
+            guard connectionGeneration == lifecycle else {
+                await transport.close()
+                throw HarnessTransportError.closed
+            }
+            if let error = error as? HarnessTransportError {
+                record(.transport(error))
+                recoveryAction = Self.action(for: error)
+            }
             throw error
         }
 
         // 等待期间发生过退役（切 host / 断连）：这次建连属于上一代，丢弃。
         // 不能写 isConnected——那会让旧调用的迟到结果复活已退役的状态。
         guard connectionGeneration == lifecycle else {
-            await streamTransport.close()
+            await transport.close()
             throw HarnessTransportError.closed
         }
 
@@ -223,10 +282,7 @@ actor HarnessSessionRuntime {
     /// 先拆旧连接再换配置：顺序反过来会出现"配置已是新 host、连接还是旧 host"的窗口，
     /// 这个窗口里发出的请求会带着新 token 打到旧 host 上。
     func switchHost(to configuration: Configuration, transports: TransportPair) async {
-        await teardown(recordReason: nil)
-        self.configuration = configuration
-        self.rpcTransport = transports.rpc
-        self.streamTransport = transports.stream
+        await teardown(recordReason: nil, replacement: (configuration, transports))
     }
 
     /// 幂等关闭。
@@ -234,11 +290,21 @@ actor HarnessSessionRuntime {
         await teardown(recordReason: nil)
     }
 
-    private func teardown(recordReason: HarnessTransportError?) async {
+    /// 宿主事件流只允许绑定一个载体连接。流结束后即使还未读到 Socket EOF，
+    /// 下一次订阅也必须建立新连接。迟到的旧流回调不能关闭已重连的载体。
+    func retireHostEventsConnection(expectedGeneration: UInt64) async {
+        await teardownIfCurrent(generation: expectedGeneration, recordReason: nil)
+    }
+
+    private func teardown(
+        recordReason: HarnessTransportError?,
+        replacement: (Configuration, TransportPair)? = nil
+    ) async {
         // 代次先自增：任何仍在途的旧帧从这一刻起就失去归属。
         // 在途建连也据此判断自己已失效（见 `connect`）。
         connectionGeneration &+= 1
         isConnected = false
+        connectAttempts[ObjectIdentifier(streamTransport)]?.task.cancel()
         readyGeneration = nil
         readerTask?.cancel()
         readerTask = nil
@@ -249,9 +315,36 @@ actor HarnessSessionRuntime {
             // 链路层失败才允许重连；分类在这里落定，调用方不必自己再判一遍。
             recoveryAction = Self.action(for: recordReason)
         }
+        let retiredSubscriptions = subscriptions
         subscriptions.removeAll()
+        for subscription in retiredSubscriptions.values {
+            finishWaiters(subscription.waiters, with: .closed)
+        }
         inFlightRPCIDs.removeAll()
+        let generation = connectionGeneration
+        let prior = transportRetirement?.task
+        let task = Task { [weak self] in
+            await prior?.value
+            guard let self else { return }
+            await self.closeAndReplaceTransport(replacement)
+        }
+        let retirement = TransportRetirement(generation: generation, task: task)
+        transportRetirement = retirement
+        await waitForTransportRetirement(retirement)
+    }
+
+    private func closeAndReplaceTransport(_ replacement: (Configuration, TransportPair)?) async {
         await streamTransport.close()
+        if let (configuration, transports) = replacement {
+            self.configuration = configuration
+            self.rpcTransport = transports.rpc
+            self.streamTransport = transports.stream
+        }
+    }
+
+    private func waitForTransportRetirement(_ retirement: TransportRetirement) async {
+        await retirement.task.value
+        if transportRetirement?.generation == retirement.generation { transportRetirement = nil }
     }
 
     private func startReader(generation: UInt64) {
@@ -341,23 +434,34 @@ actor HarnessSessionRuntime {
     // MARK: - 订阅
 
     /// 声明一条订阅。`args` 用原生形参对象（follow 用 `HarnessFollowTarget.argsValue`）。
-    func openStream(streamID: String, endpoint: String, args: HarnessJSONValue? = nil) async throws {
+    func openStream(
+        streamID: String,
+        endpoint: String,
+        args: HarnessJSONValue? = nil,
+        expectedGeneration: UInt64? = nil
+    ) async throws {
         guard subscriptions[streamID] == nil else {
             throw HarnessTransportError.rejected(status: 0, message: "streamId is already in use")
         }
-        if !isConnected {
+        if let expectedGeneration {
+            guard isCurrent(generation: expectedGeneration) else { throw HarnessTransportError.closed }
+        } else if !isConnected {
             try await connect()
         }
+        let openedGeneration = connectionGeneration
         subscriptions[streamID] = Subscription(
             endpoint: endpoint,
-            generation: connectionGeneration,
+            generation: openedGeneration,
             buffer: HarnessStreamBuffer(capacity: configuration.bufferCapacity),
             isEnded: false
         )
         do {
             try await streamTransport.send(.open(streamID: streamID, endpoint: endpoint, args: args))
         } catch {
-            subscriptions[streamID] = nil
+            if subscriptions[streamID]?.generation == openedGeneration,
+               let removed = subscriptions.removeValue(forKey: streamID) {
+                finishWaiters(removed.waiters, with: .closed)
+            }
             if let typed = error as? HarnessTransportError {
                 record(.transport(typed))
                 recoveryAction = Self.action(for: typed)
@@ -368,7 +472,8 @@ actor HarnessSessionRuntime {
 
     /// 退订。对不存在的订阅是空操作——客户端与中继对"谁先发现流已结束"本来就有竞态。
     func cancelStream(streamID: String) async {
-        guard subscriptions.removeValue(forKey: streamID) != nil else { return }
+        guard let removed = subscriptions.removeValue(forKey: streamID) else { return }
+        finishWaiters(removed.waiters, with: .closed)
         try? await streamTransport.send(.cancel(streamID: streamID))
     }
 
@@ -408,11 +513,204 @@ actor HarnessSessionRuntime {
         guard var subscription = subscriptions[streamID] else { return nil }
         let frame = subscription.buffer.dequeue()
         if subscription.isEnded, subscription.buffer.frames.isEmpty {
+            let remainingWaiters = subscription.waiters
             subscriptions[streamID] = nil
+            finishWaiters(remainingWaiters, with: .closed)
         } else {
             subscriptions[streamID] = subscription
         }
         return frame
+    }
+
+    /// 事件驱动地等待下一帧到达、缓冲溢出或连接/订阅关闭。
+    ///
+    /// 严格受 `expectedGeneration` 租约约束：换代、断连、退订、流结束或调用方任务取消时
+    /// 均统一唤醒续体，不会泄漏等待者，也不再需要 `Task.sleep` 轮询。
+    func nextFrame(
+        streamID: String,
+        expectedGeneration: UInt64
+    ) async throws -> StreamFrameDelivery {
+        try Task.checkCancellation()
+        if let immediate = immediateDelivery(streamID: streamID, expectedGeneration: expectedGeneration) {
+            return immediate
+        }
+        let waiterID = nextWaiterID()
+        return try await withTaskCancellationHandler {
+            try await self.suspendForNextFrame(
+                streamID: streamID,
+                expectedGeneration: expectedGeneration,
+                waiterID: waiterID
+            )
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(
+                    streamID: streamID,
+                    expectedGeneration: expectedGeneration,
+                    waiterID: waiterID
+                )
+            }
+        }
+    }
+
+    /// 事件驱动地批量取出当前已到达的帧；缓冲为空时挂起等待第一帧到达或终态唤醒。
+    func nextFrameBatch(
+        streamID: String,
+        expectedGeneration: UInt64,
+        maxCount: Int = 64
+    ) async throws -> StreamFrameBatchDelivery {
+        try Task.checkCancellation()
+        if let immediate = immediateBatchDelivery(
+            streamID: streamID,
+            expectedGeneration: expectedGeneration,
+            maxCount: maxCount
+        ) {
+            return immediate
+        }
+        switch try await nextFrame(streamID: streamID, expectedGeneration: expectedGeneration) {
+        case .frame(let frame):
+            return .frames([frame])
+        case .continuityLost(let dropped):
+            return .continuityLost(dropped: dropped)
+        case .closed:
+            return .closed
+        }
+    }
+
+    /// 当前挂起在该订阅上的等待者数量（用于确定性测试验证无轮询、无续体泄漏）。
+    func pendingWaiterCount(streamID: String) -> Int {
+        subscriptions[streamID]?.waiters.count ?? 0
+    }
+
+    /// 所有订阅上挂起等待者总数（teardown / cancel 后必须归零）。
+    func totalPendingWaiterCount() -> Int {
+        subscriptions.values.reduce(0) { $0 + $1.waiters.count }
+    }
+
+    private func immediateDelivery(
+        streamID: String,
+        expectedGeneration: UInt64
+    ) -> StreamFrameDelivery? {
+        guard var subscription = subscriptions[streamID],
+              subscription.generation == expectedGeneration else {
+            return .closed
+        }
+        if subscription.buffer.dropped > 0 {
+            return .continuityLost(dropped: subscription.buffer.dropped)
+        }
+        if let frame = subscription.buffer.dequeue() {
+            if subscription.isEnded, subscription.buffer.frames.isEmpty {
+                let remainingWaiters = subscription.waiters
+                subscriptions[streamID] = nil
+                finishWaiters(remainingWaiters, with: .closed)
+            } else {
+                subscriptions[streamID] = subscription
+            }
+            return .frame(frame)
+        }
+        guard isCurrent(generation: expectedGeneration), !subscription.isEnded else {
+            if subscription.isEnded {
+                let remainingWaiters = subscription.waiters
+                subscriptions[streamID] = nil
+                finishWaiters(remainingWaiters, with: .closed)
+            }
+            return .closed
+        }
+        return nil
+    }
+
+    private func immediateBatchDelivery(
+        streamID: String,
+        expectedGeneration: UInt64,
+        maxCount: Int
+    ) -> StreamFrameBatchDelivery? {
+        guard var subscription = subscriptions[streamID],
+              subscription.generation == expectedGeneration else {
+            return .closed
+        }
+        if subscription.buffer.dropped > 0 {
+            return .continuityLost(dropped: subscription.buffer.dropped)
+        }
+        if !subscription.buffer.frames.isEmpty {
+            let limit = max(1, maxCount)
+            var drained: [HarnessCarrierFrame] = []
+            drained.reserveCapacity(min(limit, subscription.buffer.frames.count))
+            while drained.count < limit, let frame = subscription.buffer.dequeue() {
+                drained.append(frame)
+            }
+            if subscription.isEnded, subscription.buffer.frames.isEmpty {
+                let remainingWaiters = subscription.waiters
+                subscriptions[streamID] = nil
+                finishWaiters(remainingWaiters, with: .closed)
+            } else {
+                subscriptions[streamID] = subscription
+            }
+            return .frames(drained)
+        }
+        guard isCurrent(generation: expectedGeneration), !subscription.isEnded else {
+            if subscription.isEnded {
+                let remainingWaiters = subscription.waiters
+                subscriptions[streamID] = nil
+                finishWaiters(remainingWaiters, with: .closed)
+            }
+            return .closed
+        }
+        return nil
+    }
+
+    private func suspendForNextFrame(
+        streamID: String,
+        expectedGeneration: UInt64,
+        waiterID: UInt64
+    ) async throws -> StreamFrameDelivery {
+        try Task.checkCancellation()
+        if let immediate = immediateDelivery(streamID: streamID, expectedGeneration: expectedGeneration) {
+            return immediate
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            if let immediate = immediateDelivery(streamID: streamID, expectedGeneration: expectedGeneration) {
+                continuation.resume(returning: immediate)
+                return
+            }
+            guard var subscription = subscriptions[streamID],
+                  subscription.generation == expectedGeneration,
+                  isCurrent(generation: expectedGeneration),
+                  !subscription.isEnded else {
+                continuation.resume(returning: .closed)
+                return
+            }
+            subscription.waiters.append(FrameWaiter(id: waiterID, continuation: continuation))
+            subscriptions[streamID] = subscription
+        }
+    }
+
+    private func cancelWaiter(
+        streamID: String,
+        expectedGeneration: UInt64,
+        waiterID: UInt64
+    ) {
+        guard var subscription = subscriptions[streamID],
+              subscription.generation == expectedGeneration,
+              let index = subscription.waiters.firstIndex(where: { $0.id == waiterID }) else {
+            return
+        }
+        let waiter = subscription.waiters.remove(at: index)
+        subscriptions[streamID] = subscription
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func finishWaiters(_ waiters: [FrameWaiter], with delivery: StreamFrameDelivery) {
+        for waiter in waiters {
+            waiter.continuation.resume(returning: delivery)
+        }
+    }
+
+    private func nextWaiterID() -> UInt64 {
+        waiterSequence &+= 1
+        return waiterSequence
     }
 
     func openStreamIDs() -> [String] {
@@ -513,24 +811,86 @@ actor HarnessSessionRuntime {
                     return
                 }
             }
-            if subscription.buffer.enqueue(frame) {
-                // 溢出立刻记诊断：读得慢的消费方不会来 poll，把信号挂在消费路径上
-                // 等于永远发不出来。dropped 是单调累计，所以这里报的是"一共漏了多少"。
-                record(.slowConsumer(
-                    streamID: decoded.streamID,
-                    dropped: subscription.buffer.dropped
-                ))
-            }
+            deliver(
+                frame,
+                to: &subscription,
+                streamID: decoded.streamID,
+                recordSlowConsumer: true
+            )
 
         case .carrierError:
             // 载体层错误是流的真实原因，必须投递给消费方，不能吞成"没有帧"。
-            subscription.buffer.enqueue(frame)
+            deliver(
+                frame,
+                to: &subscription,
+                streamID: decoded.streamID,
+                recordSlowConsumer: false
+            )
 
         case .carrierEnd:
-            subscription.buffer.enqueue(frame)
             subscription.isEnded = true
+            deliver(
+                frame,
+                to: &subscription,
+                streamID: decoded.streamID,
+                recordSlowConsumer: false
+            )
+            if !subscription.waiters.isEmpty {
+                let remaining = subscription.waiters
+                subscription.waiters.removeAll()
+                finishWaiters(remaining, with: .closed)
+            }
+            if subscription.buffer.frames.isEmpty {
+                subscriptions[decoded.streamID] = nil
+                return
+            }
         }
         subscriptions[decoded.streamID] = subscription
+    }
+
+    /// 将单帧交给等待者或压入有界缓冲；溢出时立即记录诊断并唤醒所有等待者。
+    private func deliver(
+        _ frame: HarnessCarrierFrame,
+        to subscription: inout Subscription,
+        streamID: String,
+        recordSlowConsumer: Bool
+    ) {
+        if subscription.buffer.dropped > 0 {
+            let overflowed = subscription.buffer.enqueue(frame)
+            if recordSlowConsumer && overflowed {
+                record(.slowConsumer(
+                    streamID: streamID,
+                    dropped: subscription.buffer.dropped
+                ))
+            }
+            if !subscription.waiters.isEmpty {
+                let waiters = subscription.waiters
+                subscription.waiters.removeAll()
+                finishWaiters(waiters, with: .continuityLost(dropped: subscription.buffer.dropped))
+            }
+            return
+        }
+        if subscription.buffer.frames.isEmpty, !subscription.waiters.isEmpty {
+            let waiter = subscription.waiters.removeFirst()
+            waiter.continuation.resume(returning: .frame(frame))
+            return
+        }
+        let overflowed = subscription.buffer.enqueue(frame)
+        if overflowed {
+            if recordSlowConsumer {
+                // 溢出立刻记诊断：读得慢的消费方不会来 poll，把信号挂在消费路径上
+                // 等于永远发不出来。dropped 是单调累计，所以这里报的是"一共漏了多少"。
+                record(.slowConsumer(
+                    streamID: streamID,
+                    dropped: subscription.buffer.dropped
+                ))
+            }
+            if !subscription.waiters.isEmpty {
+                let waiters = subscription.waiters
+                subscription.waiters.removeAll()
+                finishWaiters(waiters, with: .continuityLost(dropped: subscription.buffer.dropped))
+            }
+        }
     }
 
     // MARK: - 分类

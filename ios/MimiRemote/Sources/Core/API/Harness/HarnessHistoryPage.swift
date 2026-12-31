@@ -138,8 +138,10 @@ enum HarnessHistoryProjection {
     ) -> [CodexHistoryMessage] {
         var messages: [CodexHistoryMessage] = []
         var toolIndexByID: [MessageID: Int] = [:]
-        for event in records {
-            guard let projected = message(
+        var scan = HarnessProgressScan()
+        for raw in records {
+            let event = scan.accept(raw)
+            guard !event.isMemberMessage, let projected = message(
                 from: event,
                 sessionID: sessionID,
                 assistantMessageID: assistantMessageID?(event)
@@ -229,6 +231,7 @@ enum HarnessHistoryProjection {
             content: entry.displayTitle,
             activityPayload: entry.activityPayload,
             createdAt: date(from: event),
+            turnID: HarnessPresentationProjector.turnIdentity(from: event),
             seq: entry.seq.map { EventSequence($0) },
             sendStatus: .confirmed
         )
@@ -272,6 +275,9 @@ enum HarnessHistoryProjection {
                 filePaths: newerPayload.filePaths.isEmpty
                     ? (olderPayload?.filePaths ?? [])
                     : newerPayload.filePaths,
+                fileChanges: newerPayload.fileChanges.isEmpty
+                    ? (olderPayload?.fileChanges ?? [])
+                    : newerPayload.fileChanges,
                 exitCode: newerPayload.exitCode ?? olderPayload?.exitCode,
                 outputPreview: newerPayload.outputPreview ?? olderPayload?.outputPreview,
                 outputDigest: newerPayload.outputDigest ?? olderPayload?.outputDigest,
@@ -284,6 +290,7 @@ enum HarnessHistoryProjection {
             ),
             createdAt: newer.createdAt ?? older.createdAt,
             updatedAt: newer.updatedAt ?? older.updatedAt,
+            turnID: newer.turnID ?? older.turnID,
             seq: newer.seq,
             sendStatus: newer.sendStatus
         )
@@ -304,6 +311,7 @@ enum HarnessHistoryProjection {
             content: text,
             createdAt: date(from: event),
             clientMessageID: rpcID.map { ClientMessageID($0) },
+            turnID: HarnessPresentationProjector.turnIdentity(from: event),
             seq: event.seq.map { EventSequence($0) }
         )
     }
@@ -320,6 +328,7 @@ enum HarnessHistoryProjection {
             role: "assistant",
             content: text,
             createdAt: date(from: event),
+            turnID: HarnessPresentationProjector.turnIdentity(from: event),
             seq: event.seq.map(EventSequence.init)
         )
     }

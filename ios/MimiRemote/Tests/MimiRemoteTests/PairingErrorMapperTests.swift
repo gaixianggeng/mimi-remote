@@ -376,4 +376,18 @@ final class PairingErrorMapperTests: XCTestCase {
             [.retryScanning, .pasteLink, .manualConnection]
         )
     }
+
+    func testScannerCameraInputFailureUsesManualRecoveryWithoutSystemDetails() {
+        let failure = QRCodeScannerFailure.cameraInputCreationFailed(
+            NSError(
+                domain: "SyntheticCameraFramework",
+                code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "camera-framework-internal-detail"]
+            )
+        )
+
+        XCTAssertEqual(failure.message, L10n.text("ui.unable_to_access_camera_input_please_use_manual"))
+        XCTAssertFalse(failure.message.contains("camera-framework-internal-detail"))
+        XCTAssertEqual(failure.recoveryActions, [.pasteLink, .manualConnection])
+    }
 }

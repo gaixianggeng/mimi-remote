@@ -20,6 +20,7 @@ type liveActivityJob struct {
 	claims       TicketClaims
 	notification LiveActivityNotification
 	receivedAt   time.Time
+	dispatch     *activityDispatch
 }
 
 type deliveryOutcome struct {
@@ -82,13 +83,14 @@ func (s *Server) handleLiveActivity(w http.ResponseWriter, req *http.Request) {
 	}
 	job := liveActivityJob{claims: claims, notification: body, receivedAt: now}
 	if body.Event == liveActivityEventUpdate || body.Event == liveActivityEventEnd {
-		if !s.activities.submit(claims.ID, job) {
+		if !s.activities.submit(claims.ID, &job) {
 			// 202 只表示已接受：窗口结束时发出的是那时最新的一条，结果不再回报给调用方。
 			// Token 失效会照常撤销 Ticket，下一次请求即得到 403 ticket_revoked。
 			s.metrics.record("liveactivity_coalesced")
 			writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "coalesced": true})
 			return
 		}
+		defer s.activities.finishDispatch(job)
 	}
 	outcome := s.deliverLiveActivity(req.Context(), job)
 	writeJSON(w, outcome.status, outcome.body)
@@ -130,8 +132,7 @@ func (s *Server) deliverLiveActivity(ctx context.Context, job liveActivityJob) d
 	if ticketExpiry := claims.Expiry(); ticketExpiry.Before(expiry) {
 		expiry = ticketExpiry
 	}
-	start := s.now()
-	result, err := client.Push(ctx, APNsRequest{
+	result, admitted, err := s.pushLiveActivity(ctx, client, job, APNsRequest{
 		DeviceToken: claims.DeviceToken,
 		Topic:       claims.Topic,
 		PushType:    apnsPushTypeLiveActivity,
@@ -139,13 +140,16 @@ func (s *Server) deliverLiveActivity(ctx context.Context, job liveActivityJob) d
 		Priority:    notification.priority(),
 		Payload:     payload,
 	})
+	if !admitted {
+		s.metrics.record("liveactivity_coalesced")
+		return deliveryOutcome{http.StatusAccepted, map[string]any{"accepted": true, "coalesced": true}}
+	}
 	if err != nil {
 		s.metrics.record("apns_transport_error")
 		log.Printf("push provider liveactivity apns transport error env=%s event=%s err=%v",
 			claims.Environment, notification.Event, err)
 		return deliveryOutcome{http.StatusBadGateway, map[string]any{"error": "apns_unavailable"}}
 	}
-	s.metrics.recordAPNs(result.StatusCode, s.now().Sub(start))
 	if result.ActivityTokenGone() {
 		if revokeErr := s.store.Revoke(ctx, claims.ID, claims.Expiry()); revokeErr != nil {
 			log.Printf("push provider auto revoke failed err=%v", revokeErr)
@@ -165,6 +169,27 @@ func (s *Server) deliverLiveActivity(ctx context.Context, job liveActivityJob) d
 	return deliveryOutcome{http.StatusOK, map[string]any{"delivered": true}}
 }
 
+// pushLiveActivity serializes only the bounded Push call, after payload and
+// revocation preparation. A selected update can still be superseded there.
+func (s *Server) pushLiveActivity(ctx context.Context, client *APNsClient, job liveActivityJob, request APNsRequest) (APNsResult, bool, error) {
+	if job.dispatch != nil {
+		release, err := s.activities.beginPush(ctx, job)
+		if err != nil {
+			return APNsResult{}, true, err
+		}
+		if release == nil {
+			return APNsResult{}, false, nil
+		}
+		defer release()
+	}
+	start := s.now()
+	result, err := client.Push(ctx, request)
+	if err == nil {
+		s.metrics.recordAPNs(result.StatusCode, s.now().Sub(start))
+	}
+	return result, true, err
+}
+
 // activityCoalescer 按活动（即更新 Ticket）合并 update：距上次发送不足最小间隔时
 // 只保留最新一条，窗口结束再发。转入「待你处理」与 end 不等窗口，并丢弃窗口里
 // 更旧的 update。状态只在进程内，重启时丢掉的最多是一条尚未发出的中间态。
@@ -181,10 +206,18 @@ type activityCoalescer struct {
 }
 
 type activityEntry struct {
-	lastSent   time.Time
-	lastStatus string
-	pending    *liveActivityJob
-	scheduled  bool
+	lastSent    time.Time
+	lastStatus  string
+	pending     *liveActivityJob
+	scheduled   bool
+	urgent      uint64
+	dispatching int
+	pushLane    chan struct{}
+}
+
+type activityDispatch struct {
+	entry  *activityEntry
+	urgent uint64
 }
 
 func newActivityCoalescer(interval time.Duration, now func() time.Time, flush func(liveActivityJob)) *activityCoalescer {
@@ -197,15 +230,16 @@ func newActivityCoalescer(interval time.Duration, now func() time.Time, flush fu
 	}
 }
 
-// submit 返回 true 表示调用方应立即投递；false 表示已放进合并窗口。
-func (c *activityCoalescer) submit(activityID string, job liveActivityJob) bool {
+// submit 返回 true 时调用方持有选中的投递，结束后应调用 finishDispatch。
+// false 表示更新已放进合并窗口。
+func (c *activityCoalescer) submit(activityID string, job *liveActivityJob) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	c.evictLocked(now)
 	entry, ok := c.entries[activityID]
 	if !ok {
-		entry = &activityEntry{}
+		entry = &activityEntry{pushLane: make(chan struct{}, 1)}
 		c.entries[activityID] = entry
 	}
 	status := job.notification.ContentState.Status
@@ -215,11 +249,14 @@ func (c *activityCoalescer) submit(activityID string, job liveActivityJob) bool 
 	if urgent || (entry.pending == nil && !windowOpen) {
 		// 已排队的旧 update 比这一条更早，留着只会把状态改回去。
 		entry.pending = nil
-		entry.lastSent = now
-		entry.lastStatus = status
+		if urgent {
+			entry.urgent++
+		}
+		c.selectDispatchLocked(entry, job, now)
 		return true
 	}
-	entry.pending = &job
+	queued := *job
+	entry.pending = &queued
 	if !entry.scheduled {
 		entry.scheduled = true
 		delay := entry.lastSent.Add(c.interval).Sub(now)
@@ -253,14 +290,51 @@ func (c *activityCoalescer) fire(activityID string) {
 		return
 	}
 	entry.pending = nil
-	entry.lastSent = now
-	entry.lastStatus = job.notification.ContentState.Status
+	c.selectDispatchLocked(entry, job, now)
 	c.mu.Unlock()
+	defer c.finishDispatch(*job)
 	c.flush(*job)
 }
 
-// evictLocked 让合并状态有界：只清理窗口已过、没有待发更新的活动。有待发更新或计时器的活动
-// 一律保留，表满时新活动照常加入，宁可多占内存也不丢最后一次更新。
+func (c *activityCoalescer) selectDispatchLocked(entry *activityEntry, job *liveActivityJob, now time.Time) {
+	entry.lastSent = now
+	entry.lastStatus = job.notification.ContentState.Status
+	entry.dispatching++
+	job.dispatch = &activityDispatch{entry: entry, urgent: entry.urgent}
+}
+
+func (c *activityCoalescer) finishDispatch(job liveActivityJob) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	job.dispatch.entry.dispatching--
+}
+
+// A successful admission owns the ticket's local Push lane until release.
+// Supersession is checked after waiting because urgency may change in flight.
+func (c *activityCoalescer) beginPush(ctx context.Context, job liveActivityJob) (release func(), err error) {
+	dispatch := job.dispatch
+	select {
+	case dispatch.entry.pushLane <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	release = func() { <-dispatch.entry.pushLane }
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	c.mu.Lock()
+	superseded := job.notification.Event == liveActivityEventUpdate && dispatch.urgent != dispatch.entry.urgent
+	c.mu.Unlock()
+	if superseded {
+		release()
+		return nil, nil
+	}
+	return release, nil
+}
+
+// evictLocked 只清理窗口已过、没有待发更新、计时器或已选投递的活动。
+// 已选投递持有原来的票据投递通道，回收不能为同一票据创建第二条通道。
 func (c *activityCoalescer) evictLocked(now time.Time) {
 	if len(c.entries) < stateSweepThreshold || now.Sub(c.lastSweep) < stateSweepInterval {
 		return
@@ -268,7 +342,7 @@ func (c *activityCoalescer) evictLocked(now time.Time) {
 	c.lastSweep = now
 	c.sweeps++
 	for id, entry := range c.entries {
-		if entry.pending == nil && !entry.scheduled && now.Sub(entry.lastSent) >= c.interval {
+		if entry.dispatching == 0 && entry.pending == nil && !entry.scheduled && now.Sub(entry.lastSent) >= c.interval {
 			delete(c.entries, id)
 		}
 	}

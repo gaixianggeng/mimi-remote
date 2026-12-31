@@ -2,6 +2,29 @@ import XCTest
 @testable import MimiRemote
 
 final class NewSessionPresentationSourceTests: XCTestCase {
+    func testExplicitWorkspaceSurvivesRuntimeProbeAndNeverFallsBackToLastProject() throws {
+        let host = HostScope(profileID: "host", installationID: "fixture", generation: 1)
+        let target = NewSessionWorkspaceTarget(host: host, projectID: "B")
+        var state = WorkbenchSheetPresentationState()
+        state.present(.newSession, workspace: target)
+        let presentation = try XCTUnwrap(state.presentation)
+        XCTAssertEqual(presentation.workspace, target)
+        func resolve(_ current: String, projects: [String]) -> String {
+            NewSessionWorkspaceTarget.selection(
+                current: current, target: presentation.workspace, last: "A", active: "A", projects: projects
+            )
+        }
+        XCTAssertEqual(resolve("", projects: ["A", "B"]), "B")
+        XCTAssertEqual(resolve("", projects: ["A"]), "B", "B 消失时保持待选，不能改选 A")
+        XCTAssertEqual(resolve("A", projects: ["A", "B"]), "A", "允许主动重选")
+        state.dismiss()
+        state.present(.me, workspace: target)
+        XCTAssertNil(state.presentation?.workspace)
+        XCTAssertEqual(NewSessionWorkspaceTarget.selection(
+            current: "", target: nil, last: "A", active: "B", projects: ["B", "A"]
+        ), "A")
+    }
+
     func testStableSourcesUseDistinctPresentationIdentities() {
         let toolbar = WorkbenchSheetPresentation(
             destination: .newSession,

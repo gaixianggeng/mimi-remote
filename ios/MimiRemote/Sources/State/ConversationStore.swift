@@ -7,6 +7,7 @@ enum ConversationHistoryTimelineMutationKind: Equatable {
 
 @MainActor
 final class ConversationStore: ObservableObject {
+    weak var turnProgress: TurnProgressStore?
     @Published private(set) var activeProfileID = ""
     // 读取放开到模块内，写入仍限本文件：投递对账扩展只读快照，改写一律走
     // replaceMessagesWithoutEquivalenceCheck，避免绕过索引重建。
@@ -14,8 +15,10 @@ final class ConversationStore: ObservableObject {
 
     private var loadedHistorySessionIDs: Set<ScopedSessionID> = []
     private var lastSeenSeqBySessionID: [ScopedSessionID: EventSequence] = [:]
-    private var revisionByStableMessageID: [StableMessageCacheKey: ModelRevision] = [:]
-    var messageUUIDByStableMessageID: [StableMessageCacheKey: UUID] = [:]
+    // Evict UUID aliases and revisions with their transcript. Rebuilding one
+    // global index here used to copy the other 31 sessions on every eviction.
+    private var revisionsBySession: [ScopedSessionID: [MessageID: ModelRevision]] = [:]
+    private var messageUUIDsBySession: [ScopedSessionID: [MessageID: UUID]] = [:]
     private var messageIndexByStableIDBySessionID: [ScopedSessionID: [MessageID: Int]] = [:]
     private var messageIndexByClientMessageIDBySessionID: [ScopedSessionID: [ClientMessageID: Int]] = [:]
     private var messageIndexByUUIDBySessionID: [ScopedSessionID: [UUID: Int]] = [:]
@@ -84,11 +87,6 @@ final class ConversationStore: ObservableObject {
         let isTimestampFallback: Bool
     }
 
-    struct StableMessageCacheKey: Hashable {
-        let scopedSessionID: ScopedSessionID
-        let stableID: MessageID
-    }
-
     struct UnstableHistoryReuseKey: Hashable {
         let role: ConversationMessage.Role
         let kind: MessageKind
@@ -147,6 +145,8 @@ final class ConversationStore: ObservableObject {
     func remove(profileID: String) {
         var scopedSessionIDs = Set(messagesByScopedSessionID.keys.filter { $0.profileID == profileID })
         scopedSessionIDs.formUnion(loadedHistorySessionIDs.filter { $0.profileID == profileID })
+        scopedSessionIDs.formUnion(revisionsBySession.keys.filter { $0.profileID == profileID })
+        scopedSessionIDs.formUnion(messageUUIDsBySession.keys.filter { $0.profileID == profileID })
         scopedSessionIDs.formUnion(lastSeenSeqBySessionID.keys.filter { $0.profileID == profileID })
         scopedSessionIDs.formUnion(pendingAssistantDeltasBySessionID.keys.filter { $0.profileID == profileID })
         scopedSessionIDs.formUnion(assistantDeltaFlushTasks.keys.filter { $0.profileID == profileID })
@@ -182,8 +182,31 @@ final class ConversationStore: ObservableObject {
         )
     }
 
+    func containsUserMessage(clientMessageID: ClientMessageID, sessionID: SessionID) -> Bool {
+        messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) != nil
+    }
+
     func hasLoadedHistory(sessionID: String) -> Bool {
         loadedHistorySessionIDs.contains(scopedSessionID(for: sessionID))
+    }
+
+    func failedUserMessage(id: UUID, sessionID: SessionID) -> ConversationMessage? {
+        guard let index = messageIndex(uuid: id, sessionID: sessionID) else { return nil }
+        let message = messages(for: sessionID)[index]
+        return message.role == .user && message.sendStatus == .failed ? message : nil
+    }
+
+    func removeRetriedLegacyMessage(
+        id: UUID, sessionID: SessionID, replacementID: ClientMessageID, accepted: Bool
+    ) {
+        // 预检被拒时没有新气泡，必须保留旧入口。发出后超时则只保留新气泡供下次重试。
+        guard accepted || messageIndex(clientMessageID: replacementID, sessionID: sessionID) != nil,
+              let index = messageIndex(uuid: id, sessionID: sessionID) else { return }
+        var list = messages(for: sessionID)
+        guard list[index].role == .user, list[index].clientMessageID == nil,
+              list[index].sendStatus == .failed else { return }
+        list.remove(at: index)
+        replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID)
     }
 
     func hasLocallyUnreconciledUserDelivery(sessionID: String) -> Bool {
@@ -233,8 +256,8 @@ final class ConversationStore: ObservableObject {
         touchConversationSession(scopedSessionID)
     }
 
-    /// 本地空草稿被放弃时立即释放消息与索引，避免失败过的首发内容留在不可见缓存中。
-    func reset(sessionID: String) {
+    /// 切换 Pi 历史分支时只清理旧分支的投影，本地未确认的输入仍需保留。
+    func reset(sessionID: String, keepingPendingInput: Bool = false) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         let messages = messagesByScopedSessionID[scopedSessionID] ?? []
         clearConversationSessionState(scopedSessionID: scopedSessionID, messages: messages)
@@ -244,26 +267,27 @@ final class ConversationStore: ObservableObject {
         var next = messagesByScopedSessionID
         next.removeValue(forKey: scopedSessionID)
         messagesByScopedSessionID = next
+        if keepingPendingInput {
+            let pending = messages.filter {
+                $0.role == .user && [.local, .sending, .uncertain, .failed].contains($0.sendStatus)
+            }
+            if !pending.isEmpty {
+                setMessages(pending, sessionID: sessionID, changeReasons: .historyReplacement)
+            }
+        }
     }
 
     func setHistory(
         _ history: [CodexHistoryMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        timelineMutationKind: ConversationHistoryTimelineMutationKind? = nil
+        timelineMutationKind: ConversationHistoryTimelineMutationKind? = nil,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
         let converted = projectedHistoryMessages(history, sessionID: sessionID)
-        for message in converted {
-            if let stableID = message.stableID {
-                let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-                messageUUIDByStableMessageID[key] = message.id
-                if let revision = message.revision {
-                    revisionByStableMessageID[key] = max(revisionByStableMessageID[key] ?? revision, revision)
-                }
-            }
-        }
+        indexStableHistory(converted, in: scopedSessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, converted) {
             // 重复刷新同一页历史时，投影已经完全等价，直接标记已加载并刷新 LRU。
             // 这沿用 Litter 的 projection no-op 思路，跳过后续 merge/sort 和 @Published 检查。
@@ -276,7 +300,8 @@ final class ConversationStore: ObservableObject {
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: timelineMutationKind == .enrichment ? .incrementalFragments : .authoritative
+            snapshotOrdering: timelineMutationKind == .enrichment ? .incrementalFragments : .authoritative,
+            pageAnchors: pageAnchors
         )
         recordTurnLifecycles(from: merged, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, merged) {
@@ -297,20 +322,14 @@ final class ConversationStore: ObservableObject {
     func replaceHistorySnapshot(
         _ history: [CodexHistoryMessage],
         sessionID: String,
-        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
+        resumesStreamingItems: Bool = false,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
         let converted = projectedHistoryMessages(history, sessionID: sessionID)
-        for message in converted {
-            if let stableID = message.stableID {
-                let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-                messageUUIDByStableMessageID[key] = message.id
-                if let revision = message.revision {
-                    revisionByStableMessageID[key] = max(revisionByStableMessageID[key] ?? revision, revision)
-                }
-            }
-        }
+        indexStableHistory(converted, in: scopedSessionID)
 
         if converted.isEmpty, messagesByScopedSessionID[scopedSessionID]?.isEmpty == false {
             // app-server 偶发返回空首屏时，不能清掉用户当前可见的历史和运行态消息；
@@ -326,7 +345,9 @@ final class ConversationStore: ObservableObject {
             converted,
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
-            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            resumesStreamingItems: resumesStreamingItems,
+            pageAnchors: pageAnchors
         )
         recordTurnLifecycles(from: snapshot, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, snapshot) {
@@ -338,6 +359,42 @@ final class ConversationStore: ObservableObject {
         // 但保留尚未进入 thread/read 的本地发送、审批、补充信息等运行态消息。
         setMessages(snapshot, sessionID: sessionID, changeReasons: .historyReplacement)
         loadedHistorySessionIDs.insert(scopedSessionID)
+    }
+
+    /// 旁观态增量合并电脑端最新轮次：
+    /// - 不重置完整历史投影缓存，不删除已有更早轮次；
+    /// - 复用已有 UUID（保留用户已展开的过程与工具卡片）；
+    /// - 无变化时零发布；有变化时以 `.live` 原因发布，配合时间线智能吸底与上翻锚点保持。
+    @discardableResult
+    func mergeExternalLiveTurnSnapshot(
+        _ history: [CodexHistoryMessage],
+        sessionID: String,
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+    ) -> Bool {
+        guard !history.isEmpty else {
+            return false
+        }
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        _ = flushPendingAssistantDelta(sessionID: sessionID)
+        let converted = projectedIncrementalHistoryMessages(history, sessionID: sessionID)
+        indexStableHistory(converted, in: scopedSessionID)
+        let current = messagesByScopedSessionID[scopedSessionID] ?? []
+        let merged = mergeHistory(
+            converted,
+            with: current,
+            sessionID: sessionID,
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            snapshotOrdering: .incrementalFragments
+        )
+        recordTurnLifecycles(from: merged, sessionID: sessionID)
+        if areMessagesEquivalent(current, merged) {
+            loadedHistorySessionIDs.insert(scopedSessionID)
+            touchConversationSession(scopedSessionID)
+            return false
+        }
+        setMessages(merged, sessionID: sessionID, changeReasons: .live)
+        loadedHistorySessionIDs.insert(scopedSessionID)
+        return true
     }
 
     func appendUser(_ text: String, sessionID: String, createdAt: Date? = nil) {
@@ -359,11 +416,25 @@ final class ConversationStore: ObservableObject {
         if let clientMessageID,
            var list = messagesByScopedSessionID[scopedSessionID],
            let index = messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) {
+            if list[index].sendStatus == .confirmed {
+                // 队列回显可能晚于服务端用户消息，只补回本地独有的附件。
+                guard list[index].turnPayload == nil, let retained = turnPayload?.retainedAfterAcceptedSend() else { return }
+                list[index].turnPayload = retained
+                replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
+                return
+            }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
+                (userDelivery != nil && list[index].userDelivery != userDelivery) ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
             guard didChange else {
                 return
+            }
+            // 重试保留气泡和投递 ID，但要让新一轮的 ACK 和回显能重新绑定这条消息。
+            if list[index].sendStatus == .failed, sendStatus == .sending || sendStatus == .local {
+                list[index].turnID = nil
+                list[index].turnLifecycle = nil
+                list[index].userDelivery = nil
             }
             list[index].content = displayText
             list[index].sendStatus = sendStatus
@@ -409,6 +480,20 @@ final class ConversationStore: ObservableObject {
         list[index].sendStatus = status
         list[index].updatedAt = Date()
         replaceMessagesWithoutEquivalenceCheck(list, scopedSessionID: scopedSessionID, rebuildIndexes: false)
+        return true
+    }
+
+    @discardableResult
+    func removeUnconfirmedLocalUser(clientMessageID: ClientMessageID, sessionID: String) -> Bool {
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        guard var list = messagesByScopedSessionID[scopedSessionID],
+              let index = messageIndexByClientMessageIDBySessionID[scopedSessionID]?[clientMessageID],
+              list[index].role == .user,
+              list[index].sendStatus != .confirmed else {
+            return false
+        }
+        list.remove(at: index)
+        replaceMessagesWithoutEquivalenceCheck(list, scopedSessionID: scopedSessionID, rebuildIndexes: true)
         return true
     }
 
@@ -501,14 +586,18 @@ final class ConversationStore: ObservableObject {
 
         // 新建会话时先挂在本地临时 session；服务端返回真实 session_id 后，
         // 只迁移同一个 client_message_id，避免用户气泡被复制两份。
-        var message = source.remove(at: sourceIndex)
-        message.sendStatus = .sent
+        // 建会话成功不代表首条消息已送达，保留原状态，由实际发送回执或回显确认。
+        let message = source.remove(at: sourceIndex)
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {
-            target[targetIndex].content = message.content
-            target[targetIndex].sendStatus = message.sendStatus
-            target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            if target[targetIndex].sendStatus == .confirmed {
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload?.retainedAfterAcceptedSend()
+            } else {
+                target[targetIndex].content = message.content
+                target[targetIndex].sendStatus = message.sendStatus
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            }
             replaceMessagesWithoutEquivalenceCheck(
                 target,
                 sessionID: targetSessionID,
@@ -569,11 +658,12 @@ final class ConversationStore: ObservableObject {
         guard shouldApplyRevision(metadata.revision, stableID: stableID, sessionID: sessionID) else {
             return
         }
-        let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-        let uuid = messageUUIDByStableMessageID[key] ?? UUID()
-        messageUUIDByStableMessageID[key] = uuid
+        let scope = scopedSessionID(for: sessionID)
+        let uuid = messageUUIDsBySession[scope]?[stableID] ?? UUID()
+        messageUUIDsBySession[scope, default: [:]][stableID] = uuid
         applyAssistantDelta(
             text: delta.text,
+            utf8End: delta.utf8End,
             stableID: stableID,
             uuid: uuid,
             clientMessageID: metadata.clientMessageID,
@@ -588,6 +678,7 @@ final class ConversationStore: ObservableObject {
 
     private func applyAssistantDelta(
         text: String,
+        utf8End: Int?,
         stableID: MessageID,
         uuid: UUID,
         clientMessageID: ClientMessageID?,
@@ -605,6 +696,16 @@ final class ConversationStore: ObservableObject {
         }
 
         let index = messageIndex(stableID: stableID, sessionID: sessionID) ?? messageIndex(uuid: uuid, sessionID: sessionID)
+        var text = text
+        if let utf8End {
+            // 重连时快照可能已包含本段的开头；未刷新的增量也占据相同的位置。
+            let visible = index.flatMap { messagesByScopedSessionID[scopedSessionID]?[$0].contentByteCount } ?? 0
+            let covered = visible + (pendingAssistantDeltasBySessionID[scopedSessionID]?.text.utf8.count ?? 0)
+            guard utf8End > covered else { return }
+            if utf8End - covered < text.utf8.count {
+                text = String(decoding: text.utf8.suffix(utf8End - covered), as: UTF8.self)
+            }
+        }
         guard index != nil else {
             appendAssistantMessage(
                 text: text,
@@ -695,6 +796,9 @@ final class ConversationStore: ObservableObject {
             return index
         }
         let matchingStableIndex = messageIndex(stableID: stableID, sessionID: sessionID).flatMap { index -> Int? in
+            if list[index].userDelivery == .desktopQueued && list[index].clientMessageID != clientMessageID {
+                return nil
+            }
             guard clientMessageID != nil,
                   list[index].clientMessageID == clientMessageID,
                   let boundTurnID = list[index].turnID,
@@ -724,8 +828,8 @@ final class ConversationStore: ObservableObject {
             list[index].sendStatus = message.sendStatus == .failed ? .failed : .confirmed
             list[index].revision = message.revision
             list[index].updatedAt = message.updatedAt ?? metadata.createdAt ?? Date()
-            if let turnID = message.turnID {
-                list[index].turnLifecycle = turnLifecycleBySessionID[scopedSessionID]?[turnID] ?? list[index].turnLifecycle
+            if let lifecycle = message.turnID.flatMap({ turnLifecycleBySessionID[scopedSessionID]?[$0] }) ?? metadata.turnLifecycle {
+                list[index].turnLifecycle = lifecycle
             }
             list[index].isTimestampFallback = message.isTimestampFallback
             list[index].userDelivery = nil
@@ -735,13 +839,12 @@ final class ConversationStore: ObservableObject {
                     list[index].turnPayload = retained
                 }
             }
-            messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = list[index].id
+            messageUUIDsBySession[scopedSessionID, default: [:]][stableID] = list[index].id
             removeMessageIndex(previous, at: index, sessionID: sessionID)
             replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
             indexMessage(list[index], at: index, sessionID: sessionID)
         } else {
-            let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-            let uuid = messageUUIDByStableMessageID[key] ?? UUID()
+            let uuid = messageUUIDsBySession[scopedSessionID]?[stableID] ?? UUID()
             let completedMessage = ConversationMessage(
                 id: uuid,
                 stableID: stableID,
@@ -756,7 +859,7 @@ final class ConversationStore: ObservableObject {
                 sendStatus: message.sendStatus,
                 revision: message.revision,
                 activityPayload: message.activityPayload,
-                turnLifecycle: message.turnID.flatMap { turnLifecycleBySessionID[scopedSessionID]?[$0] },
+                turnLifecycle: message.turnID.flatMap { turnLifecycleBySessionID[scopedSessionID]?[$0] } ?? metadata.turnLifecycle,
                 isTimestampFallback: message.isTimestampFallback
             )
             // 回放/迟到的 completed 事件带的是流式 item id；thread/read 把 item id 重排成 item-N 后，
@@ -772,18 +875,18 @@ final class ConversationStore: ObservableObject {
                 twin.sendStatus = message.sendStatus == .failed ? MessageSendStatus.failed : MessageSendStatus.confirmed
                 twin.revision = max(message.revision, twin.revision ?? message.revision)
                 twin.activityPayload = twin.activityPayload ?? message.activityPayload
-                if let turnID = message.turnID {
-                    twin.turnLifecycle = turnLifecycleBySessionID[scopedSessionID]?[turnID] ?? twin.turnLifecycle
+                if let lifecycle = message.turnID.flatMap({ turnLifecycleBySessionID[scopedSessionID]?[$0] }) ?? metadata.turnLifecycle {
+                    twin.turnLifecycle = lifecycle
                 }
                 list[twinIndex] = twin
-                messageUUIDByStableMessageID[key] = twin.id
+                messageUUIDsBySession[scopedSessionID, default: [:]][stableID] = twin.id
                 // 同一 Item 的 completed 只能更新首次出现的槽位；真实时间是展示信息，不能触发重排。
                 replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
                 // 流式 id 也指向孪生卡，后续同一事件的补发/查找直接原位命中。
                 messageIndexByStableIDBySessionID[scopedSessionID, default: [:]][stableID] = twinIndex
                 return
             }
-            messageUUIDByStableMessageID[key] = completedMessage.id
+            messageUUIDsBySession[scopedSessionID, default: [:]][stableID] = completedMessage.id
             list.append(completedMessage)
             appendMessageWithIndex(completedMessage, list: list, sessionID: sessionID)
         }
@@ -802,7 +905,7 @@ final class ConversationStore: ObservableObject {
         let incomingCreatedAt = message.createdAt ?? eventCreatedAt ?? Date()
         let candidates = list.indices.filter { index in
             let local = list[index]
-            guard local.role == .user,
+            guard local.role == .user, local.userDelivery != .desktopQueued,
                   local.clientMessageID != nil,
                   local.turnID?.isEmpty != false,
                   local.sendStatus != .confirmed,
@@ -907,6 +1010,9 @@ final class ConversationStore: ObservableObject {
         guard !indices.isEmpty else { return }
         for index in indices {
             list[index].sendStatus = .confirmed
+            if let lifecycle = metadata.turnLifecycle {
+                list[index].turnLifecycle = lifecycle
+            }
             list[index].updatedAt = metadata.createdAt ?? Date()
             if let revision = metadata.revision {
                 list[index].revision = revision
@@ -985,11 +1091,11 @@ final class ConversationStore: ObservableObject {
         guard let revision else {
             return true
         }
-        let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-        if let last = revisionByStableMessageID[key], revision <= last {
+        let scope = scopedSessionID(for: sessionID)
+        if let last = revisionsBySession[scope]?[stableID], revision <= last {
             return false
         }
-        revisionByStableMessageID[key] = revision
+        revisionsBySession[scope, default: [:]][stableID] = revision
         return true
     }
 
@@ -997,11 +1103,11 @@ final class ConversationStore: ObservableObject {
         guard let revision else {
             return true
         }
-        let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
-        if let last = revisionByStableMessageID[key], revision < last {
+        let scope = scopedSessionID(for: sessionID)
+        if let last = revisionsBySession[scope]?[stableID], revision < last {
             return false
         }
-        revisionByStableMessageID[key] = revision
+        revisionsBySession[scope, default: [:]][stableID] = revision
         return true
     }
 
@@ -1043,12 +1149,19 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    func stableCacheKey(stableID: MessageID, sessionID: String) -> StableMessageCacheKey {
-        StableMessageCacheKey(scopedSessionID: scopedSessionID(for: sessionID), stableID: stableID)
+    func cachedMessageUUID(stableID: MessageID, sessionID: SessionID) -> UUID? {
+        messageUUIDsBySession[scopedSessionID(for: sessionID)]?[stableID]
     }
 
-    func stableCacheKey(stableID: MessageID, scopedSessionID: ScopedSessionID) -> StableMessageCacheKey {
-        StableMessageCacheKey(scopedSessionID: scopedSessionID, stableID: stableID)
+    private func indexStableHistory(_ messages: [ConversationMessage], in scope: ScopedSessionID) {
+        for message in messages {
+            guard let stableID = message.stableID else { continue }
+            messageUUIDsBySession[scope, default: [:]][stableID] = message.id
+            if let revision = message.revision {
+                let last = revisionsBySession[scope]?[stableID]
+                revisionsBySession[scope, default: [:]][stableID] = max(last ?? revision, revision)
+            }
+        }
     }
 
     private func stableMessageID(prefix: String, metadata: AgentEventMetadata, fallbackSessionID: String) -> String {
@@ -1120,7 +1233,7 @@ final class ConversationStore: ObservableObject {
     }
 
     @discardableResult
-    private func flushPendingAssistantDelta(sessionID: String) -> Bool {
+    func flushPendingAssistantDelta(sessionID: String) -> Bool {
         flushPendingAssistantDelta(scopedSessionID: scopedSessionID(for: sessionID))
     }
 
@@ -1135,6 +1248,11 @@ final class ConversationStore: ObservableObject {
         var list = messagesByScopedSessionID[scopedSessionID] ?? []
         if let index = messageIndex(stableID: pending.stableID, scopedSessionID: scopedSessionID)
             ?? messageIndex(uuid: pending.uuid, scopedSessionID: scopedSessionID) {
+            let extendsStreamingTail = index == list.count - 1
+                && list[index].role == .assistant
+                && list[index].kind == .message
+                && list[index].sendStatus == .sending
+                && pending.kind == .message
             let previousRetainedByteCount = estimatedRetainedByteCount(of: list[index])
             list[index].appendContent(pending.text)
             list[index].kind = pending.kind
@@ -1148,7 +1266,8 @@ final class ConversationStore: ObservableObject {
                 list,
                 scopedSessionID: scopedSessionID,
                 rebuildIndexes: false,
-                retainedByteDelta: retainedByteDelta
+                retainedByteDelta: retainedByteDelta,
+                extendsStreamingTail: extendsStreamingTail
             )
             return true
         }
@@ -1281,7 +1400,7 @@ final class ConversationStore: ObservableObject {
         nextMessagesBySessionID[scopedSessionID] = list
         for evictedSessionID in evictedSessionIDs {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
-            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
+            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages, eviction: true)
         }
 
         if messagesChanged {
@@ -1316,7 +1435,8 @@ final class ConversationStore: ObservableObject {
         scopedSessionID: ScopedSessionID,
         rebuildIndexes: Bool = true,
         retainedByteDelta: Int? = nil,
-        changeReasons: ConversationTimelineChangeReasons = .live
+        changeReasons: ConversationTimelineChangeReasons = .live,
+        extendsStreamingTail: Bool = false
     ) {
         touchConversationSession(scopedSessionID)
         if let retainedByteDelta,
@@ -1337,9 +1457,9 @@ final class ConversationStore: ObservableObject {
         nextMessagesBySessionID[scopedSessionID] = list
         for evictedSessionID in evictedSessionIDs {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
-            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
+            clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages, eviction: true)
         }
-        timelineSourceTracker.record(changeReasons, for: scopedSessionID)
+        timelineSourceTracker.record(changeReasons, for: scopedSessionID, extendsStreamingTail: extendsStreamingTail)
         messagesByScopedSessionID = nextMessagesBySessionID
         if rebuildIndexes {
             rebuildMessageIndexes(for: scopedSessionID, messages: list)
@@ -1410,7 +1530,10 @@ final class ConversationStore: ObservableObject {
         return evicted
     }
 
-    private func clearConversationSessionState(scopedSessionID: ScopedSessionID, messages: [ConversationMessage]) {
+    private func clearConversationSessionState(
+        scopedSessionID: ScopedSessionID, messages: [ConversationMessage], eviction: Bool = false
+    ) {
+        turnProgress?.remove(scope: scopedSessionID, evictingTranscript: eviction)
         loadedHistorySessionIDs.remove(scopedSessionID)
         lastSeenSeqBySessionID.removeValue(forKey: scopedSessionID)
         messageIndexByStableIDBySessionID.removeValue(forKey: scopedSessionID)
@@ -1425,8 +1548,8 @@ final class ConversationStore: ObservableObject {
         sessionAccessTickBySessionID.removeValue(forKey: scopedSessionID)
         removeRetainedByteCount(scopedSessionID: scopedSessionID)
 
-        messageUUIDByStableMessageID = messageUUIDByStableMessageID.filter { $0.key.scopedSessionID != scopedSessionID }
-        revisionByStableMessageID = revisionByStableMessageID.filter { $0.key.scopedSessionID != scopedSessionID }
+        messageUUIDsBySession[scopedSessionID] = nil
+        revisionsBySession[scopedSessionID] = nil
     }
 
     private func estimatedRetainedByteCount(of messages: [ConversationMessage]) -> Int {
@@ -1558,7 +1681,7 @@ final class ConversationStore: ObservableObject {
         if let direct = messageIndexByStableIDBySessionID[scopedSessionID]?[stableID] {
             return direct
         }
-        guard let uuid = messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, scopedSessionID: scopedSessionID)] else {
+        guard let uuid = messageUUIDsBySession[scopedSessionID]?[stableID] else {
             return nil
         }
         return messageIndexByUUIDBySessionID[scopedSessionID]?[uuid]
@@ -1581,7 +1704,9 @@ final class ConversationStore: ObservableObject {
         with local: [ConversationMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative
+        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false,
+        pageAnchors: ConversationTimelineReducer.PageAnchors? = nil
     ) -> [ConversationMessage] {
 #if DEBUG
         historyMergeInvocationCountForTesting += 1
@@ -1590,10 +1715,13 @@ final class ConversationStore: ObservableObject {
             snapshot: history,
             current: local,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: snapshotOrdering
+            snapshotOrdering: snapshotOrdering,
+            resumesStreamingItems: resumesStreamingItems,
+            pageAnchors: pageAnchors
         )
+        let scope = scopedSessionID(for: sessionID)
         for (stableID, uuid) in result.stableIDAliases {
-            messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = uuid
+            messageUUIDsBySession[scope, default: [:]][stableID] = uuid
         }
 #if DEBUG
         if result.ambiguousAliasCount > 0 || result.hadOrderingCycle {

@@ -153,11 +153,11 @@ enum OnboardingCheckID: String, Codable, CaseIterable, Equatable, Hashable, Iden
         case .workspaceRoot: "代码目录"
         case .serviceOwnerConflict: "后台服务归属"
         case .serviceDaemon: "后台服务"
-        case .assistantCodex: "Codex 助手"
-        case .assistantClaude: "Claude Code 助手"
-        case .assistantAgy: "Antigravity 助手"
-        case .assistantDeepSeek: "DeepSeek 助手"
-        case .assistantAny: "可用助手"
+        case .assistantCodex: "Codex 代理"
+        case .assistantClaude: "Claude Code 代理"
+        case .assistantAgy: "Antigravity 代理"
+        case .assistantDeepSeek: "DeepSeek 代理"
+        case .assistantAny: "可用代理"
         case .networkTailscale: "Tailscale 连接"
         case .networkTailcat: "内置连接"
         case .networkLAN: "同一局域网"
@@ -422,6 +422,7 @@ struct OnboardingCheck: Decodable, Equatable, Identifiable, Sendable {
     let recoveryPath: String?
     let enabled: Bool?
     let available: Bool?
+    let piReady: Bool?
     let candidates: [OnboardingCandidate]?
     let source: OnboardingCandidateSource?
     let detectedVersion: String?
@@ -465,6 +466,7 @@ struct OnboardingCheck: Decodable, Equatable, Identifiable, Sendable {
         self.recoveryPath = recoveryPath
         self.enabled = enabled
         self.available = available
+        self.piReady = nil
         self.candidates = candidates
         self.source = source
         self.detectedVersion = detectedVersion
@@ -482,6 +484,7 @@ struct OnboardingCheck: Decodable, Equatable, Identifiable, Sendable {
         case configPath = "config_path"
         case recoveryPath = "recovery_path"
         case enabled, available, candidates, source
+        case piReady = "pi_ready"
         case detectedVersion = "detected_version"
         case minVersion = "min_version"
     }
@@ -510,6 +513,7 @@ struct OnboardingCheck: Decodable, Equatable, Identifiable, Sendable {
         recoveryPath = try container.decodeIfPresent(String.self, forKey: .recoveryPath)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
         available = try container.decodeIfPresent(Bool.self, forKey: .available)
+        piReady = container.contains(.piReady) ? try container.decode(Bool.self, forKey: .piReady) : nil
         candidates = try container.decodeIfPresent([OnboardingCandidate].self, forKey: .candidates)
         source = try container.decodeIfPresent(OnboardingCandidateSource.self, forKey: .source)
         detectedVersion = try container.decodeIfPresent(String.self, forKey: .detectedVersion)

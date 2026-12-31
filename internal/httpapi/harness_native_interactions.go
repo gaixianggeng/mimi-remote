@@ -78,6 +78,13 @@ type harnessNativeInteraction struct {
 	DeliveredAt time.Time
 	// Responding 标记已有人认领回传，避免同一条被两个连接同时决定。
 	Responding bool
+	// claimID 区分同一事件的多次应答，也区分终态过期后重新投递的记录。
+	claimID uint64
+}
+
+type harnessNativeInteractionTerminal struct {
+	at      time.Time
+	claimID uint64
 }
 
 // harnessNativeInteractionRegistry 保存已投递但未终结的交互。
@@ -87,14 +94,15 @@ type harnessNativeInteraction struct {
 type harnessNativeInteractionRegistry struct {
 	mu          sync.Mutex
 	pending     map[string]*harnessNativeInteraction
-	terminal    map[string]time.Time
+	terminal    map[string]harnessNativeInteractionTerminal
 	callThreads map[string]string
+	nextClaimID uint64
 }
 
 func newHarnessNativeInteractionRegistry() *harnessNativeInteractionRegistry {
 	return &harnessNativeInteractionRegistry{
 		pending:     map[string]*harnessNativeInteraction{},
-		terminal:    map[string]time.Time{},
+		terminal:    map[string]harnessNativeInteractionTerminal{},
 		callThreads: map[string]string{},
 	}
 }
@@ -146,11 +154,11 @@ func (registry *harnessNativeInteractionRegistry) isTerminal(eventID string) boo
 }
 
 func (registry *harnessNativeInteractionRegistry) isTerminalLocked(eventID string) bool {
-	terminalAt, ok := registry.terminal[eventID]
+	terminal, ok := registry.terminal[eventID]
 	if !ok {
 		return false
 	}
-	if time.Since(terminalAt) >= harnessNativeInteractionTerminalTTL {
+	if time.Since(terminal.at) >= harnessNativeInteractionTerminalTTL {
 		delete(registry.terminal, eventID)
 		return false
 	}
@@ -158,28 +166,31 @@ func (registry *harnessNativeInteractionRegistry) isTerminalLocked(eventID strin
 }
 
 // markTerminalLocked 以时间和数量双重边界保存终态。调用方必须持有锁。
-func (registry *harnessNativeInteractionRegistry) markTerminalLocked(eventID string) {
+func (registry *harnessNativeInteractionRegistry) markTerminalLocked(eventID string, claimID uint64) {
 	if eventID == "" {
 		return
 	}
-	registry.terminal[eventID] = time.Now()
+	if claimID == 0 && registry.isTerminalLocked(eventID) {
+		claimID = registry.terminal[eventID].claimID
+	}
+	registry.terminal[eventID] = harnessNativeInteractionTerminal{at: time.Now(), claimID: claimID}
 	if len(registry.terminal) <= harnessNativeInteractionTerminalMax {
 		return
 	}
 	// 超限时先清过期项，仍然超限就丢最旧的一条：终态只是防重投的窗口，
 	// 不是账本，宁可少记也不能让长连接无限增长。
 	cutoff := time.Now().Add(-harnessNativeInteractionTerminalTTL)
-	for key, at := range registry.terminal {
-		if at.Before(cutoff) {
+	for key, terminal := range registry.terminal {
+		if terminal.at.Before(cutoff) {
 			delete(registry.terminal, key)
 		}
 	}
 	for len(registry.terminal) > harnessNativeInteractionTerminalMax {
 		var oldestKey string
 		var oldestAt time.Time
-		for key, at := range registry.terminal {
-			if oldestKey == "" || at.Before(oldestAt) {
-				oldestKey, oldestAt = key, at
+		for key, terminal := range registry.terminal {
+			if oldestKey == "" || terminal.at.Before(oldestAt) {
+				oldestKey, oldestAt = key, terminal.at
 			}
 		}
 		delete(registry.terminal, oldestKey)
@@ -239,10 +250,14 @@ func (registry *harnessNativeInteractionRegistry) cancelDelivered(eventID string
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	_, delivered := registry.pending[eventID]
+	pending := registry.pending[eventID]
 	delete(registry.pending, eventID)
-	registry.markTerminalLocked(eventID)
-	return delivered
+	var claimID uint64
+	if pending != nil {
+		claimID = pending.claimID
+	}
+	registry.markTerminalLocked(eventID, claimID)
+	return pending != nil
 }
 
 // pendingCount 报告当前等待应答的交互条数，供资源上限与诊断使用。
@@ -299,38 +314,51 @@ func (registry *harnessNativeInteractionRegistry) claim(
 	if pending.Responding {
 		return nil, 0, harnessNativeReject(http.StatusConflict, "该交互正在应答中")
 	}
+	registry.nextClaimID++
+	pending.claimID = registry.nextClaimID
 	pending.Responding = true
 	// 不把仍由注册表持有的可变记录指针交给读协程。
 	snapshot := *pending
 	return &snapshot, harnessNativeClaimAccepted, nil
 }
 
-// release 放弃一次已认领但未能转发的应答，让卡片回到待应答状态。
-//
-// 仅用于尚未发送或已收到明确失败的情况。上游传输失败、结果未知时不调用它：
-// 网关结束当前连接，交由 Harness 在新连接上重投仍 pending 的交互。
-func (registry *harnessNativeInteractionRegistry) release(eventID string) {
-	eventID = strings.TrimSpace(eventID)
-	if eventID == "" {
-		return
-	}
+// matchesClaimLocked 要求调用方已持有 registry.mu。
+func (registry *harnessNativeInteractionRegistry) matchesClaimLocked(claim *harnessNativeInteraction) bool {
+	pending := registry.pending[claim.EventID]
+	return pending != nil && pending.Responding && pending.claimID == claim.claimID
+}
+
+// confirmClaim 在耗时的准备工作之后重新核对应答。终态与丢失归属分开处理。
+func (registry *harnessNativeInteractionRegistry) confirmClaim(claim *harnessNativeInteraction) (result harnessNativeClaimResult, current bool) {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	if pending, ok := registry.pending[eventID]; ok {
-		pending.Responding = false
+	if registry.isTerminalLocked(claim.EventID) {
+		return harnessNativeClaimSettled, registry.terminal[claim.EventID].claimID == claim.claimID
+	}
+	return harnessNativeClaimAccepted, registry.matchesClaimLocked(claim)
+}
+
+// release 只放弃仍属于这次认领的应答，便于用户修正或重试明确未执行的操作。
+func (registry *harnessNativeInteractionRegistry) release(claim *harnessNativeInteraction) {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.matchesClaimLocked(claim) {
+		registry.pending[claim.EventID].Responding = false
 	}
 }
 
-// settle 终结一条交互：从待应答表移除并记入终态，阻止同一 eventId 复活。
-func (registry *harnessNativeInteractionRegistry) settle(eventID string) {
-	eventID = strings.TrimSpace(eventID)
-	if eventID == "" {
-		return
-	}
+// settle 只终结上游接受的同一次认领。旧回执不会改写重新投递的记录。
+func (registry *harnessNativeInteractionRegistry) settle(claim *harnessNativeInteraction) bool {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	delete(registry.pending, eventID)
-	registry.markTerminalLocked(eventID)
+	if !registry.matchesClaimLocked(claim) {
+		// 上游接受与 cancel 可能都到达。保留已确认的回执，但不改写其它次投递。
+		return registry.isTerminalLocked(claim.EventID) &&
+			registry.terminal[claim.EventID].claimID == claim.claimID
+	}
+	delete(registry.pending, claim.EventID)
+	registry.markTerminalLocked(claim.EventID, claim.claimID)
+	return true
 }
 
 // forgetSession 仅在实际撤权时丢弃该会话的全部待应答交互，普通 follow 退订不调用。

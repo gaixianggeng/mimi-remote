@@ -18,6 +18,7 @@ import (
 type claudeForegroundLease struct {
 	sessionKey string
 	client     *websocket.Conn
+	policy     *appServerGatewayPolicy
 	// attachMu 由同名会话的每一代连接共享。bridge 以最后一次 attach 为准：
 	// 被接管的旧连接若在新连接之后才完成 attach，会把会话切回一条马上要关的连接。
 	attachMu *sync.Mutex
@@ -35,7 +36,11 @@ func (r *Router) claimClaudeForeground(sessionKey string, client *websocket.Conn
 	if limit <= 0 {
 		limit = 3
 	}
-	lease := &claudeForegroundLease{sessionKey: sessionKey, client: client}
+	lease := &claudeForegroundLease{
+		sessionKey: sessionKey,
+		client:     client,
+		policy:     newAppServerGatewayPolicy(r, appServerRuntimeClaudeID),
+	}
 	r.claudeMu.Lock()
 	var previous *claudeForegroundLease
 	if sessionKey != "" {
@@ -44,6 +49,8 @@ func (r *Router) claimClaudeForeground(sessionKey string, client *websocket.Conn
 	var previousClient *websocket.Conn
 	var previousUpstream io.Closer
 	if previous != nil {
+		// 发布新租约前释放旧登记，让每一代重连都能立即重试同页。
+		previous.policy.retireHistory()
 		// 槽位原样转交，计数不变；旧连接退出时不再释放它。
 		previous.superseded = true
 		lease.holdsSlot = previous.holdsSlot

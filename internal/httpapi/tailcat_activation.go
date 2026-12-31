@@ -33,6 +33,15 @@ type tailcatActivationOperation struct {
 	rolledBack        bool
 }
 
+// resultForRead 由调用方持有存储锁。回滚中使用已有的 pending 响应，
+// 归属冲突时保留原结论，核对失败不会让历史结果消失。
+func (op *tailcatActivationOperation) resultForRead() tailcatActivationResult {
+	if op.rollingBack {
+		return tailcatActivationResult{ID: op.result.ID, State: "pending"}
+	}
+	return op.result
+}
+
 // 只保存本机短期操作。重启后客户端重新发起即可；不新增持久任务系统。
 type tailcatActivationStore struct {
 	mu         sync.Mutex
@@ -67,7 +76,7 @@ func (r *Router) tailcatActivationHandler(w http.ResponseWriter, req *http.Reque
 			writeJSON(w, http.StatusNotFound, map[string]string{"code": "tailcat_operation_expired", "error": "启用记录已过期，请重试"})
 			return
 		}
-		result := op.result
+		result := op.resultForRead()
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, result)
 		return
@@ -97,7 +106,7 @@ func (r *Router) tailcatActivationHandler(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	if op := s.operations[payload.RequestID]; op != nil && time.Now().Before(op.expires) {
-		result := op.result
+		result := op.resultForRead()
 		s.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, result)
 		return
@@ -140,8 +149,8 @@ func (r *Router) tailcatActivationHandler(w http.ResponseWriter, req *http.Reque
 			previous = r.tailcat.Status(ctx)
 		}
 		result, failure := r.activateTailcatRelay(ctx)
-		if failure == nil && r.tailcat != nil {
-			activated = r.tailcat.Status(ctx)
+		if r.tailcat != nil && (failure == nil || failure.code == "tailcat_activation_rollback_failed") {
+			activated = r.tailcatActivationStatus(ctx)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -150,7 +159,11 @@ func (r *Router) tailcatActivationHandler(w http.ResponseWriter, req *http.Reque
 			// 取消可能在辅助程序切换已完成、结果尚未发布之间到达。
 			s.mu.Unlock()
 			rollbackErr := r.restoreTailcatActivation(ctx, previous)
+			if rollbackErr != nil {
+				activated = r.tailcatActivationStatus(ctx)
+			}
 			s.mu.Lock()
+			op.activated = activated
 			code, message := "tailcat_activation_rolled_back", "未启用中转，已恢复原连接"
 			if rollbackErr != nil {
 				code, message = "tailcat_activation_rollback_failed", "恢复原连接设置失败，请在电脑上检查"

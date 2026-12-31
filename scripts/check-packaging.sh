@@ -142,6 +142,33 @@ grep -Fqx 'UMask=0077' "$service_file" \
   || fail "systemd service 没有使用私有文件 umask。"
 grep -Fqx 'NoNewPrivileges=true' "$service_file" \
   || fail "systemd service 缺少 NoNewPrivileges。"
+grep -Fqx 'PrivateTmp=true' "$service_file" \
+  || fail "systemd service 缺少 PrivateTmp=true 加固。"
+grep -Fqx 'RuntimeDirectory=mimi-remote' "$service_file" \
+  || fail "systemd service 缺少服务专属 RuntimeDirectory=mimi-remote。"
+grep -Fqx 'RuntimeDirectoryMode=0700' "$service_file" \
+  || fail "systemd service 缺少 RuntimeDirectoryMode=0700。"
+grep -Fqx 'RuntimeDirectoryPreserve=no' "$service_file" \
+  || fail "systemd service 缺少 RuntimeDirectoryPreserve=no，停止服务后无法自动清理预检标记。"
+grep -Fqx 'Environment=MIMI_SHARED_CODEX_UNSAFE_MARKER=%t/mimi-remote/codex-daemon.unsafe' "$service_file" \
+  || fail "systemd service 缺少服务专属环境变量 MIMI_SHARED_CODEX_UNSAFE_MARKER。"
+codex_bind_path="$(awk -F= '$1 == "BindPaths" { print $2; exit }' "$service_file")"
+[[ "$codex_bind_path" == "-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U" ]] \
+  || fail "systemd service 缺少通过已校验暂存链接绑定共享 Codex 临时目录的 BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U。"
+codex_stage_link="${codex_bind_path#-}"
+codex_stage_link="${codex_stage_link%%:*}"
+codex_daemon_dir="${codex_bind_path#*:}"
+exec_start_pre="$(awk '/^ExecStartPre=/{ sub(/^ExecStartPre=/, ""); print; exit }' "$service_file")"
+[[ "$exec_start_pre" == -+/bin/sh\ -c\ * ]] \
+  || fail "systemd service 缺少不阻断核心启动且在沙箱外执行的 ExecStartPre=-+/bin/sh -c 校验。"
+[[ "$exec_start_pre" == *"d=${codex_daemon_dir};"* ]] \
+  || fail "systemd service 的 ExecStartPre 与 BindPaths 目标目录未对齐（${codex_daemon_dir}）。"
+[[ "$codex_stage_link" == "%t/mimi-remote/codex-daemon" && "$exec_start_pre" == *'r=%t/mimi-remote; l="$$r/codex-daemon"; u="$$r/codex-daemon.unsafe";'* ]] \
+  || fail "systemd service 的 ExecStartPre 未管理 BindPaths 暂存链接与不安全标记。"
+for required_fragment in '/bin/chmod -R u+rwX -- "$$l"' '/bin/rm -rf -- "$$l"' '/bin/mkdir -m 0700' '[ -L "$$d" ]' '[ ! -d "$$d" ]' '/usr/bin/stat' '/bin/stat' '%%F:%%u' 'directory:%U' '/bin/chmod 0700' '"$$lnbin" -s -- "$$d" "$$l"'; do
+  [[ "$exec_start_pre" == *"$required_fragment"* ]] \
+    || fail "systemd service 的 ExecStartPre 缺少安全校验片段：${required_fragment}。"
+done
 grep -Fqx 'WantedBy=default.target' "$service_file" \
   || fail "systemd user service 没有挂到 default.target。"
 if grep -Eq '^(User=root|Group=root)|/root/' "$service_file"; then
@@ -167,7 +194,7 @@ release_target="$(awk '
 grep -Fqx '  mode: keep-existing' .goreleaser.yml \
   || fail "GoReleaser 必须保留已有 Release 说明，支持同 tag 恢复。"
 grep -Fqx '  replace_existing_artifacts: true' .goreleaser.yml \
-  || fail "GoReleaser 必须允许 tap 失败后重跑同 tag 附件。"
+  || fail "GoReleaser 必须允许同 tag 恢复时替换已有附件。"
 grep -Fq 'scripts/install-linux.sh' .goreleaser.yml \
   || fail "GoReleaser 归档没有包含 Linux 安装脚本。"
 grep -Fq 'envOrDefault "MIMI_MACOS_SIGNING" "disabled"' .goreleaser.yml \
@@ -177,30 +204,23 @@ grep -Fq 'MACOS_SIGN_P12' .goreleaser.yml \
 grep -Fq 'MACOS_NOTARY_KEY' .goreleaser.yml \
   || fail "GoReleaser 没有接入 Apple notarization。"
 
-for workflow_file in .github/workflows/go-ci.yml .github/workflows/release.yml; do
-  grep -Fq 'version: "v2.15.3"' "$workflow_file" \
-    || fail "$workflow_file 的 GoReleaser 版本未固定为 v2.15.3。"
-done
+grep -Fq 'version: "v2.15.3"' .github/workflows/go-ci.yml \
+  || fail "Go CI 的 GoReleaser 版本未固定为 v2.15.3。"
 grep -Fq 'GORELEASER_VERSION="2.15.3"' scripts/verify-release.sh \
   || fail "本地发布脚本的 GoReleaser 版本未固定为 v2.15.3。"
-grep -Fq 'bash ./scripts/check-release-prerequisites.sh' .github/workflows/release.yml \
+grep -Fq 'bash .studio/scripts/check-release-prerequisites.sh' .github/workflows/release.yml \
   || fail "Release workflow 没有调用公开发布前置门禁。"
-grep -Fq 'bash ./scripts/check-macos-release-signing.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有在发布前校验 macOS 签名凭据。"
-grep -Fq 'MIMI_REQUIRE_MACOS_SIGNATURE: "1"' .github/workflows/release.yml \
-  || fail "Release workflow 没有对已发布 Darwin 归档执行签名门禁。"
-grep -Fq 'runs-on: macos-26' .github/workflows/release.yml \
-  || fail "Release workflow 没有使用支持当前 Mac deployment target 的 macos-26 runner。"
-rust_target_setup_count="$(
-  grep -Fc 'rustup target add aarch64-apple-darwin x86_64-apple-darwin' \
-    .github/workflows/release.yml
-)"
-[[ "$rust_target_setup_count" == "2" ]] \
-  || fail "Release workflow 的 verify/release job 必须安装 universal macOS Rust targets。"
-grep -Fq 'scripts/build-macos-installer.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有构建 Mac DMG。"
-grep -Fq 'scripts/check-macos-installer.sh --require-notarization' .github/workflows/release.yml \
-  || fail "Release workflow 没有校验 Developer ID 与 notarization。"
+if grep -Eq 'runs-on:.*(macos|self-hosted)|secrets.MACOS_(SIGN|NOTARY)' .github/workflows/release.yml; then
+  fail "Release 不应在 GitHub 请求 Mac 或读取 Apple 签名凭据。"
+fi
+for field in 'v2.15.3-goreleaser_Darwin_arm64' 'aarch64-apple-darwin' 'x86_64-apple-darwin' \
+  'MIMI_MACOS_SNAPSHOT_MODE="dmg"' './scripts/check-macos-release-signing.sh' \
+  './scripts/build-macos-installer.sh' './scripts/check-macos-installer.sh", "--require-notarization' \
+  'MIMI_MACOS_SIGNING="required"' 'MIMI_REQUIRE_MACOS_SIGNATURE="1"' \
+  './scripts/check-release-artifacts.sh' './scripts/package-skill.sh'; do
+  grep -Fq "$field" scripts/check-release-studio-build.py || fail "Studio 发布缺少检查 $field。"
+done
+python3 -I -B scripts/test-release-studio.py
 grep -Fq -- '--development-signing' scripts/build-macos-installer.sh \
   || fail "Mac 安装包构建没有提供同团队签名的本地初始化验收模式。"
 grep -Fq -- '--require-team-signing' scripts/check-macos-installer.sh \
@@ -302,10 +322,8 @@ grep -Fq 'plistlib.loads' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有使用 plist 解析器校验布尔 true entitlements。"
 grep -Fq 'xcrun vtool -arch' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有逐架构检查 macOS 构建元数据。"
-grep -Fq 'gh release upload "$RELEASE_TAG"' .github/workflows/release.yml \
-  || fail "Release workflow 没有上传 Mac DMG 到 GitHub Release。"
-grep -Fq 'scripts/package-skill.sh' .github/workflows/release.yml \
-  || fail "Release workflow 没有构建 Codex Skill 发布包。"
+grep -Fq 'check-release-studio.py promote' .github/workflows/release.yml \
+  || fail "Release workflow 没有复核草稿并发布。"
 grep -Fq 'dist-skill/install-mimi-remote.zip' .github/workflows/release.yml \
   || fail "Release workflow 没有上传 Codex Skill 发布包。"
 grep -Fq 'runs-on: windows-latest' .github/workflows/release.yml \
@@ -336,8 +354,8 @@ if [[ -f docs/p0-p1-roadmap.md ]]; then
 fi
 grep -Fq 'bash ./scripts/install-linux.sh install' docs/install-upgrade-rollback.md \
   || fail "Linux 安装文档没有使用归档内的一键安装入口。"
-grep -Fq 'replace_existing_artifacts' docs/install-upgrade-rollback.md \
-  || fail "运维文档没有说明 Release/tap 部分失败的恢复边界。"
+grep -Fq '单独重跑 `publish-homebrew`' docs/install-upgrade-rollback.md \
+  || fail "运维文档没有说明如何单独重跑 Homebrew Tap 发布。"
 
 echo "Packaging 门禁通过：Homebrew、systemd、Codex Skill 与本地发布入口保持一致。"
 

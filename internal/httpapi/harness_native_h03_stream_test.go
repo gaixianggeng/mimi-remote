@@ -105,7 +105,7 @@ func TestHarnessNativeH03ControlBaselineFiltersAtRouter(t *testing.T) {
 			"type": "baseline", "value": map[string]any{
 				"queues":      map[string]any{"allowed": []any{}, "private": []any{"SECRET-QUEUE"}},
 				"jobs":        map[string]any{"allowed": []any{}, "private": []any{"SECRET-JOB"}},
-				"projections": map[string]any{"allowed": map[string]any{"asOfSeq": 1, "values": map[string]any{}}, "private": map[string]any{"title": "SECRET-TITLE"}},
+				"projections": map[string]any{"allowed": map[string]any{"asOfSeq": 1, "values": map[string]any{}}, "private": map[string]any{"title": "SECRET-TITLE"}, "member": map[string]any{"title": "SECRET-CHILD"}},
 			},
 		})
 		<-stop
@@ -115,6 +115,7 @@ func TestHarnessNativeH03ControlBaselineFiltersAtRouter(t *testing.T) {
 	stub.sessions = []harnessclient.SessionSummary{
 		harnessNativeFixtureSession("allowed", cwd),
 		harnessNativeFixtureSession("private", t.TempDir()),
+		{SessionID: "member", CWD: cwd, ParentSessionID: "allowed", Origin: "subagent"},
 	}
 	stub.mu.Unlock()
 	conn := dialHarnessNativeStream(t, url)

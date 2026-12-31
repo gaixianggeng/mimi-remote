@@ -45,7 +45,7 @@ extension CodexAppServerSessionRuntime {
             return try await submitTurnOutcome(sessionID: sessionID, payload: payload, clientMessageID: clientMessageID)
         } catch {
             if case .rejected = CodexAppServerSessionWebSocketClient.turnSendOutcome(for: error) {
-                _ = withUpdatedSession(sessionID) { item in
+                _ = withUpdatedSession(sessionID, emitting: .local) { item in
                     guard item.activeTurnID == nil else { return }
                     item.status = restingStatus
                 }
@@ -132,10 +132,7 @@ extension CodexAppServerSessionRuntime {
                 ),
                 timeout: longRunningRequestTimeout
             )
-            guard let submission = result?["queuedSubmission"]?.objectValue,
-                  let submissionID = submission["id"]?.stringValue,
-                  !submissionID.isEmpty,
-                  submission["clientUserMessageId"]?.stringValue == clientMessageID else {
+            guard let submissionID = queueReceiptID(result, matching: clientMessageID) else {
                 throw AgentAPIError.invalidResponse
             }
             return (submissionID, nil)
@@ -165,6 +162,14 @@ extension CodexAppServerSessionRuntime {
             }
             throw error
         }
+    }
+
+    func queueReceiptID(_ result: CodexAppServerJSONValue?, matching id: ClientMessageID) -> String? {
+        guard let submission = result?["queuedSubmission"]?.objectValue,
+              let submissionID = submission["id"]?.stringValue,
+              !submissionID.isEmpty,
+              submission["clientUserMessageId"]?.stringValue == id else { return nil }
+        return submissionID
     }
 
     func serverQueueUnavailableMethod(from error: Error, attemptedMethod: String) -> String? {

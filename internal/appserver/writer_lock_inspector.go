@@ -35,6 +35,7 @@ const (
 // lsof 要扫全部进程（实测 200 ms 以上），而调用方在网关响应通道上，不能排队等它：
 // 只有第一次遇到候选时短暂等待，之后读缓存并在后台刷新。
 type WriterLockInspector struct {
+	codexHome string
 	dir       string
 	ttl       time.Duration
 	firstWait time.Duration
@@ -48,12 +49,22 @@ type WriterLockInspector struct {
 
 // NewWriterLockInspector 按 App Server 实际使用的 CODEX_HOME 创建检查器。
 func NewWriterLockInspector(codexHome string) *WriterLockInspector {
+	codexHome = strings.TrimSpace(codexHome)
 	return &WriterLockInspector{
+		codexHome: codexHome,
 		dir:       filepath.Join(codexHome, writerLockDirName),
 		ttl:       writerLockCacheTTL,
 		firstWait: writerLockFirstWait,
 		lookup:    lsofOpenWriterLocks,
 	}
+}
+
+// CodexHome 返回该检查器绑定的 CODEX_HOME，供同源只读 rollout 定位复用。
+func (i *WriterLockInspector) CodexHome() string {
+	if i == nil {
+		return ""
+	}
+	return i.codexHome
 }
 
 // HeldThreads 返回 threadIDs 中锁正被持有的子集。known=false 表示至少有一条无法确认，

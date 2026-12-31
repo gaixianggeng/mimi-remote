@@ -222,7 +222,7 @@ func TestProviderDeliversApprovalWithoutContent(t *testing.T) {
 	if aps["category"] != ApprovalCategory {
 		t.Fatalf("缺少审批动作类别：%v", aps)
 	}
-	if aps["thread-id"] != "7D92" {
+	if aps["thread-id"] != "profile-abc.codex.7D92" {
 		t.Fatalf("通知必须按会话归组：%v", aps)
 	}
 	for _, forbidden := range []string{"ls", "command\":\"", "Bearer", "mpt1."} {

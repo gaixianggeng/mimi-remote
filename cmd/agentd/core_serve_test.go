@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,9 +73,14 @@ func TestUpNoPairWaitsForCoreWithOptionalDependenciesOffline(t *testing.T) {
 			}
 			address := unusedCoreTestAddress(t)
 			const token = "fixture-core-bearer-0123456789"
+			var harness config.DeepSeekConfig
+			if tc.codex {
+				harness = newHarnessCatalogFixture(t, replyHarnessCatalog)
+			}
 			raw, err := json.Marshal(map[string]any{
 				"listen": address, "auth": map[string]string{"token": token}, "app_server": upstream,
 				"codex":      map[string]any{"enabled": tc.codex, "bin": filepath.Join(t.TempDir(), "missing-codex")},
+				"deepseek":   harness,
 				"network":    map[string]bool{"allow_tailscale": false, "allow_lan": false},
 				"scan_roots": []string{root}, "browse_roots": []string{root},
 			})
@@ -125,6 +132,9 @@ func TestUpNoPairWaitsForCoreWithOptionalDependenciesOffline(t *testing.T) {
 			if err != nil || !host.Ready {
 				t.Fatalf("passive host readiness: %+v, %v", host, err)
 			}
+			if tc.codex {
+				assertServeWithUnavailableCodex(t, address, token)
+			}
 			if _, err := waitForServiceReadyResults(context.Background(), "http://"+address, "wrong-"+token, version, time.Nanosecond); err == nil {
 				t.Fatal("wrong bearer accepted")
 			}
@@ -133,5 +143,30 @@ func TestUpNoPairWaitsForCoreWithOptionalDependenciesOffline(t *testing.T) {
 				t.Fatal("start changed saved identity or workspace")
 			}
 		})
+	}
+}
+
+func assertServeWithUnavailableCodex(t *testing.T, address, token string) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	for _, tc := range []struct{ method, path, body, want string }{
+		{http.MethodGet, "/healthz", "", `"ok":true`},
+		{http.MethodGet, "/api/doctor", "", `"name":"app-server-upstream","ok":false`},
+		{http.MethodPost, "/api/harness/rpc", harnessCatalogRPC, `"model":"working"`},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://"+address+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(tc.want)) {
+			t.Fatalf("%s: status=%d body=%s err=%v", tc.path, resp.StatusCode, body, err)
+		}
 	}
 }

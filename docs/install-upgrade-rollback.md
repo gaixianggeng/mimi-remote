@@ -40,7 +40,7 @@ Windows 防火墙规则和 LAN 监听默认不启用。用户确认工作区并�
 & "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe" restart --no-pair --wait 30s
 ```
 
-安装包还内置与 agentd 同版本的实验性 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。没装 Tailscale、也没开 LAN（例如处在 Public 网络）时，在托盘控制面板点“开启 Tailcat”，或在托盘菜单选“开启 Tailcat…”。确认后 agentd 启动辅助程序，托盘以 agentd 回读的运行状态为准。随后在“配对设备”中点“用 Tailcat”生成 Tailcat 二维码；Tailscale 和局域网都没有开启或不可用时，会直接显示 Tailcat 二维码。Tailcat 只发起出站连接，不新增防火墙规则：能直连时点对点，否则经 DERP 中继转发，默认中继由 Tailscale 运营。
+安装包还内置与 agentd 同版本的 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。没装 Tailscale、也没开 LAN（例如处在 Public 网络）时，在托盘控制面板点“开启 Tailcat”，或在托盘菜单选“开启 Tailcat…”。确认后 agentd 启动辅助程序，托盘以 agentd 回读的运行状态为准。随后在“配对设备”中点“用 Tailcat”生成 Tailcat 二维码；Tailscale 和局域网都没有开启或不可用时，会直接显示 Tailcat 二维码。Tailcat 只发起出站连接，不新增防火墙规则：能直连时点对点，否则经 DERP 中继转发，默认中继由 Tailscale 运营。
 
 辅助程序的身份、已配对设备和本机控制通道 `control.sock` 保存在 `%APPDATA%\mimi-remote\tailcat`，由用户配置文件的 ACL 保护；控制通道使用 Windows 10 1803 起内置的 AF_UNIX socket。agentd 停止或重启时，通过控制通道让辅助程序正常退出。计划任务和辅助程序各自的 kill-on-close Job Object 负责兜底，agentd 异常退出也不会留下进程。升级和卸载前，安装器会等待辅助程序退出，必要时强制结束。`agentd doctor` 的 `tailcat` 项报告辅助程序是否存在及其版本，缺失时重新运行同版本安装器。关闭 Tailcat 会断开正在使用它的设备，不影响 Tailscale 和 LAN 连接。
 
@@ -78,7 +78,7 @@ $agentd = "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe"
 
 macOS 安装要求 macOS 15 或更高版本。有安装包即可先配置桌面端。使用 Codex 桌面共享时才需要额外设置，见[共享 App Server](shared-ssh-app-server.md)。
 
-从 [GitHub Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest) 下载 `Mimi-Remote-Mac.dmg` 和 `Mimi-Remote-Mac.dmg.sha256`，在同一目录执行 `shasum -a 256 -c Mimi-Remote-Mac.dmg.sha256`。校验通过后打开 DMG，将 **Mimi Remote Mac** 拖入“应用程序”并打开。首次打开会自动弹出设置窗口：选好代码文件夹并保存。服务、助手与通道就绪后，用移动端 App（主屏上叫 mimi）扫描新生成的二维码。之后要再次显示二维码，点菜单栏的 Mimi Remote 图标，选“配对设备…”。安装包内已包含 `agentd`、默认使用的 Claude 适配器 `mimi-claude-adapter`、回退用的 `alleycat-claude-bridge`，以及实验性 Tailcat 辅助程序 `mimi-tailcat-experiment`（默认关闭）。
+从 [GitHub Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest) 下载 `Mimi-Remote-Mac.dmg` 和 `Mimi-Remote-Mac.dmg.sha256`，在同一目录执行 `shasum -a 256 -c Mimi-Remote-Mac.dmg.sha256`。校验通过后打开 DMG，将 **Mimi Remote Mac** 拖入“应用程序”并打开。首次打开会自动弹出设置窗口：选好代码文件夹并保存。服务、助手与通道就绪后，用移动端 App（主屏上叫 mimi）扫描新生成的二维码。之后要再次显示二维码，点菜单栏的 Mimi Remote 图标，选“配对设备…”。安装包内已包含 `agentd`、默认使用的 Claude 适配器 `mimi-claude-adapter`、回退用的 `alleycat-claude-bridge`，以及 Tailcat 辅助程序 `mimi-tailcat-experiment`（默认关闭）。
 
 检测到旧 `homebrew.mxcl.mimi-remote` 时，不要先手工停服。让 Mac App 执行接管：它会先跑 Doctor，停止 Homebrew service，注册内嵌 LaunchAgent 并等待就绪；失败时尝试恢复旧 Homebrew 服务。迁移保留 Application Support 中的配置、Token 和配对关系。
 
@@ -302,6 +302,10 @@ agentd start
 
 Linux 桌面安装同时提供顶栏托盘、自启动入口和本机管理面板，使用方法与 GNOME/KDE/Waybar 支持边界见 [Linux 桌面托盘](linux-tray.md)。
 
+### Linux 可选的 Antigravity 适配器
+
+Linux Release 包不包含可选的 `mimi-agy-adapter`，普通安装和其他助手不受影响。已安装并登录 `agy` 的用户可按[Antigravity 适配器 Linux 说明](../bridges/agy-acp/README.md#linux)，用与主机版本一致的源码和固定 Bun 版本安装到当前用户的 `~/.local/bin`（无需 `sudo`），再显式启用通道、重启服务并在手机端选择 Antigravity。安装器不会覆盖已有文件、读取凭据或修改主机配置；停用与回滚步骤见同一文档。
+
 Linux Release 包同时包含 agentd、同版本的 Tailcat 辅助程序、托盘、user-systemd 模板和安装脚本，不使用 Homebrew。下面示例明确指定版本，校验 `checksums.txt` 后再安装，避免“latest”在无人确认时升级：
 
 ```bash
@@ -339,7 +343,9 @@ bash ./scripts/install-linux.sh install
 - 首次安装时静默保存一次配置，扫描和浏览均限定为 `~/code`。升级保留配置、Token 和可回滚的上一版文件。
 - 对已运行的服务执行一次重启，首次启动等待本机鉴权和版本核验。可选助手的诊断不会阻塞核心服务。
 - 启动失败时输出有界去敏诊断并恢复安装前文件、备份及服务状态。首次保存的身份可用于重试。如果旧版本无法读取配置，停止服务并提示使用兼容版本修复。
-- 默认只提示用户如何配对。可在需要配对时执行 `agentd pair --qr-only`，或在安装命令后加 `--pair`。出码失败可以单独重试。
+- 结束时调用已安装 `agentd status --pairing` 输出当前配对前提与下一步（回滚到不支持该参数的旧版本时自动回退到静态前提说明，不回滚事务、不发起联网）。满足前提后再执行 `agentd pair --qr-only`（或联网启用 Tailcat 后执行 `agentd tailcat pair --qr-only`），或在安装命令后加 `--pair`（安装器会根据当前可用连接方式自动选择直连或 Tailcat 配对）。出码失败可以单独重试。
+
+`mimi-remote.service` 保留 `PrivateTmp=true` 沙箱加固，并由 systemd 托管服务专属 `RuntimeDirectory=mimi-remote`（`0700`、`RuntimeDirectoryPreserve=no`，停止服务后自动清理）与环境变量 `MIMI_SHARED_CODEX_UNSAFE_MARKER=%t/mimi-remote/codex-daemon.unsafe`；同时配置 `ExecStartPre=-+`（在沙箱外先清理暂存路径与旧告警标记，再校验 `/tmp/codex-daemon-%U` 不是符号链接、确为当前用户拥有的目录并收紧权限 `0700`，缺失时自动创建；仅在全部校验通过后才建立 `%t/mimi-remote/codex-daemon` → `/tmp/codex-daemon-%U` 暂存链接；若该路径被占位、属主不符或为符号链接，则清理暂存路径、输出告警日志并写入服务专属 `.unsafe` 标记，不阻断核心服务启动）与 `BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U`（暂存链接不存在时 systemd 直接跳过挂载）。同时，`agentd` 在使用本机共享 Codex socket 或执行 `/api/local/preflight` 前也会只读校验服务专属标记（仅受管服务注入，不影响前台进程）、`/tmp/codex-daemon-<uid>` 及 control socket 符号链接目标所在目录：必须是真实目录、非符号链接且属主匹配当前用户，否则仅将本机共享 Codex 标记为不可用并记录清晰日志，不会尝试连接。这是因为 Codex `app-server --listen unix://` 会把 `$CODEX_HOME/app-server-control/app-server-control.sock` 建成指向真实 `/tmp/codex-daemon-<uid>/<hash>` 的符号链接，而独立运行的 resident 与本机终端 `codex --remote unix://` 都工作在真实 `/tmp` 下；通过该组合，agentd 在保留私有 `/tmp` 与核心服务可用性的同时即可安全直连共享 control socket。已安装的 Linux 用户只需执行 `bash ./scripts/install-linux.sh upgrade`，安装器会自动替换 `~/.config/systemd/user/mimi-remote.service` 并重新加载生效。
 
 安装器不会修改 `.bashrc`、`.zshrc` 等 shell 配置。若成功输出提示当前 `PATH` 没有 `~/.local/bin`，可在当前 shell 执行：
 
@@ -350,13 +356,16 @@ export PATH="$HOME/.local/bin:$PATH"
 安装后的日常配对、状态、日志和重启统一使用 agentd CLI。下面刻意使用绝对路径，当前 shell 尚未刷新 PATH 时也能直接执行：
 
 ```bash
-"$HOME/.local/bin/agentd" pair --qr-only
 "$HOME/.local/bin/agentd" status
+"$HOME/.local/bin/agentd" status --pairing
+"$HOME/.local/bin/agentd" pair --qr-only
 "$HOME/.local/bin/agentd" logs -n 200
 "$HOME/.local/bin/agentd" logs -n 200 -f
 "$HOME/.local/bin/agentd" restart
 "$HOME/.local/bin/agentd" stop
 ```
+
+全新离线安装默认不开启外部连接且不含已登录助手。配对前先用 `agentd status --pairing` 查看当前缺少的助手或连接方式：同一局域网可运行 `agentd network --lan-enabled=true` 后执行 `agentd restart --no-pair`；Tailscale 可运行 `agentd network --tailscale-enabled=true` 后执行 `agentd restart --no-pair`；联网环境也可运行 `agentd tailcat enable` 后用 `agentd tailcat pair` 配对。`agentd start` 与 `agentd restart` 在服务已就绪但可选配对失败时仅输出警告，不会把已成功启停的服务判为失败。
 
 `pair --qr-only` 只输出 Endpoint、短期 Pair 链接、过期时间和二维码，请只在可信的本机终端显示；普通 `pair` 继续保留长期 Token/connect link，作为扫码不可用时的手动 fallback。其余命令在 Linux 只做一层薄映射，实际仍由 `systemctl --user` 和 `journalctl --user` 管理；不会额外创建 PID 文件或自建守护进程。`logs -n` 的正数范围固定为 1 到 5000，`0` 或负数使用默认 120 行，超限直接报错；`-f` 仍可与合法行数组合。unit 缺失时 CLI 会明确提示先从正式 Release 解压目录运行 `bash ./scripts/install-linux.sh install`。需要绕过 CLI 排查 systemd 本身时，仍可直接运行 `systemctl --user status mimi-remote.service`。
 
@@ -405,17 +414,9 @@ rm -rf -- "$HOME/.config/mimi-remote"
 
 正式 tag 依赖 GitHub、Homebrew Tap 和 Apple Developer 三组外部资源：canonical 主仓库必须是 PUBLIC 的 `gaixianggeng/mimi-remote`，`gaixianggeng/homebrew-tap` 也必须是 PUBLIC，并且主仓库 Secret `TAP_DEPLOY_KEY` 对应的公钥必须作为可写 Deploy Key 安装在 Tap。仓库删除与改名是独立于代码合并的短维护窗口人工操作，具体顺序见[中文仓库改名 runbook](operations/github-repository-rename-runbook.zh-CN.md)。Deploy Key 只授权这一个仓库，避免把维护者账号的广域 PAT 放进公开仓库 Actions。
 
-正式发布只接受官方仓库的 `vX.Y.Z` tag，而且 tag 指向的 commit 必须已经进入当前 `origin/main`。为避免非 main tag 携带并执行它自己的高权限 workflow，单纯 push tag 不再触发正式发布；维护者通过 `repository_dispatch:release` 传入 tag，GitHub 固定从默认分支加载 workflow。workflow 会先 checkout 受信的 main SHA 并运行不读取任何 Secret 的 `source-trust` job，确认 checker 自身、workflow SHA 和当前 `origin/main` 一致，再用 `git merge-base --is-ancestor` 验证目标 tag 来源；后续 macOS 发布和 Windows 安装器兼容性验证都依赖该结果并绑定只允许 `main` 的 `production-release` Environment。仓库 ruleset 另外禁止删除或改写 `v*` tag；部分失败只允许在同一个 tag、同一个 commit 上重跑。
+正式发布只接受官方仓库的 `vX.Y.Z` tag，而且 tag 指向的 commit 必须已经进入当前 `origin/main`。为避免非 main tag 携带并执行它自己的高权限 workflow，单纯 push tag 不再触发正式发布；维护者通过 `repository_dispatch:release` 传入 tag、草稿 ID 与 Studio 签名回执，GitHub 固定从默认分支加载 workflow。workflow 会先 checkout 受信的 main SHA 并运行不读取任何 Secret 的 `source-trust` job，确认 checker 自身、workflow SHA 和当前 `origin/main` 一致，再用 `git merge-base --is-ancestor` 验证目标 tag 来源；后续草稿验证和 Windows 安装器兼容性验证都依赖该结果并绑定只允许 `main` 的 `production-release` Environment。仓库 ruleset 另外禁止删除或改写 `v*` tag；部分失败只允许在同一个 tag、同一个 commit 上重跑。
 
-macOS 产物还必须配置以下 GitHub Actions Secrets：
-
-| Secret | 内容 | 权限边界 |
-| --- | --- | --- |
-| `MACOS_SIGN_P12` | `Developer ID Application` 证书与私钥导出的 PKCS#12，再整体 base64 | 用于签名 agentd Darwin 二进制、Mac App 和 DMG |
-| `MACOS_SIGN_PASSWORD` | PKCS#12 导出密码 | 不写文件、不输出日志 |
-| `MACOS_NOTARY_KEY` | App Store Connect API `.p8` 私钥的 base64 | 只用于 Apple notarization |
-| `MACOS_NOTARY_KEY_ID` | 10 位 API Key ID | 与 `.p8` 配套 |
-| `MACOS_NOTARY_ISSUER_ID` | App Store Connect Issuer UUID | 与 `.p8` 配套 |
+macOS 签名与公证配置保留在 Mac Studio。按 [Studio 正式发布流程](operations/studio-release.md)构建、签署回执，再从维护者工作站上传草稿。GitHub Release 不再依赖托管 Mac 或 Apple 签名 Secrets。
 
 Windows 安装器可选配置以下 Authenticode Secrets：
 
@@ -426,11 +427,11 @@ Windows 安装器可选配置以下 Authenticode Secrets：
 
 Windows verify job 会构建 release 二进制、编译 Inno Setup，并验证 SHA-256、内嵌文件和签名模式；元数据版本和内置 Tailcat 辅助程序的版本都必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、摘要和元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。
 
-Release 的 verify job 会在构建前解码到临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。正式 job 会先生成并公证 universal Mac DMG，再由 GoReleaser 按“构建 Darwin 二进制 → Developer ID 签名 → Apple notarization → 归档 → checksum/Formula”顺序发布后端，最后把已经通过 Gatekeeper 校验的 DMG 和 SHA-256 上传到同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
+Studio 会在构建前解码到内存盘上的临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。Studio 会先生成并公证 universal Mac DMG，再由 GoReleaser 构建 Darwin 二进制、完成 Developer ID 签名及 Apple 公证、生成归档、摘要和 Formula。Linux 实包检查通过后，发布任务核对签名回执及草稿附件并公开同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
 
-发布后的产物门禁会从两个 Darwin 归档重新解包 `agentd`，执行 `codesign --verify --strict`，并要求存在 `Developer ID Application` Authority、TeamIdentifier、identifier + certificate anchor 形式的稳定 designated requirement，同时拒绝 cdhash-only 身份。Mac DMG 会另外验证 `arm64/x86_64` 双架构、内嵌 `agentd`、LaunchAgent、Applications 拖放入口、Developer ID、notarization ticket 和 Gatekeeper 结果。任一步失败都会让 tag workflow 失败，不能把未签名或未公证产物视为成功 Release。
+公开附件前，产物门禁会从两个 Darwin 归档重新解包 `agentd`，执行 `codesign --verify --strict`，并要求存在 `Developer ID Application` Authority、TeamIdentifier、identifier + certificate anchor 形式的稳定 designated requirement，同时拒绝 cdhash-only 身份。Mac DMG 会另外验证 `arm64/x86_64` 双架构、内嵌 `agentd`、LaunchAgent、Applications 拖放入口、Developer ID、notarization ticket 和 Gatekeeper 结果。任一步失败都会让 tag workflow 失败，不能把未签名或未公证产物视为成功 Release。
 
-Release workflow 会在 GoReleaser 前读取 GitHub API JSON，检查两个仓库的 `visibility=public` / `private=false`，再使用 Deploy Key 对 Tap `main` 执行 dry-run push 验证写权限，不在日志中回显私钥或 API JSON 原文。如果只需在本地验证 JSON 分支而不连接 GitHub，执行：
+Release workflow 会在公开草稿前读取 GitHub API JSON，检查两个仓库的 `visibility=public` / `private=false`，再使用 Deploy Key 对 Tap `main` 执行 dry-run push 验证写权限，不在日志中回显私钥或 API JSON 原文。如果只需在本地验证 JSON 分支而不连接 GitHub，执行：
 
 ```bash
 bash ./scripts/check-release-prerequisites.sh --self-test
@@ -460,13 +461,14 @@ gh api --method POST \
 
 ### GitHub Release 成功、tap 更新失败
 
-GoReleaser 发布 GitHub 附件和推送 Homebrew tap 不是跨仓库事务。若 workflow 已创建 Release，但在 tap 阶段因 Deploy Key、仓库权限或临时网络错误失败：
+GoReleaser 先生成带正式版本的签名归档和 Formula。AMD64、ARM64 的 Linux runner 分别核对归档摘要，从中解压 Tailcat，执行启动与配对测试。`release` job 按同一 Actions artifact ID 下载被测归档，核对 GitHub 附件摘要并公开 Release。随后，独立的 `publish-homebrew` job 按 artifact ID 下载原 Formula。它在使用 Tap Deploy Key 前核对 Formula 与当前公开 Release 中四个归档的下载地址、文件名和 SHA-256。
+
+若 workflow 已创建 Release，但在 tap 阶段因 Deploy Key、仓库权限或临时网络错误失败：
 
 1. 不要移动或重建同名 tag，也不要先手工删除已经公开的 Release；
 2. 修复 `TAP_DEPLOY_KEY`、Tap 的 Deploy Key 写权限或仓库状态；
-3. 在原 workflow 上执行 **Re-run failed jobs**；
-4. `.goreleaser.yml` 的 `mode: keep-existing` 会保留原发布说明，`replace_existing_artifacts: true` 允许同一 tag 重建并替换同名附件，然后继续推送 Formula；
-5. 重跑成功后确认 Release 包含四个平台归档和 `checksums.txt`，tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
+3. 在原 workflow 中单独重跑 `publish-homebrew`。如果只有该 job 失败，也可以执行 **Re-run failed jobs**。重跑会复用原构建生成的 Formula，已公开的附件保持可下载。若旧运行的 Formula 摘要与公开附件不一致，找到生成当前公开附件的那次 workflow 运行，并从那次运行单独重跑 `publish-homebrew`；
+4. 重跑成功后确认 Release 包含四个平台归档、`checksums.txt`、Mac DMG 和 Skill ZIP。若 Tap 已有更高版本，重跑会跳过 Formula 更新并保留新版。其他情况下，核对 Tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
 
 该恢复能力只服务于“同一个 tag、同一个提交”的部分失败。若 tag 指向发生变化，必须停止重跑并先调查；不能用附件替换掩盖 retag。
 

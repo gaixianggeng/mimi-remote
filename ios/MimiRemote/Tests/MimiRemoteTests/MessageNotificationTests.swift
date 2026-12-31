@@ -18,6 +18,43 @@ final class MessageNotificationTests: XCTestCase {
         }
     }
 
+    func testFirstConnectionNeverAsksForPermissionOrRegisters() async throws {
+        var undecided = true
+        var checks = 0
+        let fixture = try Fixture(permissionUndetermined: { undecided }, requestAuthorization: {
+            checks += 1
+            return true
+        })
+        defer { fixture.close() }
+        for _ in 0..<2 {
+            await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+            XCTAssertEqual(fixture.store.status, .permissionRequired)
+        }
+        XCTAssertEqual(checks, 0)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 0)
+        undecided = false
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertTrue(fixture.store.isEnabled)
+    }
+
+    func testUnsupportedHostRetiresOldRegistrationUntilUpgrade() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        NotificationFlowURLProtocol.hasSupport = false
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(fixture.store.status, .hostUpdateRequired)
+        XCTAssertFalse(fixture.store.isEnabled)
+        XCTAssertTrue(fixture.store.notificationsEnabled)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("DELETE /api/push/devices"), 1)
+        XCTAssertEqual(fixture.store.registeredProfileID, "computer-a")
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-b")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("DELETE /api/push/devices"), 1)
+        NotificationFlowURLProtocol.hasSupport = true
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertTrue(fixture.store.isEnabled)
+    }
+
     func testOfficialServiceRegistersAutomaticallyAndRepeatedSyncDoesNotRegisterAgain() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
@@ -30,6 +67,21 @@ final class MessageNotificationTests: XCTestCase {
         await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket"), 1)
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 1)
+    }
+
+    func testMissingOrPausedRegistrationReissuesLongLivedTicket() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        NotificationFlowURLProtocol.setDevices("[]")
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket"), 2)
+        NotificationFlowURLProtocol.setDevices(
+            #"[{"device_id":"\#(fixture.store.deviceID)","terminal_only":true,"status":"paused","reason":"invalid_ticket"}]"#
+        )
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket"), 3)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 3)
     }
 
     func testColdStartTokenChangeRegistersAfterHostSupportLoads() async throws {
@@ -152,6 +204,90 @@ final class MessageNotificationTests: XCTestCase {
         XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 2)
     }
 
+    func testCancelledForgetResumesDuringNextMaintenanceWithoutRestart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let id = "computer-a"
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        let cancellation = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await fixture.store.forgetSource(id, client: nil)
+        }
+        await cancellation.value
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 0)
+        XCTAssertTrue(fixture.store.notificationProfileIDs.isEmpty)
+        await fixture.store.maintainSources(appStore: app)
+        XCTAssertNil(fixture.store.registeredProfileID)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 1)
+    }
+
+    func testClearPairingRetiresOldWorkspaceBeforeWaitingForRevocation() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let id = app.activeHostScope.profileID
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        let client = MockSessionStoreClient(projects: [], sessions: [], messagesResult: [])
+        let sessions = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                    clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
+        sessions.lastPairingLinkRoute = .tailscale
+        let registration = LockScreenApprovalStore(
+            defaults: fixture.defaults, ticketStore: fixture.tickets,
+            identityStore: PushInstallationIdentityStore(keychain: fixture.keychain),
+            clearNotificationTitleCache: {},
+            providerClientFactory: { url in
+                XCTAssertNil(sessions.lastPairingLinkRoute, "撤票前必须完成旧工作台清理")
+                // 模拟撤票期间用户打开新的配对链接。
+                sessions.lastPairingLinkRoute = .tailscale
+                return PushProviderClient(baseURL: url, session: fixture.session)
+            },
+            requestAuthorization: { true }
+        )
+        sessions.pushRegistrationStore = registration
+        try await sessions.clearCurrentConnectionProfile()
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /mimi-push/v1/ticket/revoke"), 1)
+        XCTAssertEqual(sessions.lastPairingLinkRoute, .tailscale)
+    }
+
+    func testOfflineLegacyForgetRetriesOnlyCommittedRemovalAcrossRestart() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let app = AppStore(defaults: fixture.defaults, tokenStore: TokenStore(keychain: fixture.keychain),
+                           prefersLocalConnection: false)
+        let revoke = "POST /mimi-push/v1/ticket/revoke"
+        let id = "computer-a"
+        await fixture.store.synchronize(client: fixture.client, profileID: id)
+        fixture.store.prepareForRemoval(id)
+        fixture.store.cancelRemoval(id)
+        await fixture.store.maintainSources(appStore: app)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 0)
+        XCTAssertEqual(fixture.store.notificationProfileIDs, [id])
+
+        NotificationFlowURLProtocol.fail(revoke)
+        await fixture.store.forgetSource(id, client: nil)
+        XCTAssertTrue(fixture.store.notificationProfileIDs.isEmpty)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 1)
+        NotificationFlowURLProtocol.clearFailures()
+        let restarted = LockScreenApprovalStore(
+            defaults: fixture.defaults, ticketStore: fixture.tickets,
+            identityStore: PushInstallationIdentityStore(keychain: fixture.keychain),
+            clearNotificationTitleCache: {},
+            providerClientFactory: { PushProviderClient(baseURL: $0, session: fixture.session) },
+            requestAuthorization: { true }
+        )
+        XCTAssertTrue(restarted.notificationProfileIDs.isEmpty)
+        XCTAssertFalse(restarted.isEnabled(for: id))
+        await restarted.maintainSources(appStore: app)
+        await restarted.maintainSources(appStore: app)
+        XCTAssertNil(restarted.registeredProfileID)
+        XCTAssertTrue(try fixture.tickets.loadRequired() == nil)
+        XCTAssertEqual(NotificationFlowURLProtocol.count(revoke), 2)
+        XCTAssertTrue(restarted.notificationsEnabled)
+    }
+
     func testAutomaticSyncDoesNotMoveExistingComputerBinding() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
@@ -258,7 +394,7 @@ final class MessageNotificationTests: XCTestCase {
         let session: URLSession
         let keychain: TestKeychainOperations
 
-        init(requestAuthorization: @escaping () async throws -> Bool = { true }) throws {
+        init(permissionUndetermined: (() async -> Bool)? = nil, requestAuthorization: @escaping () async throws -> Bool = { true }) throws {
             suite = "MessageNotificationTests.\(UUID().uuidString)"
             defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             NotificationFlowURLProtocol.reset()
@@ -273,7 +409,7 @@ final class MessageNotificationTests: XCTestCase {
                 identityStore: PushInstallationIdentityStore(keychain: keychain),
                 clearNotificationTitleCache: {},
                 providerClientFactory: { PushProviderClient(baseURL: $0, session: transport) },
-                requestAuthorization: requestAuthorization
+                permissionUndetermined: permissionUndetermined, requestAuthorization: requestAuthorization
             )
             store.handleDeviceToken(Data([0x12, 0x34]))
             client = AgentAPIClient(endpoint: "https://computer.example", token: "test", session: session)
@@ -313,6 +449,13 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var log: [String] = []
     private static var failures = Set<String>()
+    private static var devices = "null"
+    static func setDevices(_ value: String) { lock.withLock { devices = value } }
+    private static var supported = true
+    static var hasSupport: Bool {
+        get { lock.withLock { supported } }
+        set { lock.withLock { supported = newValue } }
+    }
     private static var provider = PushProviderClient.defaultBaseURL
     static var requests: [String] { lock.withLock { log } }
     static func count(_ request: String) -> Int { requests.filter { $0 == request }.count }
@@ -320,7 +463,7 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     static func clearFailures() { lock.withLock { failures.removeAll() } }
     static func setProvider(_ value: String) { lock.withLock { provider = value } }
     static func reset() {
-        lock.withLock { log = []; failures = []; provider = PushProviderClient.defaultBaseURL }
+        lock.withLock { log = []; failures = []; devices = "null"; supported = true; provider = PushProviderClient.defaultBaseURL }
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -334,9 +477,10 @@ private final class NotificationFlowURLProtocol: URLProtocol {
         let body: String
         switch key {
         case "GET /api/push/status":
-            body = #"{"enabled":true,"provider_configured":true,"provider_url":"\#(provider)"}"#
+            let devices = Self.lock.withLock { Self.devices }
+            body = #"{"enabled":true,"devices":\#(devices),"provider_configured":true,"supports_terminal_only":\#(Self.hasSupport),"provider_url":"\#(provider)"}"#
         case "POST /api/push/devices":
-            body = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false}"#
+            body = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false,"terminal_only":true}"#
         case "DELETE /api/push/devices":
             body = #"{"removed":true}"#
         case let value where value.hasSuffix("/v1/ticket"):

@@ -1,25 +1,40 @@
+import { isAgySuspension } from "./suspension.ts";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { AcpSessionSummary, AcpSessionUpdate } from "../acp/types.ts";
 import { errorText, logger } from "../util/logging.ts";
 import { SharedReadonlyAcp } from "./binary.ts";
-import { conversationDbPath, hasOtherConversations, resolveSessionOrigin, type AgySessionOrigin } from "./env.ts";
+import {
+  conversationDbPath,
+  createBatchSessionOriginResolver,
+  probeOtherConversations,
+  resolveSessionOrigin,
+  type AgySessionOrigin,
+  type OtherConversationsProbeStatus,
+} from "./env.ts";
 import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts";
 import { updatesToTurns } from "./history.ts";
+import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
-import { toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
+import { applySteerProjections, buildSegmentSyntheticTurn, partitionSyntheticTurn } from "./steerProjection.ts";
+import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
+import { refreshHistoryRosters, remapSwarmReferences, restoreInterruptedMembers } from "./swarmTracker.ts";
+import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
 import {
   areNativeToolsProvablySerial,
   copyNativeToolStepLifecycle,
   copyNativeTranscriptTurnMeta,
   getNativeTranscriptTurnMeta,
   inspectTranscriptActivity,
+  readTranscriptFirstUserPreview,
   readTranscriptTurns,
   resolveTranscriptPath,
   snapshotTranscriptState,
   snapshotTranscriptStateDetailed,
+  type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
+  type TranscriptFirstUserPreviewResult,
   type TranscriptSnapshotResult,
   type TranscriptTurnSnapshot,
 } from "./transcript.ts";
@@ -45,6 +60,51 @@ export interface DiskRevisionInfo {
   transcriptPath?: string;
 }
 
+export type AgyListDegradedReason =
+  | "other_timeout"
+  | "other_failed"
+  | "other_probe_permission_denied"
+  | "other_probe_io_error";
+
+export type AgyThreadListMeta =
+  | {
+      readonly schemaVersion: 1;
+      readonly complete: true;
+      readonly sources: readonly ("cli" | "other")[];
+    }
+  | {
+      readonly schemaVersion: 1;
+      readonly complete: false;
+      readonly degradedReason: AgyListDegradedReason;
+      readonly degradedSources: readonly ["other"];
+    };
+
+function freezeListMeta(meta: AgyThreadListMeta): AgyThreadListMeta {
+  if (meta.complete) {
+    return Object.freeze({
+      schemaVersion: 1 as const,
+      complete: true as const,
+      sources: Object.freeze([...meta.sources]),
+    });
+  }
+  return Object.freeze({
+    schemaVersion: 1 as const,
+    complete: false as const,
+    degradedReason: meta.degradedReason,
+    degradedSources: Object.freeze(["other"] as const),
+  });
+}
+
+export interface AgyListSummariesResult {
+  readonly summaries: AcpSessionSummary[];
+  readonly listMeta: AgyThreadListMeta;
+}
+
+export interface AgyCatalogListResult {
+  readonly records: SessionRecord[];
+  readonly listMeta: AgyThreadListMeta;
+}
+
 export type OtherListDiagnostic =
   | { status: "ok"; count: number; elapsedMs: number }
   | { status: "empty"; count: 0; elapsedMs: number }
@@ -52,16 +112,17 @@ export type OtherListDiagnostic =
   | { status: "failed"; error: string; elapsedMs: number };
 
 export interface AgySessionBackend {
-  listSummaries(): Promise<AcpSessionSummary[]>;
-  wasLastOtherListDegraded?(): boolean;
+  swarmRoster?(sessionId: string, origin: AgySessionOrigin): Promise<SwarmSnapshot>;
+  listSummaries(): Promise<AgyListSummariesResult>;
   loadReplay(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<AcpSessionUpdate[]>;
   resolveSessionOrigin(sessionId: string): Promise<AgySessionOrigin | null>;
+  createSessionOriginResolver?(): Promise<(sessionId: string) => Promise<AgySessionOrigin | null>>;
   conversationFilePath(sessionId: string, origin: AgySessionOrigin): string | null;
   diskRevision?(sessionId: string, origin: AgySessionOrigin): Promise<DiskRevisionInfo | undefined>;
   inspectExternalActivity?(
     sessionId: string,
     origin: AgySessionOrigin,
-    options?: { bypassProcessCache?: boolean },
+    options?: { bypassProcessCache?: boolean; ownSettledWatermark?: OwnTurnTranscriptWatermark },
   ): Promise<TranscriptActivityInfo | undefined>;
   snapshotTranscriptState?(sessionId: string, origin: AgySessionOrigin): Promise<TranscriptTurnSnapshot | undefined>;
   snapshotTranscriptStateDetailed?(sessionId: string, origin: AgySessionOrigin): Promise<TranscriptSnapshotResult>;
@@ -71,7 +132,10 @@ export interface AgySessionBackend {
     transcriptPath: string,
     running: boolean,
     holderActive: boolean,
+    members?: readonly AgySwarmMember[],
+    requireComplete?: boolean,
   ): Promise<Turn[]>;
+  readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
 
 async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size: number; mtimeMs: number } | undefined> {
@@ -84,6 +148,7 @@ async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size:
   }
 }
 
+const CLI_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_OTHER_LIST_TIMEOUT_MS = 2_500;
 const DEFAULT_OTHER_LIST_HARD_TIMEOUT_MS = 12_000;
 const OTHER_WARM_SNAPSHOT_REUSE_MS = 1_500;
@@ -109,24 +174,46 @@ function otherListBudgets(env: NodeJS.ProcessEnv): { foregroundMs: number; hardM
   return { foregroundMs, hardMs };
 }
 
+type OtherQueryOutcome =
+  | { readonly ok: true; readonly summaries: AcpSessionSummary[] }
+  | { readonly ok: false; readonly reason: "other_timeout" | "other_failed"; readonly summaries: AcpSessionSummary[] };
+
+function mergeSessionSummaries(
+  cliList: readonly AcpSessionSummary[],
+  otherList: readonly AcpSessionSummary[],
+): AcpSessionSummary[] {
+  if (otherList.length === 0) return [...cliList];
+  const merged = new Map<string, AcpSessionSummary>();
+  for (const item of cliList) {
+    if (item.sessionId) merged.set(item.sessionId, item);
+  }
+  for (const item of otherList) {
+    if (item.sessionId && !merged.has(item.sessionId)) {
+      merged.set(item.sessionId, item);
+    }
+  }
+  return [...merged.values()];
+}
+
 export function createAcpSessionBackend(
   cliSharedAcp: SharedReadonlyAcp,
   otherSharedAcp: SharedReadonlyAcp,
   env: () => NodeJS.ProcessEnv = () => process.env,
   hasLiveSession?: (sessionId: string) => boolean,
   onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void,
+  probeOther: (currentEnv: NodeJS.ProcessEnv) => Promise<OtherConversationsProbeStatus> = probeOtherConversations,
 ): AgySessionBackend {
-  let lastOtherDegraded = false;
   let lastOtherSnapshot: { at: number; summaries: AcpSessionSummary[] } | undefined;
   let otherQueryInFlight:
     | {
-        promise: Promise<{ ok: boolean; summaries: AcpSessionSummary[] }>;
+        promise: Promise<OtherQueryOutcome>;
         startedAt: number;
       }
     | undefined;
 
+  const queryCli = () => cliSharedAcp.sessionList(CLI_LIST_TIMEOUT_MS);
+
   const recordOtherDiag = (diag: OtherListDiagnostic) => {
-    lastOtherDegraded = diag.status === "timeout" || diag.status === "failed";
     if (diag.status === "timeout") {
       logger.info("agy.other_list.timeout", { timeoutMs: diag.timeoutMs, elapsedMs: diag.elapsedMs });
     } else if (diag.status === "failed") {
@@ -152,9 +239,9 @@ export function createAcpSessionBackend(
 
     const flight = {
       startedAt,
-      promise: undefined as unknown as Promise<{ ok: boolean; summaries: AcpSessionSummary[] }>,
+      promise: undefined as unknown as Promise<OtherQueryOutcome>,
     };
-    flight.promise = (async (): Promise<{ ok: boolean; summaries: AcpSessionSummary[] }> => {
+    flight.promise = (async (): Promise<OtherQueryOutcome> => {
       try {
         const list = await otherSharedAcp.use(
           (client) => client.sessionList(hardMs, controller.signal),
@@ -170,12 +257,17 @@ export function createAcpSessionBackend(
         return { ok: true, summaries: list };
       } catch (error) {
         const elapsedMs = Date.now() - startedAt;
-        if (hardTimedOut || controller.signal.aborted) {
+        const isTimeout = hardTimedOut || controller.signal.aborted;
+        if (isTimeout) {
           recordOtherDiag({ status: "timeout", timeoutMs: hardMs, elapsedMs });
         } else {
-          recordOtherDiag({ status: "failed", error: errorText(error), elapsedMs });
+          recordOtherDiag({ status: "failed", error: isAgySuspension(error) ? "tos_suspended" : errorText(error), elapsedMs });
         }
-        return { ok: false, summaries: lastOtherSnapshot?.summaries ?? [] };
+        return {
+          ok: false,
+          reason: isTimeout ? "other_timeout" : "other_failed",
+          summaries: lastOtherSnapshot?.summaries ?? [],
+        };
       } finally {
         clearTimeout(hardTimer);
         if (otherQueryInFlight === flight) {
@@ -189,28 +281,41 @@ export function createAcpSessionBackend(
   };
 
   return {
-    wasLastOtherListDegraded() {
-      return lastOtherDegraded;
-    },
-
-    async listSummaries() {
+    async listSummaries(): Promise<AgyListSummariesResult> {
       const currentEnv = env();
-      const checkOther = await hasOtherConversations(currentEnv);
-      if (!checkOther) {
-        lastOtherDegraded = false;
-        return cliSharedAcp.use((client) => client.sessionList());
+      const probeStatus = await probeOther(currentEnv);
+      if (probeStatus === "absent_or_empty") {
+        const cliList = await queryCli();
+        return {
+          summaries: cliList,
+          listMeta: freezeListMeta({ schemaVersion: 1, complete: true, sources: ["cli"] }),
+        };
       }
+      if (probeStatus === "permission_denied" || probeStatus === "io_error") {
+        const degradedReason: AgyListDegradedReason =
+          probeStatus === "permission_denied" ? "other_probe_permission_denied" : "other_probe_io_error";
+        logger.info("agy.other_probe.degraded", { status: probeStatus, degradedReason });
+        const cliList = await queryCli();
+        return {
+          summaries: cliList,
+          listMeta: freezeListMeta({
+            schemaVersion: 1,
+            complete: false,
+            degradedReason,
+            degradedSources: ["other"],
+          }),
+        };
+      }
+
       const { foregroundMs, hardMs } = otherListBudgets(currentEnv);
-      const queryOtherBounded = async (): Promise<AcpSessionSummary[]> => {
+      const queryOtherBounded = async (): Promise<OtherQueryOutcome> => {
         // 后台预热刚刚成功时直接复用新鲜快照，避免立即二次重复拉取。
         if (!otherQueryInFlight && lastOtherSnapshot && Date.now() - lastOtherSnapshot.at < OTHER_WARM_SNAPSHOT_REUSE_MS) {
-          lastOtherDegraded = false;
-          return lastOtherSnapshot.summaries;
+          return { ok: true, summaries: lastOtherSnapshot.summaries };
         }
         const flight = ensureOtherQueryInFlight(hardMs);
         if (hardMs <= foregroundMs) {
-          const result = await flight.promise;
-          return result.summaries;
+          return flight.promise;
         }
         let fgTimedOut = false;
         const fgStartedAt = Date.now();
@@ -225,15 +330,19 @@ export function createAcpSessionBackend(
         try {
           const raced = await Promise.race([flight.promise, timeoutSentinel]);
           if (raced === "fg_timeout") {
-            // 前台不等死，但保留后台健康预热继续完成；若已有上次成功快照则先回退展示。
+            // 前台不等死，但保留后台健康预热继续完成；若已有上次成功快照则先回退展示，同时明确标记降级。
             recordOtherDiag({
               status: "timeout",
               timeoutMs: foregroundMs,
               elapsedMs: Date.now() - fgStartedAt,
             });
-            return lastOtherSnapshot?.summaries ?? [];
+            return {
+              ok: false,
+              reason: "other_timeout",
+              summaries: lastOtherSnapshot?.summaries ?? [],
+            };
           }
-          return raced.summaries;
+          return raced;
         } finally {
           if (fgTimer && !fgTimedOut) {
             clearTimeout(fgTimer);
@@ -241,21 +350,22 @@ export function createAcpSessionBackend(
         }
       };
 
-      const [cliList, otherList] = await Promise.all([
-        cliSharedAcp.use((client) => client.sessionList()),
+      const [cliList, otherOutcome] = await Promise.all([
+        queryCli(),
         queryOtherBounded(),
       ]);
-      if (otherList.length === 0) return cliList;
-      const merged = new Map<string, AcpSessionSummary>();
-      for (const item of cliList) {
-        if (item.sessionId) merged.set(item.sessionId, item);
-      }
-      for (const item of otherList) {
-        if (item.sessionId && !merged.has(item.sessionId)) {
-          merged.set(item.sessionId, item);
-        }
-      }
-      return [...merged.values()];
+      const summaries = mergeSessionSummaries(cliList, otherOutcome.summaries);
+      const listMeta: AgyThreadListMeta = freezeListMeta(
+        otherOutcome.ok
+          ? { schemaVersion: 1, complete: true, sources: ["cli", "other"] }
+          : {
+              schemaVersion: 1,
+              complete: false,
+              degradedReason: otherOutcome.reason,
+              degradedSources: ["other"],
+            },
+      );
+      return { summaries, listMeta };
     },
 
     async loadReplay(sessionId: string, cwd: string, origin: AgySessionOrigin) {
@@ -263,16 +373,19 @@ export function createAcpSessionBackend(
       const effectiveCwd = trimmed && (await directoryExists(trimmed)) ? trimmed : os.tmpdir();
       const targetAcp = origin === "other" ? otherSharedAcp : cliSharedAcp;
       return targetAcp.use(async (client) => {
-        const { updates } = await client.sessionLoadWithReplay(sessionId, effectiveCwd);
-        if (!hasLiveSession?.(sessionId)) {
-          await client.sessionClose(sessionId).catch(() => {});
-        }
+        const { updates } = await client.sessionLoadWithReplay(
+          sessionId, effectiveCwd, undefined, undefined, () => !hasLiveSession?.(sessionId),
+        );
         return updates;
-      });
+      }, { replaySessionId: sessionId });
     },
 
     resolveSessionOrigin(sessionId: string) {
       return resolveSessionOrigin(sessionId, env());
+    },
+
+    createSessionOriginResolver() {
+      return createBatchSessionOriginResolver(env());
     },
 
     conversationFilePath(sessionId: string, origin: AgySessionOrigin) {
@@ -302,13 +415,18 @@ export function createAcpSessionBackend(
       };
     },
 
-    inspectExternalActivity(sessionId: string, origin: AgySessionOrigin, options?: { bypassProcessCache?: boolean }) {
+    inspectExternalActivity(
+      sessionId: string,
+      origin: AgySessionOrigin,
+      options?: { bypassProcessCache?: boolean; ownSettledWatermark?: OwnTurnTranscriptWatermark },
+    ) {
       const ownPids = new Set<number>();
       if (cliSharedAcp.pid) ownPids.add(cliSharedAcp.pid);
       if (otherSharedAcp.pid) ownPids.add(otherSharedAcp.pid);
       return inspectTranscriptActivity(sessionId, origin, env(), {
         ownPids,
         ...(options?.bypassProcessCache ? { bypassProcessCache: true } : {}),
+        ...(options?.ownSettledWatermark ? { ownSettledWatermark: options.ownSettledWatermark } : {}),
       });
     },
 
@@ -320,8 +438,16 @@ export function createAcpSessionBackend(
       return snapshotTranscriptStateDetailed(sessionId, origin, env());
     },
 
-    loadTranscriptTurns(sessionId: string, cwd: string, transcriptPath: string, running: boolean, holderActive: boolean) {
-      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive);
+    swarmRoster(sessionId, origin) {
+      return readAgySwarmRoster({ rootSessionId: sessionId, origin, env: env() });
+    },
+
+    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete) {
+      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete);
+    },
+
+    readTranscriptFirstUserPreview(transcriptPath: string) {
+      return readTranscriptFirstUserPreview(transcriptPath);
     },
   };
 }
@@ -340,8 +466,27 @@ export interface CatalogDeps {
   inMemorySessions?: () => ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }>;
 }
 
+interface RecordPreviewMeta {
+  readonly hasOverlayPreview: boolean;
+  readonly transcriptPath?: string;
+  readonly revision?: string;
+}
+
+interface CachedTranscriptPreview {
+  readonly transcriptPath: string;
+  readonly revision: string;
+  readonly preview: string | null;
+}
+
+const TRANSCRIPT_PREVIEW_CACHE_LIMIT = 512;
+const MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS = 8;
+
 export class AgyCatalog {
-  private cachedList: { at: number; degraded: boolean; summaries: AcpSessionSummary[] } | undefined;
+  private cachedList: { at: number; result: AgyListSummariesResult } | undefined;
+  private readonly recordPreviewMeta = new WeakMap<SessionRecord, RecordPreviewMeta>();
+  private readonly previewCache = new Map<string, CachedTranscriptPreview>();
+  private activePreviewReads = 0;
+  private readonly previewReadWaiters: Array<() => void> = [];
 
   constructor(
     private readonly deps: CatalogDeps,
@@ -352,20 +497,91 @@ export class AgyCatalog {
     this.cachedList = undefined;
   }
 
+  /**
+   * 仅为列表当页条目补充首条原生用户消息预览：
+   * - 优先保留已有 `overlay.preview`；
+   * - 缺失时按 transcript revision（path+size+mtime）查缓存，未命中才做有界头部读取；
+   * - 文件缺失、损坏或读取异常时静默回退到现有 preview（标题）。
+   */
+  async resolveListPreview(record: SessionRecord): Promise<string> {
+    const meta = this.recordPreviewMeta.get(record);
+    if (!meta || meta.hasOverlayPreview) {
+      return record.preview;
+    }
+    if (!meta.transcriptPath || !meta.revision) {
+      this.previewCache.delete(record.id);
+      return record.preview;
+    }
+    const cached = this.previewCache.get(record.id);
+    if (cached && cached.transcriptPath === meta.transcriptPath && cached.revision === meta.revision) {
+      this.previewCache.delete(record.id);
+      this.previewCache.set(record.id, cached);
+      return cached.preview || record.preview;
+    }
+    const reader = this.deps.backend.readTranscriptFirstUserPreview;
+    if (!reader) {
+      return record.preview;
+    }
+    // 各页共享文件读取额度。缓存命中不排队，冷读取依次接手空出的额度。
+    if (this.activePreviewReads < MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS) {
+      this.activePreviewReads += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.previewReadWaiters.push(resolve);
+      });
+    }
+    let result: TranscriptFirstUserPreviewResult;
+    try {
+      result = await reader(meta.transcriptPath);
+    } catch {
+      return record.preview;
+    } finally {
+      const next = this.previewReadWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.activePreviewReads -= 1;
+      }
+    }
+    if (result.kind === "error") {
+      return record.preview;
+    }
+    const extracted = result.kind === "found" ? result.preview.trim() || null : null;
+    this.previewCache.delete(record.id);
+    if (this.previewCache.size >= TRANSCRIPT_PREVIEW_CACHE_LIMIT) {
+      const oldestKey = this.previewCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.previewCache.delete(oldestKey);
+      }
+    }
+    this.previewCache.set(record.id, {
+      transcriptPath: meta.transcriptPath,
+      revision: meta.revision,
+      preview: extracted,
+    });
+    return extracted || record.preview;
+  }
+
   async externalActivity(
     sessionId: string,
     options?: { bypassProcessCache?: boolean },
   ): Promise<TranscriptActivityInfo | undefined> {
     if (!this.deps.backend.inspectExternalActivity) return undefined;
+    await this.deps.overlay.load();
+    const ownSettledWatermark = this.deps.overlay.getOwnTurnWatermark(sessionId);
+    const mergedOptions = {
+      ...(options?.bypassProcessCache ? { bypassProcessCache: true } : {}),
+      ...(ownSettledWatermark ? { ownSettledWatermark } : {}),
+    };
     const origin = await this.deps.backend.resolveSessionOrigin(sessionId);
     if (!origin) {
       // 写路径新鲜复核时，即使会话尚无 .db/transcript 落盘，仍按默认 cli 路径执行实时进程持有检测（C11 round5）。
       if (options?.bypassProcessCache) {
-        return this.deps.backend.inspectExternalActivity(sessionId, "cli", options);
+        return this.deps.backend.inspectExternalActivity(sessionId, "cli", mergedOptions);
       }
       return undefined;
     }
-    return this.deps.backend.inspectExternalActivity(sessionId, origin, options);
+    return this.deps.backend.inspectExternalActivity(sessionId, origin, mergedOptions);
   }
 
   async transcriptState(sessionId: string): Promise<TranscriptTurnSnapshot | undefined> {
@@ -394,25 +610,32 @@ export class AgyCatalog {
     }
   }
 
-  async list(dirs?: readonly string[]): Promise<SessionRecord[]> {
+  /**
+   * 按目录和可选归档状态选择候选，返回同一次查询的 listMeta。排序与分页由 handler 负责。
+   */
+  async list(dirs?: readonly string[], archived?: boolean): Promise<AgyCatalogListResult> {
     await this.deps.overlay.load();
-    const summaries = await this.fetchSummaries();
+    const { summaries, listMeta } = await this.fetchSummaries();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
+    const resolveOrigin = this.deps.backend.createSessionOriginResolver
+      ? await this.deps.backend.createSessionOriginResolver()
+      : (sessionId: string) => this.deps.backend.resolveSessionOrigin(sessionId);
+
     const byId = new Map<string, { summary: AcpSessionSummary; origin: AgySessionOrigin }>();
+    const matchesArchive = (id: string) => archived === undefined || this.deps.overlay.isArchived(id) === archived;
     for (const item of summaries) {
-      if (!item.sessionId) continue;
+      if (!item.sessionId || !matchesArchive(item.sessionId)) continue;
+      const origin = await resolveOrigin(item.sessionId);
       if (activeMap.has(item.sessionId)) {
-        const detected = await this.deps.backend.resolveSessionOrigin(item.sessionId);
-        byId.set(item.sessionId, { summary: item, origin: detected ?? "cli" });
+        byId.set(item.sessionId, { summary: item, origin: origin ?? "cli" });
         continue;
       }
-      const origin = await this.deps.backend.resolveSessionOrigin(item.sessionId);
       if (origin) {
         byId.set(item.sessionId, { summary: item, origin });
       }
     }
     for (const [sessionId, mem] of activeMap) {
-      if (!byId.has(sessionId)) {
+      if (!byId.has(sessionId) && matchesArchive(sessionId)) {
         byId.set(sessionId, {
           summary: {
             sessionId,
@@ -425,24 +648,89 @@ export class AgyCatalog {
       }
     }
 
-    const records: SessionRecord[] = [];
-    for (const { summary, origin } of byId.values()) {
-      const record = await this.toRecord(summary, origin, activeMap.get(summary.sessionId));
-      if (dirs && dirs.length > 0) {
-        if (!record.cwd || !(await this.deps.git.matchesAnyRoot(record.cwd, dirs))) {
-          continue;
-        }
+    const normalizedTmp = os.tmpdir().replace(/\/+$/, "");
+    const normalizedCwdCache = new Map<string, Promise<string>>();
+    const dirExistsCache = new Map<string, Promise<boolean>>();
+    const cachedDirExists = (dir: string): Promise<boolean> => {
+      let pending = dirExistsCache.get(dir);
+      if (!pending) {
+        pending = directoryExists(dir);
+        dirExistsCache.set(dir, pending);
       }
-      records.push(record);
+      return pending;
+    };
+
+    const resolveEffectiveCwd = async (
+      summary: AcpSessionSummary,
+      mem: { cwd: string } | undefined,
+    ): Promise<string> => {
+      const overlay = this.deps.overlay.get(summary.sessionId);
+      const fallbackCwd = (mem?.cwd || overlay?.cwd || "").trim() || undefined;
+      const raw = summary.cwd?.trim() ?? "";
+      let rawSummaryCwd = "";
+      if (raw) {
+        const cacheKey = `${raw}\x00${fallbackCwd ?? ""}`;
+        let pending = normalizedCwdCache.get(cacheKey);
+        if (!pending) {
+          pending = normalizeNativeCwd(raw, fallbackCwd);
+          normalizedCwdCache.set(cacheKey, pending);
+        }
+        rawSummaryCwd = await pending;
+      }
+      const summaryCwd = rawSummaryCwd && rawSummaryCwd.replace(/\/+$/, "") !== normalizedTmp ? rawSummaryCwd : "";
+      return (summaryCwd || mem?.cwd || overlay?.cwd || rawSummaryCwd).trim();
+    };
+
+    const candidates = await Promise.all(
+      [...byId.values()].map(async ({ summary, origin }) => {
+        const mem = activeMap.get(summary.sessionId);
+        const cwd = await resolveEffectiveCwd(summary, mem);
+        return { summary, origin, mem, cwd };
+      }),
+    );
+
+    let filtered = candidates;
+    if (dirs && dirs.length > 0) {
+      const uniqueCwds = new Set<string>();
+      for (const candidate of candidates) {
+        if (candidate.cwd) uniqueCwds.add(candidate.cwd);
+      }
+      const matchedCwds = new Set<string>();
+      await Promise.all(
+        [...uniqueCwds].map(async (cwd) => {
+          if (await this.deps.git.matchesAnyRoot(cwd, dirs)) {
+            matchedCwds.add(cwd);
+          }
+        }),
+      );
+      filtered = candidates.filter((candidate) => Boolean(candidate.cwd) && matchedCwds.has(candidate.cwd));
     }
-    return records;
+
+    const records = await Promise.all(
+      filtered.map(({ summary, origin, mem, cwd }) =>
+        this.toRecord(summary, origin, mem, {
+          resolvedCwd: cwd,
+          checkDirectoryExists: cachedDirExists,
+        }),
+      ),
+    );
+    return { records, listMeta: freezeListMeta(listMeta) };
+  }
+
+  async getForRuntime(
+    sessionId: string,
+    runtime: { cwd: string; createdAt: number; updatedAt: number; title: string | null },
+    origin: AgySessionOrigin,
+  ): Promise<SessionRecord> {
+    await this.deps.overlay.load();
+    return this.toRecord({ sessionId, updatedAt: new Date(runtime.updatedAt * 1000).toISOString() }, origin, runtime);
   }
 
   async get(sessionId: string): Promise<SessionRecord | undefined> {
     await this.deps.overlay.load();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
     const mem = activeMap.get(sessionId);
-    const summaries = await this.fetchSummaries();
+    const { summaries } = await this.fetchSummaries();
     const found = summaries.find((entry) => entry.sessionId === sessionId);
     if (!found && !mem) return undefined;
     const detectedOrigin = await this.deps.backend.resolveSessionOrigin(sessionId);
@@ -461,44 +749,72 @@ export class AgyCatalog {
     );
   }
 
-  private async fetchSummaries(): Promise<AcpSessionSummary[]> {
+  private async fetchSummaries(): Promise<AgyListSummariesResult> {
     const now = Date.now();
-    // 若上一次 Other 索引处于降级（超时/失败），不复用缓存，使分页翻页或下一次刷新能立即发现恢复后的 Other 会话（C10）。
-    if (this.cachedList && !this.cachedList.degraded && now - this.cachedList.at < this.listCacheMs) {
-      return this.cachedList.summaries;
+    // 仅复用完整健康快照；任何降级或探测失败均不写入健康缓存，保证下一次查询立即重试恢复（C10 / C3）。
+    if (this.cachedList && this.cachedList.result.listMeta.complete && now - this.cachedList.at < this.listCacheMs) {
+      return {
+        summaries: this.cachedList.result.summaries,
+        listMeta: freezeListMeta(this.cachedList.result.listMeta),
+      };
     }
-    const summaries = await this.deps.backend.listSummaries();
-    const degraded = this.deps.backend.wasLastOtherListDegraded?.() ?? false;
-    this.cachedList = { at: Date.now(), degraded, summaries };
-    return summaries;
+    const raw = await this.deps.backend.listSummaries();
+    const result: AgyListSummariesResult = {
+      summaries: raw.summaries,
+      listMeta: freezeListMeta(raw.listMeta),
+    };
+    if (result.listMeta.complete) {
+      this.cachedList = { at: Date.now(), result };
+    }
+    return {
+      summaries: result.summaries,
+      listMeta: freezeListMeta(result.listMeta),
+    };
   }
 
   private async toRecord(
     summary: AcpSessionSummary,
     origin: AgySessionOrigin,
     mem: { cwd: string; createdAt: number; updatedAt: number; title: string | null } | undefined,
+    precomputed?: {
+      resolvedCwd?: string;
+      checkDirectoryExists?: (dir: string) => Promise<boolean>;
+    },
   ): Promise<SessionRecord> {
     const overlay = this.deps.overlay.get(summary.sessionId);
-    const nowSec = Math.floor(Date.now() / 1000);
     const disk = await this.deps.backend.diskRevision?.(summary.sessionId, origin);
     const summaryUpdatedAt = parseIsoSeconds(summary.updatedAt, 0);
     // 仅 transcript.jsonl 反映真实对话写入时间；SQLite .db/.db-wal 可能在只读或 checkpoint 时
     // 刷新 mtime，仅在 summary 缺失有效时间戳时作为兜底，不覆盖已有历史会话的 updatedAt。
     const diskSec = disk?.transcriptPath ? Math.floor(disk.mtimeMs / 1000) : 0;
     const fallbackDiskSec = summaryUpdatedAt > 0 ? 0 : disk ? Math.floor(disk.mtimeMs / 1000) : 0;
-    const updatedAt =
-      Math.max(summaryUpdatedAt, diskSec, fallbackDiskSec, mem?.updatedAt ?? 0, overlay?.updatedAt ?? 0) || nowSec;
+    // 缺失全部有效时间戳时输出稳定 0（去掉 `|| nowSec` 兜底，避免跨页查询时排序漂移）。
+    const updatedAt = Math.max(
+      summaryUpdatedAt,
+      diskSec,
+      fallbackDiskSec,
+      mem?.updatedAt ?? 0,
+      overlay?.updatedAt ?? 0,
+    );
     const createdAt = overlay?.createdAt ?? mem?.createdAt ?? updatedAt;
-    const fallbackCwd = (mem?.cwd || overlay?.cwd || "").trim() || undefined;
-    const rawSummaryCwd = summary.cwd?.trim() ? await normalizeNativeCwd(summary.cwd, fallbackCwd) : "";
-    const normalizedTmp = os.tmpdir().replace(/\/+$/, "");
-    const summaryCwd = rawSummaryCwd && rawSummaryCwd.replace(/\/+$/, "") !== normalizedTmp ? rawSummaryCwd : "";
-    const cwd = (summaryCwd || mem?.cwd || overlay?.cwd || rawSummaryCwd).trim();
-    const cwdMissing = Boolean(cwd) && !(await directoryExists(cwd));
+
+    let cwd: string;
+    if (precomputed?.resolvedCwd !== undefined) {
+      cwd = precomputed.resolvedCwd;
+    } else {
+      const fallbackCwd = (mem?.cwd || overlay?.cwd || "").trim() || undefined;
+      const rawSummaryCwd = summary.cwd?.trim() ? await normalizeNativeCwd(summary.cwd, fallbackCwd) : "";
+      const normalizedTmp = os.tmpdir().replace(/\/+$/, "");
+      const summaryCwd = rawSummaryCwd && rawSummaryCwd.replace(/\/+$/, "") !== normalizedTmp ? rawSummaryCwd : "";
+      cwd = (summaryCwd || mem?.cwd || overlay?.cwd || rawSummaryCwd).trim();
+    }
+    const checkDirExists = precomputed?.checkDirectoryExists ?? directoryExists;
+    const cwdMissing = Boolean(cwd) && !(await checkDirExists(cwd));
     const gitInfo = cwd && !cwdMissing ? await this.deps.git.inspect(cwd) : { branch: null };
     const title = overlay?.customTitle?.trim() || mem?.title?.trim() || summary.title?.trim() || null;
-    const preview = overlay?.preview?.trim() || title || "";
-    return {
+    const overlayPreview = overlay?.preview?.trim() || "";
+    const preview = overlayPreview || title || "";
+    const record: SessionRecord = {
       id: summary.sessionId,
       cwd,
       cwdMissing,
@@ -511,15 +827,43 @@ export class AgyCatalog {
       archived: this.deps.overlay.isArchived(summary.sessionId),
       origin,
     };
+    this.recordPreviewMeta.set(record, {
+      hasOverlayPreview: Boolean(overlayPreview),
+      ...(disk?.transcriptPath ? { transcriptPath: disk.transcriptPath, revision: disk.signature } : {}),
+    });
+    return record;
   }
 }
 
 const HISTORY_CACHE_LIMIT = 8;
 
+export interface ResumeHistory {
+  revision: string;
+  turns: Turn[];
+  origins: CursorOrigins;
+  nativeTurnCount: number;
+  maxTurnOrdinal: number;
+}
+
+function turnOrdinals(sessionId: string, nativeTurnCount: number, turns: Turn[]) {
+  let maxTurnOrdinal = nativeTurnCount;
+  for (const turn of turns) {
+    maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
+  }
+  return { nativeTurnCount, maxTurnOrdinal };
+}
+
 export class AgyHistoryStore {
+  readonly cursorOrigin = cursorOrigin;
   private readonly cache = new Map<
     string,
-    { revision: string; running: boolean; holderActive: boolean; nativeTurnCount: number; maxTurnOrdinal: number; turns: Turn[] }
+    ResumeHistory & {
+      membership: string;
+      rosterRevision: string;
+      swarmHistory?: Turn[];
+      running: boolean;
+      holderActive: boolean;
+    }
   >();
 
   constructor(
@@ -541,33 +885,48 @@ export class AgyHistoryStore {
     this.cache.delete(sessionId);
   }
 
+  /** 续聊已持有共享 ACP，只读同来源的本地历史，不能重入目录查询或另开一次回放。 */
+  async historyForResume(
+    sessionId: string, cwd: string, origin: AgySessionOrigin, roster: SwarmSnapshot,
+    previous?: ResumeHistory,
+  ): Promise<ResumeHistory | undefined> {
+    const disk = await this.backend.diskRevision?.(sessionId, origin);
+    if (!disk) return undefined;
+    const revision = JSON.stringify([origin, cwd, disk.signature]);
+    if (previous?.revision === revision) return previous;
+    if (disk.transcriptPath && this.backend.loadTranscriptTurns) {
+      const native = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false, roster.members, true);
+      if (!native.length) return undefined;
+      // 复核时若转写在读取期间又有变化，不能用半途的快照预留回合。
+      if (previous && (await this.backend.diskRevision?.(sessionId, origin))?.signature !== disk.signature) return undefined;
+      const projected = this.projectHistory(sessionId, native);
+      return { revision, ...projected, ...turnOrdinals(sessionId, native.length, projected.turns) };
+    }
+    // 只有数据库时，历史来自此前的 session/load。不能把过期、运行中或其他目录的快照当成完整历史。
+    const cached = this.cache.get(sessionId);
+    const rosterRevision = roster.availability === "available" ? JSON.stringify(roster.members) : "unavailable";
+    if (!cached || cached.running || cached.holderActive || cached.revision !== revision || cached.rosterRevision !== rosterRevision) {
+      return undefined;
+    }
+    return { ...cached, origins: new Map(cached.origins) };
+  }
+
   /**
    * 查询已落盘历史的回合数，用于在发起新回合时生成与历史快照一致的确定性 `turnId`。
    * 仅优先读取内存缓存或 transcript 文件，避免在活跃会话上额外触发 `session/load`。
    */
-  async persistedTurnCount(sessionId: string): Promise<number> {
-    const info = await this.persistedTurnInfo(sessionId);
+  async persistedTurnCount(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<number> {
+    const info = await this.persistedTurnInfo(sessionId, cwd, origin);
     return info.nativeTurnCount;
   }
 
-  async persistedTurnInfo(sessionId: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }> {
+  async persistedTurnInfo(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }> {
     const cached = this.cache.get(sessionId);
-    const record = await this.catalog.get(sessionId);
-    if (!record) {
-      return {
-        nativeTurnCount: cached?.nativeTurnCount ?? 0,
-        maxTurnOrdinal: cached?.maxTurnOrdinal ?? 0,
-      };
-    }
-    const disk = await this.backend.diskRevision?.(sessionId, record.origin);
+    // 启动中的回合已占用 ACP 客户端，不能经目录查询再次等待共享进程。
+    const disk = await this.backend.diskRevision?.(sessionId, origin);
     if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
-      const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, false, false);
-      const merged = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-      let maxOrd = nativeTurns.length;
-      for (const turn of merged) {
-        maxOrd = Math.max(maxOrd, parseTurnOrdinal(sessionId, turn.id));
-      }
-      return { nativeTurnCount: nativeTurns.length, maxTurnOrdinal: maxOrd };
+      const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false);
+      return turnOrdinals(sessionId, nativeTurns.length, this.applyKnownTurnOutcomes(sessionId, nativeTurns));
     }
     return {
       nativeTurnCount: cached?.nativeTurnCount ?? 0,
@@ -580,38 +939,53 @@ export class AgyHistoryStore {
     if (live) return live;
     const record = await this.catalog.get(sessionId);
     if (!record) return [];
-    const disk = await this.backend.diskRevision?.(sessionId, record.origin);
-    const revision = disk?.signature ?? `u:${record.updatedAt}`;
+    const [disk, roster] = await Promise.all([
+      this.backend.diskRevision?.(sessionId, record.origin),
+      this.backend.swarmRoster?.(sessionId, record.origin),
+    ]);
+    const revision = JSON.stringify([record.origin, record.cwd, disk?.signature ?? record.updatedAt]);
     const cached = this.cache.get(sessionId);
-    if (cached && cached.revision === revision && cached.running === running && cached.holderActive === holderActive) {
-      return cached.turns;
-    }
+    const sameHistory = cached && cached.revision === revision && cached.running === running && cached.holderActive === holderActive;
+    // 同一历史版本读到半写文件时，保留原生身份和已经分流的工具，暂不确认活跃状态。
+    const unavailable = roster?.availability !== "available";
+    const members = roster?.members ?? [];
+    const membership = sameHistory && unavailable ? cached.membership : JSON.stringify(members.map((row) => row.conversationId).sort());
+    const rosterRevision = unavailable ? "unavailable" : JSON.stringify(members);
+    if (sameHistory && cached.rosterRevision === rosterRevision) return cached.turns;
 
     let nativeTurns: Turn[];
-    if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
-      nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive);
+    const previous = sameHistory && membership === cached.membership ? cached.swarmHistory : undefined;
+    if (previous?.length) {
+      nativeTurns = refreshHistoryRosters(sessionId, previous, members, unavailable, copyNativeTranscriptTurnMeta);
+    } else if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
+      nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive, members);
     } else {
       const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
-      nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive);
+      nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
     }
-    const nativeTurnCount = nativeTurns.length;
-    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-    turns = this.applyKnownToolMappings(sessionId, turns);
-    turns = this.attachKnownClientIds(turns);
-
-    let maxTurnOrdinal = nativeTurnCount;
-    for (const turn of turns) {
-      maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
-    }
+    const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
+    registerOrigins(turns, origins);
 
     this.cache.delete(sessionId);
-    this.cache.set(sessionId, { revision, running, holderActive, nativeTurnCount, maxTurnOrdinal, turns });
+    this.cache.set(sessionId, {
+      revision, membership, rosterRevision, running, holderActive, turns, origins,
+      ...turnOrdinals(sessionId, nativeTurns.length, turns),
+      swarmHistory: members.length || previous ? nativeTurns : undefined,
+    });
     while (this.cache.size > HISTORY_CACHE_LIMIT) {
       const first = this.cache.keys().next().value;
       if (!first) break;
       this.cache.delete(first);
     }
     return turns;
+  }
+
+  /** 磁盘读取与新 ACP 的回放使用同一套身份、终态与工具映射，不额外请求历史。 */
+  projectHistory(sessionId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins } {
+    const origins: CursorOrigins = new Map();
+    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns, origins);
+    turns = this.applyKnownToolMappings(sessionId, turns);
+    return { turns: this.attachKnownClientIds(turns), origins };
   }
 
   private attachKnownClientIds(turns: Turn[]): Turn[] {
@@ -631,13 +1005,27 @@ export class AgyHistoryStore {
     });
   }
 
-  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[]): Turn[] {
+  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[], origins?: CursorOrigins): Turn[] {
     const attempts = this.turnAttemptsForSession?.(sessionId) ?? [];
     let resolvedTurns = turns;
     let attemptControlledIds = new Set<string>();
     if (attempts.length > 0) {
-      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts);
-      resolvedTurns = merged.turns;
+      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts, origins);
+      resolvedTurns = applySteerProjections({
+        sessionId,
+        turns: merged.turns,
+        outNativeIndices: merged.outNativeIndices,
+        attemptControlledIds: merged.attemptControlledIds,
+        matchedNativeIndexByAttemptId: merged.matchedNativeIndexByAttemptId,
+        matchedOutIndexByAttemptId: merged.matchedOutIndexByAttemptId,
+        emittedSyntheticAttemptIds: merged.emittedSyntheticAttemptIds,
+        attempts,
+        origins,
+        extractTurnUserPrompt,
+        promptsMatchAttempt,
+        applyUserMessageClientId,
+        mergeVisibleTurnItems,
+      });
       attemptControlledIds = merged.attemptControlledIds;
     }
     if (!this.turnOutcomeForTurn) return resolvedTurns;
@@ -673,14 +1061,14 @@ export class AgyHistoryStore {
     return turns.map((turn) => {
       const mappings = this.toolMappingsForTurn!(sessionId, turn.id);
       if (mappings.length === 0) return turn;
-      const knownIds = new Set(mappings.map((m) => m.itemId));
-      const usedMappingIdx = new Set<number>();
+      // 精确 ID 优先。相同 ID 可能出现多次，按原映射顺序逐个抵扣。
+      const exactMatches = new Map<string, number>();
+      for (const mapping of mappings) exactMatches.set(mapping.itemId, 0);
       const reassignedIds = new Map<number, string>();
 
       interface PendingTranscriptItem {
         itemIndex: number;
         item: Turn["items"][number];
-        groupKey: string;
         outputFingerprint?: string;
       }
 
@@ -690,9 +1078,9 @@ export class AgyHistoryStore {
         if (item.type !== "commandExecution" && item.type !== "fileChange" && item.type !== "dynamicToolCall") {
           return;
         }
-        if (knownIds.has(item.id)) {
-          const exactIdx = mappings.findIndex((m, idx) => !usedMappingIdx.has(idx) && m.itemId === item.id);
-          if (exactIdx >= 0) usedMappingIdx.add(exactIdx);
+        const matches = exactMatches.get(item.id);
+        if (matches !== undefined) {
+          exactMatches.set(item.id, matches + 1);
           return;
         }
         const fp = toolItemFingerprint(item);
@@ -702,45 +1090,55 @@ export class AgyHistoryStore {
         list.push({
           itemIndex,
           item,
-          groupKey,
           outputFingerprint: toolItemOutputFingerprint(item),
         });
         pendingByGroup.set(groupKey, list);
       });
 
-      for (const [groupKey, groupItems] of pendingByGroup) {
-        const candidateIndices: number[] = [];
-        mappings.forEach((m, idx) => {
-          if (!usedMappingIdx.has(idx) && `${m.itemType}\x00${m.fingerprint}` === groupKey) {
-            candidateIndices.push(idx);
-          }
-        });
-        if (candidateIndices.length === 0) continue;
+      if (pendingByGroup.size === 0) return turn;
+      const candidates = new Map<string, number[]>();
+      mappings.forEach((mapping, idx) => {
+        const count = exactMatches.get(mapping.itemId)!;
+        if (count > 0) {
+          exactMatches.set(mapping.itemId, count - 1);
+          return;
+        }
+        const key = `${mapping.itemType}\x00${mapping.fingerprint}`;
+        if (!pendingByGroup.has(key)) return;
+        const indices = candidates.get(key) ?? [];
+        indices.push(idx);
+        candidates.set(key, indices);
+      });
 
-        const unmatchedItems = [...groupItems];
+      for (const [groupKey, groupItems] of pendingByGroup) {
+        const candidateIndices = candidates.get(groupKey);
+        if (!candidateIndices) continue;
+        if (groupItems.length === 1 && candidateIndices.length === 1) {
+          reassignedIds.set(groupItems[0]!.itemIndex, mappings[candidateIndices[0]!]!.itemId);
+          continue;
+        }
+        const usedMappingIdx = new Set<number>();
 
         // 1) 同签名多调用优先按规范化输出指纹 1-to-1 精确关联（防止逆序完成时冷读互换 ID，B15/C05）。
         const itemOutCounts = new Map<string, number>();
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           if (entry.outputFingerprint) {
             itemOutCounts.set(entry.outputFingerprint, (itemOutCounts.get(entry.outputFingerprint) ?? 0) + 1);
           }
         }
-        const mapOutCounts = new Map<string, number>();
+        const uniqueOutputIndex = new Map<string, number | null>();
         for (const idx of candidateIndices) {
           const outFp = mappings[idx]?.outputFingerprint;
           if (outFp) {
-            mapOutCounts.set(outFp, (mapOutCounts.get(outFp) ?? 0) + 1);
+            uniqueOutputIndex.set(outFp, uniqueOutputIndex.has(outFp) ? null : idx);
           }
         }
         const remainingItems: PendingTranscriptItem[] = [];
-        for (const entry of unmatchedItems) {
+        for (const entry of groupItems) {
           const outFp = entry.outputFingerprint;
-          if (outFp && itemOutCounts.get(outFp) === 1 && mapOutCounts.get(outFp) === 1) {
-            const matchIdx = candidateIndices.find(
-              (idx) => !usedMappingIdx.has(idx) && mappings[idx]?.outputFingerprint === outFp,
-            );
-            if (matchIdx !== undefined) {
+          if (outFp && itemOutCounts.get(outFp) === 1) {
+            const matchIdx = uniqueOutputIndex.get(outFp);
+            if (matchIdx != null) {
               usedMappingIdx.add(matchIdx);
               reassignedIds.set(entry.itemIndex, mappings[matchIdx]!.itemId);
               continue;
@@ -757,7 +1155,6 @@ export class AgyHistoryStore {
         // 2) 该签名只剩唯一一对候选时直接绑定。
         if (remainingItems.length === 1 && remainingMappingIndices.length === 1) {
           const onlyIdx = remainingMappingIndices[0]!;
-          usedMappingIdx.add(onlyIdx);
           reassignedIds.set(remainingItems[0]!.itemIndex, mappings[onlyIdx]!.itemId);
           continue;
         }
@@ -789,7 +1186,6 @@ export class AgyHistoryStore {
             : [...remainingMappingIndices];
           for (let i = 0; i < remainingItems.length; i += 1) {
             const mapIdx = ordered[i]!;
-            usedMappingIdx.add(mapIdx);
             reassignedIds.set(remainingItems[i]!.itemIndex, mappings[mapIdx]!.itemId);
           }
         }
@@ -833,6 +1229,7 @@ function rewriteTurnId(turn: Turn, targetTurnId: string): Turn {
     items: turn.items.map((item) => {
       if (!item.id.startsWith(oldPrefix)) return item;
       const cloned = { ...item, id: `${targetTurnId}:${item.id.slice(oldPrefix.length)}` };
+      remapSwarmReferences(cloned, oldPrefix, targetTurnId + ":");
       copyNativeToolStepLifecycle(item, cloned);
       return cloned;
     }),
@@ -886,6 +1283,7 @@ function mergeSameIdVisibleItem(
   nativeItem: Turn["items"][number],
   synthItem: Turn["items"][number],
 ): Turn["items"][number] {
+  if (nativeItem.type === "collabAgentToolCall") return restoreInterruptedMembers(nativeItem, synthItem);
   if (nativeItem.type === "agentMessage" && synthItem.type === "agentMessage") {
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {
@@ -901,6 +1299,10 @@ function mergeSameIdVisibleItem(
     return nativeItem;
   }
   if (nativeItem.type === "plan" && synthItem.type === "plan") {
+    // ACP replaces whole plans, including an empty or shorter one. Never mix
+    // the native structured snapshot with an older synthetic Markdown prefix.
+    if ("agyPlan" in nativeItem) return nativeItem;
+    if ("agyPlan" in synthItem && synthItem.text === nativeItem.text) return synthItem;
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {
       return { ...nativeItem, text: fuller };
@@ -998,9 +1400,14 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   const aligned = rewriteTurnId(turn, attempt.turnId);
   if (aligned.status === "inProgress") return aligned;
 
+  const syntheticSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+  const hasSteerSegments = Boolean(syntheticSegments && syntheticSegments.length > 1);
+
   let mergedBase = aligned;
   if (attempt.syntheticTurn) {
-    const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+    const synthAligned = hasSteerSegments
+      ? buildSegmentSyntheticTurn(attempt.syntheticTurn, syntheticSegments![0]!, attempt.turnId)
+      : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
     const mergedItems = mergeVisibleTurnItems(aligned, synthAligned, attempt.clientId);
     if (
       mergedItems !== aligned.items
@@ -1020,7 +1427,25 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
     mergedBase = applyUserMessageClientId(aligned, attempt.clientId);
   }
 
+  // 带引导的失败/中断回合中，初始段已完成交接，失败/中断终态归属最后一个引导段（由 applySteerProjections 归位）。
+  if (hasSteerSegments) {
+    return mergedBase;
+  }
+
   if (attempt.status === "completed") {
+    // The native transcript omits ACP plans. Only restore on a verified prompt
+    // hash + original user step, and never supersede a newer native snapshot.
+    if (attempt.planEntries && attempt.promptHash && attempt.nativeUserStepIndex !== undefined
+      && attempt.nativeUserStepIndex === getNativeTranscriptTurnMeta(turn)?.userStepIndex
+      && !mergedBase.items.some(item => item.type === "plan")) {
+      const snapshot = agyPlanSnapshot(attempt.planEntries);
+      if (snapshot) {
+        const item = { ...snapshot, id: mergedBase.id + ":plan" };
+        const restored = { ...mergedBase, items: [...mergedBase.items, item] };
+        copyNativeTranscriptTurnMeta(mergedBase, restored);
+        return restored;
+      }
+    }
     return mergedBase;
   }
   if (attempt.status === "failed") {
@@ -1049,7 +1474,10 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   return mergedBase;
 }
 
-function promptsMatchAttempt(attempt: TurnAttemptRecord, candidatePrompt: string): boolean {
+function promptsMatchAttempt(
+  attempt: Pick<TurnAttemptRecord, "promptText" | "promptHash" | "promptTruncated">,
+  candidatePrompt: string,
+): boolean {
   if (attempt.promptHash) {
     if (!candidatePrompt) return false;
     return hashNormalizedPrompt(candidatePrompt) === attempt.promptHash;
@@ -1078,7 +1506,10 @@ function turnHasAssistantOrToolProgress(turn: Turn | undefined): boolean {
 function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttemptRecord): boolean {
   if (!attempt.syntheticTurn) return false;
   const aligned = rewriteTurnId(candidate, attempt.turnId);
-  const synthAligned = rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
+  const segments = partitionSyntheticTurn(attempt.syntheticTurn);
+  const synthAligned = segments.length > 1
+    ? buildSegmentSyntheticTurn(attempt.syntheticTurn, segments[0]!, attempt.turnId)
+    : rewriteTurnId(attempt.syntheticTurn, attempt.turnId);
   const candidateNonUsers = aligned.items.filter((item) => item.type !== "userMessage");
   if (candidateNonUsers.length === 0) return false;
 
@@ -1099,6 +1530,11 @@ function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttempt
       if (!normNative || !normSynth.startsWith(normNative)) return false;
       matchedAnyTextPrefix = true;
     } else if (item.type === "plan" && synthItem.type === "plan") {
+      if ("agyPlan" in item || "agyPlan" in synthItem) {
+        if (!("agyPlan" in item && "agyPlan" in synthItem)
+          || JSON.stringify(item.agyPlan) !== JSON.stringify(synthItem.agyPlan)) return false;
+        continue;
+      }
       const normNative = normalizeComparableText(item.text);
       const normSynth = normalizeComparableText(synthItem.text);
       if (!normNative || !normSynth.startsWith(normNative)) return false;
@@ -1135,13 +1571,32 @@ function mergeTurnsWithAttempts(
   sessionId: string,
   nativeTurns: readonly Turn[],
   attempts: readonly TurnAttemptRecord[],
-): { turns: Turn[]; attemptControlledIds: Set<string> } {
+  origins?: CursorOrigins,
+): {
+  turns: Turn[];
+  attemptControlledIds: Set<string>;
+  outNativeIndices: Array<number | undefined>;
+  matchedNativeIndexByAttemptId: Map<string, number>;
+  matchedOutIndexByAttemptId: Map<string, number>;
+  emittedSyntheticAttemptIds: Set<string>;
+} {
   const finishedAttempts = attempts.filter((entry) => entry.status !== "inProgress");
   if (finishedAttempts.length === 0) {
-    return { turns: [...nativeTurns], attemptControlledIds: new Set() };
+    return {
+      turns: [...nativeTurns],
+      attemptControlledIds: new Set(),
+      outNativeIndices: nativeTurns.map((_, idx) => idx),
+      matchedNativeIndexByAttemptId: new Map(),
+      matchedOutIndexByAttemptId: new Map(),
+      emittedSyntheticAttemptIds: new Set(),
+    };
   }
 
   const out: Turn[] = [];
+  const outNativeIndices: Array<number | undefined> = [];
+  const matchedNativeIndexByAttemptId = new Map<string, number>();
+  const matchedOutIndexByAttemptId = new Map<string, number>();
+  const emittedSyntheticAttemptIds = new Set<string>();
   const usedIds = new Set<string>();
   const attemptControlledIds = new Set<string>();
   const reservedAttemptIds = new Set(finishedAttempts.map((entry) => entry.turnId));
@@ -1166,16 +1621,19 @@ function mergeTurnsWithAttempts(
     return id;
   };
 
-  const emitNativeTurn = (turn: Turn) => {
+  const emitNativeTurn = (turn: Turn, nativeIndex: number) => {
     if (!usedIds.has(turn.id) && !reservedAttemptIds.has(turn.id)) {
       usedIds.add(turn.id);
       advanceOrdinalPast(turn.id);
       out.push(turn);
+      outNativeIndices.push(nativeIndex);
       return;
     }
     const uniqueId = allocateUniqueTurnId();
     usedIds.add(uniqueId);
+    origins?.set(uniqueId, { native: turn.id });
     out.push(rewriteTurnId(turn, uniqueId));
+    outNativeIndices.push(nativeIndex);
   };
 
   let nativeIdx = 0;
@@ -1183,7 +1641,7 @@ function mergeTurnsWithAttempts(
   for (let i = 0; i < finishedAttempts.length; i += 1) {
     const attempt = finishedAttempts[i]!;
     while (nativeIdx < nativeTurns.length && nativeIdx < attempt.afterPersistedTurnCount) {
-      emitNativeTurn(nativeTurns[nativeIdx]!);
+      emitNativeTurn(nativeTurns[nativeIdx]!, nativeIdx);
       nativeIdx += 1;
     }
 
@@ -1230,7 +1688,12 @@ function mergeTurnsWithAttempts(
     let shouldTreatAsUnpersisted = !candidate || !promptsCompatible || laterAttemptNeedsNative;
     if (!shouldTreatAsUnpersisted && candidate && attempt.status !== "completed") {
       const candidateHasProgress = turnHasAssistantOrToolProgress(candidate);
-      const attemptHasProgress = turnHasAssistantOrToolProgress(attempt.syntheticTurn);
+      const attemptSegments = attempt.syntheticTurn ? partitionSyntheticTurn(attempt.syntheticTurn) : undefined;
+      const attemptHasSteerSegments = Boolean(attemptSegments && attemptSegments.length > 1);
+      const attemptSegment0 = attempt.syntheticTurn && attemptSegments
+        ? buildSegmentSyntheticTurn(attempt.syntheticTurn, attemptSegments[0]!, attempt.turnId)
+        : undefined;
+      const attemptHasProgress = turnHasAssistantOrToolProgress(attemptSegment0) || attemptHasSteerSegments;
       if (attempt.persisted === false) {
         // 兼容旧版 b36 或取消/报错瞬间 transcript 延迟刷盘：
         // - 必须符合尝试时间窗（避免吞并更晚发起的独立同文本重试）；
@@ -1265,8 +1728,11 @@ function mergeTurnsWithAttempts(
           : attempt.syntheticTurn;
         usedIds.add(synth.id);
         attemptControlledIds.add(synth.id);
+        emittedSyntheticAttemptIds.add(attempt.attemptId);
         advanceOrdinalPast(synth.id);
+        origins?.set(synth.id, { attempt: attempt.attemptId });
         out.push(synth);
+        outNativeIndices.push(undefined);
       }
       continue;
     }
@@ -1278,13 +1744,25 @@ function mergeTurnsWithAttempts(
     usedIds.add(uniqueApplied.id);
     attemptControlledIds.add(uniqueApplied.id);
     advanceOrdinalPast(uniqueApplied.id);
+    origins?.set(uniqueApplied.id, { native: candidate!.id, attempt: attempt.attemptId });
+    const matchedOutIndex = out.length;
     out.push(uniqueApplied);
+    outNativeIndices.push(nativeIdx);
+    matchedNativeIndexByAttemptId.set(attempt.attemptId, nativeIdx);
+    matchedOutIndexByAttemptId.set(attempt.attemptId, matchedOutIndex);
     nativeIdx += 1;
   }
 
   while (nativeIdx < nativeTurns.length) {
-    emitNativeTurn(nativeTurns[nativeIdx]!);
+    emitNativeTurn(nativeTurns[nativeIdx]!, nativeIdx);
     nativeIdx += 1;
   }
-  return { turns: out, attemptControlledIds };
+  return {
+    turns: out,
+    attemptControlledIds,
+    outNativeIndices,
+    matchedNativeIndexByAttemptId,
+    matchedOutIndexByAttemptId,
+    emittedSyntheticAttemptIds,
+  };
 }

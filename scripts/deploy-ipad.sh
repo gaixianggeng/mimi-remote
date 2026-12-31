@@ -9,6 +9,7 @@ DEVICE_NAME="${DEVICE_NAME:-iPad Pro}"
 DEVICE_ID="${DEVICE_ID:-}"
 BUNDLE_ID="${BUNDLE_ID:-com.gaixianggeng.mimi}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-120}"
+# development-cache 例外：ios-dev.sh 总会传入共享缓存下的 DERIVED_DATA_PATH；默认值只出现在下方已拦截的直接调用路径。
 DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-$ROOT_DIR/ios/MimiRemote/build/deploy-derived}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 SKIP_LAUNCH="${SKIP_LAUNCH:-0}"
@@ -63,12 +64,14 @@ fi
 
 # macOS 系统 Bash 仍常见 3.2 版本；在 set -u 下直接展开空数组会报
 # "unbound variable"。先组装成非空命令数组，避免没有签名参数时脚本提前退出。
+# a2ui 的构建期 schema 生成插件在无头真机构建中同样需要跳过交互确认（依赖已按 commit 锁定）。
 XCODEBUILD_ARGS=(
   -project "$PROJECT_PATH"
   -scheme "$SCHEME"
   -configuration "$CONFIGURATION"
   -destination "$DESTINATION"
   -derivedDataPath "$DERIVED_DATA_PATH"
+  -skipPackagePluginValidation
 )
 if [[ ${#PROVISIONING_ARGS[@]} -gt 0 ]]; then
   XCODEBUILD_ARGS+=("${PROVISIONING_ARGS[@]}")

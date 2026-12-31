@@ -48,9 +48,13 @@ extension CodexAppServerSessionRuntime {
     }
 
     func emit(_ event: AgentEvent) {
+        let partial = event.partialSession
         let sessionID = sessionID(from: event)
         guard let sessionID else {
             return
+        }
+        if partial == nil {
+            publishMemberActivity(event, sessionID: sessionID)
         }
         if let mailboxes = eventMailboxesBySessionID[sessionID], !mailboxes.isEmpty {
             var hasDeferredStateReplay = false
@@ -68,7 +72,9 @@ extension CodexAppServerSessionRuntime {
             // 建议只给当前可见会话，不缓冲到下一次打开，也不影响会话列表。
             if case .promptSuggestion = event { return }
             // 没有页面订阅的会话：状态变化仍要让列表看到，缓冲区照旧保留，供随后打开详情时回放。
-            notifySessionIndex(for: event, sessionID: sessionID)
+            if partial?.eventContent != .rateLimit {
+                notifySessionIndex(for: event, sessionID: sessionID)
+            }
             var events = bufferedEventsBySessionID[sessionID] ?? []
             let generation = bufferedEventGenerationBySessionID[sessionID, default: 0]
             if let previous = events.last,
@@ -219,6 +225,17 @@ extension CodexAppServerSessionRuntime {
 
     func updateContext(from notification: CodexAppServerNotification) {
         let params = notification.params?.objectValue ?? [:]
+        if let parent = params["threadId"]?.stringValue {
+            switch notification.method {
+            case "item/started", "item/completed":
+                if let item = params["item"]?.objectValue { recordSubagentOwnership(from: item, parent: parent) }
+            case "turn/started", "turn/completed":
+                for item in params["turn"]?.objectValue?["items"]?.arrayValue ?? [] {
+                    if let item = item.objectValue { recordSubagentOwnership(from: item, parent: parent) }
+                }
+            default: break
+            }
+        }
         switch notification.method {
         case "account/rateLimits/updated":
             guard let summary = rateLimitSummary(fromPayload: notification.params) else {
@@ -248,9 +265,9 @@ extension CodexAppServerSessionRuntime {
                 return
             }
             let settings = params["threadSettings"]?.objectValue ?? [:]
-            if settings.keys.contains("activePermissionProfile") {
+            if CodexAppServerActivePermissionProfile.hasPermissionStateFields(in: settings) {
                 emit(.permissionProfileUpdated(
-                    CodexAppServerActivePermissionProfile(value: settings["activePermissionProfile"]),
+                    CodexAppServerActivePermissionProfile.resolved(from: settings),
                     metadata(threadID: threadID, turnID: nil)
                 ))
             }
@@ -271,8 +288,18 @@ extension CodexAppServerSessionRuntime {
             // 扩展字段，输入框据此立即变为只读或恢复，列表据此切换进行中 / 空闲，不必等下一次 thread/read。
             // `updatedAt` 与 thread/list 同源：持有方跑完后列表时间和未读水位能立刻前移。
             let canAcceptDirectInput = params["canAcceptDirectInput"]?.boolValue
+            let writerHeldElsewhere = params["writerHeldElsewhere"]?.boolValue
             let updatedAt = date(from: params["updatedAt"])
             let owner = claudeSessionOwner(from: params["claudeOwner"])
+            // 仅接收服务端真实下发的 `externalActivity`，绝不从旧版 `claudeOwner` 本地派生：
+            // `AgentSession.effectiveExternalActivity` 已在展示与状态层兼容回退到 `claudeOwner`，
+            // 而 `externalSyncState` 必须严格区分新协议推送主机与需保留轮询的旧主机。
+            let externalActivity = params["externalActivity"]?.stringValue
+                .flatMap(ExternalSessionActivity.init(rawValue:))
+            let transcriptRevision = nonEmpty(params["transcriptRevision"]?.stringValue)
+            let transcriptUpdatedAt = epochMillisecondsOrDate(from: params["transcriptUpdatedAt"])
+            let externalSyncReason = params["externalSyncReason"]?.stringValue
+                .flatMap(ExternalSessionSyncReason.init(rawValue:))
             let cached = contextsBySessionID[threadID]?.session
             let keepsTerminal = status == SessionStatus.history.rawValue
                 && cached.map { isTerminalSessionStatus($0.status) && $0.activeTurnID == nil } == true
@@ -280,7 +307,7 @@ extension CodexAppServerSessionRuntime {
                 && !(updatedAt.map { $0 > (cached?.updatedAt ?? .distantPast) } ?? false)
             let effectiveStatus = keepsTerminal ? (cached?.status ?? status) : status
             let isRunningStatus = ["running", "waiting_for_approval", "waiting_for_input"].contains(effectiveStatus)
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = effectiveStatus
                 if !isRunningStatus {
                     // 线程已不在运行：缓存里的进行中 turn 一并清掉（Store 的事件归并对非运行状态同样清除）。
@@ -292,6 +319,19 @@ extension CodexAppServerSessionRuntime {
                     item.canAcceptDirectInput = canAcceptDirectInput
                     item.claudeOwner = canAcceptDirectInput ? nil : owner
                 }
+                if let writerHeldElsewhere {
+                    item.writerHeldElsewhere = writerHeldElsewhere
+                }
+                item.externalSyncState = mergedExternalSyncState(
+                    previous: item.externalSyncState,
+                    activity: externalActivity,
+                    transcriptRevision: transcriptRevision,
+                    transcriptUpdatedAt: transcriptUpdatedAt,
+                    reason: externalSyncReason,
+                    isReleased: externalSyncReason == .released
+                        || canAcceptDirectInput == true
+                        || writerHeldElsewhere == false
+                )
                 if let updatedAt, updatedAt > (item.updatedAt ?? .distantPast) {
                     item.updatedAt = updatedAt
                 }
@@ -305,7 +345,7 @@ extension CodexAppServerSessionRuntime {
             guard let threadID = params["threadId"]?.stringValue else {
                 return
             }
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = "closed"
                 item.activeTurnID = nil
             }
@@ -329,7 +369,7 @@ extension CodexAppServerSessionRuntime {
                 ?? params["name"]?.stringValue
                 ?? ""
             let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .title) { item in
                 // 标题是远端 thread 元数据。直接更新 Session 投影后，详情标题、会话列表和
                 // 项目侧栏会共用同一份状态，不需要等待下一次 thread/read/list。
                 item.title = normalizedName.isEmpty
@@ -351,7 +391,7 @@ extension CodexAppServerSessionRuntime {
                   let turnID = params["turn"]?.objectValue?["id"]?.stringValue else {
                 return
             }
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.status = "running"
                 item.activeTurnID = turnID
             }
@@ -381,7 +421,7 @@ extension CodexAppServerSessionRuntime {
             }
             let turn = params["turn"]?.objectValue ?? params
             let completedAt = firstDate(in: turn, keys: ["completedAt", "completed_at", "updatedAt", "updated_at"]) ?? Date()
-            _ = withUpdatedSession(threadID) { item in
+            _ = withUpdatedSession(threadID, emitting: .snapshot) { item in
                 item.activeTurnID = nil
                 let lifecycle = historyTurnLifecycle(turn, isInProgress: false, completedAt: nil)
                 item.status = lifecycle == .failed ? SessionStatus.failed.rawValue : SessionStatus.completed.rawValue
@@ -436,7 +476,11 @@ extension CodexAppServerSessionRuntime {
         return config.projects
     }
 
-    func withUpdatedSession(_ sessionID: SessionID, update: (inout AgentSession) -> Void) -> AgentSession? {
+    func withUpdatedSession(
+        _ sessionID: SessionID,
+        emitting content: SessionEventContent,
+        update: (inout AgentSession) -> Void
+    ) -> AgentSession? {
         guard var context = contextsBySessionID[sessionID] else {
             return nil
         }
@@ -446,6 +490,7 @@ extension CodexAppServerSessionRuntime {
         context.activeTurnID = session.activeTurnID
         context.cwd = session.dir
         contextsBySessionID[sessionID] = context
+        session.eventContent = content
         emit(.session(session))
         return session
     }
@@ -456,14 +501,14 @@ extension CodexAppServerSessionRuntime {
 
     @discardableResult
     func applyThreadGoal(_ goal: ThreadGoal) -> AgentSession? {
-        withUpdatedSession(goal.threadID) { item in
+        withUpdatedSession(goal.threadID, emitting: .goal) { item in
             item.goal = goal
         }
     }
 
     @discardableResult
     func clearThreadGoalLocal(threadID: SessionID) -> AgentSession? {
-        withUpdatedSession(threadID) { item in
+        withUpdatedSession(threadID, emitting: .goal) { item in
             item.goal = nil
         }
     }
@@ -474,11 +519,37 @@ extension CodexAppServerSessionRuntime {
         fallbackProject: AgentProject?
     ) -> SessionsPage {
         let object = result?.objectValue ?? [:]
-        let sessions = (object["data"]?.arrayValue ?? [])
-            .compactMap(\.objectValue)
-            .compactMap { try? agentSession(from: $0, projects: projects, fallbackProject: fallbackProject) }
+        let rawItems = (object["data"]?.arrayValue ?? []).compactMap(\.objectValue)
+        var sessions: [AgentSession] = []
+        sessions.reserveCapacity(rawItems.count)
+        var rawEvidenceByID: [SessionID: RawSortEvidence] = [:]
+        rawEvidenceByID.reserveCapacity(rawItems.count)
+        for itemObject in rawItems {
+            guard var session = try? agentSession(
+                from: itemObject,
+                projects: projects,
+                fallbackProject: fallbackProject
+            ) else {
+                continue
+            }
+            if let value = receipt(object["readStates"]?[session.id], result: result) {
+                session.codexReceipt = value
+            }
+            sessions.append(session)
+            rawEvidenceByID[session.id] = RawSortEvidence.fromWireThread(
+                itemObject,
+                runtimeProvider: session.runtimeProvider ?? session.source
+            )
+        }
         let nextCursor = object["nextCursor"]?.stringValue
-        return SessionsPage(sessions: sessions, nextCursor: nextCursor, hasMore: nextCursor != nil)
+        let listMeta = SessionListMeta(json: object["listMeta"])
+        return SessionsPage(
+            sessions: sessions,
+            nextCursor: nextCursor,
+            hasMore: nextCursor != nil,
+            listMeta: listMeta,
+            rawSortEvidenceBySessionID: rawEvidenceByID
+        )
     }
 
     func threadSearchPage(
@@ -525,7 +596,7 @@ extension CodexAppServerSessionRuntime {
            Date().timeIntervalSince(lastRateLimitRefreshAt) < 15 {
             return
         }
-        // 额度读取只是列表展示增强，不能阻塞 thread/list 首屏；后台完成后用 session 事件刷新 UI。
+        // 列表和会话直读都先使用缓存额度，后台完成后用 session 事件刷新 UI。
         rateLimitRefreshTask = Task { [self] in
             let summary = await performRateLimitRefreshIfAvailable()
             finishScheduledRateLimitRefresh()
@@ -549,8 +620,10 @@ extension CodexAppServerSessionRuntime {
     }
 
     func performRateLimitRefreshIfAvailable() async -> RateLimitSummary? {
+        let method = "account/rateLimits/read"
         guard let config = try? await ensureConfig(),
-              config.policy.allowedMethods.contains("account/rateLimits/read")
+              config.policy.allowedMethods.contains(method),
+              runtimeSupportsMethod(method, in: config)
         else {
             return accountRateLimit
         }
@@ -629,16 +702,24 @@ extension CodexAppServerSessionRuntime {
     func applyAccountRateLimit(_ summary: RateLimitSummary) {
         accountRateLimit = summary
         for sessionID in Array(contextsBySessionID.keys) {
-            if let session = withUpdatedSession(sessionID, update: { item in
-                item.rateLimit = summary
-            }) {
+            // 额度是账号信息。点读的详情可以更新额度和回放缓冲，不能据此确认目录里的待同步行。
+            contextsBySessionID[sessionID]?.session.rateLimit = summary
+            if var session = contextsBySessionID[sessionID]?.session {
+                session.eventContent = .rateLimit
                 emit(.session(session))
             }
         }
     }
 
     func threadObject(from result: CodexAppServerJSONValue?) -> [String: CodexAppServerJSONValue]? {
-        result?["thread"]?.objectValue
+        guard var thread = result?["thread"]?.objectValue else { return nil }
+        thread.removeValue(forKey: "_mimiReadObservation")
+        if let value = receipt(result?["readState"], result: result) {
+            thread["_mimiReadObservation"] = .object([
+                "value": result?["readState"] ?? .null, "stamp": .int(Int64(value.observed))
+            ])
+        }
+        return thread
     }
 
     func threadGoal(from result: CodexAppServerJSONValue?) -> ThreadGoal? {
@@ -719,6 +800,7 @@ extension CodexAppServerSessionRuntime {
             ?? cached?.rateLimit
             ?? accountRateLimit
         let ownership = threadOwnership(from: thread, cached: cached)
+        let spawn = CodexSubagentItemProjection.spawnSource(thread)
         let context = sessionContext(
             from: thread,
             sessionID: id,
@@ -756,11 +838,12 @@ extension CodexAppServerSessionRuntime {
             appServerSessionID: nonEmpty(thread["sessionId"]?.stringValue),
             parentThreadID: ownership.parentThreadID,
             isSubagent: ownership.isSubagent,
-            agentNickname: nonEmpty(thread["agentNickname"]?.stringValue),
-            agentRole: nonEmpty(thread["agentRole"]?.stringValue),
+            agentNickname: nonEmpty(thread["agentNickname"]?.stringValue, spawn["agent_nickname"]?.stringValue, spawn["agentNickname"]?.stringValue, cached?.agentNickname),
+            agentRole: nonEmpty(thread["agentRole"]?.stringValue, spawn["agent_role"]?.stringValue, spawn["agentRole"]?.stringValue, cached?.agentRole),
             canAcceptDirectInput: thread["canAcceptDirectInput"]?.boolValue,
             claudeOwner: claudeSessionOwner(from: thread["claudeOwner"]),
             writerHeldElsewhere: writerHeldElsewhere(from: thread, cached: cached?.writerHeldElsewhere),
+            externalSyncState: externalSyncState(from: thread, cached: cached?.externalSyncState),
             // 派生来源只在 thread/list 上出现；状态推送与历史分页的 thread 不带它，沿用已知值。
             spawnedFromThreadID: nonEmpty(thread["spawnedFromThreadId"]?.stringValue) ?? cached?.spawnedFromThreadID,
             sessionOrigin: antigravitySessionOrigin(from: thread, cached: cached?.sessionOrigin),
@@ -769,6 +852,26 @@ extension CodexAppServerSessionRuntime {
                 ?? false,
             context: context
         )
+        if runtimeProvider == "pi" {
+            session.piModel = thread["piModel"].map { PiSessionModel($0) } ?? cached?.piModel
+        }
+        if supportsSessionState, let connection {
+            session.codexStateConnection = connection.stateID
+            session.codexStateConnectionCreatedAt = connection.stateCreatedAt
+            if let observation = thread["_mimiReadObservation"],
+               let stamp = observation["stamp"]?.intValue, stamp > 0 {
+                session.codexReceipt = CodexReadReceipt(
+                    observation["value"], connectionID: connection.stateID, observed: UInt64(stamp)
+                )
+            }
+            if session.writerHeldElsewhere == true {
+                session.desktopTurn = .unknown
+            }
+        }
+        // Cached identity is useful for display, never as evidence on a new connection.
+        if let parent = threadOwnership(from: thread, cached: nil).parentThreadID {
+            recordSubagentOwner(child: id, parent: parent)
+        }
         if preservesIndependentApproval { session.pendingApproval = cached?.pendingApproval }
         return session
     }
@@ -806,14 +909,13 @@ extension CodexAppServerSessionRuntime {
         return rawStatus == nil || rawStatus == "notLoaded" ? cached : false
     }
 
-    /// bridge 只在会话被 Mac 上其他 Claude 进程持有时附带 `claudeOwner`。
+    /// bridge 只在会话被 Mac 上其他 Claude / AGY 进程持有时附带 `claudeOwner`。
+    /// `statusUpdatedAt` 新协议统一为 epoch 毫秒整数，同时兼容旧 AGY 主机的 ISO-8601 字符串。
     private func claudeSessionOwner(from value: CodexAppServerJSONValue?) -> ClaudeSessionOwner? {
         guard let object = value?.objectValue else {
             return nil
         }
-        // statusUpdatedAt 是 Claude Code 登记里的毫秒时间戳。
-        let statusUpdatedAt = object["statusUpdatedAt"]?.intValue
-            .flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1_000) : nil }
+        let statusUpdatedAt = epochMillisecondsOrDate(from: object["statusUpdatedAt"])
         return ClaudeSessionOwner(
             entrypoint: object["entrypoint"]?.stringValue,
             kind: object["kind"]?.stringValue,
@@ -822,6 +924,86 @@ extension CodexAppServerSessionRuntime {
             statusUpdatedAt: statusUpdatedAt,
             waitingKind: object["waitingKind"]?.stringValue.flatMap(ClaudeSessionOwner.WaitingKind.init(rawValue:))
         )
+    }
+
+    private func externalSyncState(
+        from thread: [String: CodexAppServerJSONValue],
+        cached: ExternalSessionSyncState?
+    ) -> ExternalSessionSyncState? {
+        let activity = thread["externalActivity"]?.stringValue
+            .flatMap(ExternalSessionActivity.init(rawValue:))
+        let transcriptRevision = nonEmpty(thread["transcriptRevision"]?.stringValue)
+        let transcriptUpdatedAt = epochMillisecondsOrDate(from: thread["transcriptUpdatedAt"])
+        let reason = thread["externalSyncReason"]?.stringValue
+            .flatMap(ExternalSessionSyncReason.init(rawValue:))
+        let resolvedWriterHeld = writerHeldElsewhere(from: thread, cached: nil)
+        let isReleased = reason == .released
+            || thread["canAcceptDirectInput"]?.boolValue == true
+            || resolvedWriterHeld == false
+        return mergedExternalSyncState(
+            previous: cached,
+            activity: activity,
+            transcriptRevision: transcriptRevision,
+            transcriptUpdatedAt: transcriptUpdatedAt,
+            reason: reason,
+            isReleased: isReleased
+        )
+    }
+
+    private func mergedExternalSyncState(
+        previous: ExternalSessionSyncState?,
+        activity: ExternalSessionActivity?,
+        transcriptRevision: String?,
+        transcriptUpdatedAt: Date?,
+        reason: ExternalSessionSyncReason?,
+        isReleased: Bool
+    ) -> ExternalSessionSyncState? {
+        let mergedUpdatedAt: Date?
+        switch (previous?.transcriptUpdatedAt, transcriptUpdatedAt) {
+        case let (lhs?, rhs?):
+            mergedUpdatedAt = max(lhs, rhs)
+        case let (lhs?, nil):
+            mergedUpdatedAt = lhs
+        case let (nil, rhs?):
+            mergedUpdatedAt = rhs
+        case (nil, nil):
+            mergedUpdatedAt = nil
+        }
+        if isReleased {
+            guard reason != nil || previous != nil || transcriptRevision != nil || mergedUpdatedAt != nil else {
+                return nil
+            }
+            return ExternalSessionSyncState(
+                activity: .idle,
+                transcriptRevision: transcriptRevision ?? previous?.transcriptRevision,
+                transcriptUpdatedAt: mergedUpdatedAt,
+                lastSyncReason: reason ?? (previous != nil ? .released : nil)
+            )
+        }
+        let next = ExternalSessionSyncState(
+            activity: activity ?? previous?.activity,
+            transcriptRevision: transcriptRevision ?? previous?.transcriptRevision,
+            transcriptUpdatedAt: mergedUpdatedAt,
+            lastSyncReason: reason
+        )
+        return next.isEmpty ? nil : next
+    }
+
+    /// 毫秒整数优先按 epoch ms 解析；兼容旧 AGY 主机的 ISO-8601 字符串。
+    private func epochMillisecondsOrDate(from value: CodexAppServerJSONValue?) -> Date? {
+        guard let value else {
+            return nil
+        }
+        switch value {
+        case .int(let int):
+            return int > 0 ? Date(timeIntervalSince1970: Double(int) / 1_000) : nil
+        case .double(let double):
+            return double.isFinite && double > 0 ? Date(timeIntervalSince1970: double / 1_000) : nil
+        case .string(let raw):
+            return Self.date(from: raw)
+        default:
+            return nil
+        }
     }
 
     func sessionContext(
@@ -837,7 +1019,9 @@ extension CodexAppServerSessionRuntime {
         isSubagent: Bool?
     ) -> SessionContextSnapshot {
         let threadID = thread["id"]?.stringValue ?? sessionID
-        return SessionContextSnapshot(
+        var changes: [TurnProgressUpdate] = []
+        let members = contextSubagents(from: thread, status: status, changes: &changes)
+        var snapshot = SessionContextSnapshot(
             sessionID: sessionID,
             threadID: threadID,
             createdAt: createdAt,
@@ -856,9 +1040,11 @@ extension CodexAppServerSessionRuntime {
             goal: goal,
             tasks: contextTasks(from: thread),
             sources: contextSources(from: thread, project: project),
-            subagents: contextSubagents(from: thread, status: status),
+            subagents: members,
             updatedAt: Date()
         )
+        snapshot.progressChanges = changes
+        return snapshot
     }
 
     func projectFor(cwd: String, projects: [AgentProject]) -> AgentProject? {
@@ -1264,79 +1450,81 @@ extension CodexAppServerSessionRuntime {
         from thread: [String: CodexAppServerJSONValue],
         status: String
     ) -> [SessionContextSubagent] {
-        var subagents: [SessionContextSubagent] = []
-        var seenThreadIDs = Set<String>()
-        if let parentThreadID = nonEmpty(
-            thread["parentThreadId"]?.stringValue,
-            thread["parent_thread_id"]?.stringValue
-        ) {
-            if let childThreadID = nonEmpty(thread["id"]?.stringValue) {
-                subagents.append(
-                    SessionContextSubagent(
-                    id: childThreadID,
-                    parentThreadID: parentThreadID,
-                    sessionID: nonEmpty(thread["sessionId"]?.stringValue),
-                    nickname: nonEmpty(thread["agentNickname"]?.stringValue),
-                    role: nonEmpty(thread["agentRole"]?.stringValue),
-                    status: status,
-                    canAcceptDirectInput: thread["canAcceptDirectInput"]?.boolValue
-                    )
-                )
-                seenThreadIDs.insert(childThreadID)
+        var changes: [TurnProgressUpdate] = []
+        return contextSubagents(from: thread, status: status, changes: &changes)
+    }
+
+    private func contextSubagents(
+        from thread: [String: CodexAppServerJSONValue], status: String, changes: inout [TurnProgressUpdate]
+    ) -> [SessionContextSubagent] {
+        guard let id = CodexSubagentItemProjection.validID(thread["id"]?.stringValue) else { return [] }
+        var result: [SessionContextSubagent] = []
+        let spawn = CodexSubagentItemProjection.spawnSource(thread)
+        if let parent = threadOwnership(from: thread, cached: contextsBySessionID[id]?.session).parentThreadID {
+            result.append(SessionContextSubagent(
+                id: id, parentThreadID: parent,
+                sessionID: nonEmpty(thread["sessionId"]?.stringValue),
+                nickname: nonEmpty(thread["agentNickname"]?.stringValue, spawn["agent_nickname"]?.stringValue, spawn["agentNickname"]?.stringValue),
+                role: nonEmpty(thread["agentRole"]?.stringValue, spawn["agent_role"]?.stringValue, spawn["agentRole"]?.stringValue),
+                status: status,
+                canAcceptDirectInput: thread["canAcceptDirectInput"]?.boolValue,
+                agentPath: nonEmpty(spawn["agent_path"]?.stringValue, spawn["agentPath"]?.stringValue)
+            ))
+        }
+        let turns = thread["turns"]?.arrayValue ?? []
+        var indices: [SessionID: Int] = [:]
+        for (index, turn) in turns.enumerated() {
+            guard let raw = turn.objectValue else { continue }
+            let items = raw["items"]?.arrayValue ?? []
+            let progress = runtimeProvider == "claude" ? raw["claudeProgress"]?.objectValue : nil
+            guard !items.isEmpty || progress != nil else { continue }
+            var rows = historyMembers(items.lazy.compactMap(\.objectValue), parent: id)
+            if let progress {
+                let snapshots = ClaudeProgressProjection.members(progress, parent: id, history: true)
+                let seen = Set(snapshots.map(\.id))
+                rows = snapshots + rows.filter { !seen.contains($0.id) }
             }
-        }
-        guard let threadID = nonEmpty(thread["id"]?.stringValue) else {
-            return subagents
-        }
-        let turns = thread["turns"]?.arrayValue?.compactMap(\.objectValue) ?? []
-        for turn in turns.reversed() {
-            let items = turn["items"]?.arrayValue?.compactMap(\.objectValue) ?? []
-            for item in items.reversed() where item["type"]?.stringValue == "collabAgentToolCall" {
-                let receiverThreadIDs: [String] = item["receiverThreadIds"]?.arrayValue?
-                    .compactMap(\.stringValue)
-                    .compactMap { rawID in
-                        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return !trimmed.isEmpty && trimmed == rawID ? rawID : nil
-                    }
-                    ?? []
-                let legacyThreadID = nonEmpty(
-                    item["childThreadId"]?.stringValue,
-                    item["agentThreadId"]?.stringValue,
-                    item["subagentThreadId"]?.stringValue,
-                    item["threadId"]?.stringValue
-                )
-                let childThreadIDs: [String]
-                if receiverThreadIDs.isEmpty {
-                    childThreadIDs = legacyThreadID.map { [$0] } ?? []
+            let plan = progress.flatMap(ClaudeProgressProjection.plan)
+                ?? agyHistoryPlan(items.lazy.compactMap(\.objectValue))
+            guard !rows.isEmpty || plan != nil else { continue }
+            for position in rows.indices {
+                rows[position].historyPosition = MemberHistoryPosition(page: 0, turn: index, offset: 0)
+                var member = rows[position]
+                if let prior = indices[member.id] {
+                    member.supplement(from: result[prior])
+                    result[prior] = member
                 } else {
-                    childThreadIDs = receiverThreadIDs
+                    indices[member.id] = result.count
+                    result.append(member)
                 }
-                let agentStates = item["agentsStates"]?.objectValue ?? [:]
-                for childThreadID in childThreadIDs where seenThreadIDs.insert(childThreadID).inserted {
-                    let agentState = agentStates[childThreadID]?.objectValue
-                    let stateStatus = nonEmpty(
-                        agentState?["status"]?.stringValue,
-                        agentStates[childThreadID]?.stringValue
-                    )
-                    subagents.append(
-                        SessionContextSubagent(
-                        id: childThreadID,
-                        parentThreadID: threadID,
-                        sessionID: nonEmpty(agentState?["sessionId"]?.stringValue),
-                        nickname: nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue, item["tool"]?.stringValue),
-                        role: nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue),
-                        status: nonEmpty(stateStatus, item["status"]?.stringValue, turn["status"]?.stringValue, status),
-                        statusMessage: nonEmpty(agentState?["message"]?.stringValue),
-                        canAcceptDirectInput: agentState?["canAcceptDirectInput"]?.boolValue
-                        )
-                    )
-                    if subagents.count >= 32 {
-                        return subagents
-                    }
+            }
+            if let turnID = raw["id"]?.stringValue {
+                changes.append(TurnProgressUpdate(turnID: turnID, plan: plan, members: rows, isHistory: true))
+            }
+        }
+        return result
+    }
+
+    func historyMembers<Items: Sequence>(
+        _ items: Items, parent: SessionID
+    ) -> [SessionContextSubagent] where Items.Element == [String: CodexAppServerJSONValue] {
+        var members: [SessionContextSubagent] = []
+        var index: [SessionID: Int] = [:]
+        for item in items {
+            guard item["type"]?.stringValue == "collabAgentToolCall" || item["type"]?.stringValue == "subAgentActivity" else { continue }
+            recordSubagentOwnership(from: item, parent: parent)
+            for var member in CodexSubagentItemProjection.contextSubagents(from: item, parentThreadID: parent) {
+                if let position = index[member.id] {
+                    member.supplement(from: members[position])
+                    members[position] = member
+                } else {
+                    index[member.id] = members.count
+                    members.append(member)
                 }
             }
         }
-        return subagents
+        for index in members.indices { members[index].isHistory = true }
+        return members
     }
 
     func contextTasks(from thread: [String: CodexAppServerJSONValue]) -> [SessionContextTask] {
@@ -1395,6 +1583,7 @@ extension CodexAppServerSessionRuntime {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue, item["tool"]?.stringValue, L10n.text("ui.sub_agent")) ?? L10n.text("ui.sub_agent")
             let subtitle = nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue)
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: subtitle, status: status)

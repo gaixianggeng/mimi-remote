@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -87,18 +88,18 @@ final class MimiTurnActivityPresentationTests: XCTestCase {
         let profileB = "0123456789abcdef"
         let cases: [(name: String, cache: NotificationTitleCache, title: String, hasTitle: Bool, subtitle: String?)] = [
             ("cache hit", NotificationTitleCache(profileCount: 1, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
             ]), "Fix login", true, "repo"),
             ("cache miss", NotificationTitleCache(profileCount: 1, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "6F84B51598A477A0"): entry("Other"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "6F84B51598A477A0"): entry("Other"),
             ]), "GENERIC", false, nil),
             ("empty cache", .empty, "GENERIC", false, nil),
             ("ambiguous across profiles", NotificationTitleCache(profileCount: 2, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("One"),
-                NotificationSessionTag.cacheKey(profileTag: profileB, sessionTag: "9E61BAD1E6C4DDAF"): entry("Two"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("One"),
+                NotificationSessionTag.cacheKey(profileTag: profileB, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Two"),
             ]), "GENERIC", false, nil),
             ("host name only with several profiles", NotificationTitleCache(profileCount: 2, entries: [
-                NotificationSessionTag.cacheKey(profileTag: profileA, sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+                NotificationSessionTag.cacheKey(profileTag: profileA, runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
             ]), "Fix login", true, "repo · Studio"),
         ]
         for testCase in cases {
@@ -114,7 +115,7 @@ final class MimiTurnActivityPresentationTests: XCTestCase {
     /// 4 位审批标签或格式错误的标签不能凭前缀命中某条会话。
     func testShortOrMalformedTagsNeverMatch() {
         let cache = NotificationTitleCache(profileCount: 1, entries: [
-            NotificationSessionTag.cacheKey(profileTag: "8fce1e1296c1575c", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
+            NotificationSessionTag.cacheKey(profileTag: "8fce1e1296c1575c", runtime: "claude", sessionTag: "9E61BAD1E6C4DDAF"): entry("Fix login"),
         ])
         for tag in ["9E61", "", "9e61bad1e6c4ddaf0", "6AF3"] {
             XCTAssertNil(cache.entry(liveActivitySessionTag: tag), tag)
@@ -1209,6 +1210,248 @@ final class LiveActivityBackgroundRegistrationTests: XCTestCase {
             $0.outcome == "update_skipped" && $0.reason == "host_unsupported"
         })
     }
+
+    func testRePairingSameProfileDuringTicketIssuanceRevokesTicketWithoutRegisteringOnNewHost() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        var makeClientCalls = 0
+        var profileRevision: UInt64 = 1
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in
+            makeClientCalls += 1
+            return client
+        }
+        coordinator.profileRevisionForProfile = { _ in profileRevision }
+        await coordinator.waitForPendingOperations()
+
+        let ticketArrived = expectation(description: "provider issueTicket arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/v1/ticket" else { return false }
+            finishHolder.set(finish)
+            ticketArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveUpdateToken("ab12", activityID: "A", hostTag: hostTag)
+        await fulfillment(of: [ticketArrived], timeout: 3)
+
+        // Same profileID is re-paired to a new host revision while provider.issueTicket is in flight.
+        profileRevision = 2
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(makeClientCalls, 0, "retired binding must not resolve the re-paired host client")
+        XCTAssertTrue(RegistrationStubURLProtocol.requests(path: "/api/push/live-activities").isEmpty)
+        XCTAssertEqual(RegistrationStubURLProtocol.requests(path: "/v1/ticket/revoke").count, 1)
+        XCTAssertNil(tickets.load())
+    }
+
+    func testToggleOffDuringStartTokenRegistrationNeverPublishesReady() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in client }
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        RegistrationStubURLProtocol.reset()
+
+        var observedAvailabilities: [LiveActivityCoordinator.Availability] = []
+        let cancellable = coordinator.$availability.sink { observedAvailabilities.append($0) }
+        defer { cancellable.cancel() }
+
+        let registerArrived = expectation(description: "agentd registerLiveActivity arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/api/push/live-activities" else { return false }
+            finishHolder.set(finish)
+            registerArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveStartToken("deadbeef")
+        await fulfillment(of: [registerArrived], timeout: 3)
+
+        // Toggle turns off while registerLiveActivity is still in flight; teardown queues behind it.
+        coordinator.setToggle(false)
+        XCTAssertEqual(coordinator.availability, .off)
+
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertFalse(
+            observedAvailabilities.contains(.ready),
+            "in-flight registration must never publish .ready after toggle was turned off"
+        )
+        XCTAssertEqual(coordinator.availability, .off)
+        XCTAssertNil(tickets.load())
+        XCTAssertGreaterThanOrEqual(RegistrationStubURLProtocol.requests(path: "/v1/ticket/revoke").count, 1)
+    }
+
+    func testToggleOffCleanupFailurePersistsBacklogAndShowsDisablePending() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in client }
+        coordinator.profileExists = { _ in true }
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        RegistrationStubURLProtocol.reset()
+
+        var observedAvailabilities: [LiveActivityCoordinator.Availability] = []
+        let cancellable = coordinator.$availability.sink { observedAvailabilities.append($0) }
+        defer { cancellable.cancel() }
+
+        let registerArrived = expectation(description: "agentd registerLiveActivity arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/api/push/live-activities" else { return false }
+            finishHolder.set(finish)
+            registerArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveStartToken("deadbeef")
+        await fulfillment(of: [registerArrived], timeout: 3)
+
+        // Toggle turns off while registerLiveActivity is in flight, and network drops for cleanup.
+        coordinator.setToggle(false)
+        RegistrationStubURLProtocol.failRevokeAndUnregister = true
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertFalse(
+            observedAvailabilities.contains(.ready),
+            "in-flight registration must never publish .ready after toggle was turned off"
+        )
+        XCTAssertEqual(
+            coordinator.availability,
+            .disablePending,
+            "failed immediate unregister/revoke must settle to .disablePending instead of .off"
+        )
+        let backlog = try XCTUnwrap(tickets.loadBacklog())
+        XCTAssertEqual(backlog.unregisterProfileID, "mac-a")
+        XCTAssertEqual(backlog.tickets.map(\.ticket), ["mpt1.1.t1"])
+
+        // When connectivity recovers, the next synchronize/reconcile drains backlog to .off.
+        RegistrationStubURLProtocol.failRevokeAndUnregister = false
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        XCTAssertNil(tickets.loadBacklog())
+        XCTAssertEqual(coordinator.availability, .off)
+    }
+
+    /// v2 来源在 `/api/push/status` 里不公开设备明细，由 `/api/push/v2/registration` 回报丢失的活动票据。
+    func testV2SourceRepairsLostStartTicketFromRegistrationSummary() async throws {
+        let keychain = TestKeychainOperations()
+        let identityStore = PushInstallationIdentityStore(keychain: keychain)
+        let identity = PushInstallationIdentity(deviceID: "dev-legacy", installationID: "ins-test")
+        try identityStore.save(identity)
+        let providerURL = "https://push.example/mimi-push"
+        let sourceKey = "messageNotifications.sources.v2." + connectionCredentialFingerprint(identity.installationID)
+        let v2DeviceID = "dev-v2-source"
+        let registration = PushSourceRegistry.Registration(
+            tag: "tag-mac-a",
+            deviceID: v2DeviceID,
+            version: 1,
+            current: .init(
+                ticket: "v2-proof-ticket",
+                expiry: Date().addingTimeInterval(30 * 86_400),
+                provider: providerURL,
+                fingerprint: "fp-device",
+                operation: "op-1"
+            ),
+            checked: Date()
+        )
+        try PushTicketStore(keychain: keychain).source("mac-a", installation: identity.installationID)
+            .save(String(decoding: try JSONEncoder().encode(registration), as: UTF8.self))
+        let index: [String: PushSourceRegistry.Index] = [
+            "mac-a": .init(
+                tag: "tag-mac-a",
+                expires: Date().addingTimeInterval(30 * 86_400),
+                fingerprint: "fp-device",
+                lastCheck: Date(),
+                unsettled: false,
+                removing: false
+            ),
+        ]
+        defaults.set(try JSONEncoder().encode(index), forKey: sourceKey)
+        LiveActivityPreferences.setToggle(true, in: defaults)
+        RegistrationStubURLProtocol.v2StatusProfileID = "tag-mac-a"
+        RegistrationStubURLProtocol.v2DeviceID = v2DeviceID
+        RegistrationStubURLProtocol.v2ProofTicket = "v2-proof-ticket"
+
+        let store = LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: identityStore
+        )
+        XCTAssertNil(store.registeredProfileID)
+        XCTAssertNil(store.registeredProviderURL)
+
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        tickets.save(LiveActivityTicketRecord(
+            profileID: "mac-a",
+            providerURL: providerURL,
+            hostTag: hostTag,
+            deviceID: v2DeviceID,
+            start: .init(
+                ticket: "mpt1.1.stale-start",
+                expiresAt: Date().addingTimeInterval(30 * 86_400),
+                tokenFingerprint: connectionCredentialFingerprint("deadbeef")
+            )
+        ))
+        let background = background!
+        let coordinator = LiveActivityCoordinator(
+            defaults: defaults,
+            ticketStore: tickets,
+            environment: .sandbox,
+            providerClientFactory: { PushProviderClient(baseURL: $0, session: self.stubSession) },
+            system: LiveActivitySystemHooks(
+                activitiesEnabled: { true },
+                isActivityAlive: { _ in true },
+                beginBackgroundExecution: { background.begin(name: $0) }
+            )
+        )
+        lockScreenStore = store
+        coordinator.profileExists = { $0 == "mac-a" }
+        coordinator.installationIDForProfile = { _ in "install-test" }
+        let client = agentdClient
+        coordinator.makeClient = { _ in client }
+        coordinator.attach(lockScreenStore: store)
+        coordinator.didReceiveStartToken("deadbeef")
+        await coordinator.waitForPendingOperations()
+        XCTAssertTrue(RegistrationStubURLProtocol.requests(path: "/api/push/live-activities").isEmpty, "本地票据仍新时不重复登记")
+
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(coordinator.availability, .ready)
+        let registrations = RegistrationStubURLProtocol.requests(path: "/api/push/live-activities")
+        XCTAssertEqual(registrations.count, 1, "v2 状态回报丢失 start 票据后应强制补登记")
+        XCTAssertEqual(registrations.first?.body?["device_id"] as? String, v2DeviceID)
+        XCTAssertEqual(registrations.first?.body?["kind"] as? String, "start")
+        XCTAssertEqual(tickets.load()?.start?.ticket, "mpt1.1.t1")
+        XCTAssertEqual(tickets.load()?.deviceID, v2DeviceID)
+    }
+}
+
+private final class SendableClosureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closure: (@Sendable () -> Void)?
+
+    func set(_ value: @escaping @Sendable () -> Void) {
+        lock.withLock { closure = value }
+    }
+
+    func invoke() {
+        let fn = lock.withLock { () -> (@Sendable () -> Void)? in
+            let current = closure
+            closure = nil
+            return current
+        }
+        fn?()
+    }
 }
 
 /// 记录后台执行时间申请；请求发出时据此判断是否处在申请期内。
@@ -1247,7 +1490,36 @@ private final class RegistrationStubURLProtocol: URLProtocol {
     private static var recorded: [Recorded] = []
     private static var supported = true
     private static var failTicket = false
+    private static var failCleanup = false
     private static var openExecutions: (() -> Int)?
+    private static var interceptor: ((String, @escaping @Sendable () -> Void) -> Bool)?
+    private static var v2ProfileTag: String?
+    private static var v2Device: String?
+    private static var v2Ticket: String?
+
+    static var v2StatusProfileID: String? {
+        get { lock.withLock { v2ProfileTag } }
+        set { lock.withLock { v2ProfileTag = newValue } }
+    }
+
+    static var v2DeviceID: String? {
+        get { lock.withLock { v2Device } }
+        set { lock.withLock { v2Device = newValue } }
+    }
+
+    static var v2ProofTicket: String? {
+        get { lock.withLock { v2Ticket } }
+        set { lock.withLock { v2Ticket = newValue } }
+    }
+
+    static var failRevokeAndUnregister: Bool {
+        get { lock.withLock { failCleanup } }
+        set { lock.withLock { failCleanup = newValue } }
+    }
+
+    static func setInterceptor(_ handler: ((String, @escaping @Sendable () -> Void) -> Bool)?) {
+        lock.withLock { interceptor = handler }
+    }
 
     static var liveActivitySupported: Bool {
         get { lock.withLock { supported } }
@@ -1270,7 +1542,12 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             recorded.removeAll()
             supported = true
             failTicket = false
+            failCleanup = false
             openExecutions = nil
+            interceptor = nil
+            v2ProfileTag = nil
+            v2Device = nil
+            v2Ticket = nil
         }
     }
 
@@ -1309,22 +1586,47 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             return
         }
+        if Self.failRevokeAndUnregister,
+           path == "/v1/ticket/revoke" || (path == "/api/push/live-activities" && request.httpMethod == "DELETE") {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
         let response: String
         switch path {
         case "/v1/ticket":
             response = #"{"ticket":"mpt1.1.t\#(ticketCount)","expires_at":"2030-01-01T00:00:00Z"}"#
         case "/api/push/status":
             let supported = Self.liveActivitySupported
-            response = #"{"enabled":true,"provider_configured":true,"live_activity":\#(supported),"host_tag":"","devices":[{"device_id":"dev-test","live_activity_start":true,"live_activity_update":false}]}"#
+            if let tag = Self.v2StatusProfileID {
+                response = #"{"enabled":true,"provider_configured":true,"profile_id":"\#(tag)","supports_registration_v2":true,"live_activity":\#(supported),"host_tag":"","devices":[]}"#
+            } else {
+                response = #"{"enabled":true,"provider_configured":true,"live_activity":\#(supported),"host_tag":"","devices":[{"device_id":"dev-test","live_activity_start":true,"live_activity_update":false}]}"#
+            }
+        case "/api/push/v2/registration":
+            let expectedTicket = Self.v2ProofTicket
+            let expectedDevice = Self.v2DeviceID ?? "dev-v2"
+            if request.value(forHTTPHeaderField: "X-Mimi-Push-Ticket") == expectedTicket {
+                response = #"{"device_id":"\#(expectedDevice)","status":"active","registration_version":1,"live_activity_start":false,"live_activity_update":false}"#
+            } else {
+                response = #"{"error":"forbidden"}"#
+            }
         case "/api/push/live-activities":
-            response = #"{"device_id":"dev-test","kind":"update","expires_at":"2030-01-01T00:00:00Z"}"#
+            let device = body?["device_id"] as? String ?? "dev-test"
+            let kind = body?["kind"] as? String ?? "update"
+            response = #"{"device_id":"\#(device)","kind":"\#(kind)","expires_at":"2030-01-01T00:00:00Z"}"#
         default:
             response = "{}"
         }
-        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(response.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let finish: @Sendable () -> Void = {
+            let http = HTTPURLResponse(url: self.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(response.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if let handler = Self.lock.withLock({ Self.interceptor }), handler(path, finish) {
+            return
+        }
+        finish()
     }
 
     override func stopLoading() {}

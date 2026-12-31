@@ -1374,6 +1374,17 @@ extension ConversationDataFlowTests {
 
         XCTAssertEqual(sockets.count, 1)
         XCTAssertEqual(sockets[0].replayBufferedEventsByConnect, [false])
+        XCTAssertFalse(store.canControlSession(running))
+        XCTAssertNotEqual(store.statusMessage, L10n.text("ui.taken_over_to_ipad"))
+        store.takeOverSelectedSession()
+        XCTAssertEqual(sockets.count, 1)
+        sockets[0].emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        XCTAssertTrue(store.canControlSession(running))
+        XCTAssertEqual(store.statusMessage, L10n.text("ui.taken_over_to_ipad"))
+        XCTAssertTrue(sockets[0].sentTurns.isEmpty)
+        XCTAssertTrue(sockets[0].sentGuidance.isEmpty)
+        XCTAssertTrue(client.requestedSessionForks.isEmpty)
     }
 
     func testForegroundRefreshReattachDoesNotRequestContentReplay() async throws {
@@ -1914,19 +1925,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.selectedSession?.status, "waiting_for_approval")
         XCTAssertEqual(store.selectedSession?.pendingApproval?.title, "运行 curl")
         XCTAssertTrue(conversationStore.messages(for: running.id).contains { $0.kind == .approval })
-        // pendingApproval 会先落到主状态，通知调度随后跨 actor 完成；完整测试集下不能假设两者同一拍结束。
-        for _ in 0..<80 where scheduler.runtimeNotifications.isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertEqual(scheduler.runtimeNotifications, [
-            SessionRuntimeNotification(
-                id: "approval:\(running.id):cmd-approval",
-                sessionID: running.id,
-                title: "等待审批",
-                body: "\(running.title)：运行 curl",
-                kind: .approval
-            )
-        ])
+        XCTAssertTrue(scheduler.runtimeNotifications.isEmpty)
 
         store.decideApproval(try XCTUnwrap(store.selectedSession?.pendingApproval), accept: true)
 
@@ -1994,19 +1993,10 @@ extension ConversationDataFlowTests {
                 createdAt: nil
             )
         ))
-        for _ in 0..<80 where scheduler.runtimeNotifications.isEmpty {
+        for _ in 0..<80 where store.selectedSession?.pendingApproval?.id != "claude-tool-approval" {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-
-        XCTAssertEqual(scheduler.runtimeNotifications, [
-            SessionRuntimeNotification(
-                id: "approval:\(running.id):claude-tool-approval",
-                sessionID: running.id,
-                title: "等待审批",
-                body: "\(running.title)：运行 Bash",
-                kind: .approval
-            )
-        ])
+        XCTAssertTrue(scheduler.runtimeNotifications.isEmpty)
         XCTAssertEqual(store.selectedSession?.pendingApproval?.id, "claude-tool-approval")
     }
 

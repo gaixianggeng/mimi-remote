@@ -23,6 +23,38 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         XCTAssertFalse(fixture.store.isNativeHarnessDirectoryEnabled)
     }
 
+    func testTeamGapBypassesWarmHistoryOnlyForCurrentParent() async throws {
+        for (switchAway, failedProjection) in [(false, false), (false, true), (true, false)] {
+            let fixture = try makeFixture(enabled: true)
+            let store = fixture.store
+            let parent = session(id: "team-root")
+            let bundle = fixture.appStore.runtimeBundle(endpoint: fixture.appStore.endpoint, token: fixture.appStore.token)
+            XCTAssertNotNil(bundle.harness)
+            store.sessions = [parent]
+            store.selectedSessionID = parent.id
+            let loaded = await store.loadHistory(for: parent, quiet: true)
+            XCTAssertTrue(loaded)
+            XCTAssertTrue(store.canReuseLoadedHistory(for: parent, loadMode: .full))
+            let task = HarnessProgressFact.Task(id: "A", revision: 3, title: "Review", status: "completed",
+                                                owner: nil, dependencies: [])
+            var change = SessionContextSnapshot(sessionID: parent.id)
+            let payload: HarnessProgressFact.Payload = failedProjection ? .teamSnapshot([], frozen: true) : .teamChange(task)
+            change.harnessFacts = [.init(seq: 5, turn: "t", payload: payload)]
+            var snapshot = SessionContextSnapshot(sessionID: parent.id)
+            snapshot.harnessFacts = [.init(seq: 5, turn: nil, payload: .teamSnapshot([task], frozen: false))]
+            let fresh = HistoryMessagesPage(messages: [], context: snapshot)
+            fixture.client.messagesPageHandler = { _ in fresh }
+            for _ in 0..<8 { store.applyLiveContext(change, fallbackSessionID: nil) }
+            if switchAway { store.selectedSessionID = nil }
+            for _ in 0..<300 {
+                try await Task.sleep(for: .milliseconds(2))
+                if switchAway || store.contextStore.context(for: parent.id)?.harnessTeam?.isCompleteList == true { break }
+            }
+            XCTAssertEqual(fixture.client.requestedMessageSessionIDs, Array(repeating: parent.id, count: switchAway ? 1 : 2))
+            XCTAssertEqual(store.contextStore.context(for: parent.id)?.harnessTeam?.isCompleteList, !switchAway)
+        }
+    }
+
     func testHarnessOnlyHostSelectsNativeRuntimeForWorkspaceBootstrap() async throws {
         let client = MockSessionStoreClient(
             projects: [],
@@ -56,6 +88,31 @@ final class HarnessDirectoryWiringTests: XCTestCase {
             fixture.client.requestedWorkspaceIDs.isEmpty,
             "关闭时不得发起任何原生工作区查询"
         )
+    }
+
+    func testMemberDeliveryChecksSelectedParentEvenWithListHiddenWithoutPollingHistory() async throws {
+        let parent = session(id: "parent")
+        let fixture = try makeFixture(enabled: true, workspacePages: ["h05-project": page([parent])])
+        let store = fixture.store
+        store.updateNativeHarnessDirectoryVisibility(isListVisible: false, isForeground: true)
+        await store.refreshNativeHarnessDirectory(workspace: fixture.workspace, hostScope: fixture.appStore.activeHostScope)
+        let directory = try XCTUnwrap(store.nativeHarnessDirectory)
+        defer { store.stopNativeHarnessDirectory() }
+        let initial = fixture.client.requestedWorkspaceIDs.count
+        var hint = SessionContextSnapshot(sessionID: parent.id)
+        hint.refreshHarnessDirectory = true
+        store.selectedSessionID = nil
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        store.selectedSessionID = parent.id
+        store.isAppInBackground = true
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        await directory.waitForInFlightRequest()
+        XCTAssertEqual(fixture.client.requestedWorkspaceIDs.count, initial)
+        store.isAppInBackground = false
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        await directory.waitForInFlightRequest()
+        XCTAssertEqual(fixture.client.requestedWorkspaceIDs.count, initial + 1)
+        XCTAssertTrue(store.historyLoadJobsBySessionID.isEmpty)
     }
 
     /// 打开后：真实走 client，结果经既有归并写进 sessions。
@@ -112,7 +169,7 @@ final class HarnessDirectoryWiringTests: XCTestCase {
     ///
     /// Harness Spy 与 Codex transport Spy 相互独立：只断言结果不足以发现默认重载
     /// 偷偷落到 Codex；这里同时证明 Harness 被调用且 Codex 完全未被触碰。
-    func testAvailableNativeChannelExplicitlyRoutesThroughHarness() async throws {
+    func testNativeDirectoryRepeatHonorsUpdatedConfiguration() async throws {
         let project = AgentProject(id: "h05-project", name: "H05 Workspace", path: "/h05/workspace")
         let workspace = AgentWorkspace(project: project)
         let appStore = makeIsolatedAppStoreForHarnessWiring()
@@ -121,21 +178,24 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         let harness = FakeHarnessSessionClient()
         harness.sessionsPageResult = .success(page([session(id: "h05-native-route")]))
         let codexSpy = HarnessDirectoryCodexTransportSpy()
-        let config = makeDirectAppServerConfig(project: project)
+        var channelEnabled = true
         func runtime(_ provider: String, transport: CodexAppServerTransport) -> CodexAppServerSessionRuntime {
             CodexAppServerSessionRuntime(
                 endpoint: "http://127.0.0.1:8787",
                 token: "fixture",
                 runtimeProvider: provider,
                 transportFactory: { transport },
-                configProvider: { config }
+                configProvider: {
+                    makeDirectAppServerConfig(project: project, channels: [makeNativeChannel(enabled: channelEnabled)])
+                }
             )
         }
-        let routingClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: AppServerRuntimeBundle(
+        let bundle = AppServerRuntimeBundle(
             codexRuntime: runtime("codex", transport: codexSpy),
             claudeRuntime: runtime("claude", transport: FakeCodexAppServerTransport()),
             harness: harness
-        ))
+        )
+        let routingClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
         let store = SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
@@ -153,9 +213,25 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         )
 
         XCTAssertEqual(harness.sessionsPageCallCount, 1, "目录刷新必须命中 Harness Spy")
+        XCTAssertTrue(store.sessions.contains { $0.id == "h05-native-route" })
+
+        channelEnabled = false
+        await bundle.codex.invalidateConfigSnapshot()
+        let directory = try XCTUnwrap(store.nativeHarnessDirectory)
+        XCTAssertTrue(store.isNativeHarnessDirectoryEnabled, "模拟已启动协调器上的旧 UI 可用性状态")
+        harness.sessionsPageResult = .success(page([]))
+
+        // 走与前台定时兜底相同的刷新入口，不依赖实时时钟。
+        directory.refresh(manual: false)
+        await directory.waitForInFlightRequest()
+
+        XCTAssertEqual(harness.sessionsPageCallCount, 1, "关闭后重复刷新不能触达原生目录")
+        XCTAssertEqual(harness.channelAvailableCallCount, 0)
         let codexTouchCount = await codexSpy.touchCount()
         XCTAssertEqual(codexTouchCount, 0, "目录刷新不得落到默认 Codex 重载")
         XCTAssertTrue(store.sessions.contains { $0.id == "h05-native-route" })
+        XCTAssertEqual(store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "deepseek").map(\.id),
+                       ["h05-native-route"])
     }
 
     // MARK: - 2. 失败语义

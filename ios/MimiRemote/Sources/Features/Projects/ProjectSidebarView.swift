@@ -731,7 +731,7 @@ private struct ProjectSessionRows: View {
                 .onTapGesture {
                     Task { await sessionStore.selectSession(session) }
                 }
-                .sessionRowActions(session)
+                .sessionRowActions(session, hostScope: sessionStore.appStore.activeHostScope)
                 .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 13, contentInset: 10)
                 .padding(.leading, 30)
                 .sidebarListRow()
@@ -968,6 +968,7 @@ private struct SessionRow: View, Equatable {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .observeDesktopStatus(session.id)
         // 内容密度不变，命中区域单独扩到 44pt，避免侧栏紧凑模式牺牲触控可用性。
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .background {
@@ -1025,7 +1026,7 @@ private struct SessionRow: View, Equatable {
     }
 
     private var shouldShowStatusLine: Bool {
-        session.isRunning
+        session.activityState.isRunning
             || session.pendingApproval != nil
             || session.status == SessionStatus.waitingForInput.rawValue
             || session.status == SessionStatus.waitingForApproval.rawValue
@@ -1033,7 +1034,7 @@ private struct SessionRow: View, Equatable {
     }
 
     private var shouldShowTrailingActivityIcon: Bool {
-        session.isRunning || foregroundActivity != nil || session.activeTurnID != nil
+        session.isRunning || session.activityState.isRunning || foregroundActivity != nil
     }
 
     private func statusCapsule(_ status: AgentSessionDisplayStatus) -> some View {

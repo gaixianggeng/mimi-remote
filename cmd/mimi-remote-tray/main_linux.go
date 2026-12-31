@@ -40,12 +40,12 @@ func main() {
 		return
 	}
 	fs := flag.NewFlagSet("mimi-remote-tray", flag.ExitOnError)
-	agent := fs.String("agent", "", "agentd 的绝对路径（默认与托盘二进制同目录）")
-	show := fs.Bool("show", false, "在终端中打开管理界面")
+	agent := fs.String("agent", "", linuxText("agentd 的绝对路径（默认与托盘二进制同目录）", "Full path to agentd (defaults to the same folder as the tray)"))
+	show := fs.Bool("show", false, linuxText("在终端中打开管理界面", "Open the management window in a terminal"))
 	// Older desktop entries may still pass this flag. All menus now use clipboard pairing.
-	fs.Bool("inline-qr", false, "兼容旧版桌面入口")
-	terminal := fs.String("terminal", "", "在当前终端中打开指定管理页面")
-	quit := fs.Bool("quit", false, "退出现有托盘实例，保持 agentd 运行")
+	fs.Bool("inline-qr", false, linuxText("兼容旧版桌面入口", "Keep compatibility with older desktop shortcuts"))
+	terminal := fs.String("terminal", "", linuxText("在当前终端中打开指定管理页面", "Open a management page in this terminal"))
+	quit := fs.Bool("quit", false, linuxText("退出现有托盘实例，保持 agentd 运行", "Quit the tray and leave agentd running"))
 	_ = fs.Parse(os.Args[1:])
 	if *terminal != "" {
 		if err := runLinuxTerminal(*agent, *terminal); err != nil {
@@ -63,9 +63,9 @@ func runLinuxTray(agent string, show, quit bool) error {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		if quit {
-			return errors.New("无法连接桌面会话 D-Bus，未能确认现有托盘已退出")
+			return errors.New(linuxText("无法连接桌面会话 D-Bus，未能确认现有托盘已退出", "Cannot reach the desktop session bus to confirm that the tray closed."))
 		}
-		return errors.New("无法连接桌面会话 D-Bus，请在登录后的 Linux 桌面启动托盘")
+		return errors.New(linuxText("无法连接桌面会话 D-Bus，请在登录后的 Linux 桌面启动托盘", "Cannot reach the session bus. Start the tray from your Linux desktop."))
 	}
 	defer conn.Close()
 	if quit {
@@ -146,7 +146,7 @@ func (a *linuxTrayApplication) readStatus(manual bool) error {
 	status, err := a.controller.status(ctx, manual)
 	a.update(func(s *linuxTraySnapshot) {
 		if err != nil {
-			s.Error = redactTrayText(formatTrayUserError(err))
+			s.Error = redactTrayText(formatLinuxTrayError(err))
 			return
 		}
 		s.Status = status
@@ -158,7 +158,7 @@ func (a *linuxTrayApplication) readStatus(manual bool) error {
 		a.update(func(s *linuxTraySnapshot) {
 			s.TailcatError = ""
 			if tailcatErr != nil {
-				s.TailcatError = redactTrayText(formatTrayUserError(tailcatErr))
+				s.TailcatError = redactTrayText(formatLinuxTrayError(tailcatErr))
 				return
 			}
 			s.Tailcat, s.HasTailcat = tailcat, true
@@ -208,7 +208,7 @@ func (a *linuxTrayApplication) copyEndpoint() {
 	endpoint := strings.TrimSpace(a.snapshot().Status.Endpoint)
 	if endpoint == "" {
 		a.update(func(s *linuxTraySnapshot) {
-			s.UIError = "连接地址尚不可用，请刷新状态后重试"
+			s.UIError = linuxText("连接地址尚不可用，请刷新状态后重试", "No connection address yet. Refresh the status and try again.")
 		})
 		return
 	}
@@ -219,7 +219,7 @@ func (a *linuxTrayApplication) copyEndpoint() {
 	if err := copyFn(a.ctx, endpoint); err != nil {
 		// Stay in the tray so the user can retry without opening a terminal.
 		a.update(func(s *linuxTraySnapshot) {
-			s.UIError = "无法复制连接地址，请检查剪贴板工具后重试"
+			s.UIError = linuxText("无法复制连接地址，请检查剪贴板工具后重试", "Could not copy the address. Check the clipboard tool and try again.")
 		})
 		return
 	}
@@ -230,7 +230,7 @@ func (a *linuxTrayApplication) copyEndpoint() {
 
 func copyLinuxClipboardText(ctx context.Context, text string) error {
 	if strings.TrimSpace(text) == "" {
-		return errors.New("没有可复制的内容")
+		return errors.New(linuxText("没有可复制的内容", "Nothing to copy"))
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -250,7 +250,7 @@ func copyLinuxClipboardText(ctx context.Context, text string) error {
 		}
 	}
 	if cmd == nil {
-		return errors.New("未找到剪贴板工具（wl-copy / xclip / xsel）")
+		return errors.New(linuxText("未找到剪贴板工具（wl-copy / xclip / xsel）", "Install a clipboard tool (wl-copy, xclip or xsel)."))
 	}
 	// Pass content exclusively via stdin so short-lived tickets never appear in argv.
 	cmd.Stdin = strings.NewReader(text)
@@ -279,7 +279,7 @@ func (a *linuxTrayApplication) perform(action string) (string, *linuxPairingInfo
 	case a.operation <- struct{}{}:
 		defer func() { <-a.operation }()
 	default:
-		return "", nil, errors.New("正在执行其他操作，请稍后重试")
+		return "", nil, errors.New(linuxText("正在执行其他操作，请稍后重试", "Another action is in progress. Try again shortly."))
 	}
 	allowed := false
 	state := a.snapshot()
@@ -289,7 +289,7 @@ func (a *linuxTrayApplication) perform(action string) (string, *linuxPairingInfo
 		}
 	}
 	if !allowed {
-		return "", nil, errors.New("当前状态下该操作不可用，请先刷新状态")
+		return "", nil, errors.New(linuxText("当前状态下该操作不可用，请先刷新状态", "This action is unavailable. Refresh the status first."))
 	}
 	unlock, err := lockLinuxTrayOperation()
 	if err != nil {
@@ -311,7 +311,7 @@ func (a *linuxTrayApplication) perform(action string) (string, *linuxPairingInfo
 		if err := a.readStatus(true); err != nil {
 			return "", nil, err
 		}
-		return "状态已刷新", nil, nil
+		return linuxText("状态已刷新", "Status refreshed"), nil, nil
 	}
 	output, err := a.controller.action(ctx, action)
 	if action == "start" || action == "restart" || action == "stop" || strings.HasPrefix(action, "tailcat-") {

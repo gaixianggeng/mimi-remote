@@ -43,7 +43,7 @@ func TestTurnMessagePayloadHasOnlyDetailsAndNoContent(t *testing.T) {
 				t.Fatal(err)
 			}
 			aps := decodeAPS(t, message)
-			if aps["category"] != ApprovalDetailsCategory || aps["sound"] != "default" {
+			if aps["category"] != ApprovalDetailsCategory || (aps["sound"] == "default") != (event == failedPushEvent) {
 				t.Fatalf("invalid alert: %v", aps)
 			}
 			// mutable-content 只授权设备上的通知扩展改写文案；标题来自本机 App Group
@@ -51,10 +51,14 @@ func TestTurnMessagePayloadHasOnlyDetailsAndNoContent(t *testing.T) {
 			if aps["mutable-content"] != float64(1) {
 				t.Fatalf("message must allow the on-device extension to rewrite it: %v", aps)
 			}
-			if aps["thread-id"] != "0123456789ABCDEF" {
-				t.Fatalf("thread-id must stay the hashed session tag: %v", aps)
+			if aps["thread-id"] != "profile-123.codex.0123456789ABCDEF" {
+				t.Fatalf("thread-id must distinguish hosts and runtimes: %v", aps)
 			}
-			if got, want := sortedKeys(aps), []string{"alert", "category", "mutable-content", "sound", "thread-id"}; !reflect.DeepEqual(got, want) {
+			want := []string{"alert", "category", "mutable-content", "thread-id"}
+			if event == failedPushEvent {
+				want = []string{"alert", "category", "mutable-content", "sound", "thread-id"}
+			}
+			if got := sortedKeys(aps); !reflect.DeepEqual(got, want) {
 				t.Fatalf("unexpected aps keys: got=%v want=%v", got, want)
 			}
 			alert := aps["alert"].(map[string]any)
@@ -126,7 +130,7 @@ func TestHolderWaitingPayloadUsesFixedReadOnlyAlert(t *testing.T) {
 		t.Fatalf("unexpected holder waiting aps keys: got=%v want=%v", got, want)
 	}
 	if aps["category"] != ApprovalDetailsCategory || aps["sound"] != "default" ||
-		aps["mutable-content"] != float64(1) || aps["thread-id"] != notification.SessionTag {
+		aps["mutable-content"] != float64(1) || aps["thread-id"] != "profile-123.claude.0123456789ABCDEF" {
 		t.Fatalf("holder waiting aps 必须是只读可定位提醒：%v", aps)
 	}
 	wantAlert := map[string]any{
@@ -161,7 +165,7 @@ func TestApprovalAndResolvedPayloadsUnchangedByMessageRewrite(t *testing.T) {
 	if got, want := sortedKeys(aps), []string{"alert", "category", "interruption-level", "mutable-content", "sound", "thread-id"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected approval aps keys: got=%v want=%v", got, want)
 	}
-	if aps["mutable-content"] != float64(1) || aps["category"] != ApprovalCategory || aps["interruption-level"] != "time-sensitive" || aps["sound"] != "default" || aps["thread-id"] != "0123456789ABCDEF" {
+	if aps["mutable-content"] != float64(1) || aps["category"] != ApprovalCategory || aps["interruption-level"] != "time-sensitive" || aps["sound"] != "default" || aps["thread-id"] != "profile-123.claude.0123456789ABCDEF" {
 		t.Fatalf("approval aps changed: %v", aps)
 	}
 	wantAlert := map[string]any{

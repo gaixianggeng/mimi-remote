@@ -1,0 +1,15 @@
+{
+  "runtime": "codex",
+  "thread_id": "thread-1",
+  "project_id": "demo",
+  "scope_id": "demo",
+  "cwd": "/example/demo",
+  "kind": "message",
+  "state": "",
+  "thread_authorized": true,
+  "result_preview": {
+    "turn_id": "turn-one",
+    "item_id": "answer-1",
+    "text": "本轮结果已生成。"
+  }
+}

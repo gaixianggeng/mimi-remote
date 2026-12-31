@@ -47,7 +47,7 @@ func (r *Router) localDiagnostics(w http.ResponseWriter, req *http.Request) {
 	action := req.URL.Path[len("/api/local/diagnostics/"):]
 	method := http.MethodPost
 	switch action {
-	case "status", "export":
+	case "status", "export", "clients":
 		method = http.MethodGet
 	case "start", "stop", "clear":
 	default:
@@ -58,11 +58,15 @@ func (r *Router) localDiagnostics(w http.ResponseWriter, req *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	if action == "clients" {
+		writeJSON(w, http.StatusOK, r.clients.snapshot())
+		return
+	}
 	if r.diagnosticLogs == nil {
 		writeError(w, http.StatusServiceUnavailable, "当前服务未启用托管诊断文件")
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	var value any
 	var err error
 	switch action {

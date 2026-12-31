@@ -51,7 +51,9 @@ from pathlib import Path
 import json
 import plistlib
 import re
+import subprocess
 import sys
+import tempfile
 
 root = Path("ios/MimiRemote")
 catalog_path = root / "Resources/Localizable.xcstrings"
@@ -109,18 +111,25 @@ for language in ("en", "zh-Hans"):
     if expected_path not in project_yml:
         errors.append(f"project.yml does not include {expected_path} as a resource")
 
-# Localization regressions must be visible to pull requests, not only runnable by hand.
-# Keep the core suite on its established Chinese baseline and exercise the dedicated
-# catalog smoke independently in English on fresh GitHub runners.
+# The reusable workflow no longer owns push paths. Exercise the same scope
+# calculation as PR Gate and main, one path at a time so neither hides the other.
+for path in ("scripts/check-ios-localization.sh", "scripts/test-ios-localization-smoke.sh"):
+    with tempfile.NamedTemporaryFile() as paths:
+        paths.write(path.encode() + b"\0")
+        paths.flush()
+        scope = subprocess.run(["bash", "scripts/ci-pr-scope.sh", "--paths-file", paths.name],
+                               stdout=subprocess.PIPE, text=True)
+    if scope.returncode or "ios=true" not in scope.stdout.splitlines():
+        errors.append(f"Localization change must trigger iOS checks: {path}")
+
+# Verify the actual static and release-only English smoke steps as well.
 workflow_path = Path(".github/workflows/ios-ci.yml")
 if not workflow_path.is_file():
     errors.append("Missing iOS CI workflow")
 else:
     workflow = workflow_path.read_text()
     for required in (
-        '"scripts/check-ios-localization.sh"',
         "run: bash ./scripts/check-ios-localization.sh",
-        '"scripts/test-ios-localization-smoke.sh"',
         "run: bash ./scripts/test-ios-localization-smoke.sh",
         "inputs.publish_internal_testflight ||",
         "github.event_name == 'workflow_dispatch' && inputs.publish_app_store",
@@ -166,9 +175,18 @@ for language in ("en", "zh-Hans"):
     if not all(language in entry.get("localizations", {}) for entry in translatable_strings.values()):
         errors.append(f"String Catalog has an entry without {language} translation")
 
+allowlist_data = json.loads(allowlist_path.read_text())
+english_verbatim_host_labels = {}
+for item in allowlist_data.get("englishVerbatimHostLabelAllowlist", []):
+    english_verbatim_host_labels.setdefault(item["key"], []).append(item["value"])
+
 for key, entry in translatable_strings.items():
+    allowed_labels = sorted(english_verbatim_host_labels.get(key, []), key=len, reverse=True)
     for value in localized_values(entry, "en"):
-        if re.search(r"[\u3400-\u9fff]", value):
+        remaining = value
+        for label in allowed_labels:
+            remaining = remaining.replace(label, "")
+        if re.search(r"[\u3400-\u9fff]", remaining):
             errors.append(f"English catalog value contains Chinese text: {key}")
 
 # Product terms with protocol significance must remain stable in English. `turn/steer`
@@ -214,10 +232,10 @@ for key in (
     if "ipad" in strings[key]["localizations"]["en"]["stringUnit"]["value"].lower():
         errors.append(f"Cross-device diagnostic must not be iPad-specific: {key}")
 
-allowlist = {item["value"] for item in json.loads(allowlist_path.read_text()).get("items", [])}
+allowlist = {item["value"] for item in allowlist_data.get("items", [])}
 ui_literal_allowlist = {
     item["value"]
-    for item in json.loads(allowlist_path.read_text()).get("uiLiteralAllowlist", [])
+    for item in allowlist_data.get("uiLiteralAllowlist", [])
 }
 used_keys = set()
 key_usage = {}

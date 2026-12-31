@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -32,17 +33,17 @@ type ManagedWebSocketOptions struct {
 // It owns exactly one loopback Codex App Server and exposes the same gateway
 // contract without reintroducing the removed macOS Desktop IPC lifecycle.
 type ManagedWebSocketProcess struct {
-	cmd          *exec.Cmd
-	listen       string
-	wsTokenFile  string
-	startedAt    time.Time
-	waitCh       chan error
-	doneCh       chan struct{}
-	waitErrMu    sync.Mutex
-	waitErr      error
-	tailMu       sync.Mutex
-	stderrTail   []string
-	shutdownOnce sync.Once
+	cmd            *exec.Cmd
+	listen         string
+	wsTokenFile    string
+	startedAt      time.Time
+	doneCh         chan struct{}
+	waitErrMu      sync.Mutex
+	waitErr        error
+	tailMu         sync.Mutex
+	stderrTail     []string
+	shutdownOnce   sync.Once
+	forcedShutdown atomic.Bool
 }
 
 const defaultManagedWebSocketEarlyExitGrace = 2 * time.Second
@@ -115,7 +116,7 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 	}
 	process := &ManagedWebSocketProcess{
 		cmd: cmd, listen: listen, wsTokenFile: tokenFile, startedAt: time.Now().UTC(),
-		waitCh: make(chan error, 1), doneCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
 	}
 	go process.captureStderr(stderr)
 	go func() {
@@ -123,7 +124,6 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 		process.waitErrMu.Lock()
 		process.waitErr = err
 		process.waitErrMu.Unlock()
-		process.waitCh <- err
 		close(process.doneCh)
 	}()
 	grace := options.EarlyExitGrace
@@ -131,7 +131,8 @@ func StartManagedWebSocket(ctx context.Context, options ManagedWebSocketOptions)
 		grace = defaultManagedWebSocketEarlyExitGrace
 	}
 	select {
-	case err := <-process.waitCh:
+	case <-process.Done():
+		err := process.ExitError()
 		if err == nil {
 			return nil, errors.New("codex app-server WebSocket 启动后立即正常退出")
 		}
@@ -257,26 +258,54 @@ func (p *ManagedWebSocketProcess) Shutdown(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
-	var shutdownErr error
-	p.shutdownOnce.Do(func() {
-		select {
-		case err := <-p.waitCh:
-			shutdownErr = ignoreKilledProcessError(err)
-			return
-		case <-ctx.Done():
-		case <-time.After(300 * time.Millisecond):
-		}
-		terminateManagedProcess(p.cmd)
-		select {
-		case err := <-p.waitCh:
-			shutdownErr = ignoreStoppedProcessError(err)
-		case <-ctx.Done():
-			shutdownErr = ctx.Err()
-		case <-time.After(2 * time.Second):
-			shutdownErr = errors.New("等待 app-server WebSocket 退出超时")
-		}
-	})
-	return shutdownErr
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	default:
+	}
+	p.shutdownOnce.Do(func() { p.requestStop(ctx) })
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	default:
+	}
+	wait := time.NewTimer(2 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-p.Done():
+		return p.shutdownExitError()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-wait.C:
+		return errors.New("等待 app-server WebSocket 退出超时")
+	}
+}
+
+// requestStop 只共享终止动作。每个调用者独立等待进程真正退出。
+func (p *ManagedWebSocketProcess) requestStop(ctx context.Context) {
+	grace := time.NewTimer(300 * time.Millisecond)
+	defer grace.Stop()
+	select {
+	case <-p.Done():
+		return
+	case <-ctx.Done():
+	case <-grace.C:
+	}
+	select {
+	case <-p.Done():
+		return
+	default:
+	}
+	p.forcedShutdown.Store(true)
+	terminateManagedProcess(p.cmd)
+}
+
+func (p *ManagedWebSocketProcess) shutdownExitError() error {
+	err := p.ExitError()
+	if p.forcedShutdown.Load() {
+		return ignoreStoppedProcessError(err)
+	}
+	return ignoreKilledProcessError(err)
 }
 
 func (p *ManagedWebSocketProcess) captureStderr(stderr io.Reader) {

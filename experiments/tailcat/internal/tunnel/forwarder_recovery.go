@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -75,25 +76,77 @@ func (f *Forwarder) checkActiveClient() {
 	}
 	// 服务端重启可能让已建立的 WebSocket 永久等待。探测隧道本身，
 	// 不把业务响应慢当成故障；没有活动连接时也不产生后台流量。
-	ctx, cancel := context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-	_, err := client.transport.DiscoPing(ctx)
-	cancel()
-	if err != nil && f.ctx.Err() == nil {
-		// 单次 DISCO 丢包不能销毁仍承载业务流的引擎。第二次限时探测也失败，
-		// 才把错误视为引擎失效并关闭属于这一代的活动连接。
-		ctx, cancel = context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-		_, err = client.transport.DiscoPing(ctx)
-		cancel()
-		if err != nil && f.ctx.Err() == nil {
-			_, _ = f.recoverClient(f.ctx, client)
-		}
+	if _, err := hedgedDiscoPing(f.ctx, client, forwarderAttemptTimeout); err != nil && f.ctx.Err() == nil {
+		_, _ = f.recoverClient(f.ctx, client)
 	}
 }
 
-func (f *Forwarder) confirmClientAlive(ctx context.Context, client *forwarderClient) error {
-	probeContext, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
+type discoProbeOutcome struct {
+	result *ipnstate.PingResult
+	err    error
+}
+
+// 在单个有界窗口内并发对冲 DISCO 探测：首个探测在整个窗口内都能接收慢响应；
+// 若它提前失败或半程仍未响应，在同一窗口补发第二次探测。
+// 任一探测成功立即返回结果，避免旧的串行两次 3s 探测耗掉 6s 才启动 recoverClient。
+func hedgedDiscoPing(ctx context.Context, client *forwarderClient, timeout time.Duration) (*ipnstate.PingResult, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, err := client.transport.DiscoPing(probeContext)
+	results := make(chan discoProbeOutcome, 2)
+	probe := func() {
+		result, err := client.transport.DiscoPing(probeCtx)
+		results <- discoProbeOutcome{result: result, err: err}
+	}
+	go probe()
+	retryTimer := time.NewTimer(timeout / 2)
+	defer retryTimer.Stop()
+	remaining := 2
+	var lastErr error
+	select {
+	case outcome := <-results:
+		if outcome.err == nil && outcome.result != nil {
+			return outcome.result, nil
+		}
+		if outcome.err != nil {
+			lastErr = outcome.err
+		} else {
+			lastErr = errors.New("DISCO 探测返回空结果")
+		}
+		remaining--
+	case <-retryTimer.C:
+	case <-probeCtx.Done():
+		return nil, probeCtx.Err()
+	}
+
+	if probeCtx.Err() != nil {
+		return nil, probeCtx.Err()
+	}
+
+	go probe()
+	for range remaining {
+		select {
+		case outcome := <-results:
+			if outcome.err == nil && outcome.result != nil {
+				return outcome.result, nil
+			}
+			if outcome.err != nil {
+				lastErr = outcome.err
+			} else if lastErr == nil {
+				lastErr = errors.New("DISCO 探测返回空结果")
+			}
+		case <-probeCtx.Done():
+			return nil, probeCtx.Err()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("DISCO 探测失败")
+	}
+	return nil, lastErr
+}
+
+// 复用统一的对冲探测窗口确认隧道是否仍存活。
+func confirmClientAlive(ctx context.Context, client *forwarderClient) error {
+	_, err := hedgedDiscoPing(ctx, client, forwarderAttemptTimeout)
 	return err
 }
 

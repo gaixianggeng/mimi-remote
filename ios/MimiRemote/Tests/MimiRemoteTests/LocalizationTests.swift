@@ -2,6 +2,19 @@ import XCTest
 @testable import MimiRemote
 
 final class LocalizationTests: XCTestCase {
+    func testFilePickerFailureCopyExplainsRecoveryInBothLanguages() {
+        let key = "ui.file_picker_failed_select_again_or_check_access"
+
+        XCTAssertEqual(
+            L10n.text(key, language: .english),
+            "Couldn’t select the file. Try selecting it again, or check that you have access."
+        )
+        XCTAssertEqual(
+            L10n.text(key, language: .simplifiedChinese),
+            "无法选择文件。请重新选择，或检查你是否有访问权限。"
+        )
+    }
+
     func testRuntimeCatalogUsesStoredEnglishLanguage() {
         // 日常核心回归固定 zh-Hans；显式写入 App 语言可在同一 XCTest 进程
         // 验证英文资源确实被打包且运行时可选择，不必为每个 PR 再启动一次 Simulator。
@@ -89,7 +102,6 @@ final class LocalizationTests: XCTestCase {
             ("ui.token_activity", "Token Activity", "Token 活动"),
             ("ui.my_preferences", "My Preferences", "我的偏好设置"),
             ("ui.more", "More", "更多"),
-            ("ui.experimental_features", "Experimental Features", "实验功能"),
             ("ui.tailcat_experiment", "Tailcat", "Tailcat"),
             ("ui.managed_subscription_title", "Mimi Relay", "Mimi 中转"),
             ("ui.custom_tailcat", "Built-in connection · Free", "内置连接 · 免费"),
@@ -114,52 +126,60 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
-    func testActiveWriterConflictExplainsRecoveryAction() {
-        XCTAssertEqual(
-            L10n.text("ui.codex_active_writer_conflict", language: .english),
-            "To continue here, quit Codex on your computer (make sure nothing is running there), then tap Retry. Switching to another chat won’t release it."
-        )
-        XCTAssertEqual(
-            L10n.text("ui.codex_active_writer_conflict", language: .simplifiedChinese),
-            "要在这里继续，请先退出电脑上的 Codex（确认那边没有任务在运行），再点“重试”。只切到别的会话不会释放。"
-        )
-        XCTAssertEqual(L10n.text("ui.codex_active_writer_conflict_title", language: .english), "Open in Codex on your computer")
-        XCTAssertEqual(L10n.text("ui.codex_active_writer_conflict_title", language: .simplifiedChinese), "已在电脑上的 Codex 中打开")
-        let writerConflictForkValues: [(String, String, String)] = [
-            (
-                "ui.writer_conflict_fork_idle_explanation",
-                "Copy this session to continue here. To continue the original, quit Codex on your computer, then tap Retry.",
-                "可复制为新会话继续。要继续原会话，请先退出电脑上的 Codex，再点“重试”。"
-            ),
-            (
-                "ui.writer_conflict_fork_running_explanation",
-                "The copy will end at the previous finished turn; the current Desktop response won’t be included.",
-                "将复制到上一轮结束的位置；Desktop 当前回复不会带入。"
-            ),
-            (
-                "ui.writer_conflict_fork_no_terminal_turn",
-                "There isn’t a finished turn to copy yet. Wait for the current Desktop response to finish.",
-                "当前还没有可复制的完整回合。请等待 Desktop 当前回复完成。"
-            ),
-            ("ui.writer_conflict_fork_continue", "Branch to new chat", "分支到新聊天"),
-            ("ui.writer_conflict_fork_checking", "Checking…", "正在检查…"),
-            ("ui.writer_conflict_fork_copying", "Branching…", "正在创建分支…"),
-            (
-                "ui.writer_conflict_retry_refresh_failed",
-                "Couldn’t load the latest messages. Try again.",
-                "未能加载最新消息，请重试。"
-            ),
-            ("ui.writer_conflict_fork_recheck", "Check again", "重新检查"),
-            (
-                "ui.retry_writer_access",
-                "Reload messages and retry writer access",
-                "重新加载消息并重试写入权限"
-            )
+    func testSettingsReorganizationLabelsAreLocalized() {
+        let expectedValues: [(String, String, String)] = [
+            ("ui.remaining_quota", "Remaining Quota", "剩余额度"),
+            ("ui.session_preferences", "Session Preferences", "会话偏好"),
+            ("ui.assistants_and_default_models", "Agents & Default Models", "助手与默认模型"),
+            ("ui.send_while_running", "Send While Running", "运行中发送"),
+            ("ui.app_preferences", "App Preferences", "应用偏好"),
+            ("ui.language_and_voice", "Language & Voice", "语言与语音"),
+            ("ui.notifications", "Notifications", "通知"),
+            ("ui.connection_route", "Connection Route", "连接线路"),
+            ("ui.refresh_connection_route", "Refresh connection route", "刷新连接线路"),
+            ("ui.refreshing_connection_route", "Refreshing connection route", "正在刷新连接线路"),
         ]
-        for (key, english, simplifiedChinese) in writerConflictForkValues {
-            XCTAssertEqual(L10n.text(key, language: .english), english)
-            XCTAssertEqual(L10n.text(key, language: .simplifiedChinese), simplifiedChinese)
+
+        for (key, english, simplifiedChinese) in expectedValues {
+            XCTAssertEqual(L10n.text(key, language: .english), english, key)
+            XCTAssertEqual(L10n.text(key, language: .simplifiedChinese), simplifiedChinese, key)
         }
+
+        let zhSessionFooter = L10n.text("ui.session_preferences_footer", language: .simplifiedChinese)
+        let enSessionFooter = L10n.text("ui.session_preferences_footer", language: .english)
+        XCTAssertTrue(zhSessionFooter.contains("排队"))
+        XCTAssertTrue(zhSessionFooter.contains("引导"))
+        XCTAssertTrue(enSessionFooter.contains("Queue"))
+        XCTAssertTrue(enSessionFooter.contains("Steer"))
+
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.device_notifications_cross_host_footer", language: .simplifiedChinese),
+                arguments: ["工作室 Mac"]
+            ),
+            "已切换工作电脑，这台设备仍接收来自 工作室 Mac 的通知。"
+        )
+        XCTAssertEqual(
+            L10n.formatTemplate(
+                L10n.text("ui.device_notifications_cross_host_footer", language: .english),
+                arguments: ["Studio Mac"]
+            ),
+            "You switched computers, so this device still receives notifications from Studio Mac."
+        )
+    }
+
+    func testDesktopQueueOnlySuggestsRetryWhenUnavailable() {
+        for key in ["ui.codex_active_writer_conflict", "ui.desktop_queue_unsupported"] {
+            let english = L10n.text(key, language: .english)
+            let chinese = L10n.text(key, language: .simplifiedChinese)
+            XCTAssertTrue(english.localizedCaseInsensitiveContains("try again"))
+            XCTAssertTrue(chinese.contains("重试"))
+            XCTAssertFalse(english.localizedCaseInsensitiveContains("quit"))
+            XCTAssertFalse(chinese.contains("退出"))
+        }
+    }
+
+    func testHistoryLoadingLabelsAreLocalized() {
         XCTAssertEqual(L10n.text("ui.load_full_history", language: .english), "Load full content")
         XCTAssertEqual(L10n.text("ui.load_full_history", language: .simplifiedChinese), "加载完整内容")
         XCTAssertEqual(
@@ -619,5 +639,103 @@ final class LocalizationTests: XCTestCase {
             XCTAssertTrue(value.contains("Windows"), value)
             XCTAssertTrue(value.contains("agentd pair"), value)
         }
+    }
+
+    func testStandardLanguageCacheHitsAndInvalidatesAcrossInAppSwitchesAndFollowSystem() {
+        let defaults = UserDefaults.standard
+        let hadStoredLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        let previousLanguage = defaults.string(forKey: AppLanguage.preferenceKey)
+        defer {
+            if hadStoredLanguage {
+                defaults.set(previousLanguage, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+            AppLanguage.invalidateStoredCache()
+        }
+
+        AppLanguage.store(.english)
+        XCTAssertEqual(AppLanguage.stored(), .english)
+        XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+
+        let readsAfterEnglish = AppLanguage.standardCacheReadCountForTesting
+        for _ in 0..<10 {
+            XCTAssertEqual(AppLanguage.stored(), .english)
+            XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+        }
+        XCTAssertEqual(
+            AppLanguage.standardCacheReadCountForTesting,
+            readsAfterEnglish,
+            "热路径重复读取 L10n 不应穿透访问 UserDefaults"
+        )
+
+        AppLanguage.store(.simplifiedChinese)
+        XCTAssertEqual(AppLanguage.stored(), .simplifiedChinese)
+        XCTAssertEqual(L10n.text("ui.settings"), "设置")
+        XCTAssertEqual(AppLanguage.standardCacheReadCountForTesting, readsAfterEnglish + 1)
+
+        AppLanguage.store(.system)
+        XCTAssertEqual(AppLanguage.stored(), .system)
+        XCTAssertEqual(L10n.text("ui.settings"), L10n.text("ui.settings", language: .system))
+        XCTAssertEqual(AppLanguage.standardCacheReadCountForTesting, readsAfterEnglish + 2)
+    }
+
+    func testLanguageCacheInvalidatesOnExternalDefaultsAndSystemLocaleChanges() {
+        let defaults = UserDefaults.standard
+        let hadStoredLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        let previousLanguage = defaults.string(forKey: AppLanguage.preferenceKey)
+        defer {
+            if hadStoredLanguage {
+                defaults.set(previousLanguage, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+            AppLanguage.invalidateStoredCache()
+        }
+
+        // 模拟 @AppStorage 或外部直接写 UserDefaults.standard，缓存应同步失效。
+        defaults.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .simplifiedChinese)
+        XCTAssertEqual(L10n.text("ui.settings"), "设置")
+
+        defaults.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .english)
+        XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+
+        defaults.removeObject(forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .system)
+
+        // 使用隔离的 UserDefaults suite 与 NotificationCenter 验证外部通知及系统语言变化失效语义。
+        let suiteName = "LocalizationTests.Cache.\(UUID().uuidString)"
+        let otherSuiteName = "LocalizationTests.Other.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: suiteName)!
+        let otherSuite = UserDefaults(suiteName: otherSuiteName)!
+        defer {
+            suite.removePersistentDomain(forName: suiteName)
+            otherSuite.removePersistentDomain(forName: otherSuiteName)
+        }
+        let center = NotificationCenter()
+        let cache = AppLanguageCache(defaults: suite, notificationCenter: center)
+
+        suite.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.readCountForTesting, 1)
+
+        // 无关 UserDefaults suite 的变更不应冲刷当前缓存。
+        center.post(name: UserDefaults.didChangeNotification, object: otherSuite)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.readCountForTesting, 1)
+
+        // 外部修改目标偏好并广播 didChangeNotification 后应失效并重新读取。
+        suite.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
+        center.post(name: UserDefaults.didChangeNotification, object: nil)
+        XCTAssertEqual(cache.language(), .simplifiedChinese)
+        XCTAssertEqual(cache.readCountForTesting, 2)
+
+        // 系统语言/区域变化通知应失效缓存。
+        center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+        XCTAssertEqual(cache.language(), .simplifiedChinese)
+        XCTAssertEqual(cache.readCountForTesting, 3)
     }
 }

@@ -1,2 +1,4 @@
-- Unified the product name as Mimi Remote.
-- Refreshed the App Store screenshots for iPhone and iPad.
+- Refreshed the app with the new mi loop icon and a unified workspace across iPhone and iPad.
+- Sessions are grouped by project, and the iPad sidebar adds Waiting on you and Recent Sessions for picking up work from your computer.
+- Finished turn progress now folds away, and turn-end file changes collect into one summary capsule with an inline diff sheet.
+- Improved timeline scroll anchoring, subagent progress, and multi-computer notifications, plus assorted UI fixes.

@@ -9,6 +9,7 @@ struct FileUploadResponse: Decodable, Hashable {
     let createdAt: Date
     let expiresAt: Date
     let downloadPath: String
+    let previewText: String?
 
     enum CodingKeys: String, CodingKey {
         case uploadID = "upload_id"
@@ -19,6 +20,33 @@ struct FileUploadResponse: Decodable, Hashable {
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case downloadPath = "download_path"
+        case previewText = "preview_text"
+    }
+
+    func attachment(for file: PreparedFileUpload) throws -> UploadedFileAttachment {
+        let text: String
+        if file.needsHostPreview {
+            guard name == file.name, size == file.size, contentType == file.contentType,
+                  let previewText, !previewText.isEmpty,
+                  previewText.utf8.count <= FileAttachmentPreparer.maximumExtractedTextBytes else {
+                throw FileAttachmentPreparationError.unsupported
+            }
+            text = previewText
+        } else {
+            text = file.extractedText
+        }
+        return UploadedFileAttachment(
+            uploadID: uploadID,
+            name: name,
+            contentType: contentType,
+            size: size,
+            sha256: sha256,
+            downloadPath: downloadPath,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            extractedText: text,
+            pageImageDataURLs: file.pageImageDataURLs
+        )
     }
 }
 
@@ -79,6 +107,13 @@ enum MobileFileUploadError: LocalizedError, Equatable {
 @MainActor
 final class FileUploadStore: ObservableObject {
     typealias Completion = @MainActor (UploadedFileAttachment, ComposerDraftScopeKey) -> Void
+    typealias UploadExecutor = @Sendable (
+        PreparedFileUpload,
+        String,
+        String,
+        String,
+        @escaping @Sendable (Double) -> Void
+    ) async throws -> FileUploadResponse
 
     @Published private(set) var jobs: [FileUploadJob] = []
 
@@ -90,14 +125,26 @@ final class FileUploadStore: ObservableObject {
         let idempotencyKey: String
         let completion: Completion
         var prepared: PreparedFileUpload?
+        var activeAttemptID: UInt64? = nil
     }
 
     private let session: URLSession
+    private let uploadExecutor: UploadExecutor
     private var contexts: [UUID: Context] = [:]
     private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var nextAttemptID: UInt64 = 0
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, uploadExecutor: UploadExecutor? = nil) {
         self.session = session
+        self.uploadExecutor = uploadExecutor ?? { file, endpoint, token, idempotencyKey, progress in
+            try await FileUploadTransport(session: session).upload(
+                file: file,
+                endpoint: endpoint,
+                token: token,
+                idempotencyKey: idempotencyKey,
+                progress: progress
+            )
+        }
     }
 
     func start(
@@ -176,13 +223,22 @@ final class FileUploadStore: ObservableObject {
 
     private func run(id: UUID) {
         tasks[id]?.cancel()
+        nextAttemptID &+= 1
+        let attemptID = nextAttemptID
+        contexts[id]?.activeAttemptID = attemptID
         tasks[id] = Task { [weak self] in
-            await self?.perform(id: id)
+            await self?.perform(id: id, attemptID: attemptID)
         }
     }
 
-    private func perform(id: UUID) async {
-        guard var context = contexts[id] else {
+    private func ownsAttempt(id: UUID, attemptID: UInt64) -> Bool {
+        contexts[id]?.activeAttemptID == attemptID && tasks[id] != nil
+    }
+
+    private func perform(id: UUID, attemptID: UInt64) async {
+        guard ownsAttempt(id: id, attemptID: attemptID),
+              let context = contexts[id]
+        else {
             return
         }
         do {
@@ -191,14 +247,13 @@ final class FileUploadStore: ObservableObject {
                 prepared = existing
             } else {
                 prepared = try await FileAttachmentPreparer.prepare(selectedURL: context.sourceURL)
-                if Task.isCancelled {
+                if Task.isCancelled || !ownsAttempt(id: id, attemptID: attemptID) {
                     // 预处理可能在线程取消后才返回；此时 Context 已被清理，必须在这里
                     // 主动删除刚创建的私有 staging，不能依赖失败重试路径。
                     prepared.removeStagingFiles()
                     throw CancellationError()
                 }
-                context.prepared = prepared
-                contexts[id] = context
+                contexts[id]?.prepared = prepared
             }
             updateJob(id: id) {
                 $0.fileName = prepared.name
@@ -206,52 +261,48 @@ final class FileUploadStore: ObservableObject {
                 $0.progress = 0
             }
 
-            let response = try await FileUploadTransport(session: session).upload(
-                file: prepared,
-                endpoint: context.endpoint,
-                token: context.token,
-                idempotencyKey: context.idempotencyKey
+            let response = try await uploadExecutor(
+                prepared,
+                context.endpoint,
+                context.token,
+                context.idempotencyKey
             ) { [weak self] progress in
                 Task { @MainActor in
-                    self?.updateJob(id: id) {
-                        $0.phase = .uploading
+                    guard let self, self.ownsAttempt(id: id, attemptID: attemptID) else {
+                        return
+                    }
+                    self.updateJob(id: id) {
+                        guard $0.phase == .uploading else {
+                            return
+                        }
                         $0.progress = min(max(progress, 0), 1)
                     }
                 }
             }
             try Task.checkCancellation()
-            let attachment = UploadedFileAttachment(
-                uploadID: response.uploadID,
-                name: response.name,
-                contentType: response.contentType,
-                size: response.size,
-                sha256: response.sha256,
-                downloadPath: response.downloadPath,
-                createdAt: response.createdAt,
-                expiresAt: response.expiresAt,
-                extractedText: prepared.extractedText,
-                pageImageDataURLs: prepared.pageImageDataURLs
-            )
+            guard ownsAttempt(id: id, attemptID: attemptID) else {
+                return
+            }
+            let attachment = try response.attachment(for: prepared)
             context.completion(attachment, context.targetScope)
             prepared.removeStagingFiles()
             contexts.removeValue(forKey: id)
             tasks.removeValue(forKey: id)
             jobs.removeAll { $0.id == id }
         } catch {
-            guard contexts[id] != nil else {
+            guard ownsAttempt(id: id, attemptID: attemptID) else {
                 return
             }
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 cancel(id: id)
                 return
             }
+            contexts[id]?.activeAttemptID = nil
             tasks.removeValue(forKey: id)
             let failure = Self.uploadFailure(for: error)
             updateJob(id: id) {
                 $0.phase = .failed
                 $0.errorMessage = failure.message
-                // 用户主动选择的 URL 在本次编辑期间仍然有效，预处理与网络失败都允许原地重试；
-                // 文件本身被电脑端拒收时，原样重试只会再失败一次。
                 $0.canRetry = failure.canRetry
             }
         }
@@ -260,6 +311,12 @@ final class FileUploadStore: ObservableObject {
     /// 电脑端对文件本身的拒收（过大、类型不支持或内容无效）要告诉用户换文件，
     /// 不能落到「请检查后重试」的通用分类。
     static func uploadFailure(for error: Error) -> (message: String, canRetry: Bool) {
+        if let failure = error as? FileAttachmentPreparationError {
+            return (failure.localizedDescription, failure == .unreadable)
+        }
+        if let failure = error as? ImageAttachmentEncodingError {
+            return (failure.localizedDescription, false)
+        }
         if case AgentAPIError.server(let status, _) = error {
             switch status {
             case 413:

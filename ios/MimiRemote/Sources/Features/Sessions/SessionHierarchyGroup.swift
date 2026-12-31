@@ -43,13 +43,27 @@ struct SessionHierarchyForEach<Row: View>: View {
 
     var body: some View {
         let rows = SessionHierarchy.rows(families, collapsedRootIDs: expansion.collapsedRootIDs)
-        ForEach(Array(rows.enumerated()), id: \.element.id) { index, entry in
+        ForEach(Array(rows.enumerated()), id: \.element.renderID) { index, entry in
             row(entry, index > 0 ? rows[index - 1].session : nil)
         }
     }
 }
 
 extension View {
+    /// 几何行始终按未读点的左缘留空，已读状态切换时整组连接线不移动。
+    func sessionHierarchyRow(
+        _ row: SessionHierarchyRow,
+        expansion: SessionHierarchyExpansionStore,
+        density: SessionIndexRowDensity
+    ) -> some View {
+        sessionHierarchyRow(
+            row,
+            expansion: expansion,
+            guideX: density.horizontalPadding + density.stateGutterWidth / 2,
+            contentInset: density.horizontalPadding - density.geometricUnreadInset
+        )
+    }
+
     /// 给会话行加上层级装饰：有子会话的父行在尾部加展开按钮，子行缩进并画连接线。
     /// 必须放在 `listRowInsets`、`swipeActions` 等列表行修饰之前，否则它们会被包进容器里失效。
     /// - Parameters:

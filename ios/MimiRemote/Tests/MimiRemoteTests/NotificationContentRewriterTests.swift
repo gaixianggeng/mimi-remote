@@ -7,9 +7,10 @@ final class NotificationContentRewriterTests: XCTestCase {
     private let referenceDate = Date(timeIntervalSince1970: 1_800_000_000)
 
     private static let chinese: [String: String] = [
-        "push.message.body.completed.titled": "发来一条新回复",
-        "push.message.body.failed.titled": "任务没能完成",
-        "push.message.body.interrupted.titled": "任务已停止",
+        "push.message.body.completed.titled": "本轮已完成",
+        "push.message.body.no_title_or_source": "%@ 的任务已结束，点按查看",
+        "push.message.body.failed.titled": "本轮执行失败",
+        "push.message.body.interrupted.titled": "本轮已停止",
         "push.approval.body.command.titled": "运行命令",
         "push.approval.body.patch.titled": "修改文件",
         "push.approval.body.permission.titled": "授予权限",
@@ -18,9 +19,9 @@ final class NotificationContentRewriterTests: XCTestCase {
     ]
 
     private static let english: [String: String] = [
-        "push.message.body.completed.titled": "Sent you a new reply",
-        "push.message.body.failed.titled": "Couldn't finish the task",
-        "push.message.body.interrupted.titled": "The task stopped",
+        "push.message.body.completed.titled": "Turn complete",
+        "push.message.body.failed.titled": "Turn failed",
+        "push.message.body.interrupted.titled": "Turn stopped",
         "push.approval.body.command.titled": "Run a command",
         "push.approval.body.patch.titled": "Change files",
         "push.approval.body.permission.titled": "Grant a permission",
@@ -39,27 +40,28 @@ final class NotificationContentRewriterTests: XCTestCase {
         XCTAssertTrue(
             NotificationContentRewriter.rewrite(content, notification: notification, entry: entry, localize: localizeChinese)
         )
-        XCTAssertEqual(content.title, "重构登录页")
-        XCTAssertEqual(content.subtitle, "Codex · mimi-remote")
-        XCTAssertEqual(content.body, "发来一条新回复")
-        XCTAssertEqual(content.threadIdentifier, messageTag)
+        XCTAssertEqual(content.title, "本轮已完成")
+        XCTAssertEqual(content.subtitle, "")
+        XCTAssertEqual(content.body, "重构登录页 · Codex")
+        XCTAssertEqual(content.threadIdentifier, "\(notification.profileID).codex.\(messageTag)")
         XCTAssertEqual(content.categoryIdentifier, "MIMI_APPROVAL_DETAILS")
-        XCTAssertNotNil(content.sound, "声音配置不能被改写清掉")
-        XCTAssertEqual(content.interruptionLevel, .timeSensitive)
+        XCTAssertNil(content.sound)
+        XCTAssertEqual(content.interruptionLevel, .active)
         let mimi = try XCTUnwrap(content.userInfo["mimi"] as? [String: Any])
         XCTAssertEqual(mimi["event"] as? String, "turn.completed")
         XCTAssertEqual(mimi["session_tag"] as? String, messageTag)
     }
 
     func testFailedAndInterruptedUseTheirOwnBodies() throws {
-        for (event, expected) in [("turn.failed", "任务没能完成"), ("turn.interrupted", "任务已停止")] {
+        for (event, expected) in [("turn.failed", "本轮执行失败"), ("turn.interrupted", "本轮已停止")] {
             let content = systemContent(title: "Claude Code", body: "旧正文", event: event, runtime: "claude", sessionTag: messageTag)
             let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
             XCTAssertTrue(
                 NotificationContentRewriter.rewrite(content, notification: notification, entry: makeEntry(), localize: localizeChinese)
             )
-            XCTAssertEqual(content.body, expected, event)
-            XCTAssertEqual(content.subtitle, "Claude Code · mimi-remote", event)
+            XCTAssertEqual(content.title, expected, event)
+            XCTAssertEqual(content.body, "重构登录页 · Claude Code", event)
+            XCTAssertEqual(content.sound != nil, event == "turn.failed")
         }
     }
 
@@ -120,29 +122,68 @@ final class NotificationContentRewriterTests: XCTestCase {
         }
     }
 
-    func testCacheMissLeavesContentUntouched() throws {
-        let content = systemContent(title: "Codex", body: "系统渲染的正文", event: "turn.completed", sessionTag: messageTag)
-        let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
-
-        XCTAssertFalse(
-            NotificationContentRewriter.rewrite(content, notification: notification, entry: nil, localize: localizeChinese)
-        )
-        XCTAssertEqual(content.title, "Codex")
-        XCTAssertEqual(content.subtitle, "")
-        XCTAssertEqual(content.body, "系统渲染的正文")
-        XCTAssertEqual(content.threadIdentifier, messageTag)
+    func testCacheMissAndEmptyTitleStillShowQuietResult() throws {
+        for entry in [nil, makeEntry(title: "   ", hostName: "")] {
+            let content = systemContent(title: "Codex", body: "旧正文", event: "turn.completed", sessionTag: messageTag)
+            let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
+            XCTAssertTrue(NotificationContentRewriter.rewrite(
+                content, notification: notification, entry: entry, localize: localizeChinese
+            ))
+            XCTAssertEqual(content.title, "本轮已完成")
+            XCTAssertEqual(content.body, "Codex 的任务已结束，点按查看")
+            XCTAssertNil(content.sound)
+            XCTAssertEqual(content.threadIdentifier, "\(notification.profileID).codex.\(messageTag)")
+        }
     }
 
-    func testEmptyTitleEntryDoesNotRewrite() throws {
-        let content = systemContent(title: "Codex", body: "旧正文", event: "turn.completed", sessionTag: messageTag)
-        let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
-        let entry = NotificationTitleCache.Entry(title: "   ", project: "p", runtime: "codex", hostName: "h", updatedAt: referenceDate)
+    func testSourceFallbackEvenWithOneHostAndNoTitlePreservesProviderGrouping() throws {
+        for multi in [true, false] {
+            let content = systemContent(title: "Codex", body: "Old", event: "turn.completed", sessionTag: messageTag)
+            let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
+            let group = [notification.profileID, notification.runtime.rawValue, notification.sessionTag].joined(separator: ".")
+            content.threadIdentifier = group
+            XCTAssertTrue(NotificationContentRewriter.rewrite(
+                content, notification: notification, entry: nil, showsHostName: multi, sourceName: "Studio",
+                localize: localizeChinese
+            ))
+            XCTAssertEqual(content.title, "本轮已完成")
+            XCTAssertEqual(content.subtitle, "")
+            XCTAssertEqual(content.body, "Codex · Studio")
+            XCTAssertEqual(content.threadIdentifier, group)
+        }
+    }
 
-        XCTAssertFalse(
-            NotificationContentRewriter.rewrite(content, notification: notification, entry: entry, localize: localizeChinese)
-        )
-        XCTAssertEqual(content.title, "Codex")
-        XCTAssertEqual(content.body, "旧正文")
+    func testSourceRenameWinsOverCachedHostAndNamesStayInPreviewBody() throws {
+        let content = systemContent(title: "Codex", body: "Old", event: "turn.failed", sessionTag: messageTag)
+        let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
+        XCTAssertTrue(NotificationContentRewriter.rewrite(
+            content, notification: notification, entry: makeEntry(title: "Test", hostName: "Before"),
+            showsHostName: true, sourceName: "After", localize: localizeChinese
+        ))
+        XCTAssertEqual(content.title, "本轮执行失败")
+        XCTAssertEqual(content.subtitle, "")
+        XCTAssertEqual(content.body, "Test · Codex · After")
+    }
+
+    func testNoSourceUsesLocalizedOpenHintAndKeepsOutcome() throws {
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            let content = systemContent(title: "Codex", body: "Old", event: "turn.interrupted", sessionTag: messageTag)
+            let notification = try XCTUnwrap(LockScreenApprovalNotification(userInfo: content.userInfo))
+            XCTAssertTrue(NotificationContentRewriter.rewrite(
+                content, notification: notification, entry: nil,
+                localize: { L10n.text($0, language: language) }
+            ))
+            XCTAssertEqual(content.title, L10n.text("push.message.body.interrupted.titled", language: language))
+            XCTAssertTrue(content.body.contains("Codex"))
+            XCTAssertTrue(content.body.contains(language == .english ? "Tap to view" : "点按查看"))
+        }
+    }
+
+    func testHiddenPreviewsNeverShowSessionTitle() {
+        for category in [LockScreenApprovalCategory.makeCategory(), LockScreenApprovalCategory.makeDetailsCategory()] {
+            XCTAssertFalse(category.options.contains(.hiddenPreviewsShowTitle))
+            XCTAssertFalse(category.options.contains(.hiddenPreviewsShowSubtitle))
+        }
     }
 
     func testSubtitleIncludesHostNameOnlyWhenRequested() throws {
@@ -168,7 +209,7 @@ final class NotificationContentRewriterTests: XCTestCase {
                 content, notification: notification, entry: entry, showsHostName: true, localize: localizeChinese
             )
         )
-        XCTAssertEqual(content.subtitle, "Codex · mimi-remote · Studio")
+        XCTAssertEqual(content.body, "重构登录页 · Codex · Studio")
     }
 
     func testResolvedEventIsNeverRewritten() throws {
@@ -188,7 +229,7 @@ final class NotificationContentRewriterTests: XCTestCase {
         XCTAssertTrue(
             NotificationContentRewriter.rewrite(content, notification: notification, entry: makeEntry(title: "重构登录页"), localize: { $0 })
         )
-        XCTAssertEqual(content.title, "重构登录页", "标题仍改写")
+        XCTAssertEqual(content.title, "Codex")
         XCTAssertEqual(content.body, "系统渲染的正文", "文案缺失时保留系统渲染的正文而不是裸 key")
     }
 

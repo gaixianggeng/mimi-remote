@@ -40,6 +40,6 @@ extension SessionStore {
         guard !restoredIDs.isEmpty else { return }
         archivedSessionIDs.subtract(restoredIDs)
         saveSessionListPreferences()
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "archive_reconcile")
     }
 }

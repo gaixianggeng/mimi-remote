@@ -99,3 +99,36 @@ func TestDiagnosticsCLIUsesLocalBearerAndDoesNotFollowRedirect(t *testing.T) {
 		})
 	}
 }
+
+func TestDiagnosticsCLIConnectedClients(t *testing.T) {
+	const empty = `{"clients":[],"unidentified_connections":0}`
+	for _, status := range []int{http.StatusOK, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/api/local/diagnostics/clients" || r.Header.Get("Authorization") != "Bearer "+strings.Repeat("b", 64) {
+					t.Error("未使用本机客户端读取接口")
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(empty))
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "config.json")
+			cfg := map[string]any{
+				"listen": server.Listener.Addr().String(), "auth": map[string]any{"token": "test-diagnostic-secret"},
+				"codex": map[string]any{"enabled": false},
+			}
+			data, _ := json.Marshal(cfg)
+			configtest.CreatePrivateFile(t, path, data)
+			configtest.CreatePrivateFile(t, path+".diagnostics.token", []byte(strings.Repeat("b", 64)))
+			var output bytes.Buffer
+			err := runDiagnosticsWithWriter([]string{"agentd", "clients", "--config", path, "--json"}, &output)
+			if status == http.StatusNotFound {
+				if err == nil || output.Len() != 0 {
+					t.Fatal("旧服务不支持列表时不能返回零在线")
+				}
+			} else if err != nil || strings.TrimSpace(output.String()) != empty {
+				t.Fatalf("读取空列表失败: %q, %v", output.String(), err)
+			}
+		})
+	}
+}

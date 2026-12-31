@@ -28,6 +28,7 @@ done
 
 # 从当前 Worktree 增量构建、验证和复制必须持有同一把锁，避免安装时
 # 被另一分支替换共享 DerivedData 中的 App。可选参数仅用于安装暂存。
+# development-cache 例外：共享缓存下的 DerivedData 路径作为位置参数传入持锁的子 Shell。
 bash "$repo_root/scripts/development-cache-lock.sh" "$cache_lock" -- \
   bash -euo pipefail -c '
 project_dir="$1"
