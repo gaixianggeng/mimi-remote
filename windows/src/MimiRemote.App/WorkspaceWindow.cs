@@ -91,6 +91,9 @@ public sealed partial class MainWindow
     private void ClosePair()
     {
         if (!PairOpen) { return; }
+        // The overlay never navigates through a Frame. Retire its pending maintenance
+        // result just as ClientPage.OnNavigatedFrom does when leaving a full page.
+        pairing?.Model.OnNavigatedFrom();
         PairLayer.Visibility = Visibility.Collapsed;
         Navigation.IsEnabled = true;
         UpdateActivity();

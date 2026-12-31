@@ -854,7 +854,7 @@ public sealed class WindowsMaintenanceTests
         await model.RefreshCommand.ExecuteAsync(null);
         Assert.Equal(OnboardingGateState.Confirmed, context.GateState);
         Assert.Equal(calls + 1, context.Agent.Calls.Count);
-        Assert.Equal(pairRequested ? OnboardingNavigationGate.RoutePair : OnboardingNavigationGate.RouteSessions,
+        Assert.Equal(pairRequested ? OnboardingNavigationGate.RoutePair : OnboardingNavigationGate.RouteOverview,
             await context.ResolveActivationRouteAsync(pairRequested));
         Assert.Equal(calls + 2, context.Agent.Calls.Count);
     }

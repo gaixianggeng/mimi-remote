@@ -188,7 +188,7 @@ jobs:
                 Write-Host 'Tagged source does not support release WinUI client publishing; skipping client archive.'
               }
             } else {
-              Write-Warning 'Windows signing secrets are absent. Building an unsigned compatibility-check installer for the private Actions artifact.'
+              Write-Warning 'Windows signing secrets are absent. Building unsigned Windows release assets. Check the SHA-256 sidecars before installing.'
               ./scripts/build-windows-installer.ps1 `
                 -Version ($env:RELEASE_TAG).TrimStart('v') `
                 -OutputDirectory dist-windows `
