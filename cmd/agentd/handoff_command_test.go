@@ -170,3 +170,39 @@ func TestHandoffCommandCarriesSessionLocationOnly(t *testing.T) {
 		t.Fatalf("tilde not expanded: %v", got)
 	}
 }
+
+func TestWindowsCodexHandoffIsExplicitAndLocal(t *testing.T) {
+	cfg := config.Config{}
+	cfg.AppServer.Transport = "ws"
+	cfg.AppServer.Managed = true
+	cfg.Codex.Env = map[string]string{"CODEX_HOME": t.TempDir(), "UNRELATED": "fixture"}
+	stubHandoffResolvers(t, cfg)
+	dir := t.TempDir()
+	id := "0190aaaa-bbbb-7ccc-8ddd-ffffffffffff"
+	cmd, err := runHandoffForTest(t, "--runtime", "codex", "--windows-local", "--thread", id, "--cwd", dir)
+	if runtime.GOOS != "windows" {
+		if err == nil {
+			t.Fatal("Windows-only flag accepted on another platform")
+		}
+		cmd, err = windowsCodexHandoff(cfg, id, dir)
+	}
+	if err != nil || cmd.CWD != dir || len(cmd.Argv) != 3 || cmd.Argv[1] != "resume" || cmd.Argv[2] != id ||
+		len(cmd.Env) != 1 || cmd.Env["CODEX_HOME"] != cfg.Codex.Env["CODEX_HOME"] {
+		t.Fatalf("unexpected Windows local command: %+v, %v", cmd, err)
+	}
+	if _, err := runHandoffForTest(t, "--runtime", "claude", "--windows-local", "--thread", id, "--cwd", dir); err == nil {
+		t.Fatal("Windows Codex local flag accepted for Claude")
+	}
+	for _, change := range []func(*config.Config){
+		func(c *config.Config) { c.AppServer.Transport = "ssh" },
+		func(c *config.Config) { c.AppServer.Managed = false },
+		func(c *config.Config) { c.Codex.Enabled = new(bool) },
+		func(c *config.Config) { c.Onboarding.Confirmed = new(bool) },
+	} {
+		blocked := cfg
+		change(&blocked)
+		if _, err := windowsCodexHandoff(blocked, id, dir); err == nil {
+			t.Fatal("local resume must require a confirmed, enabled, managed local runtime")
+		}
+	}
+}

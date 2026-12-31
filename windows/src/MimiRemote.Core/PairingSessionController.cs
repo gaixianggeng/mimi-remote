@@ -66,7 +66,20 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
 
     public OnboardingPreflightReport? Report { get => report; private set => SetProperty(ref report, value); }
     public IReadOnlyList<OnboardingTransportItem> Transports { get => transports; private set => SetProperty(ref transports, value); }
-    public IReadOnlyList<OnboardingWizardRow> BlockingRows { get => blockingRows; private set => SetProperty(ref blockingRows, value); }
+    public IReadOnlyList<OnboardingWizardRow> BlockingRows
+    {
+        get => blockingRows;
+        private set
+        {
+            if (SetProperty(ref blockingRows, value))
+            {
+                OnPropertyChanged(nameof(HasBlockingRows));
+                OnPropertyChanged(nameof(NeedsAssistant));
+            }
+        }
+    }
+
+    public bool NeedsAssistant => BlockingRows.Any(row => row.Diagnostic is { Trusted: true, Code: "no_enabled_assistant" });
     public bool HasBlockingRows => BlockingRows.Count > 0;
 
     public string SelectedTransport
@@ -272,7 +285,6 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
             Report = null;
             Transports = [];
             BlockingRows = [];
-            OnPropertyChanged(nameof(HasBlockingRows));
             Clear();
             Note = error is OnboardingCliException { Diagnostic: { } diag }
                 ? diag.Message
@@ -578,43 +590,47 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
     {
         Report = latest;
         diagnostics.Clear();
-        var blockers = new List<OnboardingWizardRow>();
+        var ctx = new OnboardingValidationContext
+        {
+            Surface = "check",
+            Platform = "windows",
+            Stage = latest.Stage,
+            Configured = latest.Configured,
+            HasRecommendedTransport = true,
+            RecommendedTransport = latest.RecommendedTransport,
+            VerifiedCapability = verifiedCapability,
+        };
         foreach (var row in latest.Checks)
         {
-            var ctx = new OnboardingValidationContext
-            {
-                Surface = "check",
-                Platform = "windows",
-                Stage = latest.Stage,
-                Configured = latest.Configured,
-                HasRecommendedTransport = true,
-                RecommendedTransport = latest.RecommendedTransport,
-                VerifiedCapability = verifiedCapability,
-            };
-            OnboardingResolvedDiagnostic? diag = null;
             if (OnboardingCopyCatalog.TryValidateCheck(row, ctx, out var resolved, out _))
             {
                 diagnostics[row.Id] = resolved;
-                diag = resolved;
-            }
-            if (row.Blocking)
-            {
-                blockers.Add(new OnboardingWizardRow(
-                    row,
-                    diag,
-                    "需处理",
-                    diag is { Trusted: true } ? diag.Message : OnboardingCopyCatalog.SafeFallbackCopy,
-                    diag?.AllowedFix is not null ? OnboardingWizardStateMachine.FormatFixLabel(diag.AllowedFix) : null,
-                    diag?.AllowedFix is not null,
-                    diag?.SecondaryLabel,
-                    diag?.SecondaryFix is not null,
-                    CanResetPin: false,
-                    Skipped: false,
-                    CandidateSummary: ""));
             }
         }
+        // 单个助手的检查不阻断配对。汇总失败时，优先展示已启用助手的具体原因。
+        var blockers = new List<OnboardingWizardRow>();
+        foreach (var row in latest.Checks.Where(check => check.Blocking))
+        {
+            diagnostics.TryGetValue(row.Id, out var diag);
+            var message = diag is { Trusted: true } ? diag.Message : OnboardingCopyCatalog.SafeFallbackCopy;
+            if (diag is { Trusted: true, Code: "no_enabled_assistant" })
+            {
+                message = AssistantGuidance(latest, message);
+            }
+            blockers.Add(new OnboardingWizardRow(
+                row,
+                diag,
+                "需处理",
+                message,
+                diag?.AllowedFix is not null ? OnboardingWizardStateMachine.FormatFixLabel(diag.AllowedFix) : null,
+                diag?.AllowedFix is not null,
+                diag?.SecondaryLabel,
+                diag?.SecondaryFix is not null,
+                CanResetPin: false,
+                Skipped: false,
+                CandidateSummary: ""));
+        }
         BlockingRows = blockers;
-        OnPropertyChanged(nameof(HasBlockingRows));
         Transports = BuildTransports();
 
         if (!hasUserSelectedTransport
@@ -715,6 +731,32 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
         return list;
     }
 
+    private string AssistantGuidance(OnboardingPreflightReport latest, string fallback)
+    {
+        foreach (var check in latest.Checks.Where(item => item.Group == "assistant" && item.Enabled == true))
+        {
+            if (!diagnostics.TryGetValue(check.Id, out var diagnostic) || !diagnostic.Trusted)
+            {
+                continue;
+            }
+            switch (diagnostic.Code)
+            {
+                case "codex_signed_out":
+                    return "Codex 已启用，当前服务使用的 Codex CLI 尚未登录。请先在运行服务的环境中完成登录。";
+                case "claude_signed_out":
+                    return "Claude Code 已启用，当前服务尚未登录 Claude Code。请先在运行服务的环境中完成登录。";
+                case "agy_signed_out":
+                    return diagnostic.Message;
+            }
+        }
+        if (latest.Checks.Any(check => check is { Group: "assistant", Enabled: false, Available: true }
+            && diagnostics.GetValueOrDefault(check.Id) is { Trusted: true, Code: "assistant_disabled" }))
+        {
+            return "已检测到可用助手，但尚未启用。请在助手设置中启用一个助手。";
+        }
+        return fallback;
+    }
+
     private void UpdateIdleNote()
     {
         if (HasActiveTicket)
@@ -730,6 +772,11 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
         if (selected is { Ready: true } && Report.Ok)
         {
             Note = DefaultPrompt;
+            return;
+        }
+        if (selected is { Ready: true } && NeedsAssistant)
+        {
+            Note = "连接方式已就绪。登录或启用助手后，请点击“刷新”。";
             return;
         }
         if (selected is { CanEnableInPlace: true, NeedsFirewallMaintenance: false })

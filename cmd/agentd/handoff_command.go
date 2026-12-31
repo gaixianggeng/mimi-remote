@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
@@ -69,6 +70,7 @@ func runHandoffCommand(args []string) error {
 
 func runHandoffCommandWithWriter(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("handoff-command", flag.ContinueOnError)
+	windowsLocal := fs.Bool("windows-local", false, "在 Windows 使用本机 Codex 历史记录继续，不连接共享服务")
 	configPath := fs.String("config", config.DefaultPath(), "配置文件路径")
 	runtimeID := fs.String("runtime", "", "codex 或 claude")
 	threadID := fs.String("thread", "", "会话 ID")
@@ -90,13 +92,41 @@ func runHandoffCommandWithWriter(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	command, err := buildHandoffCommand(cfg, strings.TrimSpace(*runtimeID), *threadID, dir)
+	var command handoffCommand
+	if *windowsLocal {
+		if runtime.GOOS != "windows" || *runtimeID != "codex" {
+			return errors.New("本机历史记录模式只适用于 Windows 上的 Codex")
+		}
+		command, err = windowsCodexHandoff(cfg, *threadID, dir)
+	} else {
+		command, err = buildHandoffCommand(cfg, strings.TrimSpace(*runtimeID), *threadID, dir)
+	}
 	if err != nil {
 		return err
 	}
 	encoder := json.NewEncoder(out)
 	encoder.SetEscapeHTML(false)
 	return encoder.Encode(command)
+}
+
+// Windows 无法通过 Unix socket 共享终端。仅在用户选择本机终端且 WinUI 已复核
+// 会话空闲后，按服务配置定位本机历史记录。原共享服务模式仍然拒绝 Windows。
+func windowsCodexHandoff(cfg config.Config, threadID, cwd string) (handoffCommand, error) {
+	if !cfg.WorkspaceConfirmed() || !cfg.Codex.IsEnabled() {
+		return handoffCommand{}, errors.New("请先确认工作目录并启用 Codex")
+	}
+	if cfg.AppServer.Transport != "ws" || !cfg.AppServer.Managed {
+		return handoffCommand{}, errors.New("仅支持在本机管理的 Codex 会话")
+	}
+	cli, err := handoffResolveRuntime(context.Background(), agentsetup.CodexRuntime(cfg.Codex, "ws"))
+	if err != nil {
+		return handoffCommand{}, fmt.Errorf("找不到 Codex CLI：%w", err)
+	}
+	return handoffCommand{
+		CWD:  cwd,
+		Argv: []string{cli.Path, "resume", threadID},
+		Env:  handoffEnv("codex", cfg.Codex.Env),
+	}, nil
 }
 
 func buildHandoffCommand(cfg config.Config, runtimeID, threadID, cwd string) (handoffCommand, error) {

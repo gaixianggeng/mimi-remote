@@ -57,7 +57,7 @@ public sealed class OnboardingViewModelTests
         }
 
         Assert.True(OnboardingNavigationGate.IsSettingsEditable(OnboardingGateState.Confirmed));
-        Assert.Equal(OnboardingNavigationGate.RouteSessions, OnboardingNavigationGate.HomeRoute(OnboardingGateState.Confirmed));
+        Assert.Equal(OnboardingNavigationGate.RouteOverview, OnboardingNavigationGate.HomeRoute(OnboardingGateState.Confirmed));
         Assert.Equal(OnboardingNavigationGate.RoutePair, OnboardingNavigationGate.ResolveActivationRoute(OnboardingGateState.Confirmed, pairRequested: true));
         foreach (var route in OnboardingNavigationGate.AllRoutes)
         {
@@ -344,6 +344,55 @@ public sealed class OnboardingViewModelTests
         // Other ready transport (tailcat) remains fully usable.
         controller.SelectTransport("tailcat");
         Assert.True(controller.CanGenerate);
+    }
+
+    [Fact]
+    public async Task PairingDistinguishesDisabledAssistantFromSignedOut()
+    {
+        var backend = new FakePairingBackend(() => DateTimeOffset.UtcNow)
+        {
+            Report = BuildWindowsReport("pair", true, true, serviceOk: true, codexReady: false,
+                codexDisabledAvailable: true, tailcatReady: true),
+        };
+        using var session = new PairingSessionController(backend);
+        session.SetActive(true);
+        await session.RefreshAsync();
+        Assert.True(session.NeedsAssistant);
+        Assert.False(session.CanGenerate);
+        Assert.Contains("尚未启用", Assert.Single(session.BlockingRows).Message);
+    }
+
+    [Theory]
+    [InlineData("assistant_codex", "codex_signed_out", "Codex CLI")]
+    [InlineData("assistant_claude", "claude_signed_out", "Claude Code")]
+    public async Task PairingExplainsSignedOutAssistantUntilRefreshed(string id, string code, string name)
+    {
+        var report = BuildWindowsReport("pair", true, true, serviceOk: true, codexReady: false, tailcatReady: true);
+        var checks = report.Checks.Select(row => row.Id != id ? row : row with
+        {
+            State = "action_needed",
+            Enabled = true,
+            Code = code,
+            Detail = "raw host detail",
+            Candidates = [new OnboardingCandidate { Path = @"C:\fixture\bin\cli.exe", Outcome = "selected" }],
+        }).Reverse().ToArray();
+        var backend = new FakePairingBackend(() => DateTimeOffset.UtcNow) { Report = report with { Checks = checks } };
+        using var session = new PairingSessionController(backend);
+        session.SetActive(true);
+        await session.RefreshAsync();
+        Assert.True(session.NeedsAssistant);
+        Assert.False(session.CanGenerate);
+        var blocker = Assert.Single(session.BlockingRows);
+        Assert.Contains(name, blocker.Message);
+        Assert.Contains("尚未登录", blocker.Message);
+        Assert.DoesNotContain("raw host", blocker.Message);
+        Assert.Contains("刷新", session.Note);
+
+        backend.Report = BuildWindowsReport("pair", true, true, serviceOk: true, tailcatReady: true);
+        await session.RefreshAsync();
+        Assert.False(session.NeedsAssistant);
+        Assert.True(session.CanGenerate);
+        Assert.Empty(session.BlockingRows);
     }
 
     [Fact]
@@ -757,7 +806,7 @@ public sealed class OnboardingViewModelTests
         vm.CompleteWizardCommand.Execute(null);
         Assert.True(vm.Wizard.IsCompleted);
         Assert.Same(current, context.LastPreflight);
-        Assert.Equal([OnboardingNavigationGate.RouteSessions], routes);
+        Assert.Equal([OnboardingNavigationGate.RouteOverview], routes);
     }
 
     [Fact]

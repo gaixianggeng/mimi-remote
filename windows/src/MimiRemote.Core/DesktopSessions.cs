@@ -10,7 +10,7 @@ public sealed record DesktopSession(
     DateTimeOffset? UpdatedAt, SessionActivity Activity, string? Holder = null)
 {
     public string Key => Runtime + ":" + ThreadId;
-    public string RuntimeTitle => Runtime switch { "codex" => "Codex", "claude" => "Claude", _ => "DeepSeek" };
+    public string RuntimeTitle => SessionsStore.Title(Runtime);
     public string Status => Activity switch
     {
         SessionActivity.Idle => "空闲",
@@ -26,7 +26,7 @@ public sealed record DesktopSession(
 
 public sealed record SessionProject(string Name, string Cwd);
 public sealed record SessionCatalog(IReadOnlyList<string> Runtimes, IReadOnlyList<SessionProject> Projects);
-public sealed record DesktopSessionPage(IReadOnlyList<DesktopSession> Sessions, bool HasMore);
+public sealed record DesktopSessionPage(IReadOnlyList<DesktopSession> Sessions, bool HasMore, string? Warning = null);
 public sealed record SessionSection(string Title, IReadOnlyList<DesktopSession> Sessions);
 
 public static class DesktopSessionParsing
@@ -43,7 +43,7 @@ public static class DesktopSessionParsing
             var id = ReadText(item, "id");
             if (id.Length == 0) { throw new InvalidDataException("会话目录缺少身份。"); }
             if (IsSubagent(item)) { continue; }
-            var cwd = ReadText(item, "cwd");
+            var cwd = runtime == "agy" && Boolean(item, "cwdMissing") == true ? "" : ReadText(item, "cwd");
             var project = item.TryGetProperty("mimiRemote", out var annotation) ? ReadText(annotation, "projectName") : "";
             var title = ReadText(item, "name");
             if (title.Length == 0)
@@ -51,10 +51,11 @@ public static class DesktopSessionParsing
                 title = ReadText(item, "preview").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
             }
             var holder = runtime == "codex" && Boolean(item, "writerHeldElsewhere") == true ? "电脑上的 Codex 已打开" : null;
-            if (runtime == "claude" && item.TryGetProperty("claudeOwner", out var owner) && owner.ValueKind == JsonValueKind.Object)
+            if (runtime is "claude" or "agy" && item.TryGetProperty("claudeOwner", out var owner) && owner.ValueKind == JsonValueKind.Object)
             {
                 var entrypoint = ReadText(owner, "entrypoint");
-                holder = entrypoint.StartsWith("claude-desktop", StringComparison.Ordinal) ? "Claude 桌面版已打开"
+                holder = runtime == "agy" ? (entrypoint == "desktop" ? "Antigravity 桌面版已打开" : null)
+                    : entrypoint.StartsWith("claude-desktop", StringComparison.Ordinal) ? "Claude 桌面版已打开"
                     : entrypoint == "cli" ? "终端里已打开" : "电脑上另一个 Claude 已打开";
             }
             rows.Add(new DesktopSession(runtime, id, title.Length == 0 ? "未命名会话" : title,

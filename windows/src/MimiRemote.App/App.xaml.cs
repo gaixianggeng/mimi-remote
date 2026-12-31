@@ -1,5 +1,5 @@
-using Microsoft.UI.Xaml;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using MimiRemote.Core;
 
@@ -28,28 +28,33 @@ public sealed partial class App : Application, IDisposable
 #if DEBUG
         preview = arguments.Contains("--debug-seed-ui", StringComparer.Ordinal);
 #endif
-        var background = arguments.Contains("--background", StringComparer.Ordinal);
-        var pairRequested = arguments.Contains("--pair", StringComparer.Ordinal);
+        var startup = ClientStartup.FromArguments(arguments);
         var installation = preview ? null : DesktopInstallation.Find();
-        if (installation?.LegacyTrayExists == true || !ClientStartup.ShouldLaunch(background, installation is not null)) { Exit(); return; }
+        if (!startup.ShouldLaunch(installation is not null, installation?.LegacyTrayExists == true))
+        {
+            Exit();
+            return;
+        }
         instance = AppInstance.FindOrRegisterForKey(installation is null ? "MimiRemote.Preview" : "MimiRemote.Installed");
         if (!instance.IsCurrent)
         {
-            await instance.RedirectActivationToAsync(AppInstance.GetCurrent().GetActivatedEventArgs());
+            // 登录快捷方式重复启动时不要唤醒已收起的窗口，也不要打断前台操作。
+            if (startup.ShowWindow)
+            {
+                await instance.RedirectActivationToAsync(AppInstance.GetCurrent().GetActivatedEventArgs());
+            }
             Exit();
             return;
         }
         var dispatcher = DispatcherQueue.GetForCurrentThread();
         instance.Activated += (_, activation) =>
         {
-            if (activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs backgroundLaunch &&
-                backgroundLaunch.Arguments.Contains("--background", StringComparison.Ordinal))
+            var redirected = activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch
+                ? ClientStartup.FromRedirectedArguments(launch.Arguments) : default;
+            if (redirected.ShowWindow)
             {
-                return;
+                dispatcher.TryEnqueue(() => window?.HandleActivation(redirected.PairRequested));
             }
-            var pair = activation.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch &&
-                launch.Arguments.Contains("--pair", StringComparison.Ordinal);
-            dispatcher.TryEnqueue(() => window?.HandleActivation(pair));
         };
         if (installation is not null)
         {
@@ -58,7 +63,7 @@ public sealed partial class App : Application, IDisposable
             if (!created) { Dispose(); Exit(); return; }
         }
         Services = new ClientContext(preview) { Installation = installation };
-        window = new MainWindow(Services, pairRequested);
+        window = new MainWindow(Services, startup.PairRequested);
         window.Closed += (_, _) => Dispose();
         if (installation is not null)
         {
@@ -69,13 +74,13 @@ public sealed partial class App : Application, IDisposable
             if (installation.LegacyTrayExists) { window.Quit(); return; }
             window.InitializeTray();
         }
-        if (background && !pairRequested)
+        if (startup.ShowWindow)
         {
-            window.HideToTray();
+            window.Activate();
         }
         else
         {
-            window.Activate();
+            window.HideToTray();
         }
     }
 

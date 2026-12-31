@@ -12,6 +12,10 @@
     <ProjectReference Include="../../src/MimiRemote.Core/MimiRemote.Core.csproj" />
     <!-- Exercise the actual polling/lifetime code with UI dependencies replaced by test doubles. -->
     <Compile Include="../../src/MimiRemote.App/ViewModels/ClientPageViewModel.cs" Link="ViewModels/ClientPageViewModel.cs" />
+    <Compile Include="../../src/MimiRemote.App/ViewModels/WorkspaceViewModel.cs" Link="ViewModels/WorkspaceViewModel.cs" />
+    <Compile Include="../../src/MimiRemote.App/ViewModels/SessionHandoffViewModel.cs" Link="ViewModels/SessionHandoffViewModel.cs" />
+    <Compile Include="../../src/MimiRemote.App/ViewModels/SessionsViewModel.cs" Link="ViewModels/SessionsViewModel.cs" />
+    <Compile Include="../../src/MimiRemote.App/PreviewData.cs" Link="PreviewData.cs" />
     <Compile Include="../../src/MimiRemote.App/ViewModels/ConnectionViewModel.cs" Link="ViewModels/ConnectionViewModel.cs" />
     <Compile Include="../../src/MimiRemote.App/ViewModels/SetupViewModel.cs" Link="ViewModels/SetupViewModel.cs" />
     <Compile Include="../../src/MimiRemote.App/ViewModels/AssistantsViewModel.cs" Link="ViewModels/AssistantsViewModel.cs" />
