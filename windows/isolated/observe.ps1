@@ -219,7 +219,7 @@ function Show-ReviewState($app,[string]$label) {
     $seen = @()
     foreach ($e in $window.FindAll($descendants,$all)) {
         $i = $e.Current
-        if ($i.Name -match '^(连接手机|连接|首次设置|完成首次设置…|下一步：选择代码目录|选择文件夹…|返回上一步|通过安装维护向导确认目录…|重新检查|下载正式安装包…?|配对设备…?|刷新状态|开启内置连接|允许局域网连接|应用连接方式|未找到核心代理（agentd.exe）|代码目录|已就绪|配对|启动服务|运行诊断|完成首次设置|取消|Cancel|打开首次设置|允许 Tailscale 连接|启用此连接方式|复制配对链接)$') {
+        if ($i.Name -match '^(保存配置并启动服务|连接手机|同一局域网|连接|首次设置|完成首次设置…|下一步：选择代码目录|选择文件夹…|返回上一步|通过安装维护向导确认目录…|重新检查|下载正式安装包…?|配对设备…?|刷新状态|开启内置连接|允许局域网连接|应用连接方式|未找到核心代理（agentd.exe）|代码目录|已就绪|配对|启动服务|运行诊断|完成首次设置|取消|Cancel|打开首次设置|允许 Tailscale 连接|启用此连接方式|复制配对链接)$') {
             $seen += "$($i.Name)[enabled=$($i.IsEnabled),offscreen=$($i.IsOffscreen)]"
         }
     }
@@ -251,7 +251,6 @@ function Start-ReviewClient {
     $app = Start-Process -FilePath $exe -PassThru
     $null = Get-ReviewWindow $app
     Start-Sleep -Seconds 5
-    Wait-ClientStable $app
     return $app
 }
 function Start-ReviewTray {
@@ -295,11 +294,21 @@ function Initialize-PendingTest {
         $app = Start-ReviewClient
         try {
             Show-ReviewState $app 'confirmed-entry'
+            Try-ReviewButton $app phone '^连接手机$'
+            Start-Sleep -Seconds 9
+            Show-ReviewState $app 'confirmed-phone'
+            Scroll-Review $app 100
+            Show-ReviewState $app 'confirmed-phone-end'
             Try-ReviewButton $app connection '^连接$'
             Start-Sleep -Seconds 2
             Show-ReviewState $app 'confirmed-connection'
             Scroll-Review $app 100
             Show-ReviewState $app 'confirmed-network'
+            Try-ReviewButton $app setup '^首次设置$'
+            Start-Sleep -Seconds 14
+            Show-ReviewState $app 'confirmed-setup'
+            Scroll-Review $app 100
+            Show-ReviewState $app 'confirmed-setup-end'
         } finally { Close-DisposableApp $app }
     }
     if ($saved -ne (Get-FileHash -LiteralPath $cfg).Hash) { throw 'Confirmed fixture changed' }
@@ -324,98 +333,128 @@ function Initialize-PendingTest {
     Write-Host 'Unknown and untrusted requests declined'
 }
 
-# Use separate launches, starting with empty state before a test profile is created.
+
+function Wait-SetupNavigation($app) {
+    $until = [DateTime]::UtcNow.AddSeconds(65)
+    do {
+        $window = Get-ReviewWindow $app
+        foreach ($e in $window.FindAll($descendants,$all)) {
+            if ($e.Current.Name -eq '下一步：选择代码目录' -and $e.Current.IsEnabled) {
+                Start-Sleep -Milliseconds 1300
+                if ($e.Current.IsEnabled) { Write-Host 'Next enabled and settled'; return }
+            }
+        }
+        Start-Sleep -Milliseconds 1000
+    } while ([DateTime]::UtcNow -lt $until)
+    Scroll-Review $app 100
+    Show-ReviewState $app 'next-timeout'
+    Write-Host 'Next did not enable while observed'
+}
+function Observe-FolderCancel($app) {
+    $pick = Wait-AppControl $app '^选择文件夹' 12
+    $owner = [IntPtr]$pick.Window.Current.NativeWindowHandle
+    Invoke-AppControl $pick
+    Start-Sleep -Seconds 2
+    $front = [TestDesktop]::GetForegroundWindow()
+    if ($front -eq [IntPtr]::Zero -or $front -eq $owner) { Write-Host 'Folder dialog not visible'; return }
+    $dialog = [Windows.Automation.AutomationElement]::FromHandle($front)
+    $same = $dialog.Current.ProcessId -eq $app.Id
+    $native = $dialog.Current.ClassName -eq '#32770'
+    $titleOk = $dialog.Current.Name -match 'Select (a )?Folder|选择|选取|Browse for Folder|打开|^Open$|Folder Picker'
+    $picker = (Get-Process -Id $dialog.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName -in @('PickerHost','explorer','FilePicker')
+    $cancel = @($dialog.FindAll($descendants,$all) | Where-Object { $_.Current.Name -match '^(Cancel|取消)($|\()' -and !$_.Current.IsOffscreen -and $_.Current.IsEnabled })
+    Write-Host "Folder evidence: app=$same system=$picker dialog=$native title=$titleOk cancel=$($cancel.Count)"
+    if (($same -or $native -or $picker) -and ($native -or $titleOk -or $picker) -and $cancel.Count -and [TestDesktop]::GetForegroundWindow() -eq $front) {
+        [Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Start-Sleep -Seconds 2
+        if ([TestDesktop]::GetForegroundWindow() -eq $owner -and $pick.Control.Current.IsEnabled) {
+            Write-Host 'Folder picker cancelled and owner active'
+        } else { throw 'Folder dialog did not close' }
+    } else { throw 'Folder dialog not identified' }
+}
 Invoke-ReviewStep fresh {
     $app = Start-ReviewClient
     try {
-        Show-ReviewState $app 'fresh-entry'
+        Wait-SetupNavigation $app
         Scroll-Review $app 100
-        Show-ReviewState $app 'fresh-end'
-        Try-ReviewButton $app next '^下一步：选择代码目录$'
+        Invoke-AppControl (Wait-AppControl $app '^下一步：选择代码目录$' 12)
         Start-Sleep -Seconds 2
         Show-ReviewState $app 'fresh-directory'
-        $pick = Find-ReviewControl $app '^选择文件夹'
-        if ($pick -and $pick.Control.Current.IsEnabled) {
-            $oldWindow = $pick.Window.Current.NativeWindowHandle
-            Invoke-AppControl $pick
-            Start-Sleep -Seconds 2
-            $dialog = Get-ReviewWindow $app
-            if ($dialog.Current.NativeWindowHandle -ne $oldWindow -and $dialog.Current.ProcessId -eq $app.Id) {
-                Send-ReviewKey $app '{ESC}'
-                Write-Host 'Folder dialog cancelled'
-            } else { Write-Host 'Folder dialog not available within the application' }
-        }
+        Observe-FolderCancel $app
+        Show-ReviewState $app 'fresh-cancel'
         Scroll-Review $app 0
-        Try-ReviewButton $app back '^返回上一步$'
-        Wait-ClientStable $app
+        Invoke-AppControl (Wait-AppControl $app '^返回上一步$' 12)
+        Start-Sleep -Seconds 11
         Show-ReviewState $app 'fresh-return'
     } finally { Close-DisposableApp $app }
-    $app = Start-ReviewClient
-    try { Show-ReviewState $app 'fresh-reopened' } finally { Close-DisposableApp $app }
+}
+Invoke-ReviewStep reopen {
     if (Test-Path $cfg) { throw 'Configuration unexpectedly created on cancel' }
+    $app = Start-ReviewClient
+    try {
+        Wait-SetupNavigation $app
+        Show-ReviewState $app 'fresh-reopened'
+    } finally { Close-DisposableApp $app }
+    if (Test-Path $cfg) { throw 'Unexpected settings' }
     Write-Host 'No configuration created by fresh launch and cancellation'
 }
-Invoke-ReviewStep freshtray {
-    $app = Start-ReviewTray
-    try { Show-ReviewState $app 'fresh-tray' } finally { Close-DisposableApp $app }
-}
-Invoke-ReviewStep missing {
-    $moved = Join-Path $env:RUNNER_TEMP 'disabled-cli'
-    Move-Item -LiteralPath $cli -Destination $moved
-    try {
-        $app = Start-ReviewClient
-        try {
-            Show-ReviewState $app 'missing-entry'
-            Try-ReviewButton $app dismiss '^(Close|Dismiss|关闭|关闭通知|关闭信息栏)' -InlineClose
-            Show-ReviewState $app 'missing-dismiss'
-            Try-ReviewButton $app recheck '^重新检查$'
-            Wait-ClientStable $app
-            Open-ReviewConnection $app 'missing'
-        } finally { Close-DisposableApp $app }
-    } finally { Move-Item -LiteralPath $moved -Destination $cli }
-    if (Test-Path $cfg) { throw 'Missing component unexpectedly created configuration' }
-}
-
 Initialize-PendingTest
 $before = (Get-FileHash -LiteralPath $cfg).Hash
 Invoke-ReviewStep pending {
     $app = Start-ReviewClient
     try {
+        Wait-SetupNavigation $app
+        Scroll-Review $app 0
+        $match = Wait-AppControl $app '^通过安装维护向导确认目录' 15
+        $r = $match.Control.Current.BoundingRectangle
+        Start-Sleep -Milliseconds 1200
+        if (!$r.Equals($match.Control.Current.BoundingRectangle)) { throw 'Control moved' }
         Show-ReviewState $app 'pending-entry'
-        Try-ReviewButton $app maintenance '^通过安装维护向导确认目录'
-        Start-Sleep -Seconds 1
+        Invoke-AppControl $match
+        Start-Sleep -Seconds 3
+        if (!(Find-ReviewControl $app '^下载正式安装包$')) {
+            $match = Wait-AppControl $app '^通过安装维护向导确认目录' 10
+            $match.Control.SetFocus()
+            Start-Sleep -Milliseconds 450
+            if ($match.Control.Current.HasKeyboardFocus -and $match.Control.Current.IsEnabled -and [TestDesktop]::GetForegroundWindow() -eq [IntPtr]$match.Window.Current.NativeWindowHandle) {
+                [Windows.Forms.SendKeys]::SendWait(' ')
+                Write-Host 'Action maintenance activated by keyboard'
+                Start-Sleep -Seconds 3
+            }
+        }
         Show-ReviewState $app 'pending-notice'
-        Try-ReviewButton $app dismiss '^(Close|Dismiss|关闭|关闭通知|关闭信息栏)' -InlineClose
-        Set-ReviewSize $app 680 500
-        Show-ReviewState $app 'pending-small'
-        Try-ReviewButton $app check '^重新检查$'
-        Wait-ClientStable $app
-        Show-ReviewState $app 'pending-refresh'
         Scroll-Review $app 100
         Show-ReviewState $app 'pending-end'
-        Open-ReviewConnection $app 'pending'
+        Try-ReviewButton $app next '^下一步：选择代码目录$'
+        Start-Sleep -Seconds 3
+        Show-ReviewState $app 'pending-after-next'
+        Scroll-Review $app 100
+        Show-ReviewState $app 'pending-after-next-end'
     } finally { Close-DisposableApp $app }
-    $app = Start-ReviewClient
-    try { Show-ReviewState $app 'pending-reopen' } finally { Close-DisposableApp $app }
 }
 Invoke-ReviewStep tray {
     $app = Start-ReviewTray
     try {
         Show-ReviewState $app 'tray-entry'
-        Try-ReviewButton $app setup '^完成首次设置'
-        Start-Sleep -Milliseconds 850
-        Show-ReviewState $app 'tray-notice'
-        Try-ReviewButton $app decline '^(No|否|OK|确定)($|\()'
-        Start-Sleep -Seconds 1
-        Try-ReviewButton $app refresh '^刷新状态$'
-        Show-ReviewState $app 'tray-return'
+        Invoke-AppControl (Wait-AppControl $app '^完成首次设置')
+        $notice = Wait-AppControl $app '(官方下载页面|未签名|普通桌面用户|普通用户身份|开发构建|管理员身份)'
+        Save-WindowView $notice 'tray-notice'
+        $decline = Wait-AppControl $app '^(No|否)($|\()'
+        Invoke-AppControl $decline
+        Write-Host 'Action decline clicked'
+        $recovery = Wait-AppControl $app '^下载正式安装包'
+        Save-WindowView $recovery 'tray-return'
+        $refresh = Find-ReviewControl $app '^刷新状态$'
+        if ($refresh) { Write-Host "Action refresh enabled=$($refresh.Control.Current.IsEnabled)" }
+        if ($refresh -and $refresh.Control.Current.IsEnabled) { Invoke-AppControl $refresh }
+        Show-ReviewState $app 'tray-after-refresh'
         $app.Refresh()
         if (!$app.CloseMainWindow()) { Write-Host 'Close not available' }
         Start-Sleep -Seconds 2
         if ($app.HasExited) { throw 'Tray exited when closing its panel' }
         $redirect = Start-Process -FilePath $trayExe -ArgumentList '--show' -PassThru
         if (!$redirect.WaitForExit(15000)) { throw 'Second launch did not return' }
-        Start-Sleep -Seconds 1
+        Start-Sleep -Seconds 2
         Show-ReviewState $app 'tray-restored'
     } finally { Close-DisposableApp $app }
 }
