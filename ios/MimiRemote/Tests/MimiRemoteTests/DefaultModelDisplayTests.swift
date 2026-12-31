@@ -68,12 +68,16 @@ final class DefaultModelDisplayTests: XCTestCase {
             supportedReasoningEfforts: ["medium", "high"], defaultReasoningEffort: "high"
         )
         let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "agy", options: [model])
+        let declared = ModelReasoningGridCatalog.preferredDefaultEffort(
+            runtimeProvider: "agy", option: model, layout: layout
+        )
+        XCTAssertEqual(declared, .high)
         XCTAssertEqual(ModelReasoningGridCatalog.normalizedVisibleEffort(
             option: model, current: nil, layout: layout, followsDefault: true
-        ), .medium)
+        ), declared)
         XCTAssertEqual(ModelReasoningGridCatalog.normalizedVisibleEffort(
-            option: model, current: .high, layout: layout, followsDefault: true
-        ), .high)
+            option: model, current: .medium, layout: layout, followsDefault: true
+        ), .medium)
     }
 
     func testUnknownAndLoadingDoNotInventModels() {

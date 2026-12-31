@@ -626,7 +626,7 @@ extension CodexAppServerSessionRuntime {
         try await sendApproval(request, key: key, decision: decision, over: current)
     }
 
-    func respondToUserInput(sessionID: SessionID, requestID: String, answers: [String: [String]]) async throws {
+    func respondToUserInput(sessionID: SessionID, requestID: String, answers: [String: [String]]?) async throws {
         let matches = pendingUserInputRequestsByID.compactMap { key, request in
             key.sessionID == sessionID && userInputRequestID(for: request) == requestID ? request : nil
         }
@@ -640,7 +640,15 @@ extension CodexAppServerSessionRuntime {
               pendingUserInputRequestsByID[key] == request, isUniqueWireRequest(key.rpcID) else {
             throw CodexAppServerSessionRuntimeError.userInputRequestNotFound(requestID)
         }
-        try await current.respond(to: request, result: userInputResponse(for: request, answers: answers))
+        if let answers {
+            try await current.respond(to: request, result: userInputResponse(for: request, answers: answers))
+        } else {
+            guard runtimeProvider == "agy", request.method == "mcpServer/elicitation/request",
+                  request.params?["mimiAgyForm"]?.boolValue == true else {
+                throw CodexAppServerSessionRuntimeError.userInputRequestNotFound(requestID)
+            }
+            try await current.respond(to: request, result: .object(["action": .string("cancel")]))
+        }
     }
 
     func approvalSessionID(for request: CodexAppServerServerRequest) -> SessionID? {

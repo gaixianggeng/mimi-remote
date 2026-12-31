@@ -2263,7 +2263,7 @@ func TestAgyPreserveThreadPermissionsCapabilityAndPolicyValidation(t *testing.T)
 		}
 	}
 
-	// 与显式权限覆盖同时发送时仍必须拒绝；thread/fork 对 agy 仍不允许。
+	// 与显式权限覆盖同时发送时仍必须拒绝；agy 副本不能隐式继承原会话权限。
 	if _, err := router.validateGatewayPolicyParams(appServerRuntimeAgyID, "turn/start", map[string]any{
 		"threadId":                            "thr-agy-1",
 		"cwd":                                 dir,

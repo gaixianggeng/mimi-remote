@@ -3111,6 +3111,7 @@ extension SessionStore {
         threadGoalRuntimeProviders = ["codex"]
         preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
         turnSteerRuntimeProviders = ["codex", "claude"]
+        agyDuplicateAvailable = false
         accountRateLimitsByRuntime = [:]
         accountTokenUsage = nil
         accountTokenActivity = .idle

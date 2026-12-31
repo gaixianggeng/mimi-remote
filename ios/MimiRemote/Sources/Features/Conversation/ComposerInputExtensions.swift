@@ -1015,6 +1015,7 @@ extension ComposerView {
                     runtimePresentation: runtimePresentation,
                     isSubmitting: sessionStore.isUserInputResponsePending(request),
                     draft: pendingUserInputDraftBinding(for: request),
+                    onCancel: { sessionStore.respondToUserInput(request, answers: nil) },
                     onSubmit: { answers in
                         sessionStore.respondToUserInput(request, answers: answers)
                     }

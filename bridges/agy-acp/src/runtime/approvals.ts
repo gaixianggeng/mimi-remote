@@ -33,27 +33,12 @@ function decisionTag(response: unknown): string {
   return "decline";
 }
 
-function pickOption(options: readonly AcpPermissionOption[], preferredKinds: readonly string[]): string | undefined {
-  for (const kind of preferredKinds) {
-    const found = options.find((opt) => opt.kind === kind);
-    if (found) return found.optionId;
-  }
-  return undefined;
-}
-
+// 自动决策只消费本次请求。记忆规则必须经用户显式确认，不能降级为永久拒绝。
 export function selectPermissionOption(
   options: readonly AcpPermissionOption[],
-  kind: "allow_once" | "allow_always" | "allow_any" | "reject_once",
+  kind: "allow_once" | "reject_once",
 ): AcpRequestPermissionResult {
-  const order =
-    kind === "allow_any"
-      ? ["allow_always", "allow_once"]
-      : kind === "allow_always"
-        ? ["allow_always"]
-        : kind === "allow_once"
-          ? ["allow_once"]
-          : ["reject_once", "reject_always"];
-  const optionId = pickOption(options, order);
+  const optionId = options.find((option) => option.kind === kind)?.optionId;
   return optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } };
 }
 
@@ -139,10 +124,6 @@ export function serverApprovalFor(
   const persistentClassification = persistentAllowOption
     ? classifyAllowAlwaysOption(persistentAllowOption)
     : undefined;
-  const rejectOption =
-    request.options.find((opt) => opt.kind === "reject_once")
-    ?? request.options.find((opt) => opt.kind === "reject_always");
-
   const availableDecisions: string[] = [];
   const decisionOptionIds = new Map<string, string>();
   if (allowOnceOption) {
@@ -192,9 +173,7 @@ export function serverApprovalFor(
       return { outcome: { outcome: "cancelled" } };
     }
     if (tag === "decline") {
-      return rejectOption
-        ? { outcome: { outcome: "selected", optionId: rejectOption.optionId } }
-        : { outcome: { outcome: "cancelled" } };
+      return selectPermissionOption(request.options, "reject_once");
     }
     if (!availableDecisions.includes(tag)) {
       return { outcome: { outcome: "cancelled" } };

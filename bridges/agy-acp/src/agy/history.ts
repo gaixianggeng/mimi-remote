@@ -229,9 +229,7 @@ export function updatesToTurns(
 }
 
 export function summarizeTurn(turn: Turn): Turn {
-  return {
-    ...turn,
-    itemsView: "summary",
-    items: turn.items.filter((item) => item.type === "userMessage" || item.type === "agentMessage" || item.type === "plan"),
-  };
+  const items = turn.items.filter((item) => item.type === "userMessage" || item.type === "agentMessage" || item.type === "plan");
+  if (turn.itemsView === "full" && turn.status === "completed" && items.length === turn.items.length) return turn;
+  return { ...turn, itemsView: "summary", items };
 }

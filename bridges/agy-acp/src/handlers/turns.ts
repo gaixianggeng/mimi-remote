@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { RequestContext } from "@mimi/appserver-kit/server/router.ts";
@@ -76,7 +77,7 @@ function sessionResponse(thread: AdapterThread, runtime: ThreadRuntime, params: 
   const meta = permissionMetaFor(settings.executionPolicy, runtime.effectiveMode);
   const hasExplicit = hasExplicitPermissionParams(params);
   return {
-    thread,
+    thread: { ...thread, agyModel: runtime.agyModel },
     model: settings.model ?? "",
     modelProvider: "google",
     serviceTier: null,
@@ -162,6 +163,35 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       return sessionResponse(thread, runtime, params);
     },
 
+    async threadFork(raw: unknown, context: RequestContext) {
+      const params = asParams(raw);
+      const sourceId = requireString(params, "threadId", "thread/fork");
+      const cwd = requireString(params, "cwd", "thread/fork");
+      if (params.lastTurnId !== undefined || params.forkPoint !== undefined || params.cursor !== undefined) {
+        throw RpcError.invalidParams("Antigravity 仅支持复制完整的 CLI 会话。");
+      }
+      deps.assertNewSessionAvailable?.();
+      await deps.agyGate.ensure();
+      const settings = runSettingsFor({});
+      const runtime = await manager.forkCli(sourceId, cwd, settings, async () => {
+        const source = await catalog.get(sourceId);
+        if (!source || source.origin !== "cli" || !source.cwd || source.cwdMissing || !(await directoryExists(cwd)) ||
+            await realpath(cwd) !== await realpath(source.cwd)) {
+          throw RpcError.invalidParams("只允许在原工作区复制 Antigravity CLI 会话。");
+        }
+        if ((await catalog.externalActivity(sourceId, { bypassProcessCache: true }))?.externallyBusy) {
+          throw RpcError.invalidParams("当前会话仍在电脑上运行，请等待结束后再复制。");
+        }
+      });
+      catalog.invalidate();
+      await overlay.recordSession(runtime.threadId, {
+        cwd, forkedFromId: sourceId, createdAt: runtime.createdAt, updatedAt: runtime.updatedAt,
+        permissions: persistedPermissionsFor({}, settings.executionPolicy),
+      });
+      manager.subscribe(runtime.threadId, context.session);
+      return sessionResponse(toThread({ ...newRecord(runtime.threadId, cwd), forkedFromId: sourceId }), runtime, {});
+    },
+
     async threadResume(raw: unknown, context: RequestContext) {
       const params = asParams(raw);
       const threadId = requireString(params, "threadId", "thread/resume");
@@ -214,6 +244,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       const persisted = explicitPermissions ? persistedPermissionsFor(params, settings.executionPolicy) : undefined;
       const planMode = collaborationModeName(params.collaborationMode) === "plan";
       try {
+        manager.assertNotForking(threadId);
         const turn = await runtime.startTurn({
           input,
           clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,

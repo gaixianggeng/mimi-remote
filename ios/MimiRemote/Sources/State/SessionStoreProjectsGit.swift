@@ -861,6 +861,14 @@ extension SessionStore {
             && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == "codex"
     }
 
+    func supportsSessionDuplicate(_ session: AgentSession) -> Bool {
+        if supportsCodexThreadManagement(session) { return true }
+        return agyDuplicateAvailable && isAgyRuntimeChannelAvailable
+            && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == "agy"
+            && session.sessionOrigin == "cli" && session.allowsDirectInput
+            && !session.isLocalDraft && !isProtocolReadOnlySession(session) && !isCachedPreviewSession(session.id)
+    }
+
     enum SessionRenameOutcome: Equatable {
         case renamed
         case cancelled

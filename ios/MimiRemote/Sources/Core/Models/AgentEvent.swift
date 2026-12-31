@@ -1680,6 +1680,8 @@ struct CodexAppServerEventProjector {
             return nil
         }
         let properties = params["requestedSchema"]?.objectValue?["properties"]?.objectValue ?? [:]
+        let agy = params["mimiAgyForm"]?.boolValue == true
+        let required = Set(params["requestedSchema"]?["required"]?.arrayValue?.compactMap(\.stringValue) ?? [])
         let questions = properties.keys.sorted().compactMap { key -> AgentUserInputQuestion? in
             guard let schema = properties[key]?.objectValue else {
                 return nil
@@ -1692,9 +1694,11 @@ struct CodexAppServerEventProjector {
                 id: key,
                 header: title,
                 question: description,
-                isOther: options.isEmpty || schema["type"]?.stringValue == "array",
+                isOther: options.isEmpty || (!agy && schema["type"]?.stringValue == "array"),
                 isSecret: false,
-                options: options
+                options: options,
+                multiSelect: agy && schema["type"]?.stringValue == "array" ? true : nil,
+                agyField: agy ? AgyFormField(schema: schema, required: required.contains(key)) : nil
             )
         }
         guard !questions.isEmpty else {
@@ -1718,8 +1722,9 @@ struct CodexAppServerEventProjector {
                 AgentUserInputOption(label: "false", description: L10n.text("ui.no"))
             ]
         }
-        if let values = schema["enum"]?.arrayValue?.compactMap(\.stringValue), !values.isEmpty {
-            let names = schema["enumNames"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let choices = schema["enum"] != nil ? schema : schema["items"]?.objectValue ?? [:]
+        if let values = choices["enum"]?.arrayValue?.compactMap(\.stringValue), !values.isEmpty {
+            let names = choices["enumNames"]?.arrayValue?.compactMap(\.stringValue) ?? []
             return values.enumerated().map { index, value in
                 AgentUserInputOption(label: value, description: names.indices.contains(index) ? names[index] : nil)
             }
@@ -1727,18 +1732,13 @@ struct CodexAppServerEventProjector {
         let variants = schema["oneOf"]?.arrayValue
             ?? schema["items"]?.objectValue?["anyOf"]?.arrayValue
             ?? []
-        let titled = variants.compactMap { value -> AgentUserInputOption? in
+        return variants.compactMap { value -> AgentUserInputOption? in
             guard let object = value.objectValue,
                   let raw = object["const"]?.stringValue else {
                 return nil
             }
             return AgentUserInputOption(label: raw, description: object["title"]?.stringValue)
         }
-        if !titled.isEmpty {
-            return titled
-        }
-        let arrayEnum = schema["items"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        return arrayEnum.map { AgentUserInputOption(label: $0, description: nil) }
     }
 
     private func isApprovalLike(

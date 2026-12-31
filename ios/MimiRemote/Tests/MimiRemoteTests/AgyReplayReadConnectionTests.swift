@@ -5,14 +5,15 @@ final class AgyReplayReadConnectionTests: XCTestCase {
     private let project = AgentProject(id: "agy-reader", name: "Reader", path: "/tmp/agy-reader")
     private let endpoint = "http://localhost:8787"
 
-    private func fixture() -> (CodexAppServerSessionRuntime, FakeCodexAppServerTransportPool) {
+    private func fixture(supportsFork: Bool = false) -> (CodexAppServerSessionRuntime, FakeCodexAppServerTransportPool) {
         let pool = FakeCodexAppServerTransportPool()
         let channel = CodexAppServerChannelMetadata(
             id: "agy", runtimeID: "agy", title: "Antigravity", provider: "agy",
             type: "agy_acp_adapter", protocolName: "app_server_jsonrpc_stdio_v1",
             gatewayWSURL: "ws://localhost:8787/api/app-server/ws?runtime=agy",
             gatewayAvailable: true, managed: false, experimental: true, lifecycle: nil, bridge: nil,
-            methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"],
+            methods: ["initialize", "initialized", "thread/list", "thread/read", "thread/turns/list", "thread/items/list"]
+                + (supportsFork ? ["thread/fork"] : []),
             capabilities: nil
         )
         let config = makeDirectAppServerConfig(project: project, channels: [channel])
@@ -21,6 +22,196 @@ final class AgyReplayReadConnectionTests: XCTestCase {
             initialConfig: config, configProvider: { config }
         )
         return (runtime, pool)
+    }
+
+    func testForkRequiresCapabilityAndCopiesOnlyWholeSessionWithFreshPermissions() async throws {
+        let workspace = AgentWorkspace(project: project)
+        for supportsFork in [false, true] {
+            let (runtime, pool) = fixture(supportsFork: supportsFork)
+            do {
+                _ = try await runtime.forkSession(
+                    threadID: "source", workspace: workspace, reason: .duplicate, lastTurnID: supportsFork ? "old" : nil
+                )
+                XCTFail("Old hosts and point-in-time forks must be rejected before connecting")
+            } catch CodexAppServerSessionRuntimeError.gatewayUnavailable {}
+            XCTAssertNil(pool.transport(at: 0))
+            guard supportsFork else { continue }
+
+            let task = Task {
+                try await runtime.forkSession(threadID: "source", workspace: workspace, reason: .duplicate)
+            }
+            let server = try await waitForFakeAppServerTransport(in: pool, index: 0)
+            try await initialize(server)
+            let copy = try await waitForFakeAppServerRequest(server, method: "thread/fork")
+            XCTAssertEqual(copy.params?["threadId"]?.stringValue, "source")
+            XCTAssertEqual(copy.params?["cwd"]?.stringValue, project.path)
+            XCTAssertNil(copy.params?["lastTurnId"])
+            XCTAssertNil(copy.params?["mimiPreserveThreadPermissions"])
+            XCTAssertEqual(copy.params?["approvalPolicy"]?.stringValue, "on-request")
+            let row = appServerThreadJSON(id: "copy", cwd: project.path, source: "cli", updatedAt: 1780490300, statusType: "idle")
+            transportResponse(server, id: copy.id, result: #"{"thread":\#(row)}"#)
+            let result = try await task.value
+            XCTAssertEqual(result.id, "copy")
+            XCTAssertEqual(result.runtimeProvider, "agy")
+            XCTAssertEqual(result.sessionOrigin, "cli")
+            await runtime.handle(CodexAppServerNotification(method: "_mimi/agy/modelChanged", params: .object([
+                "threadId": .string("copy"), "model": .string("Hydrogen"), "reasoningEffort": .string("max"),
+                "supportedReasoningEfforts": .array([.string("none"), .string("max")])
+            ])))
+            let sessions = await runtime.contextsBySessionID
+            XCTAssertEqual(sessions["copy"]?.session.agyModel?.effort, .max)
+            XCTAssertNil(sessions["source"]?.session.agyModel)
+            await runtime.shutdownForHostSwitch()
+        }
+    }
+
+    @MainActor
+    func testDuplicateMenuOnlyForAvailableWritableCLISessions() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        var session = AgentSession(
+            id: "cli", projectID: project.id, project: project.name, dir: project.path,
+            title: "Copy me", status: "completed", source: "agy", runtimeProvider: "agy",
+            resumeID: "cli", createdAt: nil, updatedAt: nil, canAcceptDirectInput: true, sessionOrigin: "cli"
+        )
+        store.availableRuntimeProviders.insert("agy")
+        XCTAssertFalse(SessionRowActionState(session: session, sessionStore: store).supportsDuplicate)
+        store.agyDuplicateAvailable = true
+        XCTAssertTrue(SessionRowActionState(session: session, sessionStore: store).supportsDuplicate)
+        XCTAssertFalse(store.supportsCodexThreadManagement(session))
+        session.status = "waiting_for_input"
+        XCTAssertFalse(SessionRowActionState(session: session, sessionStore: store).canDuplicate)
+        session.status = "completed"
+        session.canAcceptDirectInput = false
+        XCTAssertFalse(store.supportsSessionDuplicate(session))
+        session.canAcceptDirectInput = true
+        session.cwdMissing = true
+        XCTAssertFalse(store.supportsSessionDuplicate(session))
+        session.cwdMissing = false
+        for origin in ["other", nil] {
+            session.sessionOrigin = origin
+            XCTAssertFalse(store.supportsSessionDuplicate(session))
+        }
+        session.sessionOrigin = "cli"
+        store.availableRuntimeProviders.remove("agy")
+        XCTAssertFalse(store.supportsSessionDuplicate(session))
+    }
+
+    @MainActor
+    func testLiveModelSwitchUsesActualLevelsAndPreservesANewerComposerChoice() throws {
+        let levels = ["none", "low", "medium", "high", "xhigh", "max"]
+        let catalog = ["Carbon", "Hydrogen"].map {
+            CodexAppServerModelOption(id: $0, runtimeProvider: "agy", supportedReasoningEfforts: ["low", "high"])
+        }
+        let current = try XCTUnwrap(AgySessionModel(.object([
+            "model": .string("Hydrogen"), "reasoningEffort": .string("max"),
+            "supportedReasoningEfforts": .array(levels.map { .string($0) })
+        ])))
+        let menu = catalog.map(current.menuOption)
+        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "agy", options: menu)
+        XCTAssertEqual(layout.efforts.map(\.rawValue), levels)
+        XCTAssertEqual(ModelReasoningGridCatalog.preferredDefaultEffort(
+            runtimeProvider: "agy", option: menu[1], layout: layout
+        ), .max)
+        XCTAssertEqual(menu[0], catalog[0])
+        var options = CodexAppServerTurnOptions.default
+        options.runtimeProvider = "agy"
+        options.model = nil
+        current.synchronize(&options, previous: nil, catalog: menu)
+        XCTAssertEqual(options.model, "Hydrogen")
+        XCTAssertEqual(options.reasoningEffort, .max)
+        let next = try XCTUnwrap(AgySessionModel(.object([
+            "model": .string("Carbon"), "reasoningEffort": .string("low")
+        ])))
+        options.reasoningEffort = .high
+        next.synchronize(&options, previous: current, catalog: menu)
+        XCTAssertEqual(options.model, "Hydrogen")
+        XCTAssertEqual(options.reasoningEffort, .high)
+        options.reasoningEffort = .max
+        next.synchronize(&options, previous: current, catalog: menu)
+        XCTAssertEqual(options.model, "Carbon")
+        XCTAssertEqual(options.reasoningEffort, .low)
+    }
+
+    @MainActor
+    func testSubmissionUsesTheCapturedSessionEffortsWithoutChangingTheCatalog() async throws {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        store.appServerModelOptions = [CodexAppServerModelOption(
+            id: "Carbon", runtimeProvider: "agy", isDefault: true,
+            supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low"
+        )]
+        var session = AgentSession(
+            id: "cli", projectID: project.id, project: project.name, dir: project.path,
+            title: "A", status: "completed", source: "agy", runtimeProvider: "agy",
+            resumeID: "cli", createdAt: nil, updatedAt: nil, canAcceptDirectInput: true, sessionOrigin: "cli"
+        )
+        session.agyModel = try XCTUnwrap(AgySessionModel(.object([
+            "model": .string("Carbon"), "reasoningEffort": .string("none"),
+            "supportedReasoningEfforts": .array([.string("none"), .string("max")])
+        ])))
+        let context = TurnSubmissionContext(
+            hostScope: store.appStore.activeHostScope, selectionLease: store.currentSelectionLease(),
+            projectID: project.id, session: session
+        )
+        var options = CodexAppServerTurnOptions.default
+        options.runtimeProvider = "agy"
+        options.model = "Carbon"
+        options.reasoningEffort = .max
+        let explicit = CodexAppServerTurnPayload(prompt: "Test", options: options)
+        let sent = await store.payloadResolvingRequiredModel(explicit, submissionContext: context)
+        XCTAssertEqual(sent.options.reasoningEffort, .max)
+        options.model = nil
+        options.reasoningEffort = .high
+        let fallback = await store.payloadResolvingRequiredModel(.init(prompt: "Test", options: options), submissionContext: context)
+        XCTAssertEqual(fallback.options.reasoningEffort?.rawValue, "none")
+        let draft = await store.payloadResolvingRequiredModel(explicit)
+        XCTAssertEqual(draft.options.reasoningEffort, .low)
+        XCTAssertEqual(store.appServerModelOptions.first?.supportedReasoningEfforts, ["low", "high"])
+    }
+
+    func testAgyQuestionsKeepRequiredValuesAndMultipleSelections() async throws {
+        let request = CodexAppServerServerRequest(
+            id: .string("form"), method: "mcpServer/elicitation/request",
+            params: .object([
+                "threadId": .string("source"), "turnId": .string("turn"), "mode": .string("form"),
+                "serverName": .string("Antigravity"), "mimiAgyForm": .bool(true),
+                "requestedSchema": .object([
+                    "type": .string("object"), "required": .array([.string("count"), .string("tags")]),
+                    "properties": .object([
+                        "count": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(3)]),
+                        "tags": .object(["type": .string("array"), "minItems": .int(2), "items": .object([
+                            "enum": .array([.string("Blue"), .string("Grey")]),
+                            "enumNames": .array([.string("Ocean"), .string("Stone")])
+                        ])]),
+                        "note": .object(["type": .string("string")])
+                    ])
+                ])
+            ]))
+        var projector = CodexAppServerEventProjector()
+        guard case .userInputRequest(let input, _) = projector.project(request) else {
+            return XCTFail("Form should request user input")
+        }
+        let count = try XCTUnwrap(input.questions.first { $0.id == "count" })
+        let tags = try XCTUnwrap(input.questions.first { $0.id == "tags" })
+        XCTAssertTrue(tags.allowsMultipleSelection)
+        XCTAssertFalse(tags.isOther)
+        XCTAssertEqual(tags.options.compactMap(\.description), ["Ocean", "Stone"])
+        var draft = PendingUserInputDraft()
+        for value in ["4", "3.5", "abc"] {
+            draft.setFreeformAnswer(value, for: count)
+            XCTAssertFalse(draft.isValid(count))
+        }
+        draft.setFreeformAnswer("2", for: count)
+        draft.toggleOption("Grey", for: tags)
+        XCTAssertFalse(draft.canSubmit(input))
+        draft.toggleOption("Blue", for: tags)
+        XCTAssertTrue(draft.canSubmit(input))
+        let (runtime, _) = fixture()
+        let response = await runtime.userInputResponse(for: request, answers: draft.answerPayload(for: input))
+        XCTAssertEqual(response["content"]?["tags"], .array([.string("Blue"), .string("Grey")]))
+        XCTAssertEqual(response["content"]?["count"], .int(2))
+        XCTAssertNil(response["content"]?["note"])
+        let declined = await runtime.userInputResponse(for: request, answers: [:])
+        XCTAssertEqual(declined["action"], .string("decline"))
     }
 
     private func replay(_ transport: FakeCodexAppServerTransport, count: Int) {

@@ -6,6 +6,7 @@ import { errorText, logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type {
   AcpAvailableCommand,
+  AcpElicitationResult,
   AcpPromptResult,
   AcpPromptUsage,
   AcpRequestPermissionParams,
@@ -33,6 +34,8 @@ import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
 import { transcriptRevisionOf } from "./externalWatcher.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
+import { elicitationForm } from "./elicitation.ts";
+import { SessionModels } from "./sessionModels.ts";
 import { hashNormalizedPrompt, toAcpPromptBlocks } from "./userInput.ts";
 
 export const EXTERNAL_WRITE_CONFLICT_MESSAGE =
@@ -43,8 +46,8 @@ export const EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE =
 
 type ExternalWriteCheckResult = "ok" | "conflict" | "unknown";
 
-interface PendingApprovalState {
-  requestKey: string;
+interface PendingInteraction {
+  flag: "waitingOnApproval" | "waitingOnUserInput";
   turn: LiveTurn | undefined;
   abortController: AbortController;
   baseline?: ExternalWriteBaseline;
@@ -204,7 +207,7 @@ export interface RuntimeHost {
   existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
   existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
   recordTurnClientId?(turnId: string, clientId: string): void;
-  inspectTranscriptState?(threadId: string): Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
+  inspectTranscriptState?(threadId: string, poll?: boolean): Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?(threadId: string, options?: { bypassProcessCache?: boolean }): Promise<TranscriptActivityInfo | undefined>;
   onExternalActivityObserved?(threadId: string, info: TranscriptActivityInfo): void;
   onOwnTurnSettled?(threadId: string): void;
@@ -230,11 +233,23 @@ export class ThreadRuntime {
   private client: AcpClient | undefined;
   private unsubSession: (() => void) | undefined;
   private unsubPromptFulfilled: (() => void) | undefined;
+  private unsubForm: (() => void) | undefined;
   private unsubPermission: (() => void) | undefined;
   private steerUpdateBuffer: AcpSessionUpdate[] | undefined;
   private appliedMode: string | undefined;
-  private appliedModel: string | undefined;
-  private appliedEffort: string | undefined;
+  private sessionModels = new SessionModels();
+  private lastPublishedModel?: string;
+
+  get agyModel() { return this.sessionModels.snapshot; }
+
+  private publishModel(): void {
+    const model = this.agyModel;
+    if (!model) return;
+    const key = JSON.stringify(model);
+    if (this.lastPublishedModel === key) return;
+    this.lastPublishedModel = key;
+    this.host.publish(this.threadId, "_mimi/agy/modelChanged", { threadId: this.threadId, ...model });
+  }
   private preserveExistingMode: boolean;
   private baseMode: AgyModeId | undefined;
   private transientPlanMode = false;
@@ -268,7 +283,7 @@ export class ThreadRuntime {
   private externalWriteBaseline: ExternalWriteBaseline | undefined;
   private externalWriteSteerEntries: Array<{ token: symbol; text: string }> = [];
   private externalWriteConflict: string | undefined;
-  private readonly pendingApprovals = new Map<string, PendingApprovalState>();
+  private readonly pendingInteractions = new Map<string, PendingInteraction>();
   private approvalRequestSeq = 0;
   private historyTurns: Turn[] | undefined;
   private liveOrigins: CursorOrigins = new Map();
@@ -303,7 +318,11 @@ export class ThreadRuntime {
   }
 
   get currentSettings(): AgyRunSettings {
-    return this.settings;
+    return {
+      ...this.settings,
+      model: this.sessionModels.model ?? this.settings.model,
+      effort: this.sessionModels.model ? this.sessionModels.effort : this.settings.effort,
+    };
   }
 
   get effectiveMode(): AgyModeId {
@@ -355,6 +374,9 @@ export class ThreadRuntime {
       await this.applySessionControls(client, this.settings);
       this.scheduleIdleClose();
       return this.threadId;
+    } catch (error) {
+      await this.closeClient();
+      throw error;
     } finally {
       this.host.releaseClient?.(client, this.appDataDirName);
     }
@@ -392,6 +414,8 @@ export class ThreadRuntime {
     let client: AcpClient | undefined;
     let resumeInfo: ResumeHistory | undefined;
     try {
+      const changingModel = req.settings.model && req.settings.model !== this.currentSettings.model;
+      const effort = req.settings.effort ?? (changingModel ? undefined : this.settings.effort);
       const preservingPermissions = req.preservePermissions === true;
       const planMode = req.planMode === true;
       if (!preservingPermissions) {
@@ -402,7 +426,7 @@ export class ThreadRuntime {
         this.transientPlanMode = planMode && nextBaseMode !== "plan";
         this.settings = {
           model: req.settings.model ?? this.settings.model,
-          effort: req.settings.effort ?? this.settings.effort,
+          effort,
           mode: planMode ? "plan" : nextBaseMode,
           executionPolicy: nextExecutionPolicy,
         };
@@ -410,7 +434,7 @@ export class ThreadRuntime {
         this.settings = {
           ...this.settings,
           model: req.settings.model ?? this.settings.model,
-          effort: req.settings.effort ?? this.settings.effort,
+          effort,
         };
       }
       const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
@@ -585,7 +609,7 @@ export class ThreadRuntime {
         activeTurnId: turn.id,
       });
     }
-    if ([...this.pendingApprovals.values()].some((entry) => entry.turn === turn)) {
+    if ([...this.pendingInteractions.values()].some((entry) => entry.turn === turn)) {
       throw new RpcError(
         ErrorCode.invalidParams,
         "当前回合正在等待权限审批或提问回复，请先处理审批或中断后再引导。",
@@ -912,7 +936,7 @@ export class ThreadRuntime {
     active.markInterrupted();
     this.cancelPendingPrompt?.();
     // 收到本地中断时立即撤销该回合全部挂起审批，避免等待上游结束期间继续响应旧卡片（C12 round4）。
-    for (const entry of [...this.pendingApprovals.values()]) {
+    for (const entry of [...this.pendingInteractions.values()]) {
       if (entry.turn === active) {
         entry.abortController.abort();
       }
@@ -929,10 +953,10 @@ export class ThreadRuntime {
     this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
-    for (const entry of this.pendingApprovals.values()) {
+    for (const entry of this.pendingInteractions.values()) {
       entry.abortController.abort();
     }
-    this.pendingApprovals.clear();
+    this.pendingInteractions.clear();
     if (this.currentTurn && !this.currentTurn.finished) {
       this.currentTurn.markInterrupted();
       const { turn } = this.currentTurn.finish(undefined, "session closed", this.totalUsage);
@@ -1119,7 +1143,7 @@ export class ThreadRuntime {
     } finally {
       clearTimeout(interruptTimer);
       if (this.currentTurn === turn) this.stopBackgroundWait = undefined;
-      for (const request of this.pendingApprovals.values()) {
+      for (const request of this.pendingInteractions.values()) {
         if (request.turn === turn) request.abortController.abort();
       }
       this.host.releaseClient?.(client, this.appDataDirName);
@@ -1351,8 +1375,7 @@ export class ThreadRuntime {
     this.detachSessionHandlers();
     this.client = client;
     this.appliedMode = undefined;
-    this.appliedModel = undefined;
-    this.appliedEffort = undefined;
+    this.sessionModels = new SessionModels();
     this.unsubSession = client.onSession(sessionId, (update) => this.handleSessionUpdate(sessionId, update));
     this.unsubPromptFulfilled = client.onPromptFulfilled?.(sessionId, () => {
       const chain = this.activePromptChain;
@@ -1360,6 +1383,7 @@ export class ThreadRuntime {
         this.steerUpdateBuffer = [];
       }
     });
+    this.unsubForm = client.onElicitation?.(sessionId, (params, signal) => this.handleForm(params, signal));
     this.unsubPermission = client.onPermission(sessionId, (params, signal) => this.handlePermissionRequest(params, signal));
   }
 
@@ -1368,6 +1392,8 @@ export class ThreadRuntime {
     this.unsubSession = undefined;
     this.unsubPromptFulfilled?.();
     this.unsubPromptFulfilled = undefined;
+    this.unsubForm?.();
+    this.unsubForm = undefined;
     this.unsubPermission?.();
     this.unsubPermission = undefined;
     this.steerUpdateBuffer = undefined;
@@ -1392,22 +1418,14 @@ export class ThreadRuntime {
       await client.sessionSetMode(this.threadId, desiredMode);
       this.appliedMode = desiredMode;
     }
-    if (settings.model && settings.model !== this.appliedModel) {
-      await client.sessionSetConfigOption(this.threadId, "model", settings.model);
-      this.appliedModel = settings.model;
-    }
-    if (settings.effort && settings.effort !== this.appliedEffort) {
-      await client
-        .sessionSetConfigOption(this.threadId, "thought_level", settings.effort)
-        .then(() => {
-          this.appliedEffort = settings.effort;
-        })
-        .catch((error) => {
-          // 诸如 `gemini-pro-orchestrator` 等不支持思考档位的模型拒绝 `thought_level` 时忽略并继续对话。
-          if (!isAgySuspension(error)) {
-            logger.debug("agy.thought_level.skipped", { model: settings.model ?? null, effort: settings.effort, error: errorText(error) });
-          }
-        });
+    try {
+      await this.sessionModels.apply(client, this.threadId, settings);
+    } catch (error) {
+      // 如果只成功应用了前半部分，重试时不沿用被拒绝的选择。
+      this.settings = { ...this.settings, model: this.sessionModels.model, effort: this.sessionModels.effort };
+      throw error;
+    } finally {
+      this.publishModel();
     }
   }
 
@@ -1424,10 +1442,7 @@ export class ThreadRuntime {
         this.settings = { ...this.settings, mode: open.modes.currentModeId };
       }
     }
-    for (const opt of open.configOptions ?? []) {
-      if (opt.id === "model") this.appliedModel = opt.currentValue;
-      if (opt.id === "thought_level") this.appliedEffort = opt.currentValue;
-    }
+    this.sessionModels = new SessionModels(open);
   }
 
   private handleSessionUpdate(sessionId: string, update: AcpSessionUpdate): void {
@@ -1439,6 +1454,13 @@ export class ThreadRuntime {
     if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
       this.availableCommands = update.availableCommands;
       this.host.onAvailableCommands?.(this.cwd, update.availableCommands);
+      return;
+    }
+    if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+      this.sessionModels.observe(update.configOptions);
+      const { model, effort } = this.sessionModels;
+      this.settings = { ...this.settings, model, effort };
+      this.publishModel();
       return;
     }
     if (update.sessionUpdate === "session_info_update") {
@@ -1469,7 +1491,15 @@ export class ThreadRuntime {
       return { outcome: { outcome: "cancelled" } };
     }
     if (this.settings.executionPolicy.type === "dangerFullAccess") {
-      return selectPermissionOption(params.options, "allow_any");
+      const once = selectPermissionOption(params.options, "allow_once");
+      if (once.outcome.outcome === "selected") {
+        if (!boundTurn || await this.checkExternalWriteConflict(boundTurn, { requireFresh: true, failClosedOnUnknown: true }) !== "ok"
+          || signal.aborted || this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+        return once;
+      }
+      // 只提供记忆选项时沿用手动审批流程，让用户明确决定是否保存规则。
     }
     if (this.settings.executionPolicy.type === "readOnly") {
       const kind = params.toolCall.kind ?? "";
@@ -1518,6 +1548,37 @@ export class ThreadRuntime {
       ...(swarmMemberLabel ? { swarmMemberLabel, swarmMemberId } : {}),
     });
 
+    const response = await this.requestInteraction(spec, signal, boundTurn, requestKey, "waitingOnApproval");
+    return response === undefined ? { outcome: { outcome: "cancelled" } } : spec.toAcpResult(response);
+  }
+
+  private async handleForm(params: Record<string, unknown>, signal: AbortSignal): Promise<AcpElicitationResult> {
+    const turn = this.currentTurn;
+    if (signal.aborted || !turn || turn.finished || turn.explicitlyInterrupted) return { action: "cancel" };
+    const form = elicitationForm(params, this.threadId, turn.id);
+    if (!form) return { action: "cancel" };
+    const key = `form:${++this.approvalRequestSeq}`;
+    return form.answer(await this.requestInteraction(form, signal, turn, key, "waitingOnUserInput"));
+  }
+
+  private publishWaitingState(turn?: LiveTurn): void {
+    const activeFlags = new Set<string>();
+    for (const pending of this.pendingInteractions.values()) {
+      if (pending.turn === turn) activeFlags.add(pending.flag);
+    }
+    this.host.publish(this.threadId, "thread/status/changed", {
+      threadId: this.threadId, status: { type: "active", activeFlags: [...activeFlags] },
+    });
+  }
+
+  private async requestInteraction(
+    spec: { method: string; params: Record<string, unknown> },
+    signal: AbortSignal,
+    boundTurn: LiveTurn | undefined,
+    requestKey: string,
+    flag: PendingInteraction["flag"],
+  ): Promise<unknown> {
+    const boundTurnId = boundTurn?.id ?? `${this.threadId}:approval`;
     const localAbort = new AbortController();
     const isStillOwned = (): boolean => {
       if (signal.aborted || localAbort.signal.aborted || this.externalWriteConflict) return false;
@@ -1527,22 +1588,22 @@ export class ThreadRuntime {
 
     let approvalBaseline: ExternalWriteBaseline | undefined;
     if (boundTurn) {
-      const preCheck = await this.checkExternalWriteConflict(boundTurn, { failClosedOnUnknown: true });
+      const preCheck = await this.checkExternalWriteConflict(boundTurn, { requireFresh: true, failClosedOnUnknown: true });
       if (preCheck !== "ok" || !isStillOwned()) {
-        return { outcome: { outcome: "cancelled" } };
+        return undefined;
       }
       if (this.externalWriteBaseline && this.host.inspectTranscriptState) {
         const preInspection = await this.inspectTranscript();
         if (!isStillOwned()) {
-          return { outcome: { outcome: "cancelled" } };
+          return undefined;
         }
         if (preInspection.kind === "error") {
           this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, preInspection.reason);
-          return { outcome: { outcome: "cancelled" } };
+          return undefined;
         }
         if (this.externalWriteBaseline.hasTranscript && preInspection.kind === "missing") {
           this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "pre_approval_transcript_missing");
-          return { outcome: { outcome: "cancelled" } };
+          return undefined;
         }
         approvalBaseline = {
           userInputCount: this.externalWriteBaseline.userInputCount,
@@ -1567,20 +1628,17 @@ export class ThreadRuntime {
 
     const onUpstreamAbort = () => localAbort.abort();
     signal.addEventListener("abort", onUpstreamAbort, { once: true });
-    this.pendingApprovals.set(requestKey, {
-      requestKey,
+    this.pendingInteractions.set(requestKey, {
+      flag,
       turn: boundTurn,
       abortController: localAbort,
       ...(approvalBaseline ? { baseline: approvalBaseline } : {}),
     });
-    this.host.publish(this.threadId, "thread/status/changed", {
-      threadId: this.threadId,
-      status: { type: "active", activeFlags: ["waitingOnApproval"] },
-    });
+    this.publishWaitingState(boundTurn);
     try {
       const response = await this.host.request(this.threadId, spec.method, spec.params, localAbort.signal);
-      if (!isStillOwned() || !this.pendingApprovals.has(requestKey)) {
-        return { outcome: { outcome: "cancelled" } };
+      if (!isStillOwned() || !this.pendingInteractions.has(requestKey)) {
+        return undefined;
       }
       if (boundTurn) {
         const postCheck = await this.checkExternalWriteConflict(boundTurn, {
@@ -1588,39 +1646,29 @@ export class ThreadRuntime {
           failClosedOnUnknown: true,
           approvalBaseline,
         });
-        if (postCheck !== "ok" || !isStillOwned() || !this.pendingApprovals.has(requestKey)) {
-          return { outcome: { outcome: "cancelled" } };
+        if (postCheck !== "ok" || !isStillOwned() || !this.pendingInteractions.has(requestKey)) {
+          return undefined;
         }
       }
-      return spec.toAcpResult(response);
+      return response;
     } catch {
-      return { outcome: { outcome: "cancelled" } };
+      return undefined;
     } finally {
       signal.removeEventListener("abort", onUpstreamAbort);
-      this.pendingApprovals.delete(requestKey);
+      this.pendingInteractions.delete(requestKey);
       const sameActiveTurn = !boundTurn || (this.currentTurn === boundTurn && !boundTurn.finished);
-      const hasRemainingApprovalsForTurn = [...this.pendingApprovals.values()].some((entry) => entry.turn === boundTurn);
-      if (
-        sameActiveTurn
-        && !hasRemainingApprovalsForTurn
-        && this.currentTurn
-        && !this.currentTurn.finished
-        && !this.externalWriteConflict
-      ) {
-        this.host.publish(this.threadId, "thread/status/changed", {
-          threadId: this.threadId,
-          status: { type: "active", activeFlags: [] },
-        });
+      if (sameActiveTurn && this.currentTurn && !this.currentTurn.finished && !this.externalWriteConflict) {
+        this.publishWaitingState(boundTurn);
       }
     }
   }
 
-  private async inspectTranscript(): Promise<TranscriptSnapshotResult> {
+  private async inspectTranscript(poll = false): Promise<TranscriptSnapshotResult> {
     if (!this.host.inspectTranscriptState) {
       return { kind: "missing" };
     }
     try {
-      const raw = await this.host.inspectTranscriptState(this.threadId);
+      const raw = await this.host.inspectTranscriptState(this.threadId, poll);
       return normalizeTranscriptInspection(raw);
     } catch (error) {
       return {
@@ -1665,7 +1713,7 @@ export class ThreadRuntime {
       reason,
     });
     this.stopExternalWriteMonitor();
-    for (const entry of [...this.pendingApprovals.values()]) {
+    for (const entry of [...this.pendingInteractions.values()]) {
       if (entry.turn === boundTurn) {
         entry.abortController.abort();
       }
@@ -1722,7 +1770,7 @@ export class ThreadRuntime {
 
     const runSeq = ++this.externalWriteCheckSeq;
     const runCheck = async (): Promise<ExternalWriteCheckResult> => {
-      const inspection = await this.inspectTranscript();
+      const inspection = await this.inspectTranscript(!options.failClosedOnUnknown && !options.requireFresh);
       if (this.currentTurn !== boundTurn || boundTurn.finished) {
         return "ok";
       }
@@ -1736,7 +1784,7 @@ export class ThreadRuntime {
       const expectedTranscript =
         currentBaseline.hasTranscript === true
         || options.approvalBaseline?.hasTranscript === true
-        || [...this.pendingApprovals.values()].some((entry) => entry.turn === boundTurn && entry.baseline?.hasTranscript === true);
+        || [...this.pendingInteractions.values()].some((entry) => entry.turn === boundTurn && entry.baseline?.hasTranscript === true);
       if (expectedTranscript && inspection.kind === "missing") {
         if (options.failClosedOnUnknown) {
           this.triggerExternalWriteFailure(boundTurn, boundTurnId, EXTERNAL_WRITE_VERIFY_UNKNOWN_MESSAGE, "transcript_missing_unexpectedly");
@@ -1751,7 +1799,7 @@ export class ThreadRuntime {
       if (options.approvalBaseline) {
         baselinesToCheck.push(options.approvalBaseline);
       }
-      for (const entry of this.pendingApprovals.values()) {
+      for (const entry of this.pendingInteractions.values()) {
         if (entry.turn === boundTurn && entry.baseline) {
           baselinesToCheck.push(entry.baseline);
         }
@@ -1869,8 +1917,7 @@ export class ThreadRuntime {
     const client = this.client;
     this.client = undefined;
     this.appliedMode = undefined;
-    this.appliedModel = undefined;
-    this.appliedEffort = undefined;
+    this.sessionModels = new SessionModels();
     if (!client || client.isClosed) return;
     if (this.threadId) {
       await client.sessionClose(this.threadId).catch(() => {});

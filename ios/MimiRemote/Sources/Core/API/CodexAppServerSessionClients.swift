@@ -58,6 +58,10 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         try await runtime.turnSteerSupported(runtimeProvider: runtimeProvider)
     }
 
+    func runtimeSupportsAgyDuplicate() async throws -> Bool {
+        try await RuntimeFeatureSupport.agyDuplicateAvailable(in: runtime.ensureConfig())
+    }
+
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         try await runtime.capabilities(path: path, forceReload: forceReload)
     }
@@ -543,6 +547,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
             runtimeProvider: runtimeProvider,
             in: try await bundle.currentConfiguration()
         )
+    }
+
+    func runtimeSupportsAgyDuplicate() async throws -> Bool {
+        try await RuntimeFeatureSupport.agyDuplicateAvailable(in: bundle.currentConfiguration())
     }
 
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {
@@ -1142,6 +1150,10 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentA
         activeClient?.sendUserInputResponse(requestID: requestID, answers: answers) ?? false
     }
 
+    func cancelUserInput(requestID: String) -> Bool {
+        activeClient?.cancelUserInput(requestID: requestID) ?? false
+    }
+
     func acknowledgeAppliedEvent(_ event: AgentEvent) {
         activeClient?.acknowledgeAppliedEvent(event)
     }
@@ -1618,6 +1630,14 @@ final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, Subagen
 
     @discardableResult
     func sendUserInputResponse(requestID: String, answers: [String: [String]]) -> Bool {
+        respondToForm(requestID: requestID, answers: answers)
+    }
+
+    func cancelUserInput(requestID: String) -> Bool {
+        respondToForm(requestID: requestID, answers: nil)
+    }
+
+    private func respondToForm(requestID: String, answers: [String: [String]]?) -> Bool {
         guard let sessionID else {
             onUserInputResponseFailure?(requestID, L10n.text("ui.direct_websocket_not_connected"), false)
             return false

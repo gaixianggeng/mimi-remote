@@ -32,6 +32,8 @@ import {
   resolveTranscriptPath,
   snapshotTranscriptState,
   snapshotTranscriptStateDetailed,
+  TranscriptPollCache,
+  type InspectExternalActivityOptions,
   type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
   type TranscriptFirstUserPreviewResult,
@@ -41,6 +43,7 @@ import {
 import { hashNormalizedPrompt, PROMPT_PREVIEW_MAX_CHARS } from "../runtime/userInput.ts";
 
 export interface SessionRecord {
+  forkedFromId?: string;
   id: string;
   cwd: string;
   cwdMissing: boolean;
@@ -114,6 +117,8 @@ export type OtherListDiagnostic =
 export interface AgySessionBackend {
   swarmRoster?(sessionId: string, origin: AgySessionOrigin): Promise<SwarmSnapshot>;
   listSummaries(): Promise<AgyListSummariesResult>;
+  listCliSummaries?(): Promise<AcpSessionSummary[]>;
+  invalidateLists?(): void;
   loadReplay(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<AcpSessionUpdate[]>;
   resolveSessionOrigin(sessionId: string): Promise<AgySessionOrigin | null>;
   createSessionOriginResolver?(): Promise<(sessionId: string) => Promise<AgySessionOrigin | null>>;
@@ -125,7 +130,7 @@ export interface AgySessionBackend {
     options?: { bypassProcessCache?: boolean; ownSettledWatermark?: OwnTurnTranscriptWatermark },
   ): Promise<TranscriptActivityInfo | undefined>;
   snapshotTranscriptState?(sessionId: string, origin: AgySessionOrigin): Promise<TranscriptTurnSnapshot | undefined>;
-  snapshotTranscriptStateDetailed?(sessionId: string, origin: AgySessionOrigin): Promise<TranscriptSnapshotResult>;
+  snapshotTranscriptStateDetailed?(sessionId: string, origin: AgySessionOrigin, poll?: boolean): Promise<TranscriptSnapshotResult>;
   loadTranscriptTurns?(
     sessionId: string,
     cwd: string,
@@ -151,7 +156,7 @@ async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size:
 const CLI_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_OTHER_LIST_TIMEOUT_MS = 2_500;
 const DEFAULT_OTHER_LIST_HARD_TIMEOUT_MS = 12_000;
-const OTHER_WARM_SNAPSHOT_REUSE_MS = 1_500;
+const SOURCE_REUSE_MS = 1_500;
 
 function parsePositiveMs(raw: string | undefined): number | undefined {
   const trimmed = raw?.trim();
@@ -202,16 +207,37 @@ export function createAcpSessionBackend(
   hasLiveSession?: (sessionId: string) => boolean,
   onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void,
   probeOther: (currentEnv: NodeJS.ProcessEnv) => Promise<OtherConversationsProbeStatus> = probeOtherConversations,
+  findExternalHolderPid?: InspectExternalActivityOptions["findExternalHolderPid"],
 ): AgySessionBackend {
+  const pollCache = new TranscriptPollCache();
   let lastOtherSnapshot: { at: number; summaries: AcpSessionSummary[] } | undefined;
   let otherQueryInFlight:
     | {
         promise: Promise<OtherQueryOutcome>;
         startedAt: number;
+        foregroundTimedOut: boolean;
       }
     | undefined;
 
-  const queryCli = () => cliSharedAcp.sessionList(CLI_LIST_TIMEOUT_MS);
+  // 两个来源独立缓存。桌面列表降级时，已确认属于 CLI 的详情仍能复用成功结果。
+  let presentedCli: { at: number; summaries: AcpSessionSummary[] } | undefined;
+  let cliFlight: Promise<AcpSessionSummary[]> | undefined;
+  let cliSnapshot: { at: number; summaries: AcpSessionSummary[] } | undefined;
+  const queryCli = (): Promise<AcpSessionSummary[]> => {
+    if (cliSnapshot && Date.now() - cliSnapshot.at < SOURCE_REUSE_MS) return Promise.resolve(cliSnapshot.summaries);
+    if (cliFlight) return cliFlight;
+    const flight = cliSharedAcp.sessionList(CLI_LIST_TIMEOUT_MS).then((summaries) => {
+      if (cliFlight === flight) {
+        presentedCli = undefined;
+        cliSnapshot = { at: Date.now(), summaries };
+      }
+      return summaries;
+    }).finally(() => {
+      if (cliFlight === flight) cliFlight = undefined;
+    });
+    cliFlight = flight;
+    return flight;
+  };
 
   const recordOtherDiag = (diag: OtherListDiagnostic) => {
     if (diag.status === "timeout") {
@@ -239,6 +265,7 @@ export function createAcpSessionBackend(
 
     const flight = {
       startedAt,
+      foregroundTimedOut: false,
       promise: undefined as unknown as Promise<OtherQueryOutcome>,
     };
     flight.promise = (async (): Promise<OtherQueryOutcome> => {
@@ -248,7 +275,7 @@ export function createAcpSessionBackend(
           { timeoutMs: hardMs, signal: controller.signal },
         );
         const elapsedMs = Date.now() - startedAt;
-        lastOtherSnapshot = { at: Date.now(), summaries: list };
+        if (otherQueryInFlight === flight) lastOtherSnapshot = { at: Date.now(), summaries: list };
         if (list.length === 0) {
           recordOtherDiag({ status: "empty", count: 0, elapsedMs });
         } else {
@@ -281,6 +308,18 @@ export function createAcpSessionBackend(
   };
 
   return {
+    listCliSummaries() {
+      if (presentedCli && Date.now() - presentedCli.at < SOURCE_REUSE_MS) return Promise.resolve(presentedCli.summaries);
+      return queryCli();
+    },
+    invalidateLists() {
+      cliFlight = undefined;
+      cliSnapshot = undefined;
+      presentedCli = undefined;
+      otherQueryInFlight = undefined;
+      // 保留上次成功的桌面结果仅作超时回退，不得再将其当成健康数据。
+      if (lastOtherSnapshot) lastOtherSnapshot.at = 0;
+    },
     async listSummaries(): Promise<AgyListSummariesResult> {
       const currentEnv = env();
       const probeStatus = await probeOther(currentEnv);
@@ -310,43 +349,36 @@ export function createAcpSessionBackend(
       const { foregroundMs, hardMs } = otherListBudgets(currentEnv);
       const queryOtherBounded = async (): Promise<OtherQueryOutcome> => {
         // 后台预热刚刚成功时直接复用新鲜快照，避免立即二次重复拉取。
-        if (!otherQueryInFlight && lastOtherSnapshot && Date.now() - lastOtherSnapshot.at < OTHER_WARM_SNAPSHOT_REUSE_MS) {
+        if (!otherQueryInFlight && lastOtherSnapshot && Date.now() - lastOtherSnapshot.at < SOURCE_REUSE_MS) {
           return { ok: true, summaries: lastOtherSnapshot.summaries };
         }
         const flight = ensureOtherQueryInFlight(hardMs);
         if (hardMs <= foregroundMs) {
           return flight.promise;
         }
-        let fgTimedOut = false;
-        const fgStartedAt = Date.now();
-        let fgTimer: ReturnType<typeof setTimeout> | undefined;
-        const timeoutSentinel = new Promise<"fg_timeout">((resolve) => {
-          fgTimer = setTimeout(() => {
-            fgTimedOut = true;
-            resolve("fg_timeout");
-          }, foregroundMs);
-          fgTimer.unref?.();
+        // 同一次桌面冷索引只有一份前台等待预算，后续页面和详情不能重新计时。
+        const remaining = foregroundMs - (Date.now() - flight.startedAt);
+        const degraded = (): OtherQueryOutcome => ({
+          ok: false,
+          reason: "other_timeout",
+          summaries: lastOtherSnapshot?.summaries ?? [],
         });
+        if (remaining <= 0) return degraded();
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          const raced = await Promise.race([flight.promise, timeoutSentinel]);
-          if (raced === "fg_timeout") {
-            // 前台不等死，但保留后台健康预热继续完成；若已有上次成功快照则先回退展示，同时明确标记降级。
-            recordOtherDiag({
-              status: "timeout",
-              timeoutMs: foregroundMs,
-              elapsedMs: Date.now() - fgStartedAt,
-            });
-            return {
-              ok: false,
-              reason: "other_timeout",
-              summaries: lastOtherSnapshot?.summaries ?? [],
-            };
-          }
-          return raced;
+          const timeout = new Promise<OtherQueryOutcome>((resolve) => {
+            timer = setTimeout(() => {
+              if (!flight.foregroundTimedOut && otherQueryInFlight === flight) {
+                flight.foregroundTimedOut = true;
+                recordOtherDiag({ status: "timeout", timeoutMs: foregroundMs, elapsedMs: Date.now() - flight.startedAt });
+              }
+              resolve(degraded());
+            }, remaining);
+            timer.unref?.();
+          });
+          return await Promise.race([flight.promise, timeout]);
         } finally {
-          if (fgTimer && !fgTimedOut) {
-            clearTimeout(fgTimer);
-          }
+          if (timer) clearTimeout(timer);
         }
       };
 
@@ -354,6 +386,8 @@ export function createAcpSessionBackend(
         queryCli(),
         queryOtherBounded(),
       ]);
+      // 可能已经等待了数秒桌面索引。详情从用户看到列表时起短暂复用同一份 CLI 结果。
+      if (cliSnapshot?.summaries === cliList) presentedCli = { at: Date.now(), summaries: cliList };
       const summaries = mergeSessionSummaries(cliList, otherOutcome.summaries);
       const listMeta: AgyThreadListMeta = freezeListMeta(
         otherOutcome.ok
@@ -425,6 +459,7 @@ export function createAcpSessionBackend(
       if (otherSharedAcp.pid) ownPids.add(otherSharedAcp.pid);
       return inspectTranscriptActivity(sessionId, origin, env(), {
         ownPids,
+        findExternalHolderPid,
         ...(options?.bypassProcessCache ? { bypassProcessCache: true } : {}),
         ...(options?.ownSettledWatermark ? { ownSettledWatermark: options.ownSettledWatermark } : {}),
       });
@@ -434,8 +469,8 @@ export function createAcpSessionBackend(
       return snapshotTranscriptState(sessionId, origin, env());
     },
 
-    snapshotTranscriptStateDetailed(sessionId: string, origin: AgySessionOrigin) {
-      return snapshotTranscriptStateDetailed(sessionId, origin, env());
+    snapshotTranscriptStateDetailed(sessionId: string, origin: AgySessionOrigin, poll = false) {
+      return snapshotTranscriptStateDetailed(sessionId, origin, env(), poll ? pollCache : undefined);
     },
 
     swarmRoster(sessionId, origin) {
@@ -443,7 +478,7 @@ export function createAcpSessionBackend(
     },
 
     loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete) {
-      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete);
+      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members, requireComplete, true);
     },
 
     readTranscriptFirstUserPreview(transcriptPath: string) {
@@ -463,7 +498,7 @@ export interface CatalogDeps {
   git: GitRepoIndex;
   overlay: AgyOverlay;
   /** 内存中尚未落盘 `.db` 的新建活跃会话，保证 `thread/start` 后立即能在 `thread/read` / `thread/list` 查到。 */
-  inMemorySessions?: () => ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }>;
+  inMemorySessions?: () => ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null; origin?: AgySessionOrigin }>;
 }
 
 interface RecordPreviewMeta {
@@ -482,7 +517,13 @@ const TRANSCRIPT_PREVIEW_CACHE_LIMIT = 512;
 const MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS = 8;
 
 export class AgyCatalog {
-  private cachedList: { at: number; result: AgyListSummariesResult } | undefined;
+  private listGeneration = 0;
+  private cachedList: {
+    at: number;
+    result: AgyListSummariesResult;
+    revisions: Map<string, { origin: AgySessionOrigin; disk?: DiskRevisionInfo }>;
+  } | undefined;
+  private readonly reusedRevisions = new WeakMap<SessionRecord, string | undefined>();
   private readonly recordPreviewMeta = new WeakMap<SessionRecord, RecordPreviewMeta>();
   private readonly previewCache = new Map<string, CachedTranscriptPreview>();
   private activePreviewReads = 0;
@@ -494,7 +535,9 @@ export class AgyCatalog {
   ) {}
 
   invalidate(): void {
+    this.listGeneration++;
     this.cachedList = undefined;
+    this.deps.backend.invalidateLists?.();
   }
 
   /**
@@ -590,10 +633,10 @@ export class AgyCatalog {
     return this.deps.backend.snapshotTranscriptState(sessionId, origin);
   }
 
-  async transcriptStateDetailed(sessionId: string): Promise<TranscriptSnapshotResult> {
+  async transcriptStateDetailed(sessionId: string, poll = false): Promise<TranscriptSnapshotResult> {
     const origin = (await this.deps.backend.resolveSessionOrigin(sessionId)) ?? "cli";
     if (this.deps.backend.snapshotTranscriptStateDetailed) {
-      return this.deps.backend.snapshotTranscriptStateDetailed(sessionId, origin);
+      return this.deps.backend.snapshotTranscriptStateDetailed(sessionId, origin, poll);
     }
     if (!this.deps.backend.snapshotTranscriptState) {
       return { kind: "missing" };
@@ -613,7 +656,7 @@ export class AgyCatalog {
   /**
    * 按目录和可选归档状态选择候选，返回同一次查询的 listMeta。排序与分页由 handler 负责。
    */
-  async list(dirs?: readonly string[], archived?: boolean): Promise<AgyCatalogListResult> {
+  async list(dirs?: readonly string[], archived?: boolean, continuing = false): Promise<AgyCatalogListResult> {
     await this.deps.overlay.load();
     const { summaries, listMeta } = await this.fetchSummaries();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
@@ -627,7 +670,7 @@ export class AgyCatalog {
       if (!item.sessionId || !matchesArchive(item.sessionId)) continue;
       const origin = await resolveOrigin(item.sessionId);
       if (activeMap.has(item.sessionId)) {
-        byId.set(item.sessionId, { summary: item, origin: origin ?? "cli" });
+        byId.set(item.sessionId, { summary: item, origin: activeMap.get(item.sessionId)?.origin ?? origin ?? "cli" });
         continue;
       }
       if (origin) {
@@ -643,7 +686,7 @@ export class AgyCatalog {
             title: mem.title,
             updatedAt: new Date(mem.updatedAt * 1000).toISOString(),
           },
-          origin: "cli",
+          origin: mem.origin ?? "cli",
         });
       }
     }
@@ -706,15 +749,31 @@ export class AgyCatalog {
       filtered = candidates.filter((candidate) => Boolean(candidate.cwd) && matchedCwds.has(candidate.cwd));
     }
 
+    // 只对同一健康列表的后续页复用排序用的磁盘版本。来源、目录、归档和内存状态每次重查。
+    const revisions = this.cachedList?.result.summaries === summaries ? this.cachedList.revisions : undefined;
     const records = await Promise.all(
-      filtered.map(({ summary, origin, mem, cwd }) =>
-        this.toRecord(summary, origin, mem, {
-          resolvedCwd: cwd,
-          checkDirectoryExists: cachedDirExists,
-        }),
-      ),
+      filtered.map(async ({ summary, origin, mem, cwd }) => {
+        const previous = continuing ? revisions?.get(summary.sessionId) : undefined;
+        const reuse = previous?.origin === origin;
+        const disk = reuse ? previous.disk : await this.deps.backend.diskRevision?.(summary.sessionId, origin);
+        if (!reuse) revisions?.set(summary.sessionId, { origin, disk });
+        const record = await this.toRecord(summary, origin, mem, {
+          resolvedCwd: cwd, checkDirectoryExists: cachedDirExists, disk,
+        });
+        if (reuse) this.reusedRevisions.set(record, disk?.signature);
+        return record;
+      }),
     );
     return { records, listMeta: freezeListMeta(listMeta) };
+  }
+
+  async listPageChanged(page: readonly SessionRecord[]): Promise<boolean> {
+    const changed = await Promise.all(page.map(async (row) => {
+      if (!this.reusedRevisions.has(row)) return false;
+      const fresh = await this.deps.backend.diskRevision?.(row.id, row.origin);
+      return this.reusedRevisions.get(row) !== fresh?.signature;
+    }));
+    return changed.some(Boolean);
   }
 
   async getForRuntime(
@@ -730,13 +789,14 @@ export class AgyCatalog {
     await this.deps.overlay.load();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
     const mem = activeMap.get(sessionId);
-    const { summaries } = await this.fetchSummaries();
+    const detectedOrigin = await this.deps.backend.resolveSessionOrigin(sessionId);
+    if (!mem && !detectedOrigin) return undefined;
+    const origin = mem?.origin ?? detectedOrigin;
+    const summaries = origin === "cli" && this.deps.backend.listCliSummaries
+      ? await this.deps.backend.listCliSummaries()
+      : (await this.fetchSummaries()).summaries;
     const found = summaries.find((entry) => entry.sessionId === sessionId);
     if (!found && !mem) return undefined;
-    const detectedOrigin = await this.deps.backend.resolveSessionOrigin(sessionId);
-    if (!mem && !detectedOrigin) {
-      return undefined;
-    }
     return this.toRecord(
       found ?? {
         sessionId,
@@ -744,7 +804,7 @@ export class AgyCatalog {
         title: mem!.title,
         updatedAt: new Date(mem!.updatedAt * 1000).toISOString(),
       },
-      detectedOrigin ?? "cli",
+      origin ?? "cli",
       mem,
     );
   }
@@ -758,13 +818,14 @@ export class AgyCatalog {
         listMeta: freezeListMeta(this.cachedList.result.listMeta),
       };
     }
+    const generation = this.listGeneration;
     const raw = await this.deps.backend.listSummaries();
     const result: AgyListSummariesResult = {
       summaries: raw.summaries,
       listMeta: freezeListMeta(raw.listMeta),
     };
-    if (result.listMeta.complete) {
-      this.cachedList = { at: Date.now(), result };
+    if (generation === this.listGeneration && result.listMeta.complete) {
+      this.cachedList = { at: Date.now(), result, revisions: new Map() };
     }
     return {
       summaries: result.summaries,
@@ -777,12 +838,13 @@ export class AgyCatalog {
     origin: AgySessionOrigin,
     mem: { cwd: string; createdAt: number; updatedAt: number; title: string | null } | undefined,
     precomputed?: {
-      resolvedCwd?: string;
+      disk?: DiskRevisionInfo;
+      resolvedCwd: string;
       checkDirectoryExists?: (dir: string) => Promise<boolean>;
     },
   ): Promise<SessionRecord> {
     const overlay = this.deps.overlay.get(summary.sessionId);
-    const disk = await this.deps.backend.diskRevision?.(summary.sessionId, origin);
+    const disk = precomputed ? precomputed.disk : await this.deps.backend.diskRevision?.(summary.sessionId, origin);
     const summaryUpdatedAt = parseIsoSeconds(summary.updatedAt, 0);
     // 仅 transcript.jsonl 反映真实对话写入时间；SQLite .db/.db-wal 可能在只读或 checkpoint 时
     // 刷新 mtime，仅在 summary 缺失有效时间戳时作为兜底，不覆盖已有历史会话的 updatedAt。
@@ -815,6 +877,7 @@ export class AgyCatalog {
     const overlayPreview = overlay?.preview?.trim() || "";
     const preview = overlayPreview || title || "";
     const record: SessionRecord = {
+      forkedFromId: overlay?.forkedFromId,
       id: summary.sessionId,
       cwd,
       cwdMissing,
@@ -855,6 +918,8 @@ function turnOrdinals(sessionId: string, nativeTurnCount: number, turns: Turn[])
 
 export class AgyHistoryStore {
   readonly cursorOrigin = cursorOrigin;
+  private historyGeneration = 0;
+  private readonly reads = new Map<string, { key: string; promise: Promise<Turn[]> }>();
   private readonly cache = new Map<
     string,
     ResumeHistory & {
@@ -882,6 +947,8 @@ export class AgyHistoryStore {
   ) {}
 
   invalidate(sessionId: string): void {
+    this.historyGeneration++;
+    this.reads.delete(sessionId);
     this.cache.delete(sessionId);
   }
 
@@ -937,6 +1004,7 @@ export class AgyHistoryStore {
   async turns(sessionId: string, running = false, holderActive = false): Promise<Turn[]> {
     const live = this.liveTurns?.(sessionId);
     if (live) return live;
+    const generation = this.historyGeneration;
     const record = await this.catalog.get(sessionId);
     if (!record) return [];
     const [disk, roster] = await Promise.all([
@@ -953,31 +1021,45 @@ export class AgyHistoryStore {
     const rosterRevision = unavailable ? "unavailable" : JSON.stringify(members);
     if (sameHistory && cached.rosterRevision === rosterRevision) return cached.turns;
 
-    let nativeTurns: Turn[];
-    const previous = sameHistory && membership === cached.membership ? cached.swarmHistory : undefined;
-    if (previous?.length) {
-      nativeTurns = refreshHistoryRosters(sessionId, previous, members, unavailable, copyNativeTranscriptTurnMeta);
-    } else if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
-      nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive, members);
-    } else {
-      const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
-      nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
-    }
-    const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
-    registerOrigins(turns, origins);
+    const key = JSON.stringify([revision, running, holderActive, rosterRevision]);
+    const pending = this.reads.get(sessionId);
+    if (pending?.key === key) return pending.promise;
+    const load = async (): Promise<Turn[]> => {
+      let nativeTurns: Turn[];
+      const previous = sameHistory && membership === cached.membership ? cached.swarmHistory : undefined;
+      if (previous?.length) {
+        nativeTurns = refreshHistoryRosters(sessionId, previous, members, unavailable, copyNativeTranscriptTurnMeta);
+      } else if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
+        nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive, members);
+      } else {
+        const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
+        nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
+      }
+      const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
+      registerOrigins(turns, origins);
 
-    this.cache.delete(sessionId);
-    this.cache.set(sessionId, {
-      revision, membership, rosterRevision, running, holderActive, turns, origins,
-      ...turnOrdinals(sessionId, nativeTurns.length, turns),
-      swarmHistory: members.length || previous ? nativeTurns : undefined,
-    });
-    while (this.cache.size > HISTORY_CACHE_LIMIT) {
-      const first = this.cache.keys().next().value;
-      if (!first) break;
-      this.cache.delete(first);
+      if (this.reads.get(sessionId) !== flight) return turns;
+      this.cache.delete(sessionId);
+      this.cache.set(sessionId, {
+        revision, membership, rosterRevision, running, holderActive, turns, origins,
+        ...turnOrdinals(sessionId, nativeTurns.length, turns),
+        swarmHistory: members.length || previous ? nativeTurns : undefined,
+      });
+      while (this.cache.size > HISTORY_CACHE_LIMIT) {
+        const first = this.cache.keys().next().value;
+        if (!first) break;
+        this.cache.delete(first);
+      }
+      return turns;
+    };
+    // 延至下一微任务开始。无异步 I/O 的成员列表重投影也能正确识别自己。
+    const flight = { key, promise: Promise.resolve().then(load) };
+    if (generation === this.historyGeneration) this.reads.set(sessionId, flight);
+    try {
+      return await flight.promise;
+    } finally {
+      if (this.reads.get(sessionId) === flight) this.reads.delete(sessionId);
     }
-    return turns;
   }
 
   /** 磁盘读取与新 ACP 的回放使用同一套身份、终态与工具映射，不额外请求历史。 */

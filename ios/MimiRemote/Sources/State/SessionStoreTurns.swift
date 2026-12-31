@@ -227,6 +227,7 @@ extension SessionStore {
                 threadGoalRuntimeProviders = ["codex"]
                 preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
                 turnSteerRuntimeProviders = ["codex", "claude"]
+                agyDuplicateAvailable = false
             }
             appServerModelOptionsLastRefresh = now
             for provider in RuntimeFeatureSupport.runtimeProviders {
@@ -1315,7 +1316,7 @@ extension SessionStore {
     }
 
     @discardableResult
-    func respondToUserInput(_ request: AgentUserInputRequest, answers: [String: [String]]) -> Bool {
+    func respondToUserInput(_ request: AgentUserInputRequest, answers: [String: [String]]?) -> Bool {
         guard let session = selectedSession, session.isRunning else {
             setErrorMessage(L10n.text("ui.supplemental_information_sending_failed_websocket_not_connected"))
             return false
@@ -1335,13 +1336,17 @@ extension SessionStore {
             return false
         }
         markUserInputResponsePending(request, sessionID: session.id)
-        guard socket.sendUserInputResponse(requestID: request.id, answers: answers) else {
+        let sent = answers.map { socket.sendUserInputResponse(requestID: request.id, answers: $0) }
+            ?? socket.cancelUserInput(requestID: request.id)
+        guard sent else {
             clearPendingUserInputResponse(sessionID: session.id, requestID: request.id)
             setErrorMessage(L10n.text("ui.supplemental_information_sending_failed_websocket_not_connected"))
             return false
         }
         acceptUserInputResponseLocally(request, sessionID: session.id)
-        setStatusMessage(L10n.text("ui.supplementary_information_has_been_sent_waiting_for_codex"))
+        if request.questions.first?.agyField == nil {
+            setStatusMessage(L10n.text("ui.supplementary_information_has_been_sent_waiting_for_codex"))
+        }
         return true
     }
 

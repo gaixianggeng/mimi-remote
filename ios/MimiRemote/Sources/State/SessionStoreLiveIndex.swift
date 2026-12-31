@@ -169,6 +169,7 @@ extension SessionStore {
             item.canAcceptDirectInput = incoming.canAcceptDirectInput
             item.claudeOwner = incoming.claudeOwner
             item.piModel = incoming.piModel
+            item.agyModel = incoming.agyModel ?? item.agyModel
             if let writerHeldElsewhere = incoming.writerHeldElsewhere {
                 item.writerHeldElsewhere = writerHeldElsewhere
             }

@@ -206,6 +206,7 @@ extension SessionStore {
             : nil
         // 配合 --debug-seed-ui 在离线工作台复现 AGY 电脑持有，不依赖真实会话。
         let agyDesktop = ProcessInfo.processInfo.arguments.contains("--debug-seed-agy-desktop")
+        let agyCLI = ProcessInfo.processInfo.arguments.contains("--debug-seed-agy-cli")
         let sessions = [
             AgentSession(
                 id: selectedSessionID,
@@ -216,8 +217,8 @@ extension SessionStore {
                 status: mcpApproval == nil
                     ? SessionStatus.completed.rawValue
                     : SessionStatus.waitingForApproval.rawValue,
-                source: agyDesktop ? "agy" : "debug",
-                runtimeProvider: agyDesktop ? "agy" : "codex",
+                source: agyDesktop || agyCLI ? "agy" : "debug",
+                runtimeProvider: agyDesktop || agyCLI ? "agy" : "codex",
                 resumeID: selectedSessionID,
                 createdAt: now.addingTimeInterval(-60 * 40),
                 updatedAt: now.addingTimeInterval(-60 * 3),
@@ -275,6 +276,9 @@ extension SessionStore {
         var seededSessions: [AgentSession] = (appStore.shouldSeedDebugDenseWorkspaceUI
             ? sessions + debugDenseWorkspaceSessions(workspace: mimiDemo, now: now)
             : sessions) + debugSpawnedSessions(parentID: claudeSessionID, workspace: mimiDemo, now: now)
+        if agyCLI, let index = seededSessions.firstIndex(where: { $0.id == selectedSessionID }) {
+            seedDebugAgyCLI(&seededSessions[index])
+        }
         if agyDesktop, let index = seededSessions.firstIndex(where: { $0.id == selectedSessionID }) {
             seededSessions[index].status = SessionStatus.running.rawValue
             seededSessions[index].canAcceptDirectInput = false
@@ -381,7 +385,7 @@ extension SessionStore {
             // 队列样例需要处于可控的运行中会话，才能同时验收“排队（默认）/引导”切换；
             // 普通 Debug 工作台仍保留原来的观察态样例，不改变其接管流程覆盖。
             setSessionControlState(.takenOver, sessionID: runningSessionID)
-        } else if appStore.shouldSeedDebugMCPApprovalUI {
+        } else if appStore.shouldSeedDebugMCPApprovalUI || agyCLI {
             // 审批按钮只属于已接管会话；真机 UI 样例必须进入可操作态，才能覆盖完整决策入口。
             setSessionControlState(.takenOver, sessionID: selectedSessionID)
         }
@@ -1336,7 +1340,7 @@ extension SessionStore {
 
     @discardableResult
     func duplicateSessionInCurrentWorkspace(_ session: AgentSession) async -> Bool {
-        guard supportsCodexThreadManagement(session) else {
+        guard supportsSessionDuplicate(session) else {
             setStatusMessage(L10n.text("ui.the_current_running_channel_does_not_support_manual"))
             return false
         }

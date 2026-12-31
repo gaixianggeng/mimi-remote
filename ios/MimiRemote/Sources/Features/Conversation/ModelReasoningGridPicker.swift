@@ -678,7 +678,7 @@ enum ModelReasoningGridCatalog {
     private static func preferredEffort(for runtimeProvider: String?) -> CodexAppServerReasoningEffort? {
         switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider) {
         case "claude": .high
-        case "deepseek", "pi": nil
+        case "deepseek", "pi", "agy": nil
         default: .medium
         }
     }
@@ -1679,7 +1679,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         .hoverEffect(.highlight)
         .accessibilityLabel(
             "\(ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind)), "
-                + (effort.map(ModelReasoningGridCatalog.effortTitle) ?? "")
+                + (effort.map { ModelReasoningGridCatalog.effortTitle($0, kind: layout.kind) } ?? "")
         )
         .accessibilityValue(
             isAvailable
