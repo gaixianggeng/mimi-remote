@@ -3,6 +3,104 @@ import QuickLook
 import SwiftUI
 import UIKit
 
+extension ComposerView {
+    @ViewBuilder
+    var attachmentStrip: some View {
+        if !composerState.attachments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    let ids = composerState.attachmentIDs
+                    ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
+                        attachmentChip(item, id: ids[index], index: index)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
+        switch item {
+        case .skill(let name, let path):
+            SkillAttachmentToken(
+                metadata: SkillVisualMetadata(
+                    name: name, path: path, skills: enabledSkillShortcuts, allowsNameFallback: composerRuntimeProvider != "claude"
+                ),
+                isUnlisted: sessionStore.isUnlistedClaudeSkill(name: name, path: path, for: composerSkillRequest),
+                onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .image(let url, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .dataURL(url),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        case .localImage(let path, _):
+            ComposerImageAttachmentThumbnail(
+                id: id,
+                source: .localPath(path),
+                accessibilityLabel: item.previewText,
+                canPreview: canPreviewAttachment(item),
+                onPreview: { previewAttachment(item, at: index) },
+                onRemove: { removeAttachment(item, at: index) }
+            )
+            .environmentObject(themeStore)
+        default:
+            HStack(spacing: 6) {
+                Button {
+                    previewAttachment(item, at: index)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: attachmentSymbol(for: item))
+                        Text(item.previewText)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canPreviewAttachment(item))
+
+                Button {
+                    removeAttachment(item, at: index)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .accessibilityLabel(L10n.text("ui.remove"))
+                }
+                .buttonStyle(.plain)
+            }
+            .font(themeStore.uiFont(.caption))
+            .composerCapsule(horizontalPadding: 9)
+        }
+    }
+
+    func removeAttachment(_ item: CodexAppServerUserInput, at index: Int) {
+        composerState.removeAttachment(at: index)
+        if previewingAttachment?.id == item.id {
+            previewingAttachment = nil
+        }
+    }
+
+    @ViewBuilder
+    var attachmentErrorNotice: some View {
+        if let attachmentErrorMessage {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                Text(attachmentErrorMessage)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+            .font(themeStore.uiFont(.caption))
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
 struct AttachmentPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var sessionStore: SessionStore
