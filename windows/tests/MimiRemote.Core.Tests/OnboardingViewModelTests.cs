@@ -692,6 +692,21 @@ public sealed class OnboardingViewModelTests
         controller.InvalidateForNavigation();
         controller.SetActive(true);
         Assert.False(controller.HasActiveTicket);
+        Assert.False(controller.CanGenerate);
+        Assert.Empty(observedTickets);
+
+        // A reply arriving after navigation cannot make the retired page's route current again.
+        await controller.RefreshAsync();
+        pendingPairingMaintenance = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateMaintenance = controller.EnableSelectedTransportAsync();
+        controller.SetActive(false);
+        controller.InvalidateForNavigation();
+        controller.SetActive(true);
+        pendingPairingMaintenance.SetResult(BuildSuccessResult("late-after-navigation", now.AddMinutes(5)));
+        await lateMaintenance;
+        Assert.Same(blockedReport, controller.Report);
+        Assert.False(controller.CanGenerate);
+        Assert.False(controller.HasActiveTicket);
         Assert.Empty(observedTickets);
 
         // 4) PairingSessionController: transport change invalidates the held receipt even if switched back.
@@ -708,6 +723,7 @@ public sealed class OnboardingViewModelTests
         controller.SelectTransport("lan");
         controller.SetActive(true);
         Assert.False(controller.HasActiveTicket);
+        Assert.False(controller.CanGenerate);
         Assert.Empty(observedTickets);
 
         // 5) PairingSessionController: expiry before reactivation invalidates the held receipt.

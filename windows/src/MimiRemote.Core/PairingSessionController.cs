@@ -232,6 +232,8 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
 
     public void InvalidateForNavigation()
     {
+        reportCurrent = false;
+        refreshCts?.Cancel();
         ClearPendingVerifiedTicket();
         Clear();
     }
@@ -380,6 +382,12 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
                 {
                     IsEnablingTransport = false;
                 }
+                if (disposed || cancellationToken.IsCancellationRequested
+                    || maintenanceSelection != maintenanceSessionGeneration
+                    || !string.Equals(SelectedTransport, target, StringComparison.Ordinal))
+                {
+                    return;
+                }
                 if (!maintenanceResult.Succeeded)
                 {
                     Note = maintenanceResult.Message;
@@ -392,7 +400,7 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
                     }
                     return;
                 }
-                if (maintenanceResult.PostRunPreflight is not { } verifiedReport)
+                if (!maintenanceResult.BrokerVerified || maintenanceResult.PostRunPreflight is not { } verifiedReport)
                 {
                     var missingMessage = MaintenanceRunResult.DescribeFailure(MaintenanceFailureKind.StatusReadFailed).Message;
                     Note = missingMessage;
@@ -402,11 +410,11 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
                 }
                 preservedMaintenanceNote = null;
                 FallbackDownloadUrl = null;
+                // 失焦作废的是进入向导前的预检。同一页面和传输方式的可信回读提供了新的证据。
+                reportCurrent = true;
                 ApplyReport(verifiedReport);
                 UpdateIdleNote();
-                if (maintenanceSelection == maintenanceSessionGeneration
-                    && string.Equals(SelectedTransport, target, StringComparison.Ordinal)
-                    && maintenanceResult.PostRunPairingTicket is { } verifiedTicket)
+                if (maintenanceResult.PostRunPairingTicket is { } verifiedTicket)
                 {
                     if (active && CanGenerate)
                     {
@@ -458,6 +466,10 @@ public sealed class PairingSessionController : ObservableObject, IDisposable
 
     private void ClearPendingVerifiedTicket()
     {
+        if (!active && pendingVerifiedTicket is not null)
+        {
+            reportCurrent = false;
+        }
         maintenanceSessionGeneration++;
         pendingVerifiedTicket = null;
         pendingVerifiedTicketNetwork = null;
