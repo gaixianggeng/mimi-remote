@@ -1046,14 +1046,6 @@ struct UnifiedWorkbenchShell: View {
                 let source: WorkbenchRootPage = wideContext?.selectedProject == nil ? .sessions : .workspaces
                 openSession(session, source: source, layout: layout)
             },
-            onOpenWorkspaces: {
-                if wideContext != nil {
-                    wideOpenWorkspacePresenter.present()
-                } else {
-                    // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
-                    open(.workspaces, layout: layout)
-                }
-            },
             onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },

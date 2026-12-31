@@ -1362,7 +1362,14 @@ struct DirectoryEntry: Codable, Hashable, Identifiable {
     }
 }
 
+struct DirectoryRoot: Codable, Hashable, Identifiable {
+    let name: String
+    let path: String
+    var id: String { path }
+}
+
 struct DirectoryListResponse: Codable, Hashable {
+    var roots: [DirectoryRoot]? = nil
     let path: String
     let parentPath: String?
     let entries: [DirectoryEntry]
@@ -1371,6 +1378,7 @@ struct DirectoryListResponse: Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case path
         case parentPath = "parent_path"
+        case roots
         case entries
         case truncated
     }

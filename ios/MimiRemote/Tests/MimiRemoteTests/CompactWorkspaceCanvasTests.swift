@@ -789,7 +789,7 @@ final class CompactWorkspaceCanvasTests: XCTestCase {
 
         let emptyReady = await waitUntil(timeout: .seconds(4)) {
             testWindow.layout()
-            return self.findAccessibilityElement(identifier: "workspace.emptyAction", in: testWindow.window) != nil
+            return self.findAccessibilityElement(identifier: "workspace.suggestions.browse", in: testWindow.window) != nil
                 && self.findAccessibilityElement(identifier: "workspace.strip.all", in: testWindow.window) != nil
         }
         XCTAssertTrue(emptyReady, "已配对但无已打开目录时应保留顶部项目条与打开目录空态链")

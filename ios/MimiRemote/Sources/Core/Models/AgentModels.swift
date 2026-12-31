@@ -12,6 +12,26 @@ struct AgentProject: Identifiable, Codable, Hashable {
     let id: String
     let name: String
     let path: String
+    var canonicalPath: String?
+    var isScanRoot: Bool?
+    var isGitRepo: Bool?
+    var lastSessionAt: Date?
+    var sessionSources: [String]?
+    var foldedWorktreeCount: Int?
+    var worktreeOfProjectID: String?
+    var modifiedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, path
+        case canonicalPath = "canonical_path"
+        case isScanRoot = "is_scan_root"
+        case isGitRepo = "is_git_repo"
+        case lastSessionAt = "last_session_at"
+        case sessionSources = "session_sources"
+        case foldedWorktreeCount = "folded_worktree_count"
+        case worktreeOfProjectID = "worktree_of_project_id"
+        case modifiedAt = "modified_at"
+    }
 }
 
 struct AgentWorkspace: Identifiable, Codable, Hashable {
