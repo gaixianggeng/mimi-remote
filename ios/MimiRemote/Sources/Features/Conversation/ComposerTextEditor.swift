@@ -253,6 +253,8 @@ struct ComposerTextView: UIViewRepresentable {
     let onSkillAutocompleteMove: (Int) -> Void
     let onSkillAutocompleteCommit: () -> Void
     let onSkillAutocompleteDismiss: () -> Void
+    /// 只报告从空白到可见文字的用户输入，包含输入法尚未上屏的组词。
+    var onFirstVisibleInput: (() -> Void)? = nil
     /// ⌘V 或长按「粘贴」时将纯图片作为附件交给输入框。未提供回调时沿用系统粘贴行为。
     var onPasteImages: (([Data]) -> Void)? = nil
     var onEditingStateChange: ((Bool) -> Void)? = nil
@@ -373,6 +375,7 @@ struct ComposerTextView: UIViewRepresentable {
             let selectedRange = uiView.selectedRange
             uiView.text = text
             coordinator.lastSyncedText = text
+            coordinator.resetVisibleInput(text)
             coordinator.lastAppliedExternalRevision = externalTextRevision
             coordinator.updateCompositionState(false)
             uiView.selectedRange = TextSelectionPolicy.rangeAfterExternalTextSync(
@@ -436,9 +439,23 @@ struct ComposerTextView: UIViewRepresentable {
         private var pendingSkillQuery: ComposerSkillQuery?
         private var isSkillQueryReportScheduled = false
         private var isRetiredFromComposer = false
+        private var hasVisibleInput = false
 
         init(_ parent: ComposerTextView) {
             self.parent = parent
+            super.init()
+            resetVisibleInput(parent.text)
+        }
+
+        func resetVisibleInput(_ text: String) {
+            hasVisibleInput = text.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted) != nil
+        }
+
+        private func observeInput(_ text: String) {
+            guard let notify = parent.onFirstVisibleInput else { return }
+            let wasVisible = hasVisibleInput
+            resetVisibleInput(text)
+            if !wasVisible && hasVisibleInput { notify() }
         }
 
         func performSwiftUISynchronization(_ updates: () -> Void) {
@@ -459,6 +476,7 @@ struct ComposerTextView: UIViewRepresentable {
                 return
             }
             let currentText = textView.text ?? ""
+            observeInput(currentText)
             let hasMarkedText = textView.hasMarkedText
             updateCompositionState(hasMarkedText)
             if !hasMarkedText {
@@ -477,9 +495,15 @@ struct ComposerTextView: UIViewRepresentable {
             }
             let hasMarkedText = textView.hasMarkedText
             updateCompositionState(hasMarkedText)
-            if !hasMarkedText {
+            if hasMarkedText {
+                if !hasVisibleInput { observeInput(textView.text ?? "") }
+            } else {
                 // 部分输入法结束 marked text 时只触发 selection 变化；这里补一次收敛。
-                syncCommittedTextIfNeeded(textView.text ?? "", force: false)
+                let currentText = textView.text ?? ""
+                if parent.onFirstVisibleInput != nil, currentText != lastSyncedText || currentText.isEmpty {
+                    observeInput(currentText)
+                }
+                syncCommittedTextIfNeeded(currentText, force: false)
             }
             updateSkillQuery(for: textView)
         }

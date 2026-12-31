@@ -919,32 +919,27 @@ struct ComposerView: View {
     }
 
     var canSubmitDraft: Bool {
-        if composerState.isGoalModeSelected {
-            return canSubmitGoalDraft
-        }
+        canSubmitDraft(hasText: hasNonWhitespaceComposerTextForSubmit)
+    }
+
+    private func canSubmitDraft(hasText: Bool) -> Bool {
+        let goal = composerState.isGoalModeSelected
         return sessionStore.canSendInSelectedSession
-            && hasComposerContentForSubmit
+            && (hasText || (!goal && !composerState.attachments.isEmpty))
             && !sessionStore.isLoading
+            && (!goal || !sessionStore.isUpdatingThreadGoal)
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
             && !clipboardImageState.isPreparing(activeComposerDraftScope)
     }
 
-    var canSubmitGoalDraft: Bool {
-        sessionStore.canSendInSelectedSession
-            && hasNonWhitespaceComposerTextForSubmit
-            && !sessionStore.isLoading
-            && !sessionStore.isUpdatingThreadGoal
-            && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+    private func phoneEditorBeganInput() {
+        guard composerState.attachments.isEmpty, !isVoiceActive, canSubmitDraft(hasText: true) else { return }
+        pulsePhoneGlass(.entry)
     }
 
     var hasNonWhitespaceComposerTextForSubmit: Bool {
         composerState.hasNonWhitespaceDraft
             || (isComposerTextComposing && composerTextSubmitBridge.hasNonWhitespaceTextForSubmit())
-    }
-
-    var hasComposerContentForSubmit: Bool {
-        hasNonWhitespaceComposerTextForSubmit || !composerState.attachments.isEmpty
     }
 
     var composerTier: ComposerLayoutTier {
@@ -1312,6 +1307,7 @@ struct ComposerView: View {
                 onSkillAutocompleteDismiss: {
                     activeSkillQuery = nil
                 },
+                onFirstVisibleInput: animatesPhoneGlass ? phoneEditorBeganInput : nil,
                 onPasteImages: composerPasteImagesHandler,
                 onEditingStateChange: { editing in
                     if phoneKeyboardVisible == nil { onPadEditingChange?(editing) }
@@ -1359,11 +1355,7 @@ struct ComposerView: View {
                 guard newValue != composerState.draft else {
                     return
                 }
-                let wasEmpty = composerState.isEmpty
                 composerState.draft = newValue
-                if wasEmpty && composerState.hasNonWhitespaceDraft && canSubmitDraft && !isVoiceActive {
-                    pulsePhoneGlass(.entry)
-                }
                 composerTextSubmitBridge.latestInputRevision = composerState.contentRevision
                 clearVoiceTransientStatus()
             }

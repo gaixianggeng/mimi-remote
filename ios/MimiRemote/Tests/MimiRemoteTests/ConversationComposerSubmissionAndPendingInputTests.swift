@@ -1245,6 +1245,52 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(boundText, "真实用户输入", "保护期外的真实输入仍需立即写回草稿")
     }
 
+    func testPhoneEntryPulseStartsAtMarkedTextAndSkipsCommitAndRestore() {
+        var draft = ""
+        var pulses = 0
+        var view = makeComposerTextView(
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            focusRequestID: .constant(nil)
+        )
+        view.onFirstVisibleInput = { pulses += 1 }
+        let coordinator = view.makeCoordinator()
+        let editor = CommandSubmitTextView()
+        editor.text = "  "
+        coordinator.textViewDidChange(editor)
+        XCTAssertEqual(pulses, 0)
+
+        editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        coordinator.textViewDidChangeSelection(editor)
+        coordinator.textViewDidChange(editor)
+        XCTAssertTrue(editor.hasMarkedText)
+        XCTAssertEqual(pulses, 1)
+        XCTAssertEqual(draft, "  ", "拼音触发动效时不能写回未确认草稿")
+        editor.unmarkText()
+        editor.text = "你好"
+        coordinator.textViewDidChangeSelection(editor)
+        editor.text = "你好呀"
+        coordinator.textViewDidChange(editor)
+        XCTAssertEqual(pulses, 1)
+
+        editor.text = ""
+        coordinator.textViewDidChange(editor)
+        editor.text = "下一条"
+        coordinator.textViewDidChange(editor)
+        XCTAssertEqual(pulses, 2)
+
+        draft = "恢复草稿"
+        view.synchronize(editor, coordinator: coordinator)
+        editor.text = "恢复草稿后继续"
+        coordinator.textViewDidChange(editor)
+        XCTAssertEqual(pulses, 2)
+        coordinator.retireFromComposer()
+        editor.text = ""
+        coordinator.textViewDidChange(editor)
+        editor.text = "旧编辑器"
+        coordinator.textViewDidChange(editor)
+        XCTAssertEqual(pulses, 2)
+    }
+
     func testComposerCoordinatorCoalescesSkillQueryToLatestInput() async {
         var boundText = ""
         var focusRequestID: UUID?

@@ -1,15 +1,41 @@
 import SwiftUI
 
-/// 由编辑器的本地提交触发。恢复草稿、会话切换和网络回执都不应重播。
-struct PhoneComposerPulse: Equatable {
-    enum Kind { case entry, submit }
+/// 只让玻璃背景订阅事件，避免按压和关键帧使编辑器及会话重新布局。
+@Observable
+final class PhoneComposerPulse {
+    enum Kind { case entry, press, submit, cancel }
 
-    private(set) var kind: Kind = .entry
-    private var sequence = 0
+    struct Event: Equatable {
+        let kind: Kind
+        let followsPress: Bool
+        fileprivate let sequence: UInt
+    }
 
-    mutating func trigger(_ kind: Kind) {
-        self.kind = kind
-        sequence &+= 1
+    private(set) var event = Event(kind: .cancel, followsPress: false, sequence: 0)
+
+    func trigger(_ kind: Kind) {
+        if kind == .cancel && event.kind != .press { return }
+        event = Event(kind: kind, followsPress: event.kind == .press, sequence: event.sequence &+ 1)
+    }
+}
+
+/// 让系统 Button 继续判定点击和滑出取消。按下只给轮廓反馈，实际提交仍由原来的 action 处理。
+struct ComposerSubmitButtonStyle: ButtonStyle {
+    let reduceMotion: Bool
+    let pulse: PhoneComposerPulse?
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        let label = MimiPressButtonStyle(reduceMotion: reduceMotion).makeBody(configuration: configuration)
+        if let pulse {
+            label
+                .onChange(of: configuration.isPressed) { _, pressed in
+                    pulse.trigger(pressed ? .press : .cancel)
+                }
+                .onDisappear { pulse.trigger(.cancel) }
+        } else {
+            label
+        }
     }
 }
 
@@ -28,20 +54,29 @@ private struct PhoneComposerGlass: View {
             if reduceMotion {
                 surfaces(spacing: gap)
             } else {
-                KeyframeAnimator(initialValue: gap, trigger: pulse) { spacing in
+                let event = pulse.event
+                KeyframeAnimator(initialValue: gap, trigger: event) { spacing in
                     surfaces(spacing: spacing)
-                } keyframes: { _ in
-                    if pulse.kind == .submit {
-                        CubicKeyframe(gap + 3, duration: 0.054)
-                        CubicKeyframe(0.6, duration: 0.118)
-                        CubicKeyframe(1.2, duration: 0.072)
-                        CubicKeyframe(gap + 2, duration: 0.102)
-                        CubicKeyframe(gap - 0.55, duration: 0.081)
-                        CubicKeyframe(gap, duration: 0.093)
+                } keyframes: { current in
+                    // 长按结束后，KeyframeAnimator 会从初值重新起步。显式衔接按住的间距，
+                    // 滑出时才不会直接跳回静止位置。其余动作首帧即内收，打断回弹时不反向拉开。
+                    let held: CGFloat = 1.6
+                    let start = min(current, event.followsPress ? held : gap - 1.6)
+                    MoveKeyframe(start)
+                    if event.kind == .cancel {
+                        CubicKeyframe(gap, duration: 0.16, startVelocity: 0, endVelocity: 0)
+                    } else if event.kind == .press {
+                        CubicKeyframe(held, duration: 0.078, startVelocity: (held - start) * 19, endVelocity: 0)
                     } else {
-                        CubicKeyframe(1.8, duration: 0.11)
-                        CubicKeyframe(gap + 1.35, duration: 0.130)
-                        CubicKeyframe(gap, duration: 0.140)
+                        let sending = event.kind == .submit
+                        let contact: CGFloat = sending ? 0 : 0.55
+                        // 先直接向内，在贴合区停留，再用逐次收小的位移回弹。二次回摆仍高于融合阈值。
+                        CubicKeyframe(contact, duration: 0.072, startVelocity: (contact - start) * 21, endVelocity: 0)
+                        CubicKeyframe(sending ? 0.55 : 1.1, duration: sending ? 0.183 : 0.114, startVelocity: 0, endVelocity: 0)
+                        CubicKeyframe(gap + (sending ? 4.8 : 3.4), duration: sending ? 0.118 : 0.105, endVelocity: 0)
+                        CubicKeyframe(gap - (sending ? 1.35 : 1.0), duration: 0.100, endVelocity: 0)
+                        CubicKeyframe(gap + (sending ? 0.55 : 0.3), duration: 0.088, endVelocity: 0)
+                        CubicKeyframe(gap, duration: 0.090, endVelocity: 0)
                     }
                 }
             }
@@ -59,6 +94,8 @@ private struct PhoneComposerGlass: View {
                 .glassEffect(glass, in: .rect(cornerRadius: diameter / 2))
             button
         }
+        // 两侧玻璃分担约两成位移；图标、光标和点击区域保持原位。
+        .padding(.horizontal, (gap - spacing) * 0.22)
     }
 }
 
@@ -76,8 +113,12 @@ extension ComposerView {
         )
     }
 
+    var animatesPhoneGlass: Bool {
+        usesPhoneGlassDock && !reduceMotion && phoneDockSurface == .liquidGlass
+    }
+
     func pulsePhoneGlass(_ kind: PhoneComposerPulse.Kind) {
-        guard usesPhoneGlassDock, !reduceMotion, phoneDockSurface == .liquidGlass else { return }
+        guard animatesPhoneGlass else { return }
         phoneComposerPulse.trigger(kind)
     }
 

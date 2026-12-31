@@ -187,6 +187,27 @@ final class ComposerCapsuleTests: XCTestCase {
         }
     }
 
+    func testPhoneGlassPressCancelsWithoutCuttingOffASubmission() {
+        let pulse = PhoneComposerPulse()
+        pulse.trigger(.entry)
+        let first = pulse.event
+        pulse.trigger(.entry)
+        XCTAssertNotEqual(first, pulse.event, "删空后再次输入也能触发")
+        pulse.trigger(.press)
+        pulse.trigger(.cancel)
+        XCTAssertTrue(pulse.event.followsPress)
+        XCTAssertEqual(pulse.event.kind, .cancel)
+
+        pulse.trigger(.press)
+        pulse.trigger(.submit)
+        let sent = pulse.event
+        XCTAssertTrue(sent.followsPress)
+        pulse.trigger(.cancel)
+        XCTAssertEqual(pulse.event, sent, "发送按钮移除时的迟到松手不能打断回弹")
+        pulse.trigger(.submit)
+        XCTAssertFalse(pulse.event.followsPress, "键盘发送从静止或当前间距直接内收")
+    }
+
     func testPhoneSubmitClearsMultilineTextAndKeepsOnlyExistingGlassFocus() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)

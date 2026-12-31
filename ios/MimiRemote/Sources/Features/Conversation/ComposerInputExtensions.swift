@@ -1190,7 +1190,10 @@ extension ComposerView {
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .buttonStyle(ComposerSubmitButtonStyle(
+            reduceMotion: reduceMotion,
+            pulse: animatesPhoneGlass ? phoneComposerPulse : nil
+        ))
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!enabled)
         .accessibilityLabel(isGoalMode ? L10n.text("ui.send_target_task") : (composerState.voiceDraftNeedsReview ? L10n.text("ui.confirm_sending_voice_draft") : L10n.text("ui.send")))
