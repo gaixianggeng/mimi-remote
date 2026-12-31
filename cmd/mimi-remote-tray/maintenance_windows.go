@@ -603,13 +603,8 @@ func waitForTrayJobEmpty(
 	job windows.Handle,
 	iocp windows.Handle,
 	expectedKey uintptr,
-	killOnCancel bool,
-	boundedTimeout time.Duration,
+	deadline time.Time,
 ) error {
-	var deadline time.Time
-	if boundedTimeout > 0 {
-		deadline = time.Now().Add(boundedTimeout)
-	}
 	for {
 		active, err := queryTrayJobActiveProcesses(job)
 		if err != nil {
@@ -618,9 +613,8 @@ func waitForTrayJobEmpty(
 		if active == 0 {
 			return nil
 		}
-		if killOnCancel && ctx != nil && ctx.Err() != nil && deadline.IsZero() {
-			_ = windows.TerminateJobObject(job, 1)
-			deadline = time.Now().Add(trayJobPostTerminationTimeout)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		waitMs := uint32(trayJobPollIntervalMs)
 		if !deadline.IsZero() {
@@ -864,7 +858,7 @@ func runBoundTrayProcessWithMode(ctx context.Context, broker pinnedBrokerImage, 
 	}
 	if _, err := windows.ResumeThread(pi.Thread); err != nil {
 		_ = windows.TerminateJobObject(job, 1)
-		_ = waitForTrayJobEmpty(context.Background(), job, iocp, completionKey, false, trayJobPostTerminationTimeout)
+		_ = waitForTrayJobEmpty(context.Background(), job, iocp, completionKey, time.Now().Add(trayJobPostTerminationTimeout))
 		return nil, nil, -1, newMaintenanceError(maintenanceFailureLaunchFailed)
 	}
 
@@ -917,27 +911,28 @@ func runBoundTrayProcessWithMode(ctx context.Context, broker pinnedBrokerImage, 
 	if killOnCancel {
 		select {
 		case <-procDone:
-			jobErr = waitForTrayJobEmpty(ctx, job, iocp, completionKey, true, 0)
-			if ctx.Err() != nil {
-				ctxErr = ctx.Err()
-			}
+			// The broker may exit while a helper is still part of its job.
+			jobErr = waitForTrayJobEmpty(ctx, job, iocp, completionKey, time.Time{})
 		case <-ctx.Done():
-			ctxErr = ctx.Err()
-			_ = windows.TerminateJobObject(job, 1)
+			jobErr = ctx.Err()
+		}
+		ctxErr = ctx.Err()
+		if ctxErr != nil && jobErr != nil {
+			deadline := time.Now().Add(trayJobPostTerminationTimeout)
+			jobErr = terminateTrayJob(job, iocp, completionKey, deadline)
 			select {
 			case <-procDone:
-			case <-time.After(trayJobPostTerminationTimeout):
+			case <-time.After(time.Until(deadline)):
 				close(stopProcWait)
 				<-procDone
 			}
-			jobErr = waitForTrayJobEmpty(context.Background(), job, iocp, completionKey, false, trayJobPostTerminationTimeout)
 		}
 	} else {
 		// Interactive installer-maintenance modify must never be terminated
 		// mid-apply after stopping the managed service or starting an elevated
 		// firewall helper. Keep all directory/image pins held until ActiveProcesses==0.
 		<-procDone
-		jobErr = waitForTrayJobEmpty(context.Background(), job, iocp, completionKey, false, 0)
+		jobErr = waitForTrayJobEmpty(context.Background(), job, iocp, completionKey, time.Time{})
 	}
 
 	if jobErr != nil || procErr != nil {
@@ -947,6 +942,9 @@ func runBoundTrayProcessWithMode(ctx context.Context, broker pinnedBrokerImage, 
 	}
 	readWG.Wait()
 	if ctxErr != nil {
+		if procErr != nil || jobErr != nil {
+			ctxErr = errors.Join(ctxErr, procErr, jobErr)
+		}
 		return outBuf.Bytes(), errBuf.Bytes(), -1, ctxErr
 	}
 	if procErr != nil {
