@@ -223,8 +223,11 @@ function Observe-Tray {
         Save-WindowView $notice 'tray-unsigned'
         $decline = Wait-AppControl $app '^(No|否|OK|确定)($|\()'
         Invoke-AppControl $decline
-        $null = Wait-AppControl $app '^完成首次设置'
-        Write-Host 'Cancelled tray recovery and returned to the panel'
+        $recovery = Wait-AppControl $app '^下载正式安装包'
+        Save-WindowView $recovery 'tray-after-cancel'
+        $blocked = @($recovery.Window.FindAll($descendants,$all) | Where-Object { $_.Current.Name -match '^(启动服务|重新启动|运行诊断|诊断并修复|刷新状态)$' -and !$_.Current.IsOffscreen })
+        if ($blocked.Count -eq 0 -or @($blocked | Where-Object { $_.Current.IsEnabled }).Count -ne 0) { throw 'Runtime actions still enabled after rejection' }
+        Write-Host "Returned to recovery with $($blocked.Count) disabled actions"
     } finally { Close-DisposableApp $app }
 }
 function Invoke-Inspection($title, [scriptblock]$body) {
