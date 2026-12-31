@@ -179,6 +179,7 @@ extension ComposerView {
     @inline(never)
     func microphoneControlBox(standalone: Bool = false) -> AnyView {
         guard standalone else { return AnyView(voiceMicControl()) }
+        if usesPhoneGlassDock { return AnyView(voiceMicControl(standaloneDiameter: collapsedPhoneCardHeight)) }
         let tokens = themeStore.tokens(for: colorScheme)
         return AnyView(
             voiceMicControl(standaloneDiameter: collapsedPhoneCardHeight)

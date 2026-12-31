@@ -1437,7 +1437,7 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     let borderWidth: CGFloat
     var explicitResolvedSurface: ComposerCardResolvedSurface? = nil
     /// 宽档卡片放进 `GlassEffectContainer`，与顶栏胶囊同一套采样。
-    /// 手机集成底栏不包：那里的玻璃已经能折射正文，多一层容器会改掉现有效果。
+    /// 手机三段式输入栏由 PhoneComposerGlass 统一合成，单个控件不再嵌套容器。
     var presentsInGlassContainer: Bool = false
 
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
@@ -1604,10 +1604,16 @@ extension ComposerView {
         }
     }
 
+    var showsRunningControlRow: Bool {
+        guard showsTurnStopButton, let session = sessionStore.selectedSession,
+              sessionStore.supportsCodexThreadManagement(session) else { return false }
+        // 已启用的独立停止键表示本机可控。离线或追加时仍保留连接状态、投递和停止入口。
+        return !(usesPhoneGlassDock && primaryComposerAction == .stopCurrentReply && canInterruptSelectedSession)
+    }
+
     @ViewBuilder
     var composerStatusTray: some View {
-        if showsTurnStopButton,
-           let session = sessionStore.selectedSession, sessionStore.supportsCodexThreadManagement(session) {
+        if showsRunningControlRow {
             let statusLabel = Label(
                 canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
                 systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"

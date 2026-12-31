@@ -73,6 +73,7 @@ struct ComposerView: View {
     @State var activeVoiceTranscriptionContext: VoiceTranscriptionContext?
     @State var retryableVoiceTranscription: RetryableVoiceTranscription?
     @State var measuredComposerTextHeight: CGFloat = 0
+    @State var phoneComposerPulse = PhoneComposerPulse()
     @State var measuredPhoneComposerCardHeight: CGFloat = 0
     @State var isComposerTextComposing = false
     @State var isComposerTextEditing = false
@@ -1180,10 +1181,9 @@ struct ComposerView: View {
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             composerTextArea(tokens: tokens, singleLine: singleLine)
-            voiceReviewNotice
+            if !usesPhoneGlassDock { voiceReviewNotice }
         }
-        // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
-        .padding(.horizontal, singleLine ? 2 : PhoneComposerPresentation.expandedTextInset)
+        .padding(.horizontal, singleLine || usesPhoneGlassDock ? 2 : PhoneComposerPresentation.expandedTextInset)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
@@ -1339,11 +1339,11 @@ struct ComposerView: View {
                 // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
                 ComposerPromptLabel(
                     prompt: resolvedComposerPlaceholderText,
-                    allowsShortPrompt: singleLine && showsCollapsedPermissionWarning
+                    allowsShortPrompt: usesPhoneGlassDock || (singleLine && showsCollapsedPermissionWarning)
                 )
                     .font(themeStore.uiFont(size: composerInputSize))
                     .foregroundStyle(tokens.conversationTertiaryText)
-                    .lineLimit(singleLine ? 1 : nil)
+                    .lineLimit(singleLine || usesPhoneGlassDock ? 1 : nil)
                     .truncationMode(.tail)
                     .padding(.top, topInset)
                     .allowsHitTesting(false)
@@ -1359,7 +1359,11 @@ struct ComposerView: View {
                 guard newValue != composerState.draft else {
                     return
                 }
+                let wasEmpty = composerState.isEmpty
                 composerState.draft = newValue
+                if wasEmpty && composerState.hasNonWhitespaceDraft && canSubmitDraft && !isVoiceActive {
+                    pulsePhoneGlass(.entry)
+                }
                 composerTextSubmitBridge.latestInputRevision = composerState.contentRevision
                 clearVoiceTransientStatus()
             }
@@ -1463,8 +1467,7 @@ struct ComposerView: View {
     }
 
     var composerOptionsMenu: some View {
-        // 「选项」只管这条消息怎么跑：计划 / 目标，窄档再收进权限、投递方式和上下文（#835）。
-        // 模型固定在主工具栏；Skill 在中、宽档平铺，窄档进「+」。
+        // 三段式输入栏把模型、权限和上下文放在同一个菜单，避免占用第二排。
         Menu {
             if composerTurnSettingsPolicy == .unavailable {
                 Section {
@@ -1480,6 +1483,7 @@ struct ComposerView: View {
             }
 
             if composerTurnSettingsPolicy.allowsTurnSettingsEditing {
+                if usesPhoneGlassDock { phoneModelMenuItem }
                 if developerModeEnabled {
                     Button {
                         showsAdvancedOptionsSheet = true
@@ -1508,11 +1512,10 @@ struct ComposerView: View {
                 .accessibilityIdentifier("composer.mode.goal")
             }
 
-            // 窄档没有上下文行，权限按「怎么跑」的语义收进这里（#835 D3）；
-            // iPhone 标准宽度展开栏已直接外露权限胶囊，不再重复放进二级菜单。
+            // 经典展开栏已直接外露权限胶囊，不重复放进二级菜单。
             if usesNarrowComposerLayout,
                composerTurnSettingsPolicy.allowsTurnSettingsEditing,
-               !showsInlineNarrowPermissionControl {
+               !showsInlineNarrowPermissionControl || usesPhoneGlassDock {
                 Divider()
                 makePermissionMenu(presentsAsSubmenu: true)
             }
@@ -1525,9 +1528,11 @@ struct ComposerView: View {
             let selected = (composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected)
                 || composerState.isGoalModeSelected
             let tokens = themeStore.tokens(for: colorScheme)
-            Image(systemName: selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis")
+            let warning = usesPhoneGlassDock && showsCollapsedPermissionWarning
+            let symbol = selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis"
+            Image(systemName: warning ? ComposerPermissionMode.fullAccess.systemImage : symbol)
                 .font(themeStore.uiFont(size: 17, weight: .semibold))
-                .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
+                .foregroundStyle(warning ? permissionTint(for: .fullAccess) : (selected ? tokens.accent : tokens.conversationSecondaryText))
                 .composerCircle()
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
@@ -1542,6 +1547,7 @@ struct ComposerView: View {
 
     var composerOptionsAccessibilityValue: String {
         var values: [String] = []
+        if usesPhoneGlassDock && showsCollapsedPermissionWarning { values.append(permissionTitle) }
         if composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected {
             values.append(L10n.text("ui.planning_mode"))
         } else if composerState.isGoalModeSelected {

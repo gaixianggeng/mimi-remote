@@ -187,7 +187,34 @@ final class ComposerCapsuleTests: XCTestCase {
         }
     }
 
-    func testDesktopRunningSessionStaysSingleLineUntilExpandedAndKeepsUniformLockedModelSpacing() async throws {
+    func testPhoneSubmitClearsMultilineTextAndKeepsOnlyExistingGlassFocus() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let editor = CommandSubmitTextView(frame: CGRect(x: 0, y: 0, width: 250, height: 96))
+        host.view.addSubview(editor)
+        let bridge = ComposerTextSubmitBridge()
+        bridge.attach(editor)
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: true)
+        XCTAssertFalse(editor.isFirstResponder, "没有焦点时发送不能弹出键盘")
+
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("第一行\n第二行🧩")
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: true)
+        XCTAssertTrue(editor.isFirstResponder)
+        XCTAssertEqual(editor.selectedRange, NSRange(location: 0, length: 0))
+        editor.insertText("下一条")
+        XCTAssertEqual(editor.text, "下一条")
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: false)
+        XCTAssertFalse(editor.isFirstResponder)
+        XCTAssertEqual(editor.text, "")
+    }
+
+    func testDesktopRunningSessionKeepsAddButtonStableAndLockedModelAboveEditor() async throws {
         let suite = "DesktopRunningComposer.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -268,11 +295,11 @@ final class ComposerCapsuleTests: XCTestCase {
         XCTAssertTrue(idle.model.isEmpty)
 
         let expanded = try await renderComposer(keyboardVisible: true)
-        XCTAssertEqual(expanded.add.height, ConversationMetrics.hitTarget, accuracy: 1)
+        XCTAssertEqual(expanded.add.size.height, idle.add.height, accuracy: 1)
         XCTAssertGreaterThan(expanded.model.width, 52, "锁定模型控件应完整显示图标与模型标题")
-        XCTAssertEqual(expanded.model.minX - expanded.add.maxX, 4, accuracy: 1)
-        XCTAssertEqual(expanded.model.midY, expanded.add.midY, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、编辑器和工具栏")
+        XCTAssertEqual(expanded.add.minX, idle.add.minX, accuracy: 1)
+        XCTAssertLessThanOrEqual(expanded.model.maxY, expanded.add.minY + 1)
+        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、锁定模型和输入栏")
     }
 
     func testCollapsedComposerDiscoversTakeoverAndExpandsWhenComputerBecomesIdle() async throws {
@@ -301,6 +328,7 @@ final class ComposerCapsuleTests: XCTestCase {
             .environment(\.phoneConversationDetailIsActive, true)
             .environment(\.horizontalSizeClass, .compact)
         let host = UIHostingController(rootView: root)
+        host.safeAreaRegions = []
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 400)
         window.rootViewController = host
@@ -309,14 +337,17 @@ final class ComposerCapsuleTests: XCTestCase {
 
         func assertExpanded(_ expanded: Bool, line: UInt = #line) async throws {
             host.view.layoutIfNeeded()
-            let expected = expanded ? ConversationMetrics.hitTarget : ConversationMetrics.collapsedComposerHeight
+            // 是否出现状态托盘由整体高度判断。独立加号在所有状态都不应缩小。
+            let diameter = ConversationMetrics.collapsedComposerHeight
+            func hasTray() -> Bool { host.sizeThatFits(in: window.bounds.size).height > diameter + 1 }
             let deadline = ContinuousClock.now + .seconds(3)
-            while (store.claudeTakeoverSupport == nil || abs(add.triggerFrameInGlobal.height - expected) >= 1),
+            while (store.claudeTakeoverSupport == nil || !add.isRegistered || hasTray() != expanded),
                   ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
             XCTAssertEqual(store.claudeTakeoverSupport?.supported, true, line: line)
-            XCTAssertEqual(add.triggerFrameInGlobal.height, expected, accuracy: 1, line: line)
+            XCTAssertEqual(hasTray(), expanded, line: line)
+            XCTAssertEqual(add.triggerFrameInGlobal.height, diameter, accuracy: 1, line: line)
         }
 
         try await assertExpanded(false)

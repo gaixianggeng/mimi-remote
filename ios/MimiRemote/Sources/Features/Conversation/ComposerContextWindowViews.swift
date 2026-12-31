@@ -51,7 +51,7 @@ struct ContextWindowRemainingWedge: Shape {
 
 extension ComposerView {
     var showsContextWindowRingInToolbar: Bool {
-        ConversationLayout.composerShowsContextRing(tier: composerTier, availableWidth: availableWidth)
+        !usesPhoneGlassDock && ConversationLayout.composerShowsContextRing(tier: composerTier, availableWidth: availableWidth)
     }
 
     // 圆环、提示条和「选项」里的兜底都经 ComposerErasedControls.swift 的擦除边界接入，

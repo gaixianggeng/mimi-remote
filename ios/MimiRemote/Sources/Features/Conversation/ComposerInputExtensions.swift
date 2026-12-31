@@ -537,20 +537,25 @@ extension ComposerView {
 
     func phoneTrailingActionControl(standalone: Bool) -> some View {
         let action = phoneTrailingAction
+        let transition = AnyTransition.scale(scale: 0.85).combined(with: .opacity)
         return ZStack {
             switch action {
             case .voice:
                 microphoneControlBox(standalone: standalone)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .transition(transition)
             case .stop where standalone:
-                stopCurrentReplyButton(diameter: collapsedPhoneCardHeight)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                stopCurrentReplyButton(diameter: usesPhoneGlassDock ? 36 : collapsedPhoneCardHeight)
+                    .transition(transition)
+            case .send where usesPhoneGlassDock:
+                submitDraftButton(showLabels: false)
+                    .transition(transition)
             case .send, .stop:
                 submitControlBox()
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .transition(transition)
             }
         }
-        .animation(reduceMotion ? nil : composerMotionAnimation, value: action)
+        // 玻璃本身已经在回弹。旧图标应当立即消失，避免深浅相反的图标交叠。
+        .animation(reduceMotion || usesPhoneGlassDock ? nil : composerMotionAnimation, value: action)
     }
 
     func integratedPhoneComposerCard(tokens: ThemeTokens) -> some View {
@@ -561,6 +566,25 @@ extension ComposerView {
             draft: composerState,
             requiresAttention: phoneComposerNeedsAttention
         )
+        return phoneCardContents(tokens: tokens, singleLine: singleLine)
+            .tint(tokens.accent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 0, abs(measuredPhoneComposerCardHeight - height) > 0.5 {
+                    measuredPhoneComposerCardHeight = height
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func phoneCardContents(tokens: ThemeTokens, singleLine: Bool) -> some View {
+        if usesPhoneGlassDock {
+            glassPhoneComposerBox(tokens: tokens, idle: singleLine)
+        } else {
+            classicPhoneCard(tokens: tokens, singleLine: singleLine)
+        }
+    }
+
+    private func classicPhoneCard(tokens: ThemeTokens, singleLine: Bool) -> some View {
         let shape = RoundedRectangle(
             cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
@@ -614,14 +638,6 @@ extension ComposerView {
                 .padding(.leading, singleLine ? 0 : 4)
                 .padding(.bottom, singleLine ? 0 : 4)
         }
-        .tint(tokens.accent)
-        .onGeometryChange(for: CGFloat.self) { geometry in
-            geometry.size.height
-        } action: { height in
-            if height > 0, abs(measuredPhoneComposerCardHeight - height) > 0.5 {
-                measuredPhoneComposerCardHeight = height
-            }
-        }
         .animation(reduceMotion ? nil : composerMotionAnimation, value: singleLine)
     }
 
@@ -643,13 +659,13 @@ extension ComposerView {
                         .font(themeStore.uiFont(size: 19, weight: .medium))
                         .foregroundStyle(tokens.conversationPrimaryText)
                         .frame(width: anchorSize, height: anchorSize)
-                        .modifier(
-                            composerCardSurfaceModifier(
-                                shape: Circle(),
-                                tokens: tokens,
-                                ignoresVoiceAccentBorder: true
-                            )
-                        )
+                        .background {
+                            if !usesPhoneGlassDock {
+                                Color.clear.modifier(composerCardSurfaceModifier(
+                                    shape: Circle(), tokens: tokens, ignoresVoiceAccentBorder: true
+                                ))
+                            }
+                        }
                         .contentShape(Circle())
                 } else {
                     Image(systemName: "plus")
@@ -914,15 +930,14 @@ extension ComposerView {
 
     func resetPhoneComposerAfterSubmit() {
         guard usesNarrowComposerLayout else { return }
-        // takeDraftForSubmit 已清空稳定草稿；iPhone 不再移除编辑器，而是同步清空同一个
-        // UITextView 并回到一行。先清 UIKit 再失焦，防止旧正文被结束编辑回调写回。
+        // 先同步清空 UIKit 文本，避免结束编辑的回调写回旧草稿。玻璃输入栏保留原有焦点。
         composerTextExternalRevision += 1
-        composerTextSubmitBridge.resetTextAfterSubmit(to: composerState.draft)
+        composerTextSubmitBridge.resetTextAfterSubmit(to: composerState.draft, keepingFocus: usesPhoneGlassDock)
         measuredComposerTextHeight = 0
         activeSkillQuery = nil
-        if phoneKeyboardVisible != nil {
-            // iPhone 集成底栏发送后立刻收起键盘并收回单行胶囊。
-            composerTextSubmitBridge.resignFirstResponder()
+        if usesPhoneGlassDock {
+            pulsePhoneGlass(.submit)
+        } else if phoneKeyboardVisible != nil {
             isComposerTextEditing = false
         }
     }
@@ -1165,13 +1180,13 @@ extension ComposerView {
                 }
             }
             .foregroundStyle(foreground)
-            .frame(height: 44)
+            .frame(height: usesPhoneGlassDock ? collapsedPhoneCardHeight : 44)
             .padding(.horizontal, showLabels ? 18 : 0)
-            .frame(minWidth: 44)
+            .frame(minWidth: usesPhoneGlassDock ? collapsedPhoneCardHeight : 44)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(fill)
-                    .padding(4)
+                    .padding(usesPhoneGlassDock ? 5 : 4)
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
@@ -1196,7 +1211,8 @@ extension ComposerView {
                     .fill(tokens.inputBackground)
                     .frame(width: 11, height: 11)
             }
-            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .frame(minWidth: usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget,
+                   minHeight: usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
