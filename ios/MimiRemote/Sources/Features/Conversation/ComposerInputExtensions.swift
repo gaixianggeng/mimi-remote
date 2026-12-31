@@ -669,8 +669,10 @@ extension ComposerView {
         #endif
         .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
             let request = composerSkillRequest
+            let manualTarget = manualSkillInputTarget
+            let skills = enabledSkillShortcuts
             AddContentPanel(
-                skillShortcuts: enabledSkillShortcuts,
+                skillShortcuts: skills,
                 pluginShortcuts: installedPluginShortcuts,
                 capabilityErrorMessage: sessionStore.capabilityErrorMessage,
                 isRefreshingCapabilities: sessionStore.isRefreshingCapabilities,
@@ -687,7 +689,7 @@ extension ComposerView {
                 showsInteractivePromptShortcut: sessionStore.appStore.allowsA2UIArtifact
                     && RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
-                selectedSkillPaths: selectedSkillPaths,
+                selectedSkillPaths: selectedSkillPaths(in: skills),
                 onPickFile: {
                     presentFileImporter()
                 },
@@ -703,7 +705,7 @@ extension ComposerView {
                 },
                 onManualAddSkill: {
                     showsAddContentPanel = false
-                    showsManualSkillInputSheet = true
+                    presentManualSkillInput(for: manualTarget)
                 },
                 onPluginShortcut: { plugin in
                     composerState.insertPluginMention(plugin.presentationName)
@@ -937,11 +939,11 @@ extension ComposerView {
     func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
         switch item {
         case .skill(let name, let path):
-            let skills = enabledSkillShortcuts
-            let capability = skills.first { $0.path == path }
-                ?? (composerRuntimeProvider == "claude" ? nil : skills.first { $0.name == name })
             SkillAttachmentToken(
-                metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
+                metadata: SkillVisualMetadata(
+                    name: name, path: path, skills: enabledSkillShortcuts, allowsNameFallback: composerRuntimeProvider != "claude"
+                ),
+                isUnlisted: sessionStore.isUnlistedClaudeSkill(name: name, path: path, for: composerSkillRequest),
                 onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
                 onRemove: { removeAttachment(item, at: index) }
             )

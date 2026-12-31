@@ -39,6 +39,8 @@ final class ClaudeSkillCatalogTests: XCTestCase {
         await store.refreshClaudeSkills(current)
         let paths = store.conversationSkills(for: current).map(\.path)
         XCTAssertEqual(paths.count, 1)
+        let oldSkill = client.skill("claude", cwd: "/workspace/old")
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: oldSkill.name, path: oldSkill.path, for: current))
 
         let started = expectation(description: "forced refresh started")
         client.holdFirstRPC = started
@@ -47,16 +49,206 @@ final class ClaudeSkillCatalogTests: XCTestCase {
         let key = current.catalogKey
         XCTAssertNotNil(store.claudeSkillCatalogs[key]?.requestID)
         XCTAssertNil(store.claudeSkillCatalogs[key]?.errorMessage)
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: oldSkill.name, path: oldSkill.path, for: current))
         try XCTUnwrap(client.firstRPC).resume(throwing: URLError(.timedOut))
         await pending.value
 
         XCTAssertEqual(store.conversationSkills(for: current).map(\.path), paths)
         XCTAssertNil(store.claudeSkillCatalogs[key]?.requestID)
         XCTAssertFalse(try XCTUnwrap(store.claudeSkillCatalogs[key]?.errorMessage).isEmpty)
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: oldSkill.name, path: oldSkill.path, for: current))
         await store.refreshClaudeSkills(current, forceReload: true)
         XCTAssertEqual(client.rpcPaths.count, 3)
         XCTAssertNil(store.claudeSkillCatalogs[key]?.errorMessage)
         XCTAssertEqual(store.conversationSkills(for: current).map(\.path), paths)
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: oldSkill.name, path: oldSkill.path, for: current))
+    }
+
+    func testDraftSkillHintRequiresFreshNonemptyClaudeListAndCurrentSelection() async throws {
+        let client = SkillCatalogClient()
+        let store = makeStore(client)
+        let claude = session("claude")
+        let codex = session("codex", id: "other")
+        store.upsert(claude)
+        store.upsert(codex)
+        select(claude, in: store)
+        let current = try request(store, for: claude)
+        let key = current.catalogKey
+        let selected = client.skill("claude")
+        let sameName = client.skill("claude", cwd: "/workspace/other")
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+        await store.refreshClaudeSkills(current)
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: sameName.name, path: sameName.path, for: current))
+
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: selected.name.uppercased(), path: selected.path, for: current))
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: "manual", path: selected.path, for: current))
+
+        let original = try XCTUnwrap(store.claudeSkillCatalogs[key]?.snapshot)
+        store.claudeSkillCatalogs[key]?.snapshot = ClaudeSkillSnapshot(
+            canonicalCWD: original.canonicalCWD, skills: [], loadedAt: Date()
+        )
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+        store.claudeSkillCatalogs[key]?.snapshot = ClaudeSkillSnapshot(
+            canonicalCWD: original.canonicalCWD, skills: [sameName], loadedAt: .distantPast
+        )
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+        store.claudeSkillCatalogs[key]?.snapshot = ClaudeSkillSnapshot(
+            canonicalCWD: original.canonicalCWD, skills: [sameName], loadedAt: Date()
+        )
+        XCTAssertTrue(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+        store.claudeSkillCatalogs[key]?.snapshot = original
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: selected.name, path: selected.path, for: current))
+
+        select(codex, in: store)
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: sameName.name, path: sameName.path, for: current))
+        let other = try request(store, for: codex)
+        XCTAssertFalse(store.isUnlistedClaudeSkill(name: sameName.name, path: sameName.path, for: other))
+    }
+
+    func testClaudeManualSkillKeepsNameAndPathThroughSelectionAndSend() throws {
+        let path = "/workspace/.claude/skills/build/SKILL.md"
+        let skill = SkillCapability(name: "build", description: "Run build", scope: "repo", path: path, enabled: true)
+        let manual = CodexAppServerUserInput.skill(name: "Build", path: path)
+        let otherPath = "/other/.claude/skills/build/SKILL.md"
+        let other = CodexAppServerUserInput.skill(name: skill.name, path: otherPath)
+        var state = ComposerState()
+        state.draft = "check"
+        state.addManualSkill(manual)
+        state.addManualSkill(other)
+        XCTAssertTrue(state.selectedSkillPaths(in: [skill], requiresExactName: true).isEmpty)
+        XCTAssertNil(state.skillAttachmentIndex(for: skill, requiresExactName: true))
+        XCTAssertFalse(skill.matchesAttachment(name: "Build", path: path, requiresExactName: true))
+        let metadata = SkillVisualMetadata(name: "Build", path: path, skills: [skill], allowsNameFallback: false)
+        XCTAssertEqual(metadata.displayName, "Build")
+        XCTAssertNil(metadata.description)
+        XCTAssertEqual(SkillVisualMetadata(
+            name: skill.name, path: path, skills: [skill], allowsNameFallback: false
+        ).description, "Run build")
+        XCTAssertNil(SkillVisualMetadata(
+            name: skill.name, path: otherPath, skills: [skill], allowsNameFallback: false
+        ).description)
+
+        state.addAttachment(.skill(name: skill.name, path: path))
+        XCTAssertEqual(state.selectedSkillCount(requiresExactName: true), 3)
+        XCTAssertEqual(state.selectedSkillPaths(in: [skill], requiresExactName: true), [path])
+        let selected = try XCTUnwrap(state.skillAttachmentIndex(for: skill, requiresExactName: true))
+        XCTAssertEqual(selected, 2)
+        state.removeAttachment(at: selected)
+        XCTAssertEqual(state.attachments, [manual, other])
+        let submitted = try XCTUnwrap(state.takeDraftForSubmit(isLoading: false))
+        XCTAssertEqual(submitted.payload.input, [.text("check"), manual, other])
+        let firstSkill = try XCTUnwrap(submitted.payload.input.dropFirst().first)
+        XCTAssertEqual(firstSkill.jsonValue, .object([
+            "type": .string("skill"), "name": .string("Build"), "path": .string(path)
+        ]))
+    }
+
+    func testManualSkillRequestRejectsChangedSelectionDirectoryRuntimeAndReopenedSheet() {
+        let store = makeStore(SkillCatalogClient())
+        let first = session("claude")
+        let second = session("claude", id: "second")
+        store.upsert(first)
+        store.upsert(second)
+        select(first, in: store)
+        func target(_ runtime: String = "claude", cwd: String? = "/workspace/link") -> ManualSkillInputRequest.Target {
+            .init(selection: store.currentSelectionLease(), runtimeProvider: runtime, cwd: cwd)
+        }
+        let request = ManualSkillInputRequest(target: target())
+        XCTAssertTrue(request.accepts(target(), presentedID: request.id))
+        XCTAssertFalse(request.accepts(target("codex"), presentedID: request.id))
+        XCTAssertFalse(request.accepts(target(cwd: "/other"), presentedID: request.id))
+        XCTAssertFalse(request.accepts(nil, presentedID: request.id))
+        XCTAssertFalse(request.accepts(target(), presentedID: nil))
+        let reopened = ManualSkillInputRequest(target: target())
+        XCTAssertFalse(request.accepts(target(), presentedID: reopened.id))
+
+        store.commitSelection(projectID: second.projectID, sessionID: second.id, reason: .notification)
+        XCTAssertFalse(request.accepts(target(), presentedID: request.id))
+        select(first, in: store)
+        XCTAssertFalse(request.accepts(target(), presentedID: request.id))
+
+        // 没有可用目录时仍允许手填。
+        let manual = ManualSkillInputRequest(target: target(cwd: nil))
+        XCTAssertTrue(manual.accepts(target(cwd: nil), presentedID: manual.id))
+    }
+
+    func testSkillCardDescribesAttachmentWithoutClaimingInvocationInEitherLanguage() {
+        let skill = SkillCapability(
+            name: "build", description: "Run build", scope: "repo",
+            path: "/workspace/.claude/skills/build/SKILL.md", enabled: true, displayName: "Build project"
+        )
+        let manual = SkillVisualMetadata(name: "Build", path: skill.path, skills: [skill], allowsNameFallback: false)
+        let listed = SkillVisualMetadata(capability: skill)
+        XCTAssertEqual(manual.messageDetail, L10n.text("ui.skill_attachment"))
+        XCTAssertEqual(manual.messageAccessibilityLabel, L10n.format("ui.skill_attachment_value", "Build"))
+        XCTAssertEqual(listed.messageDetail, "Run build")
+        XCTAssertEqual(listed.messageAccessibilityLabel, L10n.format("ui.skill_attachment_value", "Build project"))
+
+        for (language, detail, label) in [
+            (AppLanguage.english, "Skill attachment", "Skill attachment, Build"),
+            (AppLanguage.simplifiedChinese, "技能附件", "技能附件 Build")
+        ] {
+            XCTAssertEqual(L10n.text("ui.skill_attachment", language: language), detail)
+            let template = L10n.text("ui.skill_attachment_value", language: language)
+            XCTAssertEqual(L10n.formatTemplate(template, arguments: [manual.displayName]), label)
+        }
+    }
+
+    func testRefreshedClaudeSkillRequiresMatchingNameAndPathWhileCodexKeepsPathSelection() {
+        let path = "/workspace/skills/build/SKILL.md"
+        let old = SkillCapability(name: "Build", description: nil, scope: "repo", path: path, enabled: true)
+        let fresh = SkillCapability(name: "build", description: "Current", scope: "repo", path: path, enabled: true)
+        var state = ComposerState()
+        state.addAttachment(.skill(name: old.name, path: path))
+        XCTAssertEqual(state.selectedSkillPaths(in: [old], requiresExactName: true), [path])
+        XCTAssertTrue(state.selectedSkillPaths(in: [fresh], requiresExactName: true).isEmpty)
+        XCTAssertFalse(fresh.matchesAttachment(name: old.name, path: old.path, requiresExactName: true))
+        XCTAssertTrue(fresh.matchesAttachment(name: old.name, path: old.path, requiresExactName: false))
+        XCTAssertEqual(state.selectedSkillPaths(in: [fresh], requiresExactName: false), [path])
+        XCTAssertEqual(state.skillAttachmentIndex(for: fresh, requiresExactName: false), 0)
+        XCTAssertEqual(SkillVisualMetadata(
+            name: old.name, path: path, skills: [fresh], allowsNameFallback: true
+        ).description, "Current")
+        XCTAssertEqual(SkillVisualMetadata(
+            name: fresh.name, path: "/other/SKILL.md", skills: [fresh], allowsNameFallback: true
+        ).description, "Current")
+        XCTAssertEqual(state.attachments, [.skill(name: old.name, path: path)])
+    }
+
+    func testManualSkillOnlySkipsExactNewDuplicatesAndKeepsRestoredDraft() {
+        var state = ComposerState()
+        let skill = CodexAppServerUserInput.skill(name: "build", path: "/a/SKILL.md")
+        state.addManualSkill(skill)
+        state.addManualSkill(skill)
+        XCTAssertEqual(state.attachments, [skill])
+        state.restoreDraftSnapshot(ComposerDraftSnapshot(
+            text: "keep", attachments: [skill, skill], voiceDraftNeedsReview: false
+        ))
+        state.addManualSkill(skill)
+        let sameName = CodexAppServerUserInput.skill(name: "build", path: "/b/SKILL.md")
+        let samePath = CodexAppServerUserInput.skill(name: "Build", path: "/a/SKILL.md")
+        state.addManualSkill(sameName)
+        state.addManualSkill(samePath)
+        XCTAssertEqual(state.attachments, [skill, skill, sameName, samePath])
+        XCTAssertEqual(state.draft, "keep")
+        XCTAssertEqual(state.selectedSkillCount(requiresExactName: true), 3)
+        XCTAssertEqual(state.selectedSkillCount(requiresExactName: false), 2)
+    }
+
+    func testSkillSearchCanBeClearedAfterRefreshShrinksCatalogFromEightToSeven() {
+        let skills = (1...8).map { index in
+            SkillCapability(name: "tool-\(index)", description: nil, scope: "repo",
+                            path: "/skills/tool-\(index)/SKILL.md", enabled: true)
+        }
+        let query = "tool-8"
+        XCTAssertTrue(SkillSelectionContent.showsSearchField(skillCount: skills.count, searchText: ""))
+        XCTAssertEqual(SkillSelectionContent.filteredSkills(skills, searchText: query), [skills[7]])
+        let refreshed = Array(skills.dropLast())
+        XCTAssertTrue(SkillSelectionContent.filteredSkills(refreshed, searchText: query).isEmpty)
+        XCTAssertTrue(SkillSelectionContent.showsSearchField(skillCount: refreshed.count, searchText: query))
+        XCTAssertEqual(SkillSelectionContent.filteredSkills(refreshed, searchText: ""), refreshed)
+        XCTAssertFalse(SkillSelectionContent.showsSearchField(skillCount: refreshed.count, searchText: ""))
     }
 
     func testLateClaudeFailureCannotFinishNewSelectionAtSamePath() async throws {

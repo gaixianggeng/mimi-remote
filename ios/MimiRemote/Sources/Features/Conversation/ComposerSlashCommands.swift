@@ -37,8 +37,10 @@ extension ComposerView {
 
     var autocompleteSuggestions: [ComposerAutocompleteSuggestion] {
         guard let activeSkillQuery else { return [] }
-        let skills = enabledSkillShortcuts
-            .filter { !selectedSkillPaths.contains($0.path) }
+        let available = enabledSkillShortcuts
+        let selected = selectedSkillPaths(in: available)
+        let skills = available
+            .filter { !selected.contains($0.path) }
             .map(ComposerAutocompleteSuggestion.skill)
         switch activeSkillQuery.trigger {
         case .skill:
@@ -114,6 +116,22 @@ extension ComposerView {
         return commands
     }
 
+    var manualSkillInputTarget: ManualSkillInputRequest.Target? {
+        // 手动添加不依赖目录可用性。切换会话尚未恢复草稿时，不能接收旧弹层的输入。
+        guard activeComposerDraftScope == currentComposerDraftScope,
+              RuntimeFeatureSupport.supportsSkills(for: composerRuntimeProvider) else { return nil }
+        return .init(
+            selection: sessionStore.currentSelectionLease(),
+            runtimeProvider: composerRuntimeProvider,
+            cwd: permissionProfileCWD
+        )
+    }
+
+    func presentManualSkillInput(for target: ManualSkillInputRequest.Target?) {
+        guard let target, target == manualSkillInputTarget else { return }
+        manualSkillInputRequest = ManualSkillInputRequest(target: target)
+    }
+
     var composerSkillRequest: ConversationSkillRequest? {
         let scope = sessionStore.conversationSkillScope(
             for: sessionStore.selectedSession,
@@ -144,7 +162,9 @@ extension ComposerView {
 
     func canSelectCatalogSkill(_ skill: SkillCapability, from request: ConversationSkillRequest?) -> Bool {
         guard let request, request == composerSkillRequest else { return false }
-        return enabledSkillShortcuts.contains { $0.path == skill.path }
+        return enabledSkillShortcuts.contains {
+            $0.matchesAttachment(name: skill.name, path: skill.path, requiresExactName: request.scope.runtimeProvider == "claude")
+        }
     }
 
     var claudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogKey? {

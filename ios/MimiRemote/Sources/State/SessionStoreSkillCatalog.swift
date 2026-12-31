@@ -1,5 +1,12 @@
 import Foundation
 
+extension SkillCapability {
+    // Claude 按附件里的名称执行命令，大小写也要与目录一致。Codex 保留按路径选择的行为。
+    func matchesAttachment(name: String, path: String, requiresExactName: Bool) -> Bool {
+        self.path == path && (!requiresExactName || self.name == name)
+    }
+}
+
 struct CapabilityListOrigin: Hashable {
     let hostScope: HostScope
     let cwd: String?
@@ -110,6 +117,19 @@ extension SessionStore {
         }
         guard capabilityListOrigin == CapabilityListOrigin(hostScope: scope.hostScope, cwd: scope.cwd) else { return [] }
         return capabilityList?.skills ?? []
+    }
+
+    func isUnlistedClaudeSkill(name: String, path: String, for request: ConversationSkillRequest?) -> Bool {
+        // 旧通道可能返回空目录。仅提示当前可选列表的差异，不判断手动添加的技能能否执行。
+        guard let request, request.scope.runtimeProvider == "claude",
+              isCurrentConversationSkillRequest(request),
+              let catalog = claudeSkillCatalogs[request.catalogKey],
+              catalog.acceptedRequest == request, catalog.requestID == nil, catalog.errorMessage == nil,
+              let snapshot = catalog.snapshot, snapshot.isFresh,
+              snapshot.skills.contains(where: \.enabled) else { return false }
+        return !snapshot.skills.contains {
+            $0.enabled && $0.matchesAttachment(name: name, path: path, requiresExactName: true)
+        }
     }
 
     func refreshClaudeSkills(_ request: ConversationSkillRequest, forceReload: Bool = false) async {

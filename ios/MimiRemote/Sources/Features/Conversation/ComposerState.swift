@@ -39,6 +39,21 @@ enum ComposerDraftScopeKey: Hashable {
 
 }
 
+struct ManualSkillInputRequest: Identifiable {
+    struct Target: Equatable {
+        let selection: SessionSelectionLease
+        let runtimeProvider: String
+        let cwd: String?
+    }
+
+    let id = UUID()
+    let target: Target
+
+    func accepts(_ current: Target?, presentedID: UUID?) -> Bool {
+        id == presentedID && target == current
+    }
+}
+
 struct ComposerTransientSelectionCheckpoint {
     let instanceID: UUID
     let scopeRevision: UInt64
@@ -1202,6 +1217,40 @@ struct ComposerState {
 
     mutating func addAttachment(_ input: CodexAppServerUserInput) {
         attachments.append(input)
+    }
+
+    mutating func addManualSkill(_ input: CodexAppServerUserInput) {
+        guard case .skill = input, !attachments.contains(input) else { return }
+        addAttachment(input)
+    }
+
+    func skillAttachmentIndex(for skill: SkillCapability, requiresExactName: Bool) -> Int? {
+        attachments.firstIndex { input in
+            guard case .skill(let name, let path) = input else { return false }
+            return skill.matchesAttachment(name: name, path: path, requiresExactName: requiresExactName)
+        }
+    }
+
+    func selectedSkillPaths(in catalog: [SkillCapability], requiresExactName: Bool) -> Set<String> {
+        // 选择面板按路径标记行。Claude 先核对名称，避免手填项勾选同路径的另一条命令。
+        Set(catalog.compactMap { skill -> String? in
+            guard skillAttachmentIndex(for: skill, requiresExactName: requiresExactName) != nil else { return nil }
+            return skill.path
+        })
+    }
+
+    func selectedSkillCount(requiresExactName: Bool) -> Int {
+        if requiresExactName {
+            let skills = attachments.filter { input in
+                if case .skill = input { return true }
+                return false
+            }
+            return Set(skills).count
+        }
+        return Set(attachments.compactMap { input -> String? in
+            guard case .skill(_, let path) = input else { return nil }
+            return path
+        }).count
     }
 
     mutating func removeAttachment(id: CodexAppServerUserInput.ID) {

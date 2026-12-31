@@ -554,10 +554,10 @@ struct ConversationMessageContent: View {
     private func userPayloadAccessories(style: MarkdownStyle) -> some View {
         ForEach(payloadSkillItems) { item in
             if case .skill(let name, let path) = item {
-                let capability = skills.first { $0.path == path }
-                    ?? (allowsSkillNameFallback ? skills.first { $0.name == name } : nil)
                 SkillInvocationCard(
-                    metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
+                    metadata: SkillVisualMetadata(
+                        name: name, path: path, skills: skills, allowsNameFallback: allowsSkillNameFallback
+                    ),
                     sendStatus: message.sendStatus,
                     // 浅色用户气泡是中性浅底，必须使用主题深色文字；
                     // 只有深色主题继续使用原有的高对比白字样式。

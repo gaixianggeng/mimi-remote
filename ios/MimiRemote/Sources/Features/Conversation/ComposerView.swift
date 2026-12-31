@@ -57,7 +57,7 @@ struct ComposerView: View {
     @State var showsAddContentPanel = false
     @State var showsSkillPicker = false
     @State var showsModelGridPicker = false
-    @State var showsManualSkillInputSheet = false
+    @State var manualSkillInputRequest: ManualSkillInputRequest?
     @State var showsAdvancedOptionsSheet = false
     @State var previewingAttachment: CodexAppServerUserInput?
     @State var goalEditor: ThreadGoalEditorDraft?
@@ -273,9 +273,15 @@ struct ComposerView: View {
     /// 输入区发起的弹窗、全屏相机、文件选择和确认框。
     func composerPresentations(_ content: AnyView) -> some View {
         content
-        .sheet(isPresented: $showsManualSkillInputSheet) {
+        .onChange(of: manualSkillInputTarget) { _, target in
+            if let request = manualSkillInputRequest, request.target != target {
+                manualSkillInputRequest = nil
+            }
+        }
+        .sheet(item: $manualSkillInputRequest) { request in
             ManualSkillInputSheet { input in
-                composerState.addAttachment(input)
+                guard request.accepts(manualSkillInputTarget, presentedID: manualSkillInputRequest?.id) else { return }
+                composerState.addManualSkill(input)
             }
         }
         .sheet(isPresented: $showsAdvancedOptionsSheet) {
@@ -1624,7 +1630,8 @@ struct ComposerView: View {
     }
 
     var skillPickerButton: some View {
-        Button {
+        let selectedCount = composerState.selectedSkillCount(requiresExactName: composerRuntimeProvider == "claude")
+        return Button {
             showsSkillPicker.toggle()
         } label: {
             let tokens = themeStore.tokens(for: colorScheme)
@@ -1633,22 +1640,24 @@ struct ComposerView: View {
                 Text(verbatim: "Skill")
             }
             .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-            .foregroundStyle(selectedSkillPaths.isEmpty ? tokens.conversationPrimaryText : tokens.accent)
+            .foregroundStyle(selectedCount == 0 ? tokens.conversationPrimaryText : tokens.accent)
             .composerCapsule()
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.select_skill"))
-        .accessibilityValue(selectedSkillPaths.isEmpty ? L10n.text("ui.not_selected") : L10n.plural("ui.skills_selected_count", count: selectedSkillPaths.count))
+        .accessibilityValue(selectedCount == 0 ? L10n.text("ui.not_selected") : L10n.plural("ui.skills_selected_count", count: selectedCount))
         .accessibilityIdentifier("composer.skill")
         .help(L10n.text("ui.select_skill_or_type_in_the_input_box"))
         .popover(isPresented: $showsSkillPicker, arrowEdge: .bottom) {
             let request = composerSkillRequest
+            let manualTarget = manualSkillInputTarget
             let catalog = composerClaudeSkillCatalog
+            let skills = enabledSkillShortcuts
             SkillPickerPanel(
-                skills: enabledSkillShortcuts,
-                selectedPaths: selectedSkillPaths,
+                skills: skills,
+                selectedPaths: selectedSkillPaths(in: skills),
                 errorMessage: catalog == nil ? sessionStore.capabilityErrorMessage : catalog?.errorMessage,
                 isRefreshing: catalog == nil ? sessionStore.isRefreshingCapabilities : catalog?.requestID != nil,
                 onToggle: { skill in
@@ -1662,7 +1671,7 @@ struct ComposerView: View {
                 onManualAdd: {
                     showsSkillPicker = false
                     DispatchQueue.main.async {
-                        showsManualSkillInputSheet = true
+                        presentManualSkillInput(for: manualTarget)
                     }
                 },
                 onDone: {
@@ -1698,15 +1707,12 @@ struct ComposerView: View {
             }
     }
 
-    var selectedSkillPaths: Set<String> {
-        Set(composerState.attachments.compactMap { item in
-            guard case .skill(_, let path) = item else { return nil }
-            return path
-        })
+    func selectedSkillPaths(in skills: [SkillCapability]) -> Set<String> {
+        composerState.selectedSkillPaths(in: skills, requiresExactName: composerRuntimeProvider == "claude")
     }
 
     func addSkillAttachment(_ skill: SkillCapability, closesPanel: Bool = true) {
-        guard !selectedSkillPaths.contains(skill.path) else {
+        guard composerState.skillAttachmentIndex(for: skill, requiresExactName: composerRuntimeProvider == "claude") == nil else {
             if closesPanel {
                 showsAddContentPanel = false
             }
@@ -1721,10 +1727,7 @@ struct ComposerView: View {
     }
 
     func toggleSkillAttachment(_ skill: SkillCapability) {
-        if let index = composerState.attachments.firstIndex(where: { item in
-            guard case .skill(_, let path) = item else { return false }
-            return path == skill.path
-        }) {
+        if let index = composerState.skillAttachmentIndex(for: skill, requiresExactName: composerRuntimeProvider == "claude") {
             composerState.removeAttachment(at: index)
             UISelectionFeedbackGenerator().selectionChanged()
         } else {

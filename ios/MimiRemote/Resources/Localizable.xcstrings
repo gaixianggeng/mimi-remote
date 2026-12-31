@@ -20473,23 +20473,6 @@
         }
       }
     },
-    "ui.has_been_called_with_this_round": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Called during this turn"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已在本回合调用"
-          }
-        }
-      }
-    },
     "ui.headless_no_quota_percentage_yet": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -30625,13 +30608,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Once selected, it will be sent with the message as a structured capability."
+            "value": "Sent with your message"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "选择后会作为结构化能力随消息发送"
+            "value": "随消息发送"
           }
         }
       }
@@ -45454,6 +45437,40 @@
         }
       }
     },
+    "ui.skill_attachment": {
+      "comment": "Fallback for a skill attached to a message, regardless of execution status.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能附件"
+          }
+        }
+      }
+    },
+    "ui.skill_attachment_value": {
+      "comment": "VoiceOver label for an attached skill. %@ is the display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill attachment, %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能附件 %@"
+          }
+        }
+      }
+    },
     "ui.skill_name": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -45488,19 +45505,19 @@
         }
       }
     },
-    "ui.skill_value_has_been_called": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+    "ui.skill_not_listed": {
+      "comment": "The current picker does not list this attached skill. It may still be usable.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Skill %@ called"
+            "value": "Not listed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已调用 Skill %@"
+            "value": "未在列表中"
           }
         }
       }
