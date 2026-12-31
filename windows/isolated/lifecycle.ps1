@@ -352,6 +352,32 @@ foreach ($program in @($native,$legacy,$exe,(Join-Path $install 'mimi-agent-host
     Assert-DesktopIdle $program
 }
 Report 'Uninstall removed binaries, tasks, shortcuts, processes and listener'
+Report 'Begin independent wizard check'
+Invoke-Installer $old 'Prepare wizard baseline'
+Assert-Install 'Prepare wizard baseline' '1.3.0'
+Start-LegacyTray
+$wizard = Join-Path $PSScriptRoot 'wizard.ps1'
+$reader = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$gui = Start-Process -FilePath $new -ArgumentList '/SP- /NORESTART /MERGETASKS=!lanfirewall,!confirmworkspace' -PassThru
+$points = & $reader -NoLogo -NoProfile -NonInteractive -File $wizard -Installer $gui.Id 2>$null
+$completed = $LASTEXITCODE -eq 0
+foreach ($item in $points) {
+    if ($item -match '^(Observed setup |Clicked visible control )' -and $item -match '^[A-Za-z0-9_ ,;:()./-]{1,130}$') { Report "Wizard $item" }
+}
+if (!$completed -or !$gui.HasExited -or $gui.ExitCode -ne 0 -or $points -notcontains 'Observed setup complete') { throw 'Wizard incomplete' }
+Assert-Install 'After wizard' '1.3.1-acceptance'
+Assert-DesktopIdle $legacy
+Assert-NativePayload
+$launched = Await 'post-install app visible' { Get-DesktopIds $native }
+$null = Await-NativeWindow $launched $true
+if (@(Get-DesktopIds $native).Count -ne 1) { throw 'Extra desktop processes' }
+Report 'Post-install app opened and stayed unique'
+Assert-Shortcut $menuLink $native ''
+$unins = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe')
+if ($unins.Count -ne 1) { throw 'Unexpected removal count' }
+Invoke-Installer $unins[0].FullName 'Remove wizard install' -Uninstall
+Assert-DesktopIdle $native
+Assert-Profile
 Report 'All acceptance stages complete'
 } catch {
     $category = $_.Exception.GetType().Name
