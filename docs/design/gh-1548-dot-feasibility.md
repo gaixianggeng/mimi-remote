@@ -60,7 +60,7 @@ python3 -I -B scripts/test-dot-codex.py
 离线复现时，以下测试使用进程内模拟订阅端，无需登录。
 
 ```sh
-go test ./internal/httpapi -count=1 -run '^TestDot(DialogGateway|GatewayRoundTrip|ProbeSeparatesPrivateAndLoopbackCallbacks|ReadOnlyMessages)$' -v
+go test ./internal/httpapi -count=1 -run '^TestDot(DialogGateway|GatewayRoundTrip|ProbeSeparatesPrivateAndLoopbackCallbacks|ReadOnlyMessages|InboxChecks)$' -v
 ```
 
 手动联调入口为 `TestDotEventsProbe`，普通测试默认跳过。仅在隔离的临时 HOME 下运行已编译的测试二进制。使用 `-dot-loopback` 指定测试客户端的回调端口，或者指定 `-dot-private` 只开放临时私有 Unix socket。两种方式互斥。私人模式仅面向单用户专用的 Secure MCP Tunnel，禁止挂载到共享或公网服务。默认只直连经过地址检查的 OpenAI HTTPS 回调，禁止重定向。若本机使用代理的模拟地址，测试可显式用 `-dot-https-proxy-port` 指定可信的本机 CONNECT 代理端口。这个选项将地址解析交给代理，保留域名限制和 TLS 认证，仅限隔离测试。生产实现应按官方要求在连接时校验并绑定目标公网地址。默认首个有效订阅触发一条合成消息。另加 `-dot-dialog` 可选择同一次订阅下的三轮实验。进程退出即停止服务。未实现多用户授权、持久化和续订。
@@ -122,6 +122,30 @@ go test ./internal/httpapi -count=1 -run '^TestDot(DialogGateway|GatewayRoundTri
 两次真实探针都把成功查询列为验收要求，均因查询失败而返回 **FAIL**。可独立确认新建、回传和跨轮追问成功。[官方任务说明](https://learn.chatgpt.com/docs/dots/tasks-and-memory#assigned-work)提到可以接续已有本地任务。这次 Dot 在授权判断阶段就停止，没有验证另行授权后能否检索所有本地任务。实验也没有向 Dot 提供一个可以任意查询本地对话的 MCP 工具。
 
 手动复测需单独创建与用例匹配的合成会话，并保持其运行。三轮测试用 `-dot-dialog -dot-active-label <合成正文标记>`，单轮补测用 `-dot-title-label <合成标题后缀>`。二者互斥，均需选用上文的一种回调模式。仅传六位合成数字，不传凭据。这些参数仅用于预期结果比对。用本机代理和模拟接收方测试时，曾遇到撤订后关闭服务超时。将关闭等待时间调到覆盖首次读请求头的超时后，三轮对照连续三次通过，最终版本的两种对照也均通过。
+
+## 从用户体验评估查询进度
+
+**建议优先保留原生任务列表，把 Dot 作为可选的异步助手。** 用户只想知道哪些任务在跑时，先展示 Mimi 能直接核实的状态和更新时间。用户问“做到哪一步、缺什么、需要我处理吗”时，再按授权让 Dot 解释选中任务的进展，回复可跳回对应会话。
+
+### 现有体验与等待成本
+
+从现有 iOS 源码核对，用户可以在[会话库中按工作区和运行状态筛选](../../ios/MimiRemote/Sources/Features/Shell/CompactBottomDockBar.swift)，在[列表](../../ios/MimiRemote/Sources/Features/Sessions/SessionListView.swift)看到进行中和待处理分组，进会话查看[当下阶段](../../ios/MimiRemote/Sources/Features/Conversation/Timeline/ConversationLiveStatus.swift)。有结构化进度数据时还可以展开进度卡片。桌面会话的[状态探测](../../ios/MimiRemote/Sources/State/SessionStoreDesktopStatus.swift)会按候选项分批更新。实际界面速度和查找耗时尚未在真机上测量，列表也不能保证覆盖桌面上的每个任务。
+
+前几轮有完整记录的 8 次云端回写，按上表时间计算，发出到 Dot 读取的中位数为 41 秒，发出到原会话收到回信的中位数为 56 秒，范围 19 至 110 秒。包含不同任务和权限拒绝，排除了没有最终回写的失败尝试。两轮对话各自从第一条发出到第二条回信历时 76 秒和 94 秒。用途和授权条件不同，仅用于评估交互成本。查询对象可能在等待期间已变化。
+
+### 中文三轮对照方法
+
+用两条合成 Codex 任务验证“列出任务、追问一项进度、任务结束后重新查询”。标题分别含不同的随机四位数字，月报的已核对数量仅放在源会话里。Mimi 只发送口语问题，不向订阅端提供答案、会话列表或进度数据。
+
+手动探针用 `-dot-inbox <月报后缀>,<相册后缀>,<已核对笔数>` 选择这组三轮，参数为非敏感的合成测试值。第二条回信后，独立核对月报已结束、相册仍在执行，再向探针标准输入发送 `changed`。每条回信均须落在同一 WebSocket 会话的正确回合。事实检查使用受控样本中的词语和数字，仍需人工复核语义，不能单凭工具调用成功判定答案正确。日志只输出限定词表和匹配结果。
+
+本机代理对照中，模拟接收方完成中文收发和撤订。测试能拒绝漏项、重复同一条、缺少进度、结束后沿用旧状态和把两条状态说反的样本。该对照仅验证测试设施。
+
+### 继续投入的条件
+
+- 首屏能直接回答哪些任务在跑、哪些在等我，区分查无结果、权限不足、离线和状态过期。给出最后核实时间和跳回原会话的入口。
+- 对具体任务，Dot 提供比状态标签更有用的事实，例如已完成多少、下一步在等谁。追问时绑定任务和电脑，再读最新状态，防止把上次回复当成现状。
+- 在用户离开后，优先验证完成、失败和待用户决定时的主动提醒。用户能选择接收范围和撤销授权，不必为日常查询手工维护隧道与密钥。
 
 ## 下一步验证顺序
 

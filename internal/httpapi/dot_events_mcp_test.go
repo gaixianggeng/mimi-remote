@@ -35,7 +35,7 @@ type dotLab struct {
 	ready                   chan struct{}
 	reply                   chan string
 	ended                   bool
-	dialog, read            bool
+	dialog, read, natural   bool
 	delivered               int
 	stopped                 chan struct{}
 	messageID, text, answer string
@@ -49,11 +49,15 @@ func dotStrings(names ...string) dotFields {
 	return dotFields{"type": "object", "properties": fields, "required": names, "additionalProperties": false}
 }
 
-func dotTools() []dotFields {
+func (d *dotLab) tools() []dotFields {
+	action := "Write the exact CHECK-number answer once to the test message's original Mimi conversation. No other recipient is possible."
+	if d.natural {
+		action = "Send one concise Chinese plain-text answer to the current synthetic Mimi message. No identifiers, links, paths or other recipients."
+	}
 	return []dotFields{
 		{"name": "read_message", "description": "Read the single synthetic Mimi test message identified by the event.",
 			"inputSchema": dotStrings("message_id"), "annotations": dotFields{"readOnlyHint": true}},
-		{"name": "reply", "description": "Write the exact CHECK-number answer once to the test message's original Mimi conversation. No other recipient is possible.",
+		{"name": "reply", "description": action,
 			"inputSchema": dotStrings("message_id", "text"),
 			"annotations": dotFields{"readOnlyHint": false, "openWorldHint": false, "destructiveHint": false, "idempotentHint": true}},
 	}
@@ -100,7 +104,7 @@ func (d *dotLab) call(method string, p dotParams) (dotFields, dotFields) {
 	case "ping":
 		return dotFields{}, nil
 	case "tools/list":
-		return dotFields{"tools": dotTools()}, nil
+		return dotFields{"tools": d.tools()}, nil
 	case "events/list":
 		fmt.Println("MCP event discovery")
 		schema := dotStrings("channel_id")
@@ -194,7 +198,11 @@ func (d *dotLab) tool(p dotParams) (string, bool) {
 		}
 	case "reply":
 		answer := p.Arguments["text"]
-		if !d.read || len(p.Arguments) != 2 || !dotAnswerPattern.MatchString(answer) {
+		valid := dotAnswerPattern.MatchString(answer)
+		if d.natural {
+			valid = dotPlainReply(answer)
+		}
+		if !d.read || len(p.Arguments) != 2 || !valid {
 			fmt.Println("tool rejected: reply format")
 			return "", false
 		}

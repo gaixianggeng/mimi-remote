@@ -34,6 +34,11 @@ func dotRoundTrip(t *testing.T, exchange func(string) string) {
 
 func dotConversation(t *testing.T, samples []dotSample, exchange func(string) string) {
 	t.Helper()
+	dotConversationWithCheck(t, samples, exchange, nil)
+}
+
+func dotConversationWithCheck(t *testing.T, samples []dotSample, exchange func(string) string, assess func(int, string) bool) {
+	t.Helper()
 	up := newBrokerUpstream(t)
 	handler, dir := appServerGatewayRouterFixture(t, up.url)
 	server := httptest.NewServer(handler)
@@ -144,8 +149,12 @@ func dotConversation(t *testing.T, samples []dotSample, exchange func(string) st
 			t.Fatal("reply did not reach its intended turn")
 		}
 		expect("turn/completed")
-		t.Logf("round %d original turn received reply, match=%t, unavailable=%t", n, answer == sample.want, answer == "CHECK-0")
-		if answer != sample.want {
+		matched := answer == sample.want
+		if assess != nil {
+			matched = assess(n, got.Text)
+		}
+		t.Logf("round %d original turn received reply, match=%t, unavailable=%t", n, matched, answer == "CHECK-0")
+		if !matched {
 			t.Errorf("round %d answer mismatch", n)
 		}
 	}
@@ -190,6 +199,16 @@ func TestDotEventsProbe(t *testing.T) {
 		lab.dialog = true
 		lab.stopped = make(chan struct{})
 	}
+	var assess func(int, string) bool
+	if *dotInbox != "" {
+		if *dotDialog || *dotTitleLabel != "" {
+			t.Fatal("choose only one scenario")
+		}
+		samples, assess = dotInboxTest(t, *dotInbox)
+		lab.natural = true
+		lab.dialog = true
+		lab.stopped = make(chan struct{})
+	}
 	srv := &http.Server{Handler: lab, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second}
 	var listener net.Listener
 	var err error
@@ -217,8 +236,11 @@ func TestDotEventsProbe(t *testing.T) {
 	// Allow the subscription response to reach the client before sending.
 	time.Sleep(2 * time.Second)
 	round := 0
-	dotConversation(t, samples, func(text string) string {
+	dotConversationWithCheck(t, samples, func(text string) string {
 		round++
+		if lab.natural && round == 3 {
+			dotWaitForChange(t)
+		}
 		status := lab.publish(text)
 		fmt.Println("one webhook HTTP status", status)
 		if status < 200 || status >= 300 {
@@ -241,7 +263,7 @@ func TestDotEventsProbe(t *testing.T) {
 			t.Fatal("no tool reply")
 		}
 		return ""
-	})
+	}, assess)
 	if lab.stopped != nil {
 		select {
 		case <-lab.stopped:
