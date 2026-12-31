@@ -122,17 +122,23 @@ $example = @{
 }
 [IO.File]::WriteAllText($cfg, ($example | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
 $tailcat = Join-Path $configDir 'tailcat'
-New-Item -ItemType Directory -Path $tailcat -Force | Out-Null
+$seed = Join-Path $env:RUNNER_TEMP 'synthetic-profile.exe'
+$checkpoint = Start-Process -FilePath $seed -WindowStyle Hidden -Wait -PassThru
+if ($checkpoint.ExitCode -notin @(0,17)) { Report "Test fixture exit $($checkpoint.ExitCode)"; throw 'Fixture validation failed' }
+if ($checkpoint.ExitCode -eq 17) { Report 'Rejected plain control file, product-created test files accepted' }
+else { Report 'Plain control file and product-created test files accepted' }
 $saved = @{}
 foreach ($leaf in @('host.address','host.private.json','managed-policy.json','clients.json')) {
     $sentinel = Join-Path $tailcat $leaf
-    if (Test-Path $sentinel) { throw 'Existing local state' }
-    # Inert sentinels only. The helper is off and no actual peer or device is paired.
-    $content = if ($leaf -eq 'clients.json') { '["synthetic-phone"]' } else { '{"example":"preserve-on-upgrade"}' }
-    Set-Content -LiteralPath $sentinel -Value $content -Encoding utf8NoBOM
+    if (!(Test-Path $sentinel -PathType Leaf)) { throw 'Missing test file' }
     $saved[$leaf] = (Get-FileHash -LiteralPath $sentinel).Hash
 }
 Report 'Synthetic profile created, one example project, LAN off, offline peers'
+function Report-ErrorCodes([string]$line) {
+    foreach ($item in @('config_missing','config_invalid','config_recovery_required','config_permissions_unsafe','config_concurrent_change','service_not_registered','service_port_in_use','workspace_not_found','workspace_unreadable','service_start_timeout','service_start_failed','service_version_mismatch','approval_required','service_unavailable','service_not_running','service_unreachable','invalid_request','missing_dependency','launcher','lan_firewall_blocked','workspace_unconfirmed','agentd_not_found','config_requires_newer_version','service_daemon')) {
+        if ($line -match [regex]::Escape($item)) { Report "Observed status category $item" }
+    }
+}
 function Invoke-Installer([string]$Path, [string]$Stage, [switch]$Uninstall) {
     Report "Begin $Stage"
     $logPath = Join-Path $out (($Stage -replace ' ', '-') + '.log')
@@ -146,9 +152,17 @@ function Invoke-Installer([string]$Path, [string]$Stage, [switch]$Uninstall) {
             Report "Installer exit $value"
             if (Test-Path -LiteralPath $logPath) {
                 $parts = Get-Content -LiteralPath $logPath -Raw
-                foreach ($marker in @('access denied','access is denied','Operation canceled','cannot find','script error','exception','Unable to stop','failed','Installer bootstrap','scheduled task','LAN disabled','service_not_registered','config_invalid','config_insecure','service_not_ready','workspace_unreadable','launcher','requires elevation','core service','Unable to register','setup initialization','not supported','restart required')) {
+                foreach ($marker in @('access denied','access is denied','Operation canceled','cannot find','script error','exception','Unable to stop','failed','Installer bootstrap','scheduled task','LAN disabled','service_not_registered','config_invalid','config_insecure','config_recovery_required','config_missing','config_permissions_unsafe','config_concurrent_change','service_port_in_use','service_start_timeout','service_start_failed','workspace_not_found','lan_firewall_blocked','service_not_ready','workspace_unreadable','launcher','requires elevation','core service','Unable to register','setup initialization','not supported','restart required')) {
                     if ($parts -match [regex]::Escape($marker)) { Report "Diagnostic category $marker" }
                 }
+            }
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($task) { Report "Current-user task state $($task.State) level $($task.Principal.RunLevel)" }
+            if ((Test-Path $exe -PathType Leaf) -and !$Uninstall) {
+                $diagnosis = & $exe status --json --runtime 2>$null
+                $answer = $LASTEXITCODE
+                Report "Status CLI exit $answer"
+                Report-ErrorCodes ($diagnosis -join ' ')
             }
             throw 'Setup failed'
         }
@@ -264,7 +278,7 @@ function Invoke-ObservedDesktop([int]$AppNumber,[switch]$ReturnOnly) {
     $done = $false
     foreach ($item in $notes) {
         if ($item -eq 'Review scenario complete') { $done = $true }
-        if ($item -match '^(Review stage |Clicked visible control |Window captured: |Action |Review scenario complete|Pairing panel capture skipped)' -and $item -match '^[A-Za-z0-9_ ,;:()./-]{1,135}$') { Report "UI $item" }
+        if ($item -match '^(Review stage |Clicked visible control |Window captured: |Action |Review scenario complete|Pairing panel capture skipped|Scrolled to |Review observation incomplete)' -and $item -match '^[A-Za-z0-9_ ,;:()./-]{1,135}$') { Report "UI $item" }
         if ($item -match '^(Observed focus |Visible controls |Send Enter to |Focus outside application)' -and $item -match '^[\u4e00-\u9fffA-Za-z0-9_ ,;:()./=-]{1,810}$') { Add-Content (Join-Path $out 'desktop-visible.txt') -Value $item -Encoding utf8 }
     }
     if (!$ok -or !$done) { Report 'Independent UI observation incomplete' }
@@ -290,7 +304,18 @@ function Assert-NativeTray([switch]$Walk) {
     Start-Sleep -Seconds 2
     $null = Await-NativeWindow $processId $true
     Await 'only the original WinUI instance after repeated login activation' { @(Get-DesktopIds $native).Count -eq 1 } | Out-Null
-    if ($Walk) { Invoke-ObservedDesktop $processId }
+    if ($Walk) {
+        $json = & $exe status --json --runtime 2>$null
+        $observedExit = $LASTEXITCODE
+        if ($observedExit -eq 0) {
+            $obs = $json | ConvertFrom-Json
+            Report "Desktop runtime status exit 0 service $([bool]$obs.service_ok) process $([bool]$obs.process_ok) workspace $([bool]$obs.workspace_confirmed)"
+        } else {
+            Report "Desktop runtime status exit $observedExit"
+            Report-ErrorCodes ($json -join ' ')
+        }
+        Invoke-ObservedDesktop $processId
+    }
     if (-not [DesktopProbe]::PostMessage($window, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)) { throw 'Could not close the WinUI window.' }
     $null = Await-NativeWindow $processId $false
     Start-Process -FilePath $menuLink

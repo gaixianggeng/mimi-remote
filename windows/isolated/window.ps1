@@ -295,6 +295,72 @@ function Try-Step($app,[string]$tag,[string]$expr) {
     Write-Host "Action $tag clicked"
     return $true
 }
+function Read-ExtraControls($app,[string]$tag) {
+    $observed = @()
+    foreach ($window in @(Get-AppWindows $app)) {
+        foreach ($a in $window.FindAll($descendants,$all)) {
+            $info = $a.Current
+            if ($info.IsOffscreen -or $info.BoundingRectangle.Width -le 0) { continue }
+            if ($info.Name -match '^(Example|所有项目|会话所属项目|全部渠道|会话渠道|工作目录|只读设置模式|打开首次设置|代码目录与浏览范围（可选）|管理助手|启动服务|停止服务|重新启动|电脑服务选项|刷新|同一局域网|检查更新|暂不可用|运行诊断|查看诊断与恢复|修复|重试|工作区|打开连接详情|返回配对|关闭配对|配对设备)$') {
+                $observed += "$($info.Name)=$($info.IsEnabled)"
+            }
+        }
+    }
+    $unique = @($observed | Sort-Object -Unique)
+    Write-Host "Visible controls $tag $($unique -join ',')"
+}
+function Check-ExpandedReview($app,[string]$prefix) {
+    Send-ReviewKey $app '^5'
+    Start-Sleep -Seconds 5
+    Check-Page $app "$prefix-diagnostics"
+    Read-ExtraControls $app diagnostics
+    Send-ReviewKey $app '^1'
+    Start-Sleep -Seconds 3
+    if (Try-Step $app options '^电脑服务选项$') {
+        Read-ExtraControls $app service-menu
+        Check-Page $app "$prefix-service-menu"
+        Send-ReviewKey $app '{ESC}'
+    }
+    Send-ReviewKey $app '^2'
+    Start-Sleep -Seconds 3
+    $null = Try-Step $app refresh '^刷新$'
+    Start-Sleep -Seconds 5
+    Check-Page $app "$prefix-after-refresh"
+    if (Try-Step $app projects '^(会话所属项目|所有项目)$') {
+        Read-ExtraControls $app project-menu
+        Check-Page $app "$prefix-projects"
+        Send-ReviewKey $app '{ESC}'
+    }
+    if (Try-Step $app settings '^设置$') {
+        Start-Sleep -Seconds 4
+        Check-Page $app "$prefix-settings"
+        Read-ExtraControls $app settings
+    }
+    Send-ReviewKey $app '^3'
+    Start-Sleep -Seconds 3
+    if (Try-Step $app pair '^配对设备$') {
+        Start-Sleep -Seconds 6
+        if (Try-Step $app details '^打开连接详情$') {
+            Start-Sleep -Seconds 3
+            Check-Page $app "$prefix-details" -ControlsOnly
+            if (Try-Step $app return '^返回配对$') {
+                Start-Sleep -Seconds 4
+                Check-Page $app "$prefix-return" -ControlsOnly
+            }
+        }
+        Send-ReviewKey $app '{ESC}'
+        Check-Page $app "$prefix-close-pair" -ControlsOnly
+    }
+    Set-ReviewSize $app 800 600
+    Send-ReviewKey $app '^3'
+    Start-Sleep -Seconds 4
+    Scroll-Review $app 100
+    Read-ExtraControls $app bottom
+    Check-Page $app "$prefix-scroll"
+    Send-ReviewKey $app '^2'
+    Check-Page $app "$prefix-before-close"
+}
+
 function Do-Review($app,[string]$prefix) {
     Start-Sleep -Seconds 6
     Check-Page $app "$prefix-start"
@@ -352,5 +418,9 @@ $app = Get-Process -Id $ExpectedApp
 if ($app.Path -ne (Join-Path $env:LOCALAPPDATA 'Programs\Mimi Remote\app\MimiRemote.exe') -or
     $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Wrong application' }
 if ($ReturnOnly) { Check-Page $app 'app-reopened' }
-else { Do-Review $app 'app' }
+else {
+    Invoke-ReviewStep standard { Do-Review $app 'app' }
+    Invoke-ReviewStep navigation { Set-ReviewSize $app 976 672; Check-ExpandedReview $app 'review' }
+    if ($failed -gt 0) { throw 'Incomplete independent observations' }
+}
 Write-Host 'Review scenario complete'
