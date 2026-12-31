@@ -3118,6 +3118,9 @@ extension SessionStore {
         accountTokenUsageRefreshHostScope = nil
         refreshingUsageRuntimeProviders = []
         appServerModelRefreshLease = nil
+        capabilityListOrigin = nil
+        capabilityRefreshRequest = nil
+        claudeSkillCatalogs = [:]
         capabilityList = nil
         capabilityErrorMessage = nil
         isRefreshingCapabilities = false

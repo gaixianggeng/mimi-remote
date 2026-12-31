@@ -112,6 +112,8 @@ struct ConversationTimelineView: View {
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
+        let skillScope = displayedSession.flatMap(timelineSkillScope)
+        let skillRequest = sessionStore.conversationSkillRequest(for: skillScope, displayedSessionID: displayedSessionID)
         // body 只读来源与已发布列表；投影、时间分隔、旧位置捕获和发布在同一个 onChange 中完成。
         // 处于后台非活跃 Tab 时冻结已发布快照与行输入，避免后台流式持续触发 Markdown 解析与 TextKit 排版。
         let timelineSnapshot = ConversationTimelineForegroundGate.displayedSnapshot(
@@ -196,7 +198,9 @@ struct ConversationTimelineView: View {
                 provider: timelineProvider,
                 activeUserDeliveryMessageID: activeUserDeliveryMessageID,
                 crossSessionOriginMessageID: crossSessionOriginMessageID,
-                skills: sessionStore.capabilityList?.skills ?? [],
+                skills: sessionStore.conversationSkills(for: skillRequest),
+                skillScope: skillScope,
+                skillSessionID: displayedSessionID,
                 isHistoryLoading: isHistoryLoading,
                 // 与 presentedSnapshot 在 publishTimelineSource 中同拍提交，避免前插消息发布前
                 // 先一步删除顶部“加载更早消息”行导致原首条消息在建锚前上移。
@@ -207,7 +211,7 @@ struct ConversationTimelineView: View {
             frozenRowContextBox.lastActive = rowContext
         } else {
             activeTurn = nil
-            rowContext = frozenRowContextBox.lastActive
+            rowContext = frozenRowContext(for: renderedScope)
             tailStatus = nil
             incomingIdentity = .suspended
         }
@@ -325,6 +329,10 @@ struct ConversationTimelineView: View {
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
         }
+        .task(id: skillRequest) {
+            guard let skillRequest, skillRequest.scope.runtimeProvider == "claude" else { return }
+            await sessionStore.refreshClaudeSkills(skillRequest)
+        }
         .task(id: handoff) {
             guard let handoff, !Task.isCancelled,
                   handoff == notificationHandoff(in: presentedSnapshot),
@@ -372,6 +380,31 @@ struct ConversationTimelineView: View {
             }
         }
         .quickLookPreview($turnFilePreviewURL)
+    }
+
+    // 只收回已失效的技能元数据，保留非活跃时间线的行快照和滚动位置。
+    private func frozenRowContext(for renderedScope: ScopedSessionID) -> ConversationTimelineFrozenRowContext {
+        var context = frozenRowContextBox.lastActive
+        guard !context.skills.isEmpty else { return context }
+        let sessionID = renderedScope.sessionID
+        let scope = sessionStore.sessionsByID[sessionID].flatMap(timelineSkillScope)
+        var currentClaudeSkills: [SkillCapability]?
+        if scope?.runtimeProvider == "claude" {
+            let request = sessionStore.conversationSkillRequest(for: scope, displayedSessionID: sessionID)
+            currentClaudeSkills = sessionStore.conversationSkills(for: request)
+        }
+        context.skills = context.resolvedSkills(
+            for: scope, sessionID: sessionID, currentClaudeSkills: currentClaudeSkills
+        )
+        return context
+    }
+
+    private func timelineSkillScope(for session: AgentSession) -> ConversationSkillScope? {
+        sessionStore.conversationSkillScope(
+            for: session, runtimeProvider: session.runtimeProvider ?? session.source,
+            fallbackCWD: explicitSessionID == nil && session.id == sessionStore.selectedSessionID
+                ? sessionStore.selectedCommandActionPath : nil
+        )
     }
 
     @ViewBuilder
@@ -509,7 +542,8 @@ struct ConversationTimelineView: View {
                 suppressesDocumentFileReferences: isAssistantDocumentFollowedByFileChanges(
                     at: index,
                     in: timelineItems
-                )
+                ),
+                allowsSkillNameFallback: provider != .claude
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
@@ -1202,11 +1236,9 @@ struct ConversationTimelineView: View {
         hasher.combine(themePreset)
         hasher.combine(themeSystemColorScheme)
         hasher.combine(rowContext.provider)
-        hasher.combine(rowContext.skills.count)
-        for skill in rowContext.skills {
-            hasher.combine(skill.name)
-            hasher.combine(skill.path)
-        }
+        hasher.combine(rowContext.skillScope)
+        hasher.combine(rowContext.skillSessionID)
+        hasher.combine(rowContext.skills)
         return hasher.finalize()
     }
 
@@ -1705,8 +1737,20 @@ struct ConversationTimelineFrozenRowContext: Equatable {
     var activeUserDeliveryMessageID: UUID? = nil
     var crossSessionOriginMessageID: UUID? = nil
     var skills: [SkillCapability] = []
+    var skillScope: ConversationSkillScope? = nil
+    var skillSessionID: SessionID? = nil
     var isHistoryLoading = false
     var canLoadEarlierHistory = false
+
+    func resolvedSkills(
+        for scope: ConversationSkillScope?,
+        sessionID: SessionID,
+        currentClaudeSkills: [SkillCapability]? = nil
+    ) -> [SkillCapability] {
+        guard let scope, skillScope == scope, skillSessionID == sessionID else { return [] }
+        if let currentClaudeSkills, currentClaudeSkills != skills { return [] }
+        return skills
+    }
 }
 
 private final class ConversationTimelineFrozenRowContextBox {

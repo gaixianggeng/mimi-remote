@@ -40,7 +40,13 @@ extension ComposerView {
 
     @inline(never)
     func composerScopeObserversBox(_ content: AnyView) -> AnyView {
-        AnyView(composerScopeObservers(content))
+        // 技能目录跟随会话和工作区切换，在这里隔离请求值，避免增加 body 的栈占用。
+        let request = composerSkillRequest
+        let scoped = AnyView(content.task(id: request) {
+            guard let request else { return }
+            await refreshComposerSkillCatalog(request)
+        })
+        return AnyView(composerScopeObservers(scoped))
     }
 
     @inline(never)

@@ -53,7 +53,13 @@ export type SkillCheck = (skill: { name: string; path: string }) => boolean;
  * 不了身份的技能出现在开头，会按名字执行别的技能或内置命令。
  */
 function orderSkills(inputs: readonly UserInput[], canRun: SkillCheck): UserInput[] {
-  const command = inputs.find((input) => input.type === "skill" && canRun(input));
+  // 每个附件都要核对来源。首个可执行项之后的同名冲突也必须在发送前报告。
+  let command: UserInput | undefined;
+  for (const input of inputs) {
+    if (input.type !== "skill") continue;
+    const runnable = canRun(input);
+    if (runnable && !command) command = input;
+  }
   const others = inputs.filter((input) => input !== command && input.type !== "skill");
   const skills = inputs.filter((input) => input !== command && input.type === "skill");
   // 没有正文或提及垫在前面时，其余技能仍会落在开头。宁可报错也不让 CLI 按名字执行。
