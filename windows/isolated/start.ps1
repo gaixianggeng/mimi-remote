@@ -10,10 +10,20 @@ $desktop = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Window
 if ($desktop.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     # Inno Setup requires the current desktop user's standard context. No new accounts or policy changes.
     Write-Host 'Starting in Basic User mode for this run only'
-    $program = (Get-Command pwsh.exe).Source
-    $command = '"' + $program + '" -NoLogo -NoProfile -NonInteractive -File "' + $testing + '"'
-    $null = & "$env:SystemRoot\System32\runas.exe" /trustlevel:0x20000 /env $command 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Standard desktop unavailable ($LASTEXITCODE)" }
+    $runas = Join-Path $env:SystemRoot 'System32\runas.exe'
+    $levels = (& $runas '/showtrustlevels' 2>&1 | Out-String)
+    $supported = $levels -match '(?i)0x0*20000\b'
+    Write-Host "Basic User listed by the system: $supported"
+    if (!$supported -or $testing -match '[\s"]') { throw 'Standard desktop not supported on this runner' }
+    # The trustlevel form of runas takes one complete command line and no user switch.
+    $command = 'pwsh.exe -NoLogo -NoProfile -NonInteractive -File ' + $testing
+    $notice = (& $runas '/trustlevel:0x20000' $command 2>&1 | Out-String)
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $type = if ($notice -match 'USAGE|syntax|RUNAS \[') { 'usage' } elseif ($notice -match 'denied') { 'not authorized' } elseif ($notice -match 'cannot find') { 'unavailable' } else { 'launch failed' }
+        $number = [regex]::Match($notice,'(?:^|\s)([0-9]{1,5}): ').Groups[1].Value
+        throw "Standard desktop unavailable ($code, $type, $number)"
+    }
 } else {
     Write-Host 'Using existing non-elevated desktop'
     & $testing
