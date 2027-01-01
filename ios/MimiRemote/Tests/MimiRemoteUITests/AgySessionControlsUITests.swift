@@ -39,14 +39,19 @@ final class AgySessionControlsUITests: XCTestCase {
 
     private func launchAndInspectModelGrid(_ inspect: () -> Void) {
         app.launch()
+        let input = app.descendants(matching: .any)["composer.textInput"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 15))
         let model = app.descendants(matching: .any)["composer.model"].firstMatch
-        XCTAssertTrue(model.waitForExistence(timeout: 15))
-        model.tap()
+        // iPhone 收起输入框时只显示附件和语音，先点入输入框才能切换模型。
+        if !model.exists || !model.isHittable {
+            tapWhenReady(input)
+        }
+        tapWhenReady(model)
         let panel = app.descendants(matching: .any)["composer.modelPicker"].firstMatch
         XCTAssertTrue(panel.waitForExistence(timeout: 5))
         capture("Model grid")
         inspect()
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.4)).tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.15)).tap()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
     }
 
@@ -60,8 +65,19 @@ final class AgySessionControlsUITests: XCTestCase {
             XCTAssertFalse(app.buttons["Gemini Hydrogen, Max"].firstMatch.isEnabled)
             off.tap()
             XCTAssertTrue(off.isSelected)
-            highest.tap()
+            // 窄屏下 Max 在可见区域以外，实际横滑到末列再点，不能只凭控件树断言。
+            if !highest.isHittable {
+                let high = app.buttons["Gemini Carbon, High"].firstMatch
+                let center = CGVector(dx: 0.5, dy: 0.5)
+                high.coordinate(withNormalizedOffset: center).press(
+                    forDuration: 0.05,
+                    thenDragTo: off.coordinate(withNormalizedOffset: center)
+                )
+                XCTAssertTrue(off.isSelected)
+            }
+            tapWhenReady(highest)
             XCTAssertTrue(highest.isSelected)
+            capture("Max selected")
         }
         openManagementActions()
         let copy = app.buttons["复制会话"].firstMatch
@@ -83,7 +99,14 @@ final class AgySessionControlsUITests: XCTestCase {
     }
 
     private func openManagementActions() {
-        let row = app.buttons["sidebar.session.debug-session-layout"].firstMatch
+        let sidebarRow = app.buttons["sidebar.session.debug-session-layout"].firstMatch
+        let row: XCUIElement
+        if sidebarRow.exists && sidebarRow.isHittable {
+            row = sidebarRow
+        } else {
+            tapWhenReady(app.buttons["sessionDetail.back"].firstMatch)
+            row = app.buttons["sessions.row.debug-session-layout"].firstMatch
+        }
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         row.press(forDuration: 0.9)
         let more = app.buttons["更多操作"].firstMatch
@@ -113,6 +136,12 @@ final class AgySessionControlsUITests: XCTestCase {
                 capture("Question sheet")
                 tapWhenReady(close)
                 XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+                // 紧凑布局收起后只留继续填写入口。重新展开，仍应保留刚才的选择。
+                let resume = app.buttons["继续填写补充信息"].firstMatch
+                if resume.waitForExistence(timeout: 1) {
+                    tapWhenReady(resume)
+                    XCTAssertTrue(close.waitForExistence(timeout: 5))
+                }
                 XCTAssertTrue(try visible(value).isSelected)
             }
             XCTAssertTrue(submit.wait(for: \.isEnabled, toEqual: value != "Examples", timeout: 3))
