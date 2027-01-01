@@ -1675,10 +1675,16 @@ struct SessionListView: View {
             await workspacePages.reload(directoryKey, in: sessionStore)
             return
         }
-        await sessionStore.refreshVisibleSessionLibrary(
-            workspaceID: effectiveSelectedWorkspaceID == "all" ? nil : effectiveSelectedWorkspaceID,
-            runtime: effectiveRuntimeFilter.singleRuntimeChoice?.runtimeProvider
-        )
+        let workspaceID = effectiveSelectedWorkspaceID == "all" ? nil : effectiveSelectedWorkspaceID
+        let runtime = effectiveRuntimeFilter.singleRuntimeChoice?.runtimeProvider
+        let scope = appStore.activeHostScope
+        let generation = sessionStore.sessionListGeneration
+        // 列表重绘可能取消 SwiftUI 的 refreshable 任务。独立等待首屏或超时，仍由 Store 校验主机与代次。
+        await Task { @MainActor [sessionStore] in
+            guard sessionStore.appStore.activeHostScope == scope,
+                  sessionStore.isCurrentSessionListRequest(generation) else { return }
+            await sessionStore.refreshVisibleSessionLibrary(workspaceID: workspaceID, runtime: runtime)
+        }.value
     }
 
     private func activeFilterChip(tokens: ThemeTokens) -> some View {

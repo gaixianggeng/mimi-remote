@@ -90,6 +90,11 @@ extension ConversationDataFlowTests {
             }
         }
         let store = makeLibraryStore(client, workspaces: [first, other])
+        // 联机页只有命中当前已配对主机的档案，才能解除该主机的缓存预览标记。
+        _ = try await store.appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://localhost:8787", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "pull", displayName: "Pull"), installationID: "install-pull"
+        ))
         let now = Date()
         let captured = now.addingTimeInterval(-60)
         store.sessions = [row]
@@ -586,7 +591,17 @@ extension SessionIndexDiskCacheTests {
             }
             XCTAssertFalse(control.isRefreshing)
             let previous = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
-            let button = try XCTUnwrap(retryButton())
+            XCTAssertFalse(previous.firstPage.fired)
+            XCTAssertFalse(store.isWaitingForLibraryPull)
+            XCTAssertNotNil(store.currentLibraryPullTimeout, "首屏仍在等待时，SwiftUI 取消刷新回调不能漏记超时")
+            XCTAssertTrue(store.isShowingCachedSessionIndex)
+            XCTAssertNotNil(self.findAccessibilityElement(identifier: "sessions.row.\(preview.id)", in: view))
+            XCTAssertNil(self.findAccessibilityElement(identifier: "sessions.banner.reconnect", in: view))
+            let banner = try XCTUnwrap(SessionIndexCacheBannerModel.resolve(
+                appStore: store.appStore, sessionStore: store, visiblePreviews: [preview]
+            ))
+            XCTAssertTrue(banner.showsRetry)
+            let button = try XCTUnwrap(retryButton(), "超时后重试按钮应为可独立操作的无障碍元素")
             XCTAssertEqual(button.accessibilityLabel, L10n.text("ui.retry"))
             XCTAssertTrue(button.accessibilityTraits.contains(.button))
             store.libraryPullBudget = .seconds(5)
