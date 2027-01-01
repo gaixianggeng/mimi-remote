@@ -240,19 +240,10 @@ struct SessionLibraryIndexRefreshJob {
     let onlyRuntime: String?
     let task: Task<Void, Never>
     let pullTarget: SessionLibraryPull?
+    let pages: PendingSessionLibraryPages
     let firstPage: SessionLibrarySignal
     let finished: SessionLibrarySignal
     let watchdog: Task<Void, Never>
-
-    @MainActor
-    func wait(for pull: SessionLibraryPull?) async {
-        if let pull {
-            let matches = pullTarget?.workspaceID == pull.workspaceID && pullTarget?.runtime == pull.runtime
-            await (matches ? firstPage : finished).wait(until: pull.deadline)
-        } else {
-            await finished.wait()
-        }
-    }
 }
 
 struct HistoryFirstPageInFlight {

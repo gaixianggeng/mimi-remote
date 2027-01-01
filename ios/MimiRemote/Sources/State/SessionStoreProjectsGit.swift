@@ -3,11 +3,13 @@ import Foundation
 /// 一次会话库遍历中，目录批次先清空，随后全局各页只追加。通知只跟随接收时
 /// 已经返回的那一行，不能给后来出现的同名行补回执，也不能改变页面成员或游标。
 @MainActor
-private final class PendingSessionLibraryPages {
+final class PendingSessionLibraryPages {
     private var directory: [SessionLibraryDirectoryBatchEntry] = []
     private var global: [SessionsPage] = []
     private typealias Notice = (page: Int, row: Int, value: CodexReadReceipt)
     private var notices: [Notice] = []
+
+    var hasDirectoryEntries: Bool { !directory.isEmpty }
 
     func addDirectoryEntry(_ entry: SessionLibraryDirectoryBatchEntry) {
         directory.append(entry)
@@ -1312,9 +1314,9 @@ extension SessionStore {
             }
         }
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == hostScope,
-              appStore.connectionGeneration == generation, sessionLibraryIndexRefreshJob?.id == jobID else { return }
+              appStore.connectionGeneration == generation, let job = sessionLibraryIndexRefreshJob, job.id == jobID else { return }
         // 复用补页监听，入口已限定当前连接；旧任务退出时只撤下自己的监听。
-        let pages = PendingSessionLibraryPages()
+        let pages = job.pages
         prepareCodexSyncScope()
         codexSessionSync.collectingPages[jobID] = { [weak self, weak pages] id, value in
             guard let self, !self.isAppInBackground, self.appStore.activeHostScope == hostScope,
@@ -1374,7 +1376,7 @@ extension SessionStore {
                     )
                     needsFirstLibraryContent = false
                     needsPriorityContent = false
-                    firstPage.fire()
+                    self.receivedLibraryFirstPage(firstPage)
                     return
                 }
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
@@ -1411,15 +1413,14 @@ extension SessionStore {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, !Task.isCancelled else { return }
 
-        commitOrDeferSessionLibraryDirectoryBatch(
-            pages.takeDirectory(),
-            hostScope: hostScope,
-            generation: generation,
-            consistency: consistency,
-            restartsFromFirst: authoritative,
-            settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
-        )
-
+        if pages.hasDirectoryEntries {
+            commitOrDeferSessionLibraryDirectoryBatch(
+                pages.takeDirectory(), hostScope: hostScope, generation: generation,
+                consistency: consistency, restartsFromFirst: authoritative,
+                settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
+            )
+        }
+        if !orderedWorkspaces.isEmpty, timedOutLibraryPull != nil { timedOutLibraryPull = nil }
         if succeededRequestCount > 0, pull?.runtime == nil { firstPage.fire() }
         let previewChecks = authoritative ? globalPreviewChecks(afterTimeouts: coverage.directoryTimeouts) : []
         skippedRuntimes.formUnion(coverage.directoryTimeouts.subtracting(previewChecks))
@@ -1519,7 +1520,7 @@ extension SessionStore {
                                 settledControlledGlobalIDs: nil, hostScope: hostScope, generation: generation,
                                 authoritative: true, discoveryRead: discoveryRead
                             )
-                            firstPage.fire()
+                            receivedLibraryFirstPage(firstPage)
                         }
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
                         observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(

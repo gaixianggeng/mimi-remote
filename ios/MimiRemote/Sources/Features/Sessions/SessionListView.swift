@@ -1304,7 +1304,9 @@ struct SessionListView: View {
                     SessionIndexCacheStatusBannerRow(
                         tokens: tokens,
                         isEmbeddedCompactScroll: isEmbeddedCompactScroll,
-                        visiblePreviews: previews
+                        visiblePreviews: previews,
+                        allowsRetry: !showsReconnectBanner && wideDirectoryKey == nil,
+                        onRetry: triggerLibraryRefresh
                     )
                 }
             }

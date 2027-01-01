@@ -2,6 +2,16 @@ import SwiftUI
 import XCTest
 @testable import MimiRemote
 
+private extension InitialLibrarySleepGate {
+    func requireLibraryRequest() async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while delays.isEmpty, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        _ = try XCTUnwrap(delays.first, "未收到预期的会话库请求")
+    }
+}
+
 @MainActor
 extension ConversationDataFlowTests {
     func testLibraryPullCommitsVisiblePageWhileOtherRuntimeIsBlocked() async throws {
@@ -56,6 +66,129 @@ extension ConversationDataFlowTests {
         await gate.release()
         await job?.task.value
         XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+    }
+
+    func testLibraryPullUsesOneSpinnerThenOffersRetryUntilMatchingPageArrives() async throws {
+        let first = AgentWorkspace(project: makeProject(id: "visible"))
+        let other = AgentWorkspace(project: makeProject(id: "other"))
+        let gate = InitialLibrarySleepGate()
+        let later = InitialLibrarySleepGate()
+        let row = makeSession(id: "cached", projectID: first.id, title: "Cached", status: "history", source: "codex")
+        let client = MockSessionStoreClient(projects: [first.project, other.project], sessions: [])
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == first.id {
+                await gate.wait(0)
+                return SessionsPage(sessions: [row])
+            }
+            await later.wait(0)
+            return SessionsPage(sessions: [])
+        }
+        defer {
+            Task {
+                await gate.release()
+                await later.release()
+            }
+        }
+        let store = makeLibraryStore(client, workspaces: [first, other])
+        let now = Date()
+        let captured = now.addingTimeInterval(-60)
+        store.sessions = [row]
+        store.cachedSessionIndexProfileID = store.appStore.activeHostScope.profileID
+        store.setCachedPreviewSessionIDs([row.id])
+        store.setCachedSessionIndexCapturedAt(captured)
+        store.libraryPullBudget = .milliseconds(300)
+        func banner() throws -> SessionIndexCacheBannerModel {
+            try XCTUnwrap(SessionIndexCacheBannerModel.resolve(
+                appStore: store.appStore, sessionStore: store, visiblePreviews: [row], now: now
+            ))
+        }
+        let manual = Task { await store.refreshVisibleSessionLibrary(workspaceID: first.id, runtime: "codex") }
+        try await gate.requireLibraryRequest()
+        let job = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+        XCTAssertTrue(store.isWaitingForLibraryPull)
+        XCTAssertTrue(try banner().isSyncing)
+        XCTAssertFalse(try banner().showsProgress)
+        XCTAssertFalse(try banner().showsRetry)
+        await manual.value
+        XCTAssertFalse(store.isWaitingForLibraryPull)
+        XCTAssertFalse(job.firstPage.fired)
+        let timeout = try banner()
+        XCTAssertFalse(timeout.showsProgress)
+        XCTAssertFalse(timeout.isSyncing)
+        XCTAssertTrue(timeout.showsRetry)
+        let timestamp = SessionListPresentation.timestampText(
+            for: captured, now: now, calendar: .autoupdatingCurrent, locale: .autoupdatingCurrent
+        )
+        XCTAssertEqual(timeout.text, L10n.format("ui.session_cache_last_synced_at", timestamp))
+        XCTAssertNil(SessionIndexCacheBannerModel.resolve(
+            appStore: store.appStore, sessionStore: store, visiblePreviews: []
+        ))
+        store.appStore.connectionStatus = .failed("offline")
+        XCTAssertFalse(try banner().showsRetry)
+        store.appStore.connectionStatus = .connected("test")
+        await gate.release()
+        try await later.requireLibraryRequest()
+        XCTAssertTrue(job.firstPage.fired)
+        XCTAssertTrue(store.isRefreshingSessionLibraryIndex)
+        XCTAssertNil(store.currentLibraryPullTimeout)
+        XCTAssertFalse(store.isCachedPreviewSession(row.id))
+        await later.release()
+        await job.task.value
+    }
+
+    func testLibraryPullTimeoutDoesNotSurviveRouteChangeOrOfflineRecovery() async {
+        for offline in [false, true] {
+            let gate = InitialLibrarySleepGate()
+            let client = MockSessionStoreClient(projects: [], sessions: [], controlledGlobalSessionsHandler: { _, _ in
+                await gate.wait(0)
+                return SessionsPage(sessions: [])
+            })
+            let store = makeLibraryStore(client, workspaces: [])
+            store.libraryPullBudget = .milliseconds(80)
+            await store.refreshVisibleSessionLibrary(workspaceID: nil, runtime: nil)
+            let job = store.sessionLibraryIndexRefreshJob
+            XCTAssertNotNil(store.currentLibraryPullTimeout)
+            if offline {
+                store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+                XCTAssertNil(store.currentLibraryPullTimeout)
+                store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+            } else {
+                store.appStore.setTailcatExperimentEndpoint("http://localhost:8787")
+            }
+            XCTAssertNil(store.currentLibraryPullTimeout)
+            await gate.release()
+            await job?.task.value
+            XCTAssertNil(store.currentLibraryPullTimeout)
+        }
+    }
+
+    func testLibraryPullClearsTimeoutAtDirectoryCompletionBeforeGlobalDiscoveryFinishes() async throws {
+        let workspace = AgentWorkspace(project: makeProject(id: "empty"))
+        let directory = InitialLibrarySleepGate()
+        let global = InitialLibrarySleepGate()
+        defer { Task { await global.release() } }
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [],
+            controlledGlobalSessionsHandler: { _, _ in
+                await global.wait(0)
+                return SessionsPage(sessions: [])
+            }
+        )
+        client.workspacePageHandler = { _, _ in
+            await directory.wait(0)
+            return SessionsPage(sessions: [])
+        }
+        let store = makeLibraryStore(client, workspaces: [workspace])
+        store.libraryPullBudget = .milliseconds(80)
+        await store.refreshVisibleSessionLibrary(workspaceID: workspace.id, runtime: "codex")
+        let job = store.sessionLibraryIndexRefreshJob
+        XCTAssertNotNil(store.currentLibraryPullTimeout)
+        await directory.release()
+        try await global.requireLibraryRequest()
+        XCTAssertTrue(store.isRefreshingSessionLibraryIndex)
+        XCTAssertNil(store.currentLibraryPullTimeout)
+        await global.release()
+        await job?.task.value
     }
 
     func testLibraryPullReplacesStuckPollAndRejectsLateResponse() async {
@@ -245,6 +378,75 @@ extension ConversationDataFlowTests {
         await old?.task.value
     }
 
+    func testLibraryRetirementKeepsOnlyCurrentDirectoryPagesBeforeBlockedRequestReturns() async throws {
+        enum Stop: CaseIterable { case watchdog, background, dragging, poll, newRoute, newHost, revoked }
+        let workspaces = (1...3).map { AgentWorkspace(project: makeProject(id: "ws-\($0)")) }
+        let rows = workspaces.map {
+            makeSession(id: "row-\($0.id)", projectID: $0.id, title: $0.id, status: "history", source: "codex")
+        }
+        for stop in Stop.allCases {
+            let gate = InitialLibrarySleepGate()
+            defer { Task { await gate.release() } }
+            let client = MockSessionStoreClient(projects: workspaces.map(\.project), sessions: [])
+            client.workspacePageHandler = { workspace, _ in
+                if workspace.id == workspaces[2].id { await gate.wait(0) }
+                return SessionsPage(sessions: rows.filter { $0.projectID == workspace.id })
+            }
+            let store = makeLibraryStore(client, workspaces: workspaces)
+            let app = store.appStore
+            if stop == .watchdog { store.libraryTraversalBudget = .milliseconds(600) }
+            let refresh = Task {
+                if stop == .poll {
+                    await store.refreshSessionLibraryIndex()
+                } else {
+                    await store.refreshVisibleSessionLibrary(workspaceID: nil, runtime: nil)
+                }
+            }
+            try await gate.requireLibraryRequest()
+            let job = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+            XCTAssertNotNil(store.sessionsByID[rows[0].id])
+            if stop != .poll { XCTAssertTrue(job.firstPage.fired) }
+            switch stop {
+            case .watchdog:
+                await job.finished.wait(until: .now.advanced(by: .seconds(3)))
+            case .background:
+                store.suspendForBackground()
+            case .poll:
+                store.cancelSessionLibraryRefresh()
+            case .dragging:
+                store.setWorkspaceHorizontalScrollActive(true)
+                store.cancelSessionLibraryRefresh()
+                XCTAssertNil(store.sessionsByID[rows[1].id])
+                XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+                store.setWorkspaceHorizontalScrollActive(false)
+            case .newRoute:
+                app.setTailcatExperimentEndpoint("http://localhost:8787")
+                XCTAssertNotEqual(app.connectionGeneration, job.generation.route)
+                store.cancelSessionLibraryRefresh()
+            case .newHost:
+                _ = try await app.commitConnectionSettings(PreparedConnectionSettings(
+                    endpoint: "http://localhost:8787", token: UUID().uuidString,
+                    profileTarget: .newProfile(id: "new-host", displayName: "New Host")
+                ))
+                XCTAssertNotEqual(app.activeHostScope, job.hostScope)
+                store.cancelSessionLibraryRefresh()
+            case .revoked:
+                app.markCredentialsInvalid()
+                store.cancelSessionLibraryRefresh()
+            }
+            let keepPages = stop == .watchdog || stop == .background || stop == .dragging || stop == .poll
+            XCTAssertNil(store.sessionLibraryIndexRefreshJob, "\(stop)")
+            XCTAssertNil(store.lastSessionLibraryIndexRefreshAt, "\(stop)")
+            if keepPages { XCTAssertNotNil(store.sessionsByID[rows[0].id], "\(stop)") }
+            XCTAssertEqual(store.sessionsByID[rows[1].id] != nil, keepPages, "\(stop)")
+            await gate.release()
+            await job.task.value
+            await refresh.value
+            XCTAssertEqual(store.sessionsByID[rows[1].id] != nil, keepPages, "\(stop)")
+            XCTAssertNil(store.sessionsByID[rows[2].id], "\(stop)")
+        }
+    }
+
     func testLibraryDegradedGlobalFirstPageCannotRevokeOnHealthyLastPage() async {
         let previous = makeSession(
             id: "saved", projectID: "project", title: "Old", status: "history", source: "agy", runtimeProvider: "agy"
@@ -301,6 +503,8 @@ extension ConversationDataFlowTests {
             appStore: store.appStore, sessionStore: store, visiblePreviews: [claude]
         )
         XCTAssertTrue(claudeBanner?.isSyncing == true)
+        XCTAssertTrue(claudeBanner?.showsProgress == true)
+        XCTAssertFalse(claudeBanner?.showsRetry == true)
         await gate.release()
         await task.value
     }
@@ -322,6 +526,96 @@ extension SessionIndexDiskCacheTests {
             if runtime == "claude" { await gate.wait(0) }
             return SessionsPage(sessions: runtime == "codex" ? [row] : [])
         }
+        try await withPhoneLibraryPull(workspace: workspace, client: client, gate: gate) { store, view, control in
+            let end = ContinuousClock.now.advanced(by: .seconds(4))
+            while control.isRefreshing || store.sessionsByID[row.id] == nil {
+                if ContinuousClock.now >= end { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertFalse(control.isRefreshing)
+            XCTAssertEqual(store.sessionsByID[row.id]?.title, row.title)
+            XCTAssertTrue(store.isRefreshingSessionLibraryIndex)
+            try await Task.sleep(for: .milliseconds(500))
+            let image = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in
+                view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "library-pull-fast-page"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            let job = store.sessionLibraryIndexRefreshJob
+            await gate.release()
+            await job?.task.value
+            XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+        }
+    }
+
+    func testPhoneLibraryRetryButtonRestartsStalledPullAndKeepsCachedRow() async throws {
+        let workspace = AgentWorkspace(project: makeProject(id: "retry"))
+        let preview = makeSession(
+            id: "retry-row", projectID: workspace.id, title: "Cached", status: "history", source: "codex",
+            updatedAt: Date().addingTimeInterval(-60)
+        )
+        let live = makeSession(
+            id: preview.id, projectID: workspace.id, title: "Live", status: "history", source: "codex",
+            updatedAt: Date()
+        )
+        let gate = InitialLibrarySleepGate()
+        let retryGate = InitialLibrarySleepGate()
+        defer { Task { await retryGate.release() } }
+        let client = MockSessionStoreClient(projects: [workspace.project], sessions: [])
+        client.workspacePageHandler = { _, _ in
+            if await gate.delays.isEmpty {
+                await gate.wait(0)
+                return SessionsPage(sessions: [preview])
+            }
+            await retryGate.wait(0)
+            return SessionsPage(sessions: [live])
+        }
+        try await withPhoneLibraryPull(
+            workspace: workspace, client: client, gate: gate, preview: preview
+        ) { store, view, control in
+            @MainActor func retryButton() -> NSObject? {
+                view.layoutIfNeeded()
+                return self.findAccessibilityElement(identifier: "sessions.cacheStatusBanner.retry", in: view)
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while control.isRefreshing || retryButton() == nil {
+                if ContinuousClock.now >= deadline { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertFalse(control.isRefreshing)
+            let previous = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+            let button = try XCTUnwrap(retryButton())
+            XCTAssertEqual(button.accessibilityLabel, L10n.text("ui.retry"))
+            XCTAssertTrue(button.accessibilityTraits.contains(.button))
+            store.libraryPullBudget = .seconds(5)
+            XCTAssertTrue(button.accessibilityActivate())
+            try await retryGate.requireLibraryRequest()
+            let retry = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+            XCTAssertNotEqual(previous.id, retry.id)
+            XCTAssertTrue(store.isWaitingForLibraryPull)
+            XCTAssertNil(store.currentLibraryPullTimeout)
+            XCTAssertEqual(store.sessionsByID[preview.id]?.title, preview.title)
+            await retryGate.release()
+            await retry.task.value
+            await gate.release()
+            await previous.task.value
+            XCTAssertEqual(store.sessionsByID[preview.id]?.title, live.title)
+            XCTAssertFalse(store.isCachedPreviewSession(preview.id))
+            XCTAssertNil(store.currentLibraryPullTimeout)
+            let hideDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while retryButton() != nil, ContinuousClock.now < hideDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertNil(retryButton())
+        }
+    }
+
+    private func withPhoneLibraryPull(
+        workspace: AgentWorkspace, client: MockSessionStoreClient, gate: InitialLibrarySleepGate,
+        preview: AgentSession? = nil, check: @MainActor (SessionStore, UIView, UIRefreshControl) async throws -> Void
+    ) async throws {
         let (app, _) = try await makeConfiguredAppStore(profileID: "pull")
         let store = SessionStore(
             appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
@@ -329,6 +623,13 @@ extension SessionIndexDiskCacheTests {
             sessionIndexDiskCache: SessionIndexDiskCache(directoryURL: makeTempDirectory())
         )
         store.recentWorkspaces = [workspace]
+        if let preview {
+            store.sessions = [preview]
+            store.cachedSessionIndexProfileID = app.activeHostScope.profileID
+            store.setCachedPreviewSessionIDs([preview.id])
+            store.setCachedSessionIndexCapturedAt(Date().addingTimeInterval(-60))
+            store.libraryPullBudget = .milliseconds(200)
+        }
         store.lastSessionLibraryIndexRefreshAt = Date()
         store.settleInitialSessionLibrary(profileID: store.appStore.activeHostScope.profileID)
         let theme = ThemeStore(defaults: makeIsolatedDefaults())
@@ -340,6 +641,7 @@ extension SessionIndexDiskCacheTests {
         .environmentObject(store)
         .environmentObject(theme)
         .environmentObject(store.workspaceAppearanceStore)
+        .environment(\.accessibilityEnabled, true)
         .environment(\.compactSingleCanvasEmbedded, true)
         .environment(\.workbenchHasBottomTabBar, true)
         .environment(\.colorScheme, .light)
@@ -372,25 +674,6 @@ extension SessionIndexDiskCacheTests {
         let control = try XCTUnwrap(findControl(host.view))
         control.beginRefreshing()
         control.sendActions(for: .valueChanged)
-        let end = ContinuousClock.now.advanced(by: .seconds(4))
-        while control.isRefreshing || store.sessionsByID[row.id] == nil {
-            if ContinuousClock.now >= end { break }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        XCTAssertFalse(control.isRefreshing)
-        XCTAssertEqual(store.sessionsByID[row.id]?.title, row.title)
-        XCTAssertTrue(store.isRefreshingSessionLibraryIndex)
-        try await Task.sleep(for: .milliseconds(500))
-        let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
-            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = "library-pull-fast-page"
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        let job = store.sessionLibraryIndexRefreshJob
-        await gate.release()
-        await job?.task.value
-        XCTAssertFalse(store.isRefreshingSessionLibraryIndex)
+        try await check(store, host.view, control)
     }
 }

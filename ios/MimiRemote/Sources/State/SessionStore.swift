@@ -719,6 +719,8 @@ final class SessionStore: ObservableObject {
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
     var missingRunningSessionReconciliationTasksByID: [SessionID: Task<Void, Never>] = [:]
+    @Published var libraryPullWaiters: [UUID: SessionLibraryPull] = [:]
+    @Published var timedOutLibraryPull: SessionLibraryPull?
     var libraryPullBudget: Duration = .seconds(5)
     var libraryUpgradeBudget: Duration = .milliseconds(1500)
     // 允许两个完整的列表请求超时后跳过慢渠道，仍为其余通道留出处理时间。
@@ -728,6 +730,7 @@ final class SessionStore: ObservableObject {
     var lastSessionLibraryIndexRefreshAt: Date? {
         didSet {
             if lastSessionLibraryIndexRefreshAt == nil {
+                timedOutLibraryPull = nil
                 sessionLibrarySuccessAt.removeAll()
                 sessionLibraryRetryAt.removeAll()
             }

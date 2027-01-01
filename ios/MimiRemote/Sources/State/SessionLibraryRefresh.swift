@@ -32,19 +32,66 @@ final class SessionLibrarySignal {
 }
 
 struct SessionLibraryPull {
+    let id = UUID()
+    let hostScope: HostScope
+    let generation: SessionListGeneration
     let workspaceID: String?
     let runtime: String?
     let deadline: ContinuousClock.Instant
+
+    @MainActor
+    func isCurrent(in store: SessionStore) -> Bool {
+        store.appStore.activeHostScope == hostScope && store.sessionListGeneration == generation
+            && !store.isNetworkUnavailable
+    }
 }
 
 extension SessionStore {
+    var isWaitingForLibraryPull: Bool {
+        libraryPullWaiters.values.contains { $0.isCurrent(in: self) }
+    }
+
+    var currentLibraryPullTimeout: SessionLibraryPull? {
+        guard let pull = timedOutLibraryPull, pull.isCurrent(in: self) else { return nil }
+        return pull
+    }
+
     /// 手动刷新直接把正在浏览的目录提到权威遍历首位，避免先排队等另一轮主渠道快刷。
     func refreshVisibleSessionLibrary(workspaceID: String?, runtime: String?) async {
         let pull = SessionLibraryPull(
+            hostScope: appStore.activeHostScope, generation: sessionListGeneration,
             workspaceID: workspaceID, runtime: runtime,
             deadline: .now.advanced(by: libraryPullBudget)
         )
+        let retry = currentLibraryPullTimeout != nil
+        if timedOutLibraryPull != nil { timedOutLibraryPull = nil }
+        libraryPullWaiters[pull.id] = pull
+        defer { libraryPullWaiters[pull.id] = nil }
+
+        // 超时前重复下拉仍共享遍历。明确重试时不能再等同一个卡住的首屏。
+        if retry, let job = sessionLibraryIndexRefreshJob, job.pullTarget != nil, !job.firstPage.fired {
+            cancelSessionLibraryRefresh()
+            retireStalledLibraryPages(owner: job.id)
+        }
         await refreshSessionLibraryIndex(authoritative: true, pull: pull)
+    }
+
+    private func waitForLibraryRefresh(_ job: SessionLibraryIndexRefreshJob, pull: SessionLibraryPull?) async {
+        guard let pull else {
+            await job.finished.wait()
+            return
+        }
+        await job.firstPage.wait(until: pull.deadline)
+        // 旧任务被取消也会唤醒等待者，只有当前遍历的前台预算耗尽才显示重试。
+        guard !Task.isCancelled, pull.isCurrent(in: self), sessionLibraryIndexRefreshJob?.id == job.id,
+              !job.firstPage.fired, .now >= pull.deadline else { return }
+        timedOutLibraryPull = pull
+    }
+
+    func receivedLibraryFirstPage(_ signal: SessionLibrarySignal) {
+        guard sessionLibraryIndexRefreshJob?.firstPage === signal else { return }
+        if timedOutLibraryPull != nil { timedOutLibraryPull = nil }
+        signal.fire()
     }
 
     func refreshSessionLibraryIndex(
@@ -59,7 +106,13 @@ extension SessionStore {
                     continue
                 }
                 if existing.onlyRuntime == onlyRuntime && (!authoritative || existing.authoritative) {
-                    await existing.wait(for: pull)
+                    // 切换筛选后，原视图的首屏信号不能代表新视图已经刷新。
+                    if let pull, existing.pullTarget?.workspaceID != pull.workspaceID
+                        || existing.pullTarget?.runtime != pull.runtime {
+                        cancelSessionLibraryRefresh()
+                        continue
+                    }
+                    await waitForLibraryRefresh(existing, pull: pull)
                     return
                 }
                 // 给短暂的普通刷新一次收尾机会。超过预算只退役这一轮，不关闭共享的对话连接。
@@ -80,9 +133,7 @@ extension SessionStore {
             let finished = SessionLibrarySignal()
             let task = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer {
-                    if self.sessionLibraryIndexRefreshJob?.id == id { self.sessionLibraryIndexRefreshJob = nil }
-                }
+                defer { self.finishSessionLibraryRefresh(id: id) }
                 guard self.isCurrentSessionListRequest(generation) else { return }
                 await self.performSessionLibraryIndexRefresh(
                     jobID: id, onlyRuntime: onlyRuntime, authoritative: authoritative,
@@ -94,19 +145,15 @@ extension SessionStore {
                 do { try await Task.sleep(for: budget) } catch { return }
                 guard let self, self.sessionLibraryIndexRefreshJob?.id == id else { return }
                 self.cancelSessionLibraryRefresh()
-                // 包括新任务仍在等待的旧一轮索引首屏。前台页面自己持有的请求不在清理范围。
-                for (key, page) in self.sessionListFirstPageInFlightByKey where page.libraryOwner != nil {
-                    page.task.cancel()
-                    self.retireSessionListFirstPageInFlight(key: key, id: page.id)
-                }
+                self.retireStalledLibraryPages()
             }
             let job = SessionLibraryIndexRefreshJob(
                 id: id, hostScope: hostScope, generation: generation, authoritative: authoritative,
                 onlyRuntime: onlyRuntime, task: task, pullTarget: pull,
-                firstPage: firstPage, finished: finished, watchdog: watchdog
+                pages: PendingSessionLibraryPages(), firstPage: firstPage, finished: finished, watchdog: watchdog
             )
             sessionLibraryIndexRefreshJob = job
-            await job.wait(for: pull)
+            await waitForLibraryRefresh(job, pull: pull)
             return
         }
     }
@@ -128,9 +175,33 @@ extension SessionStore {
         sessionLibraryPendingRuntimes.subtract(runtimes)
     }
 
+    // watchdog 还需清理之前轮次遗留的索引请求。前台页面发起的共享请求不在清理范围。
+    private func retireStalledLibraryPages(owner: UUID? = nil) {
+        for (key, page) in sessionListFirstPageInFlightByKey {
+            guard let libraryOwner = page.libraryOwner, owner == nil || libraryOwner == owner else { continue }
+            page.task.cancel()
+            retireSessionListFirstPageInFlight(key: key, id: page.id)
+        }
+    }
+
     func cancelSessionLibraryRefresh() {
-        sessionLibraryIndexRefreshJob?.task.cancel()
-        sessionLibraryIndexRefreshJob = nil
+        guard let job = sessionLibraryIndexRefreshJob else { return }
+        job.task.cancel()
+        finishSessionLibraryRefresh(id: job.id)
+    }
+
+    /// 正常轮询仍整批发布。退役时同步收下已返回的目录页，不等不响应取消的底层请求退出。
+    private func finishSessionLibraryRefresh(id: UUID) {
+        guard let job = sessionLibraryIndexRefreshJob, job.id == id else { return }
+        defer { sessionLibraryIndexRefreshJob = nil }
+        guard job.pages.hasDirectoryEntries, appStore.activeHostScope == job.hostScope,
+              sessionListGeneration == job.generation, !appStore.requiresRePairing,
+              !appStore.isCredentialMemorySuspended, connectionTermination == nil else { return }
+        commitOrDeferSessionLibraryDirectoryBatch(
+            job.pages.takeDirectory(), hostScope: job.hostScope, generation: job.generation.route,
+            consistency: job.authoritative ? .authoritative : .fastIndexed,
+            restartsFromFirst: job.authoritative, settlement: nil
+        )
     }
 
     func invalidateSessionLibraryForNetworkChange() {
