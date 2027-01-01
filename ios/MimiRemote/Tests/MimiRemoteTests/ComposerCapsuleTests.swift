@@ -187,7 +187,102 @@ final class ComposerCapsuleTests: XCTestCase {
         }
     }
 
-    func testDesktopRunningSessionStaysSingleLineUntilExpandedAndKeepsUniformLockedModelSpacing() async throws {
+    func testGlassHoldDoesNotResetAndReleaseBeforeActionContinuesFromVisibleGap() throws {
+        let pulse = PhoneComposerPulse()
+        let id = pulse.beginPress(at: 0)
+        let hold = try XCTUnwrap(pulse.motion)
+        for time in [0.078, 0.079, 0.2, 3.0] {
+            XCTAssertEqual(hold.gap(at: time), 1.6, accuracy: 0.001)
+        }
+        pulse.endPress(id, at: 3)
+        let release = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(release.phase, .release)
+        XCTAssertEqual(release.gap(at: 3), 1.6, accuracy: 0.001)
+        pulse.trigger(.submit, at: 3.008)
+        let sent = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(sent.phase, .pulse(.submit))
+        XCTAssertEqual(sent.gap(at: 3.008), release.gap(at: 3.008), accuracy: 0.001)
+        XCTAssertLessThan(sent.gap(at: 3.008), 2)
+        XCTAssertEqual(sent.timeline.duration, 0.460, accuracy: 0.001)
+        XCTAssertEqual(sent.gap(at: 4), 10)
+    }
+
+    func testPhoneGlassInterruptionsContinueFromPresentationGap() throws {
+        let pulse = PhoneComposerPulse()
+        pulse.trigger(.entry, at: 0)
+        let entry = try XCTUnwrap(pulse.motion)
+        let id = pulse.beginPress(at: 0.27)
+        let hold = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(hold.gap(at: 0.27), entry.gap(at: 0.27), accuracy: 0.001)
+        pulse.trigger(.submit, at: 0.29)
+        let sent = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(sent.gap(at: 0.29), hold.gap(at: 0.29), accuracy: 0.001)
+        pulse.endPress(id, at: 0.30)
+        XCTAssertEqual(pulse.motion?.id, sent.id)
+        let next = pulse.beginPress(at: 0.42)
+        pulse.endPress(id, at: 0.43)
+        XCTAssertEqual(pulse.motion?.id, next)
+        pulse.endPress(next, at: 0.47)
+        XCTAssertEqual(pulse.motion?.gap(at: 1), 10)
+    }
+
+    func testPhoneGlassReboundStaysClearOfFusionDistance() throws {
+        let pulse = PhoneComposerPulse()
+        for kind in [PhoneComposerPulse.Kind.entry, .submit] {
+            pulse.trigger(kind, at: 0)
+            let motion = try XCTUnwrap(pulse.motion)
+            let peak = kind == .submit ? 0.320 : 0.262
+            XCTAssertGreaterThan(motion.gap(at: peak), 13)
+            for time in stride(from: peak, through: motion.end, by: 0.001) {
+                XCTAssertGreaterThanOrEqual(motion.gap(at: time), PhoneComposerPulse.Motion.fusionDistance + 0.8)
+            }
+        }
+    }
+
+    func testPhoneKeepsTurnFeedbackInPlaceBetweenReceiptAndSubscription() {
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: .sending), .connecting)
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .connecting, readiness: nil), .connecting)
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .connected, readiness: nil), .stop)
+    }
+
+    func testPhoneRetainsStatusRowOnDisconnectOrFailure() {
+        for readiness in [ConversationReadiness.disconnected, .reconnecting, .failed, .loadingHistory] {
+            XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: readiness), .statusRow)
+        }
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: nil), .statusRow)
+        for status in [WebSocketStatus.failed("Offline"), .agyAdapterFailed("Failed")] {
+            XCTAssertEqual(PhoneTurnPresentation.resolve(status: status, readiness: .sending), .statusRow)
+        }
+    }
+
+    func testPhoneSubmitClearsMultilineTextAndKeepsOnlyExistingGlassFocus() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let editor = CommandSubmitTextView(frame: CGRect(x: 0, y: 0, width: 250, height: 96))
+        host.view.addSubview(editor)
+        let bridge = ComposerTextSubmitBridge()
+        bridge.attach(editor)
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: true)
+        XCTAssertFalse(editor.isFirstResponder, "没有焦点时发送不能弹出键盘")
+
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("第一行\n第二行🧩")
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: true)
+        XCTAssertTrue(editor.isFirstResponder)
+        XCTAssertEqual(editor.selectedRange, NSRange(location: 0, length: 0))
+        editor.insertText("下一条")
+        XCTAssertEqual(editor.text, "下一条")
+        bridge.resetTextAfterSubmit(to: "", keepingFocus: false)
+        XCTAssertFalse(editor.isFirstResponder)
+        XCTAssertEqual(editor.text, "")
+    }
+
+    func testDesktopRunningSessionKeepsAddButtonStableAndLockedModelAboveEditor() async throws {
         let suite = "DesktopRunningComposer.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -268,11 +363,11 @@ final class ComposerCapsuleTests: XCTestCase {
         XCTAssertTrue(idle.model.isEmpty)
 
         let expanded = try await renderComposer(keyboardVisible: true)
-        XCTAssertEqual(expanded.add.height, ConversationMetrics.hitTarget, accuracy: 1)
+        XCTAssertEqual(expanded.add.size.height, idle.add.height, accuracy: 1)
         XCTAssertGreaterThan(expanded.model.width, 52, "锁定模型控件应完整显示图标与模型标题")
-        XCTAssertEqual(expanded.model.minX - expanded.add.maxX, 4, accuracy: 1)
-        XCTAssertEqual(expanded.model.midY, expanded.add.midY, accuracy: 1)
-        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、编辑器和工具栏")
+        XCTAssertEqual(expanded.add.minX, idle.add.minX, accuracy: 1)
+        XCTAssertLessThanOrEqual(expanded.model.maxY, expanded.add.minY + 1)
+        XCTAssertGreaterThanOrEqual(expanded.height, 3 * ConversationMetrics.hitTarget, "展开后应显示电脑状态、锁定模型和输入栏")
     }
 
     func testCollapsedComposerDiscoversTakeoverAndExpandsWhenComputerBecomesIdle() async throws {
@@ -301,6 +396,7 @@ final class ComposerCapsuleTests: XCTestCase {
             .environment(\.phoneConversationDetailIsActive, true)
             .environment(\.horizontalSizeClass, .compact)
         let host = UIHostingController(rootView: root)
+        host.safeAreaRegions = []
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 400)
         window.rootViewController = host
@@ -309,14 +405,17 @@ final class ComposerCapsuleTests: XCTestCase {
 
         func assertExpanded(_ expanded: Bool, line: UInt = #line) async throws {
             host.view.layoutIfNeeded()
-            let expected = expanded ? ConversationMetrics.hitTarget : ConversationMetrics.collapsedComposerHeight
+            // 是否出现状态托盘由整体高度判断。独立加号在所有状态都不应缩小。
+            let diameter = ConversationMetrics.collapsedComposerHeight
+            func hasTray() -> Bool { host.sizeThatFits(in: window.bounds.size).height > diameter + 1 }
             let deadline = ContinuousClock.now + .seconds(3)
-            while (store.claudeTakeoverSupport == nil || abs(add.triggerFrameInGlobal.height - expected) >= 1),
+            while (store.claudeTakeoverSupport == nil || !add.isRegistered || hasTray() != expanded),
                   ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
             XCTAssertEqual(store.claudeTakeoverSupport?.supported, true, line: line)
-            XCTAssertEqual(add.triggerFrameInGlobal.height, expected, accuracy: 1, line: line)
+            XCTAssertEqual(hasTray(), expanded, line: line)
+            XCTAssertEqual(add.triggerFrameInGlobal.height, diameter, accuracy: 1, line: line)
         }
 
         try await assertExpanded(false)

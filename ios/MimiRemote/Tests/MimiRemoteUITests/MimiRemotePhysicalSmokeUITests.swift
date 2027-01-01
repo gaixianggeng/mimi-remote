@@ -944,10 +944,18 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Tailcat"].exists, "连接测速应支持 Tailcat")
     }
 
-    func testModelGridKeepsDragDestination() throws {
+    private func tapComposerModel() throws {
         let model = app.descendant(identifier: "composer.model")
-        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        if !model.waitForExistence(timeout: 2) {
+            try openComposerIfNeeded()
+            app.descendant(identifier: "composer.options").tap()
+        }
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
         model.tap()
+    }
+
+    func testModelGridKeepsDragDestination() throws {
+        try tapComposerModel()
 
         func cells(_ effort: String) -> XCUIElementQuery {
             app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", " + effort))
@@ -977,7 +985,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         )
         XCTAssertTrue(diagonal.isSelected, "拖出宫格取消时应保留上一次选择")
         dismissPresentedMenuOrPopover()
-        model.tap()
+        try tapComposerModel()
         XCTAssertTrue(diagonal.waitForExistence(timeout: 5))
         XCTAssertTrue(diagonal.isSelected, "重开后仍应显示实际提交的模型与强度")
     }
@@ -994,9 +1002,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         try rotate(to: .portrait)
         assertModeSelected(expectedValues: ["Goal mode", "目标模式"])
 
-        let model = app.descendant(identifier: "composer.model")
-        XCTAssertTrue(model.waitForExistence(timeout: 10), "Composer 应展示模型入口")
-        model.tap()
+        try tapComposerModel()
         let modelPicker = app.descendant(identifier: "composer.modelPicker")
         XCTAssertTrue(
             modelPicker.waitForExistence(timeout: 8),
@@ -1006,9 +1012,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         dismissPresentedMenuOrPopover()
 
         try rotate(to: .landscapeLeft)
-        let landscapeModel = app.descendant(identifier: "composer.model")
-        XCTAssertTrue(landscapeModel.waitForExistence(timeout: 10), "横屏后 Composer 应保留模型入口")
-        landscapeModel.tap()
+        try tapComposerModel()
         let landscapePicker = app.descendant(identifier: "composer.modelPicker")
         XCTAssertTrue(landscapePicker.waitForExistence(timeout: 8), "横屏模型选择浮层应能正常构建")
         assertCompactModelPickerFitsWindow(landscapePicker)
@@ -1859,7 +1863,11 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
 
     private func openComposerIfNeeded() throws {
         let options = app.descendant(identifier: "composer.options")
-        if options.waitForExistence(timeout: 4) {
+        if options.waitForExistence(timeout: 4) { return }
+        let editor = app.descendant(identifier: "composer.textInput")
+        if editor.exists && editor.isHittable {
+            editor.tap()
+            XCTAssertTrue(options.waitForExistence(timeout: 5))
             return
         }
 
@@ -1870,6 +1878,9 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             throw XCTSkip("当前设备没有可打开的样例会话，跳过 Composer 真机状态回归")
         }
         sessionRows.firstMatch.tap()
+        if !options.waitForExistence(timeout: 2), editor.waitForExistence(timeout: 5) {
+            editor.tap()
+        }
         XCTAssertTrue(
             options.waitForExistence(timeout: 25),
             "打开样例会话后应进入 Composer"
@@ -1984,7 +1995,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             return
         }
         XCTAssertTrue(
-            expectedValues.contains(value),
+            !expectedValues.isDisjoint(with: value.components(separatedBy: " · ")),
             "旋转后发送模式选择应保留，实际值：\(value)"
         )
     }

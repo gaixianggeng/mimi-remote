@@ -1437,7 +1437,7 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     let borderWidth: CGFloat
     var explicitResolvedSurface: ComposerCardResolvedSurface? = nil
     /// 宽档卡片放进 `GlassEffectContainer`，与顶栏胶囊同一套采样。
-    /// 手机集成底栏不包：那里的玻璃已经能折射正文，多一层容器会改掉现有效果。
+    /// 手机三段式输入栏由 PhoneComposerGlass 统一合成，单个控件不再嵌套容器。
     var presentsInGlassContainer: Bool = false
 
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
@@ -1604,14 +1604,49 @@ extension ComposerView {
         }
     }
 
-    var showsRunningControlTray: Bool {
+    var showsTurnStopButton: Bool {
+        guard let session = sessionStore.selectedSession else {
+            return false
+        }
+        // 显示状态只跟 active turn 绑定。短暂断线时保持“停止”外观但禁用，
+        // 避免错误切回发送按钮，让用户误以为当前回复已经结束。
+        return session.isRunning &&
+            session.activeTurnID != nil &&
+            sessionStore.canControlSession(session)
+    }
+
+    var primaryComposerAction: ComposerPrimaryAction {
+        // 已有草稿时选图，避免发送键短暂变成可点的停止键。停止仍由独立的状态栏入口提供。
+        if isPreparingComposerImages, hasComposerContentForSubmit, supportsRunningControlTray {
+            return .submit
+        }
+        return ComposerPrimaryAction.resolve(
+            canSubmitDraft: canSubmitDraft,
+            canStopCurrentReply: showsTurnStopButton
+        )
+    }
+
+    var canInterruptSelectedSession: Bool {
+        guard showsTurnStopButton else {
+            return false
+        }
+        return sessionStore.webSocketStatus == .connected && !sessionStore.isStoppingSelectedTurn
+    }
+
+    private var supportsRunningControlTray: Bool {
         guard showsTurnStopButton, let session = sessionStore.selectedSession else { return false }
         return sessionStore.supportsCodexThreadManagement(session)
     }
 
+    var showsRunningControlRow: Bool {
+        guard supportsRunningControlTray else { return false }
+        // 追加消息时，右侧已被发送键占用，停止和投递操作仍放在状态栏。
+        return !usesPhoneGlassDock || primaryComposerAction != .stopCurrentReply || phoneTurnPresentation == .statusRow
+    }
+
     @ViewBuilder
     var composerStatusTray: some View {
-        if showsRunningControlTray {
+        if showsRunningControlRow {
             let stopping = sessionStore.isStoppingSelectedTurn
             let statusLabel = Label(
                 stopping ? L10n.text("ui.stopping_current_reply")

@@ -75,6 +75,7 @@ struct ComposerView: View {
     @State var activeVoiceTranscriptionContext: VoiceTranscriptionContext?
     @State var retryableVoiceTranscription: RetryableVoiceTranscription?
     @State var measuredComposerTextHeight: CGFloat = 0
+    @State var phoneComposerPulse = PhoneComposerPulse()
     @State var measuredPhoneComposerCardHeight: CGFloat = 0
     @State var isComposerTextComposing = false
     @State var isComposerTextEditing = false
@@ -606,10 +607,9 @@ struct ComposerView: View {
             attachmentErrorMessage = L10n.text("ui.wait_for_image_processing_to_complete")
             return false
         }
-        let pendingPayload = CodexAppServerTurnPayload(
-            input: CodexAppServerTurnPayload.defaultInput(for: composerState.draft) + composerState.attachments
-        )
-        guard pendingPayload.encodedAppServerInputByteCount <= CodexAppServerTurnPayload.maximumEncodedInputBytes else {
+        guard CodexAppServerTurnPayload.fitsInputLimit(
+            prompt: composerState.draft, attachments: composerState.attachments
+        ) else {
             attachmentErrorMessage = L10n.text("ui.message_attachments_are_too_large")
             return false
         }
@@ -845,7 +845,9 @@ struct ComposerView: View {
     }
 
     func resetComposerSendModeAfterSubmit(submittedMode: CodexAppServerTurnOptions.CollaborationMode?) {
-        composerState.resetSendModeAfterSubmit()
+        if composerState.sendMode != .standard {
+            composerState.resetSendModeAfterSubmit()
+        }
         collaborationModeSyncBaselineRevision = sendModeChoiceRevision
         persistComposerSendMode(.standard, for: activeComposerDraftScope)
         suppressSubmittedCollaborationMode(submittedMode, for: activeComposerDraftScope)
@@ -927,23 +929,22 @@ struct ComposerView: View {
     }
 
     var canSubmitDraft: Bool {
-        if composerState.isGoalModeSelected {
-            return canSubmitGoalDraft
-        }
-        return sessionStore.canSendInSelectedSession
-            && hasComposerContentForSubmit
+        canSubmitDraft(hasText: hasNonWhitespaceComposerTextForSubmit)
+    }
+
+    private func canSubmitDraft(hasText: Bool) -> Bool {
+        let goal = composerState.isGoalModeSelected
+        return (hasText || (!goal && !composerState.attachments.isEmpty))
             && !sessionStore.isLoading
+            && (!goal || !sessionStore.isUpdatingThreadGoal)
+            && sessionStore.canSendInSelectedSession
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
             && !isPreparingComposerImages
     }
 
-    var canSubmitGoalDraft: Bool {
-        sessionStore.canSendInSelectedSession
-            && hasNonWhitespaceComposerTextForSubmit
-            && !sessionStore.isLoading
-            && !sessionStore.isUpdatingThreadGoal
-            && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !isPreparingComposerImages
+    private func phoneEditorBeganInput() {
+        guard composerState.attachments.isEmpty, !isVoiceActive, canSubmitDraft(hasText: true) else { return }
+        pulsePhoneGlass(.entry)
     }
 
     var hasNonWhitespaceComposerTextForSubmit: Bool {
@@ -1125,35 +1126,6 @@ struct ComposerView: View {
         voiceInput.isRecording || voiceInput.isPreparing || isVoicePressActive || isVoiceTranscribing
     }
 
-    var showsTurnStopButton: Bool {
-        guard let session = sessionStore.selectedSession else {
-            return false
-        }
-        // 显示状态只跟 active turn 绑定。短暂断线时保持“停止”外观但禁用，
-        // 避免错误切回发送按钮，让用户误以为当前回复已经结束。
-        return session.isRunning &&
-            session.activeTurnID != nil &&
-            sessionStore.canControlSession(session)
-    }
-
-    var primaryComposerAction: ComposerPrimaryAction {
-        // 已有草稿时选图，避免发送键短暂变成可点的停止键。停止仍由独立的状态栏入口提供。
-        if isPreparingComposerImages, hasComposerContentForSubmit, showsRunningControlTray {
-            return .submit
-        }
-        return ComposerPrimaryAction.resolve(
-            canSubmitDraft: canSubmitDraft,
-            canStopCurrentReply: showsTurnStopButton
-        )
-    }
-
-    var canInterruptSelectedSession: Bool {
-        guard showsTurnStopButton else {
-            return false
-        }
-        return sessionStore.webSocketStatus == .connected && !sessionStore.isStoppingSelectedTurn
-    }
-
     func syncGoalStatusBarExpansion(from previousGoal: ThreadGoal?, to goal: ThreadGoal?) {
         guard let goal else {
             isGoalStatusExpanded = false
@@ -1193,10 +1165,9 @@ struct ComposerView: View {
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             composerTextArea(tokens: tokens, singleLine: singleLine)
-            voiceReviewNotice
+            if !usesPhoneGlassDock { voiceReviewNotice }
         }
-        // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
-        .padding(.horizontal, singleLine ? 2 : PhoneComposerPresentation.expandedTextInset)
+        .padding(.horizontal, singleLine || usesPhoneGlassDock ? 2 : PhoneComposerPresentation.expandedTextInset)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
@@ -1325,6 +1296,7 @@ struct ComposerView: View {
                 onSkillAutocompleteDismiss: {
                     activeSkillQuery = nil
                 },
+                onFirstVisibleInput: animatesPhoneGlass ? phoneEditorBeganInput : nil,
                 onPasteImages: composerPasteImagesHandler,
                 onEditingStateChange: { editing in
                     if phoneKeyboardVisible == nil { onPadEditingChange?(editing) }
@@ -1352,11 +1324,11 @@ struct ComposerView: View {
                 // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
                 ComposerPromptLabel(
                     prompt: resolvedComposerPlaceholderText,
-                    allowsShortPrompt: singleLine && showsCollapsedPermissionWarning
+                    allowsShortPrompt: usesPhoneGlassDock || (singleLine && showsCollapsedPermissionWarning)
                 )
                     .font(themeStore.uiFont(size: composerInputSize))
                     .foregroundStyle(tokens.conversationTertiaryText)
-                    .lineLimit(singleLine ? 1 : nil)
+                    .lineLimit(singleLine || usesPhoneGlassDock ? 1 : nil)
                     .truncationMode(.tail)
                     .padding(.top, topInset)
                     .allowsHitTesting(false)
@@ -1476,8 +1448,7 @@ struct ComposerView: View {
     }
 
     var composerOptionsMenu: some View {
-        // 「选项」只管这条消息怎么跑：计划 / 目标，窄档再收进权限、投递方式和上下文（#835）。
-        // 模型固定在主工具栏；Skill 在中、宽档平铺，窄档进「+」。
+        // 三段式输入栏把模型、权限和上下文放在同一个菜单，避免占用第二排。
         Menu {
             if composerTurnSettingsPolicy == .unavailable {
                 Section {
@@ -1493,6 +1464,7 @@ struct ComposerView: View {
             }
 
             if composerTurnSettingsPolicy.allowsTurnSettingsEditing {
+                if usesPhoneGlassDock { phoneModelMenuItem }
                 if developerModeEnabled {
                     Button {
                         showsAdvancedOptionsSheet = true
@@ -1521,11 +1493,10 @@ struct ComposerView: View {
                 .accessibilityIdentifier("composer.mode.goal")
             }
 
-            // 窄档没有上下文行，权限按「怎么跑」的语义收进这里（#835 D3）；
-            // iPhone 标准宽度展开栏已直接外露权限胶囊，不再重复放进二级菜单。
+            // 经典展开栏已直接外露权限胶囊，不重复放进二级菜单。
             if usesNarrowComposerLayout,
                composerTurnSettingsPolicy.allowsTurnSettingsEditing,
-               !showsInlineNarrowPermissionControl {
+               !showsInlineNarrowPermissionControl || usesPhoneGlassDock {
                 Divider()
                 makePermissionMenu(presentsAsSubmenu: true)
             }
@@ -1538,12 +1509,23 @@ struct ComposerView: View {
             let selected = (composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected)
                 || composerState.isGoalModeSelected
             let tokens = themeStore.tokens(for: colorScheme)
-            Image(systemName: selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis")
-                .font(themeStore.uiFont(size: 17, weight: .semibold))
-                .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
-                .composerCircle()
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            let warning = usesPhoneGlassDock && showsCollapsedPermissionWarning
+            let symbol = selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis"
+            HStack(spacing: 2) {
+                if warning {
+                    Image(systemName: ComposerPermissionMode.fullAccess.systemImage)
+                        .foregroundStyle(permissionTint(for: .fullAccess))
+                }
+                if selected || !warning {
+                    Image(systemName: symbol)
+                        .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
+                }
+            }
+            .font(themeStore.uiFont(size: warning && selected ? 13 : 17, weight: .semibold))
+            .minimumScaleFactor(0.7)
+            .composerCircle()
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .menuOrder(usesNarrowComposerLayout && !showsInlineNarrowPermissionControl ? .fixed : .automatic)
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1555,6 +1537,7 @@ struct ComposerView: View {
 
     var composerOptionsAccessibilityValue: String {
         var values: [String] = []
+        if usesPhoneGlassDock && showsCollapsedPermissionWarning { values.append(permissionTitle) }
         if composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected {
             values.append(L10n.text("ui.planning_mode"))
         } else if composerState.isGoalModeSelected {

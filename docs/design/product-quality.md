@@ -17,7 +17,7 @@
 
 | 场景 | 怎样尝试 | 用户应看到的结果 | 依据 |
 | --- | --- | --- | --- |
-| iPhone 会话输入框 | 收起键盘，点入输入框，输入文字后清空，再查看运行中的会话 | 收起时「＋」与麦克风各自独立，两端等大、留白对称。展开后，左上角的状态与输入文字左缘对齐。「＋」、模型、权限从左向右等距排列，只有语音、发送或停止按钮靠右，避免把相关设置隔开 | [#1753](https://github.com/gaixianggeng/mimi-remote/issues/1753) |
+| iPhone 会话输入框 | 收起键盘，再点入输入框，试拼音输入、连续打字、发送和按住滑出 | 两端等大、留白对称。玻璃风格保留三段布局，模型和权限放在输入框内的选项菜单。支持液态玻璃且允许动效时，首段拼音和发送有粘连回弹，选字和续输不重复。滑出保留草稿，发送后保留原有焦点，避免打断连续输入。经典风格展开后仍保留原工具栏 | [#1753](https://github.com/gaixianggeng/mimi-remote/issues/1753) · [#1769](https://github.com/gaixianggeng/mimi-remote/issues/1769) |
 | iPhone 会话「+」面板 | 在窄屏、常规宽度下分别收起和展开输入框，点「+」并关闭重开 | 箭尖与「+」竖直对齐，中间留空，左下圆角平滑。常规字号下六个入口排成两行三列，每格图标在上、名称在下，大小和间距一致。插件和 Skill 的数量放在各自选择页。辅助功能大字号保留带文字的滚动列表 | [#1771](https://github.com/gaixianggeng/mimi-remote/issues/1771) · [弹窗回归](../../ios/MimiRemote/Tests/MimiRemoteTests/SkillModelPickerSnapshotTests.swift) |
 
 ## 历史回归
