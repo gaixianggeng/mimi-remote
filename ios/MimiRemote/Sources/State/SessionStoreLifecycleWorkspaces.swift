@@ -389,6 +389,17 @@ extension SessionStore {
         disconnectWebSocket()
         seedDebugConversationMessages(sessionID: selectedSessionID, now: now)
         seedDebugConversationMessages(sessionID: runningSessionID, now: now.addingTimeInterval(-60 * 10))
+        if ProcessInfo.processInfo.arguments.contains("--debug-seed-member-progress") {
+            let members = [
+                SessionContextSubagent(id: "debug-member-6", parentThreadID: selectedSessionID,
+                                       nickname: "Conversation", status: "running"),
+                SessionContextSubagent(id: "debug-member-19", parentThreadID: selectedSessionID,
+                                       nickname: "Delivery", status: "running")
+            ]
+            var context = SessionContextSnapshot(sessionID: selectedSessionID, subagents: members)
+            context.progressChanges = [.init(turnID: "\(selectedSessionID)-turn-2", members: members)]
+            contextStore.upsert(context, fallbackSessionID: nil)
+        }
         if appStore.shouldSeedDebugQueuedTurnsUI {
             // 队列演示必须同时呈现一个真实的 streaming 气泡。只把 session 标成 running
             // 会让已完成的上一轮看起来仍在生成，进而误导发送/排队状态的真机验收。

@@ -118,7 +118,6 @@ enum SessionGeometricGlyphResolver {
 
 struct SessionGeometricGlyph: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let sessionID: String
     var state: SessionGeometricGlyphVisualState = .normal
@@ -135,33 +134,46 @@ struct SessionGeometricGlyph: View {
             colorScheme: colorScheme
         )
 
-        Group {
-            if state == .running && animatesWhenRunning && !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                    let time = context.date.timeIntervalSinceReferenceDate
-                    let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 14) / 14 * 360)
-                    glyphCanvas(kind: spec.kind, color: color)
-                        .rotationEffect(angle)
-                        .opacity(spec.runningOpacity(at: time))
+        GeometricGlyphArtwork(spec: spec, color: color, animates: state == .running && animatesWhenRunning)
+            .frame(width: size, height: size)
+            .overlay(alignment: .topTrailing) {
+                if showsStatusPip && state != .normal {
+                    Circle()
+                        .fill(color)
+                        .frame(width: max(6, size * 0.32), height: max(6, size * 0.32))
+                        .overlay {
+                            Circle()
+                                .stroke(pipCutoutColor, lineWidth: 1.4)
+                        }
+                        .offset(x: 1.5, y: -1.5)
                 }
-            } else {
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// 列表和进度卡共享绘制路径、时钟和减少动态效果的处理。动画只更新图标。
+struct GeometricGlyphArtwork: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let spec: SessionGeometricGlyphSpec
+    let color: Color
+    let animates: Bool
+    var rotationPeriod: TimeInterval = 14
+    var breathIntensity: Double = 1
+
+    var body: some View {
+        if animates && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
+                let time = context.date.timeIntervalSinceReferenceDate
+                let progress = time.truncatingRemainder(dividingBy: rotationPeriod) / rotationPeriod
                 glyphCanvas(kind: spec.kind, color: color)
+                    .rotationEffect(.degrees(progress * 360))
+                    .opacity(1 - (1 - spec.runningOpacity(at: time)) * breathIntensity)
             }
+        } else {
+            glyphCanvas(kind: spec.kind, color: color)
         }
-        .frame(width: size, height: size)
-        .overlay(alignment: .topTrailing) {
-            if showsStatusPip && state != .normal {
-                Circle()
-                    .fill(color)
-                    .frame(width: max(6, size * 0.32), height: max(6, size * 0.32))
-                    .overlay {
-                        Circle()
-                            .stroke(pipCutoutColor, lineWidth: 1.4)
-                    }
-                    .offset(x: 1.5, y: -1.5)
-            }
-        }
-        .accessibilityHidden(true)
     }
 
     private func glyphCanvas(kind: SessionGeometricGlyphKind, color: Color) -> some View {

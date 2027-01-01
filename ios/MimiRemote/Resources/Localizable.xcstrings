@@ -47393,6 +47393,56 @@
         }
       }
     },
+    "ui.turn_progress_members_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Team members"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "协作成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_members_running": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld running"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld running"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 人运行中"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "ui.turn_progress_member_count": {
       "localizations": {
         "en": {
