@@ -585,10 +585,9 @@ struct ComposerView: View {
             attachmentErrorMessage = L10n.text("ui.wait_for_image_processing_to_complete")
             return false
         }
-        let pendingPayload = CodexAppServerTurnPayload(
-            input: CodexAppServerTurnPayload.defaultInput(for: composerState.draft) + composerState.attachments
-        )
-        guard pendingPayload.encodedAppServerInputByteCount <= CodexAppServerTurnPayload.maximumEncodedInputBytes else {
+        guard CodexAppServerTurnPayload.fitsInputLimit(
+            prompt: composerState.draft, attachments: composerState.attachments
+        ) else {
             attachmentErrorMessage = L10n.text("ui.message_attachments_are_too_large")
             return false
         }
@@ -1524,12 +1523,21 @@ struct ComposerView: View {
             let tokens = themeStore.tokens(for: colorScheme)
             let warning = usesPhoneGlassDock && showsCollapsedPermissionWarning
             let symbol = selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis"
-            Image(systemName: warning ? ComposerPermissionMode.fullAccess.systemImage : symbol)
-                .font(themeStore.uiFont(size: 17, weight: .semibold))
-                .foregroundStyle(warning ? permissionTint(for: .fullAccess) : (selected ? tokens.accent : tokens.conversationSecondaryText))
-                .composerCircle()
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            HStack(spacing: 2) {
+                if warning {
+                    Image(systemName: ComposerPermissionMode.fullAccess.systemImage)
+                        .foregroundStyle(permissionTint(for: .fullAccess))
+                }
+                if selected || !warning {
+                    Image(systemName: symbol)
+                        .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
+                }
+            }
+            .font(themeStore.uiFont(size: warning && selected ? 13 : 17, weight: .semibold))
+            .minimumScaleFactor(0.7)
+            .composerCircle()
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .menuOrder(usesNarrowComposerLayout && !showsInlineNarrowPermissionControl ? .fixed : .automatic)
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))

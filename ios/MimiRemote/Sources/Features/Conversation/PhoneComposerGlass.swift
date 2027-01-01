@@ -1,33 +1,104 @@
 import SwiftUI
 
-/// 只让玻璃背景订阅事件，避免按压和关键帧使编辑器及会话重新布局。
+/// 按住是持续状态，输入和提交是一次性动效。每次切换都沿用上一段在此刻的间距。
+@MainActor
 @Observable
 final class PhoneComposerPulse {
-    enum Kind { case entry, press, submit, cancel }
+    enum Kind { case entry, submit }
+    enum Phase: Equatable { case held, release, pulse(Kind) }
 
-    struct Event: Equatable {
-        let kind: Kind
-        let followsPress: Bool
-        fileprivate let sequence: UInt
+    struct Motion {
+        static let resting = CompactBottomDockMetrics.interItemSpacing
+        static let held: CGFloat = 1.6
+        static let fusionDistance: CGFloat = 8.5
+        let id: UInt
+        let phase: Phase
+        let start: TimeInterval
+        let timeline: KeyframeTimeline<CGFloat>
 
-        static let heldGap: CGFloat = 1.6
+        var end: TimeInterval { start + timeline.duration }
 
-        func initialGap(current: CGFloat, resting: CGFloat) -> CGFloat {
-            // 已结束的长按会重置到初值，需续上贴合位置。中断动画则沿用当前帧，避免快点时跳变。
-            guard current == resting else { return current }
-            return followsPress ? Self.heldGap : resting - 1.6
+        func gap(at time: TimeInterval) -> CGFloat {
+            guard time < end else { return phase == .held ? Self.held : Self.resting }
+            return timeline.value(time: max(0, time - start))
+        }
+
+        init(id: UInt, phase: Phase, start: TimeInterval, from: CGFloat) {
+            self.id = id
+            self.phase = phase
+            self.start = start
+            let rest = Self.resting
+            switch phase {
+            case .held:
+                timeline = KeyframeTimeline(initialValue: from) {
+                    CubicKeyframe(Self.held, duration: 0.078, startVelocity: (Self.held - from) * 19, endVelocity: 0)
+                }
+            case .release:
+                timeline = KeyframeTimeline(initialValue: from) {
+                    CubicKeyframe(rest, duration: 0.15, startVelocity: 0, endVelocity: 0)
+                }
+            case .pulse(let kind):
+                let sending = kind == .submit
+                let contact: CGFloat = sending ? 0 : 0.55
+                timeline = KeyframeTimeline(initialValue: from) {
+                    CubicKeyframe(contact, duration: 0.056, startVelocity: (contact - from) * 27, endVelocity: 0)
+                    CubicKeyframe(sending ? 0.55 : 1.1, duration: sending ? 0.166 : 0.108, startVelocity: 0, endVelocity: 0)
+                    CubicKeyframe(rest + (sending ? 3.8 : 3.1), duration: 0.098, startVelocity: 0, endVelocity: 0)
+                    // 二次回摆与融合阈值保留 1pt 间距，避免回程重新粘住。
+                    CubicKeyframe(rest - 0.5, duration: 0.080, startVelocity: 0, endVelocity: 0)
+                    CubicKeyframe(rest, duration: 0.060, startVelocity: 0, endVelocity: 0)
+                }
+            }
         }
     }
 
-    private(set) var event = Event(kind: .cancel, followsPress: false, sequence: 0)
+    private(set) var motion: Motion?
 
-    func trigger(_ kind: Kind) {
-        if kind == .cancel && event.kind != .press { return }
-        event = Event(kind: kind, followsPress: event.kind == .press, sequence: event.sequence &+ 1)
+    func beginPress(at time: TimeInterval = CACurrentMediaTime()) -> UInt {
+        transition(to: .held, at: time)
+    }
+
+    func endPress(_ id: UInt, at time: TimeInterval = CACurrentMediaTime()) {
+        // action 可以先于 isPressed=false。旧按钮移除也不能取消后来的按压。
+        guard motion?.id == id, motion?.phase == .held else { return }
+        transition(to: .release, at: time)
+    }
+
+    func trigger(_ kind: Kind, at time: TimeInterval = CACurrentMediaTime()) {
+        // 若系统已先送达松手事件，接管刚开始的 release，不跳回静止间距。
+        transition(to: .pulse(kind), at: time)
+    }
+
+    @discardableResult
+    private func transition(to phase: Phase, at time: TimeInterval) -> UInt {
+        let from = motion?.gap(at: time) ?? Motion.resting
+        let id = (motion?.id ?? 0) &+ 1
+        motion = Motion(id: id, phase: phase, start: time, from: from)
+        return id
     }
 }
 
-/// 让系统 Button 继续判定点击和滑出取消。按下只给轮廓反馈，实际提交仍由原来的 action 处理。
+private struct PhonePressFeedback: ViewModifier {
+    let pulse: PhoneComposerPulse
+    let pressed: Bool
+    @State private var pressID: UInt?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: pressed) { _, pressed in
+                if pressed { pressID = pulse.beginPress() } else { release() }
+            }
+            .onDisappear { release() }
+    }
+
+    private func release() {
+        guard let pressID else { return }
+        self.pressID = nil
+        pulse.endPress(pressID)
+    }
+}
+
+/// 系统 Button 负责点击和滑出取消，仅提交成功路径触发发送回弹。
 struct ComposerSubmitButtonStyle: ButtonStyle {
     let reduceMotion: Bool
     let pulse: PhoneComposerPulse?
@@ -36,19 +107,14 @@ struct ComposerSubmitButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let label = MimiPressButtonStyle(reduceMotion: reduceMotion).makeBody(configuration: configuration)
         if let pulse {
-            label
-                .onChange(of: configuration.isPressed) { _, pressed in
-                    pulse.trigger(pressed ? .press : .cancel)
-                }
-                .onDisappear { pulse.trigger(.cancel) }
+            label.modifier(PhonePressFeedback(pulse: pulse, pressed: configuration.isPressed))
         } else {
             label
         }
     }
 }
 
-/// 背景直接使用输入栏已确定的尺寸。动画只改变三片玻璃的位置与中片宽度，
-/// 不逐帧测量子视图，也不改变上层编辑器、菜单锚点和命中区。
+/// 两侧圆始终对齐前景的命中区。只有中片改变宽度，输入框与菜单锚点不参与逐帧布局。
 private struct PhoneGlassLayout: Layout {
     let diameter: CGFloat
     let gap: CGFloat
@@ -58,72 +124,80 @@ private struct PhoneGlassLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let inset = (CompactBottomDockMetrics.interItemSpacing - gap) * 0.22
         let side = ProposedViewSize(width: diameter, height: diameter)
-        let centerWidth = max(0, bounds.width - 2 * (inset + diameter + gap))
-        let x = bounds.minX + inset
+        let centerWidth = max(0, bounds.width - 2 * (diameter + gap))
         let y = bounds.maxY - diameter
-        subviews[0].place(at: CGPoint(x: x, y: y), proposal: side)
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: y), proposal: side)
         subviews[1].place(
-            at: CGPoint(x: x + diameter + gap, y: bounds.minY),
+            at: CGPoint(x: bounds.minX + diameter + gap, y: bounds.minY),
             proposal: ProposedViewSize(width: centerWidth, height: bounds.height)
         )
-        subviews[2].place(at: CGPoint(x: bounds.maxX - inset - diameter, y: y), proposal: side)
+        subviews[2].place(at: CGPoint(x: bounds.maxX - diameter, y: y), proposal: side)
     }
 }
 
 @available(iOS 26.0, *)
-private struct PhoneComposerGlass: View {
-    @Environment(\.colorScheme) private var scheme
+private struct PhoneComposerGlass: View, Equatable {
+    @Environment(\.pixelLength) private var pixelLength
     let diameter: CGFloat
     let pulse: PhoneComposerPulse
     let reduceMotion: Bool
+    let tint: Color?
+    let border: Color?
 
-    private var gap: CGFloat { CompactBottomDockMetrics.interItemSpacing }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pulse === rhs.pulse && lhs.diameter == rhs.diameter && lhs.reduceMotion == rhs.reduceMotion
+            && lhs.tint == rhs.tint && lhs.border == rhs.border
+    }
+
+    private func surface<S: InsettableShape>(_ shape: S) -> some View {
+        Color.clear.glassEffect(.regular.tint(tint), in: shape)
+            .overlay {
+                if let border {
+                    shape.strokeBorder(border, lineWidth: pixelLength)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
 
     var body: some View {
-        let glass = Glass.regular.tint(scheme == .dark ? Color.white.opacity(0.08) : nil)
-        let button = Color.clear.glassEffect(glass, in: Circle())
-        let field = Color.clear.glassEffect(glass, in: .rect(cornerRadius: diameter / 2))
-        GlassEffectContainer(spacing: 8.5) {
-            if reduceMotion {
-                PhoneGlassLayout(diameter: diameter, gap: gap) {
+        let button = surface(Circle())
+        let field = surface(RoundedRectangle(cornerRadius: diameter / 2, style: .continuous))
+        GlassEffectContainer(spacing: PhoneComposerPulse.Motion.fusionDistance) {
+            PhoneGlassAnimation(pulse: pulse, reduceMotion: reduceMotion) { spacing in
+                PhoneGlassLayout(diameter: diameter, gap: spacing) {
                     button
                     field
                     button
                 }
-            } else {
-                let event = pulse.event
-                KeyframeAnimator(initialValue: gap, trigger: event) { spacing in
-                    PhoneGlassLayout(diameter: diameter, gap: spacing) {
-                        button
-                        field
-                        button
-                    }
-                } keyframes: { current in
-                    let held = PhoneComposerPulse.Event.heldGap
-                    let start = event.initialGap(current: current, resting: gap)
-                    MoveKeyframe(start)
-                    if event.kind == .cancel {
-                        CubicKeyframe(gap, duration: 0.16, startVelocity: 0, endVelocity: 0)
-                    } else if event.kind == .press {
-                        CubicKeyframe(held, duration: 0.078, startVelocity: (held - start) * 19, endVelocity: 0)
-                    } else {
-                        let sending = event.kind == .submit
-                        let contact: CGFloat = sending ? 0 : 0.55
-                        // 先直接向内，在贴合区停留，再用逐次收小的位移回弹。二次回摆仍高于融合阈值。
-                        CubicKeyframe(contact, duration: 0.072, startVelocity: (contact - start) * 21, endVelocity: 0)
-                        CubicKeyframe(sending ? 0.55 : 1.1, duration: sending ? 0.183 : 0.114, startVelocity: 0, endVelocity: 0)
-                        CubicKeyframe(gap + (sending ? 4.8 : 3.4), duration: sending ? 0.118 : 0.105, endVelocity: 0)
-                        CubicKeyframe(gap - (sending ? 1.35 : 1.0), duration: 0.100, endVelocity: 0)
-                        CubicKeyframe(gap + (sending ? 0.55 : 0.3), duration: 0.088, endVelocity: 0)
-                        CubicKeyframe(gap, duration: 0.090, endVelocity: 0)
-                    }
-                }
             }
         }
     }
+}
 
+/// 只有本层订阅按压和回弹。按住抵达终点后停表，直到下一次操作。
+private struct PhoneGlassAnimation<Content: View>: View {
+    let pulse: PhoneComposerPulse
+    let reduceMotion: Bool
+    let content: (CGFloat) -> Content
+    @State private var finishedID: UInt?
+
+    var body: some View {
+        let motion = reduceMotion ? nil : pulse.motion
+        let finished = finishedID == motion?.id
+        TimelineView(.animation(paused: motion == nil || finished)) { _ in
+            let now = CACurrentMediaTime()
+            let spacing = motion.map { $0.gap(at: finished ? $0.end : now) } ?? PhoneComposerPulse.Motion.resting
+            content(spacing)
+        }
+        .task(id: motion?.id) {
+            guard let motion else { return }
+            let remaining = motion.end - CACurrentMediaTime()
+            if remaining > 0 { try? await Task.sleep(for: .seconds(remaining)) }
+            guard !Task.isCancelled else { return }
+            finishedID = motion.id
+        }
+    }
 }
 
 extension ComposerView {
@@ -153,11 +227,15 @@ extension ComposerView {
     private func phoneDockBackground(tokens: ThemeTokens) -> some View {
         let diameter = collapsedPhoneCardHeight
         if #available(iOS 26.0, *), phoneDockSurface == .liquidGlass {
+            let colors = tokens.glassChromeColors
             PhoneComposerGlass(
                 diameter: diameter,
                 pulse: phoneComposerPulse,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                tint: colors?.tint,
+                border: colors?.border
             )
+            .equatable()
         } else {
             let button = Color.clear
                 .frame(width: diameter, height: diameter)
@@ -201,7 +279,7 @@ extension ComposerView {
         }
         .background { phoneDockBackground(tokens: tokens).allowsHitTesting(false) }
         return AnyView(VStack(alignment: .leading, spacing: 6) {
-            if !idle && showsPhoneStatusTray {
+            if idle ? showsRunningControlRow && phoneTurnPresentation == .statusRow : showsPhoneStatusTray {
                 phoneStatusBox(tokens: tokens)
             }
             row

@@ -410,6 +410,7 @@ enum PhoneTurnPresentation: Equatable {
 }
 
 enum PhoneComposerPresentation {
+    static let glassActionDiameter: CGFloat = 38
     static let bottomPadding: CGFloat = 8
     static let keyboardBottomPadding: CGFloat = 6
     static let minimumBottomScreenMargin: CGFloat = 38
@@ -568,7 +569,7 @@ extension ComposerView {
                 microphoneControlBox(standalone: standalone)
                     .transition(transition)
             case .stop where standalone:
-                stopCurrentReplyButton(diameter: usesPhoneGlassDock ? 36 : collapsedPhoneCardHeight)
+                stopCurrentReplyButton(diameter: usesPhoneGlassDock ? PhoneComposerPresentation.glassActionDiameter : collapsedPhoneCardHeight)
                     .transition(transition)
             case .send where usesPhoneGlassDock:
                 submitDraftButton(showLabels: false)
@@ -1208,9 +1209,14 @@ extension ComposerView {
             .padding(.horizontal, showLabels ? 18 : 0)
             .frame(minWidth: usesPhoneGlassDock ? collapsedPhoneCardHeight : 44)
             .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fill)
-                    .padding(usesPhoneGlassDock ? 5 : 4)
+                if usesPhoneGlassDock {
+                    let diameter = PhoneComposerPresentation.glassActionDiameter
+                    Circle().fill(fill).frame(width: diameter, height: diameter)
+                } else {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(fill)
+                        .padding(4)
+                }
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }

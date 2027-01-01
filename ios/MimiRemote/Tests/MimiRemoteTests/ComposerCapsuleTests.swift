@@ -187,19 +187,56 @@ final class ComposerCapsuleTests: XCTestCase {
         }
     }
 
-    func testPhoneGlassInterruptionsContinueFromPresentationGap() {
+    func testGlassHoldDoesNotResetAndReleaseBeforeActionContinuesFromVisibleGap() throws {
         let pulse = PhoneComposerPulse()
-        pulse.trigger(.press)
-        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 8.4, accuracy: 0.01)
-        pulse.trigger(.submit)
-        XCTAssertEqual(pulse.event.initialGap(current: 6.4, resting: 10), 6.4)
-        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 1.6)
-        pulse.trigger(.entry)
-        XCTAssertEqual(pulse.event.initialGap(current: 14.7, resting: 10), 14.7)
-        pulse.trigger(.press)
-        pulse.trigger(.cancel)
-        XCTAssertEqual(pulse.event.initialGap(current: 5.3, resting: 10), 5.3)
-        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 1.6)
+        let id = pulse.beginPress(at: 0)
+        let hold = try XCTUnwrap(pulse.motion)
+        for time in [0.078, 0.079, 0.2, 3.0] {
+            XCTAssertEqual(hold.gap(at: time), 1.6, accuracy: 0.001)
+        }
+        pulse.endPress(id, at: 3)
+        let release = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(release.phase, .release)
+        XCTAssertEqual(release.gap(at: 3), 1.6, accuracy: 0.001)
+        pulse.trigger(.submit, at: 3.008)
+        let sent = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(sent.phase, .pulse(.submit))
+        XCTAssertEqual(sent.gap(at: 3.008), release.gap(at: 3.008), accuracy: 0.001)
+        XCTAssertLessThan(sent.gap(at: 3.008), 2)
+        XCTAssertEqual(sent.timeline.duration, 0.460, accuracy: 0.001)
+        XCTAssertEqual(sent.gap(at: 4), 10)
+    }
+
+    func testPhoneGlassInterruptionsContinueFromPresentationGap() throws {
+        let pulse = PhoneComposerPulse()
+        pulse.trigger(.entry, at: 0)
+        let entry = try XCTUnwrap(pulse.motion)
+        let id = pulse.beginPress(at: 0.27)
+        let hold = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(hold.gap(at: 0.27), entry.gap(at: 0.27), accuracy: 0.001)
+        pulse.trigger(.submit, at: 0.29)
+        let sent = try XCTUnwrap(pulse.motion)
+        XCTAssertEqual(sent.gap(at: 0.29), hold.gap(at: 0.29), accuracy: 0.001)
+        pulse.endPress(id, at: 0.30)
+        XCTAssertEqual(pulse.motion?.id, sent.id)
+        let next = pulse.beginPress(at: 0.42)
+        pulse.endPress(id, at: 0.43)
+        XCTAssertEqual(pulse.motion?.id, next)
+        pulse.endPress(next, at: 0.47)
+        XCTAssertEqual(pulse.motion?.gap(at: 1), 10)
+    }
+
+    func testPhoneGlassReboundStaysClearOfFusionDistance() throws {
+        let pulse = PhoneComposerPulse()
+        for kind in [PhoneComposerPulse.Kind.entry, .submit] {
+            pulse.trigger(kind, at: 0)
+            let motion = try XCTUnwrap(pulse.motion)
+            let peak = kind == .submit ? 0.320 : 0.262
+            XCTAssertGreaterThan(motion.gap(at: peak), 13)
+            for time in stride(from: peak, through: motion.end, by: 0.001) {
+                XCTAssertGreaterThanOrEqual(motion.gap(at: time), PhoneComposerPulse.Motion.fusionDistance + 0.8)
+            }
+        }
     }
 
     func testPhoneKeepsTurnFeedbackInPlaceBetweenReceiptAndSubscription() {
@@ -216,27 +253,6 @@ final class ComposerCapsuleTests: XCTestCase {
         for status in [WebSocketStatus.failed("Offline"), .agyAdapterFailed("Failed")] {
             XCTAssertEqual(PhoneTurnPresentation.resolve(status: status, readiness: .sending), .statusRow)
         }
-    }
-
-    func testPhoneGlassPressCancelsWithoutCuttingOffASubmission() {
-        let pulse = PhoneComposerPulse()
-        pulse.trigger(.entry)
-        let first = pulse.event
-        pulse.trigger(.entry)
-        XCTAssertNotEqual(first, pulse.event, "删空后再次输入也能触发")
-        pulse.trigger(.press)
-        pulse.trigger(.cancel)
-        XCTAssertTrue(pulse.event.followsPress)
-        XCTAssertEqual(pulse.event.kind, .cancel)
-
-        pulse.trigger(.press)
-        pulse.trigger(.submit)
-        let sent = pulse.event
-        XCTAssertTrue(sent.followsPress)
-        pulse.trigger(.cancel)
-        XCTAssertEqual(pulse.event, sent, "发送按钮移除时的迟到松手不能打断回弹")
-        pulse.trigger(.submit)
-        XCTAssertFalse(pulse.event.followsPress, "键盘发送从静止或当前间距直接内收")
     }
 
     func testPhoneSubmitClearsMultilineTextAndKeepsOnlyExistingGlassFocus() throws {
