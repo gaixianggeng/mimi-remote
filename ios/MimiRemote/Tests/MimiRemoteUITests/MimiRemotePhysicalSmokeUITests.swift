@@ -43,7 +43,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             app.launchArguments += ["--debug-open-conversation", "--debug-seed-store-ui"]
         }
         if name.contains("testMCPToolApprovalShowsScopedTrustActions") {
-            app.launchArguments.append("--debug-seed-mcp-approval-ui")
+            app.launchArguments += ["--debug-seed-mcp-approval-ui", "-app.language", "zh-Hans"]
         }
         if name.contains("InPortrait") {
             // 用户报告的场景是已经保存过电脑之后再操作；空档案页的入口层级不同。
@@ -1024,19 +1024,58 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         try openComposerIfNeeded()
 
         let approveOnce = app.descendant(identifier: "approval.approveOnce")
-        let allowForSession = app.descendant(identifier: "approval.allowMCPForSession")
-        let alwaysAllow = app.descendant(identifier: "approval.alwaysAllowMCPTool")
         let reject = app.descendant(identifier: "approval.reject")
-
-        XCTAssertTrue(approveOnce.waitForExistence(timeout: 12), "MCP 工具审批应保留单次允许入口")
-        XCTAssertTrue(allowForSession.waitForExistence(timeout: 5), "Codex 声明 session 持久化后应展示本次会话允许")
-        XCTAssertTrue(alwaysAllow.waitForExistence(timeout: 5), "Codex 声明 always 持久化后应展示始终允许")
-        XCTAssertTrue(reject.waitForExistence(timeout: 5), "MCP 工具审批应始终允许拒绝")
-
+        let options = app.descendant(identifier: "approval.mcpOptions")
+        let collapse = app.descendant(identifier: "approval.collapseCard")
+        let expand = app.descendant(identifier: "approval.expandCard")
+        if collapse.waitForExistence(timeout: 2) {
+            collapse.tap()
+            XCTAssertTrue(expand.waitForExistence(timeout: 3))
+        }
+        if expand.exists {
+            XCTAssertTrue(expand.label.contains("linear · save_issue"))
+            XCTAssertTrue(expand.label.contains("仅允许一次"))
+            XCTAssertFalse(expand.label.contains("fixture-arguments"))
+            expand.tap()
+        }
+        XCTAssertTrue(approveOnce.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["linear · save_issue"].waitForExistence(timeout: 5))
+        let scopes = app.descendant(identifier: "approval.mcpScopes")
+        XCTAssertTrue(scopes.label.contains("本会话允许"))
+        XCTAssertTrue(scopes.label.contains("始终允许此工具"))
+        let arguments = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'fixture-arguments'"))
+        XCTAssertFalse(arguments.firstMatch.exists)
+        XCTAssertTrue(approveOnce.isHittable && reject.isHittable && options.isHittable)
         assertMinimumTouchTarget(approveOnce, named: "单次允许")
-        assertMinimumTouchTarget(allowForSession, named: "本次会话允许")
-        assertMinimumTouchTarget(alwaysAllow, named: "始终允许")
         assertMinimumTouchTarget(reject, named: "拒绝")
+        assertMinimumTouchTarget(options, named: "更多授权选项")
+
+        let confirm = app.descendant(identifier: "approval.confirmMCPTrust")
+        for (identifier, scope) in [("approval.allowMCPForSession", "本会话允许"),
+                                    ("approval.alwaysAllowMCPTool", "始终允许此工具")] {
+            let action = app.descendant(identifier: identifier)
+            XCTAssertFalse(action.exists)
+            options.tap()
+            XCTAssertTrue(action.waitForExistence(timeout: 5))
+            assertMinimumTouchTarget(action, named: scope)
+            XCTAssertFalse(confirm.exists)
+            let selectionFrame = action.frame
+            action.doubleTap()
+            XCTAssertTrue(confirm.waitForExistence(timeout: 5), "连点授权范围不能提交决定")
+            XCTAssertTrue(confirm.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+            XCTAssertTrue(confirm.isHittable)
+            XCTAssertFalse(selectionFrame.intersects(confirm.frame), "确认键应避开上一页的授权范围")
+            XCTAssertEqual(confirm.label, scope)
+            let evidence = XCTAttachment(screenshot: app.screenshot())
+            evidence.name = identifier + "-confirmation"
+            evidence.lifetime = .keepAlways
+            add(evidence)
+            XCTAssertTrue(app.descendant(identifier: "approval.mcpScopeNotice").exists)
+            app.descendant(identifier: "approval.cancelMCPTrust").tap()
+            XCTAssertTrue(confirm.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(options.waitForExistence(timeout: 5))
+            XCTAssertTrue(approveOnce.isEnabled && reject.isEnabled, "取消授权后保留本次审批")
+        }
         XCTAssertEqual(app.state, .runningForeground, "展示完整 MCP 信任选项后 App 应保持前台运行")
     }
 

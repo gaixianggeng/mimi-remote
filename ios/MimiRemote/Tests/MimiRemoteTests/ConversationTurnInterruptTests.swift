@@ -258,6 +258,121 @@ extension ConversationDataFlowTests {
         }
     }
 
+    func testInterruptIsSingleFlightUntilFailureOrReplacement() async throws {
+        let (store, socket, _, session) = try await makeInterruptHarness(
+            projectID: "interrupt", sessionID: "interrupt-running", activeTurnID: "first"
+        )
+        socket.sendCtrlCResult = false
+        store.interruptSelectedTurn()
+        XCTAssertFalse(store.isStoppingSelectedTurn)
+        socket.sendCtrlCResult = true
+        for _ in 0..<3 { store.interruptSelectedTurn() }
+        XCTAssertEqual(socket.sentCtrlCTurnIDs, ["first", "first"])
+        XCTAssertTrue(store.isStoppingSelectedTurn)
+        XCTAssertEqual(store.selectedSession?.activeTurnID, "first")
+
+        socket.emitControlFailure(ControlCommandFailure(kind: .other, message: "rejected", expectedTurnID: "first"))
+        for _ in 0..<80 where store.isStoppingSelectedTurn {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(store.isStoppingSelectedTurn)
+        store.interruptSelectedTurn()
+        store.updateSession(session.id) { $0.activeTurnID = "next" }
+        XCTAssertFalse(store.isStoppingSelectedTurn)
+        store.interruptSelectedTurn()
+        store.interruptSelectedTurn()
+        XCTAssertEqual(socket.sentCtrlCTurnIDs, ["first", "first", "first", "next"])
+    }
+
+    func testInterruptTimeoutEnablesRetryWithoutEndingTheTurn() async throws {
+        let (store, socket, _, _) = try await makeInterruptHarness(
+            projectID: "interrupt", sessionID: "timeout-running", activeTurnID: "pending"
+        )
+        store.interruptConfirmationTimeout = .milliseconds(20)
+        store.interruptSelectedTurn()
+        let timeout = try XCTUnwrap(store.pendingTurnInterrupts.values.first?.timeout)
+        await timeout.value
+        XCTAssertFalse(store.isStoppingSelectedTurn)
+        XCTAssertEqual(store.statusMessage, L10n.text("ui.stop_confirmation_timeout"))
+        XCTAssertEqual(store.selectedSession?.activeTurnID, "pending")
+        XCTAssertTrue(store.selectedSession?.isRunning == true)
+        store.interruptSelectedTurn()
+        XCTAssertEqual(socket.sentCtrlCTurnIDs, ["pending", "pending"])
+    }
+
+    func testUrgentEventsDoNotDisableCoalescingOrWaitBehindAnExistingTimer() async throws {
+        var urgency = RuntimeEventUrgency()
+        let metadata = AgentEventMetadata(
+            seq: nil, sessionID: "latency", turnID: "turn", itemID: "message",
+            messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil
+        )
+        let delta = AgentEvent.assistantDelta(AgentDelta(text: "a", role: .assistant, kind: .message), metadata)
+        XCTAssertFalse(urgency.shouldWake(for: .assistantDelta(AgentDelta(text: "", role: .assistant, kind: .message), metadata)))
+        XCTAssertTrue(urgency.shouldWake(for: delta))
+        XCTAssertFalse(urgency.shouldWake(for: delta))
+        XCTAssertTrue(urgency.shouldWake(for: .userInputResolved(metadata, skipped: false)))
+        XCTAssertFalse(urgency.shouldWake(for: delta))
+        XCTAssertTrue(urgency.shouldWake(for: .turnCompleted(metadata)))
+        XCTAssertTrue(urgency.shouldWake(for: delta))
+
+        let (store, socket, _, session) = try await makeInterruptHarness(
+            projectID: "latency", sessionID: "batch", activeTurnID: "turn"
+        )
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: session.id)
+        for index in 1..<store.terminalStreamStore.maxBatchSize {
+            socket.emitEvent(.unknown("event-\(index)"))
+        }
+        let waiting = try XCTUnwrap(store.runtimeEventFlushTasks[lease])
+        XCTAssertFalse(waiting.immediate)
+        socket.emitEvent(.unknown("limit"))
+        let full = try XCTUnwrap(store.runtimeEventFlushTasks[lease])
+        XCTAssertTrue(waiting.task.isCancelled)
+        XCTAssertTrue(full.immediate)
+        await full.task.value
+        XCTAssertTrue(store.terminalStreamStore.drain(lease: lease).isEmpty)
+    }
+
+    func testFirstTextAndApprovalPromoteWaitingFlushInOrder() async throws {
+        let (store, socket, conversation, session) = try await makeInterruptHarness(
+            projectID: "latency", sessionID: "foreground", activeTurnID: "current"
+        )
+        let lease = HostSessionLease(hostScope: store.appStore.activeHostScope, sessionID: session.id)
+        func event(_ sequence: EventSequence) -> AgentEventMetadata {
+            AgentEventMetadata(
+                seq: sequence, sessionID: session.id, turnID: "current", itemID: "answer",
+                messageID: "answer", clientMessageID: nil, revision: nil, createdAt: nil
+            )
+        }
+        socket.emitEvent(.logDelta(LogDelta(text: "log", stream: "stdout"), event(1)))
+        let delayed = try XCTUnwrap(store.runtimeEventFlushTasks[lease])
+        XCTAssertFalse(delayed.immediate)
+        socket.emitEvent(.assistantDelta(AgentDelta(text: "首", role: .assistant, kind: .message), event(2)))
+        let first = try XCTUnwrap(store.runtimeEventFlushTasks[lease])
+        XCTAssertTrue(delayed.task.isCancelled)
+        XCTAssertTrue(first.immediate)
+        await first.task.value
+        XCTAssertFalse(first.task.isCancelled)
+        XCTAssertEqual(conversation.messages(for: session.id).last?.content, "首")
+
+        socket.emitEvent(.assistantDelta(AgentDelta(text: "段", role: .assistant, kind: .message), event(3)))
+        XCTAssertEqual(store.runtimeEventFlushTasks[lease]?.immediate, false)
+        socket.emitEvent(.approvalRequest(AgentApprovalRequest(
+            id: "review", title: "Review", body: "Check", kind: "command", risk: "low"
+        ), event(4)))
+        let urgent = try XCTUnwrap(store.runtimeEventFlushTasks[lease])
+        XCTAssertTrue(urgent.immediate)
+        store.scheduleRuntimeEventFlush(lease: lease, immediately: true)
+        XCTAssertFalse(urgent.task.isCancelled)
+        await urgent.task.value
+        XCTAssertEqual(store.selectedSession?.pendingApproval?.id, "review")
+        conversation.flushPendingAssistantDelta(sessionID: session.id)
+        let messages = conversation.messages(for: session.id)
+        XCTAssertEqual(messages.filter { $0.role == .assistant }.map(\.content), ["首段"])
+        XCTAssertEqual(messages.last?.kind, .approval)
+        XCTAssertNil(store.runtimeEventFlushTasks[lease])
+        XCTAssertFalse(store.runtimeEventDrainingLeases.contains(lease))
+    }
+
     /// 远端已经不存在这个 thread：中断失败后必须收敛运行态，不能停在 Processing（gh-509）。
     func testStaleInterruptThreadConvergesRunningStateAndKeepsContent() async throws {
         let harness = try await makeInterruptHarness(
@@ -474,6 +589,7 @@ extension ConversationDataFlowTests {
         XCTAssertNotEqual(store.selectedSession?.status, SessionStatus.running.rawValue)
         XCTAssertNil(store.errorMessage)
         XCTAssertNil(store.statusMessage)
+        XCTAssertTrue(store.pendingTurnInterrupts.isEmpty)
     }
 
     /// 三点菜单的「结束会话」在远端已经不存在该 thread 时也要收敛为已停止（gh-509）。

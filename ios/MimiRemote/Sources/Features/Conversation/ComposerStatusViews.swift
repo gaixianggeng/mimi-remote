@@ -1604,9 +1604,42 @@ extension ComposerView {
         }
     }
 
+    var showsTurnStopButton: Bool {
+        guard let session = sessionStore.selectedSession else {
+            return false
+        }
+        // 显示状态只跟 active turn 绑定。短暂断线时保持“停止”外观但禁用，
+        // 避免错误切回发送按钮，让用户误以为当前回复已经结束。
+        return session.isRunning &&
+            session.activeTurnID != nil &&
+            sessionStore.canControlSession(session)
+    }
+
+    var primaryComposerAction: ComposerPrimaryAction {
+        // 已有草稿时选图，避免发送键短暂变成可点的停止键。停止仍由独立的状态栏入口提供。
+        if isPreparingComposerImages, hasComposerContentForSubmit, supportsRunningControlTray {
+            return .submit
+        }
+        return ComposerPrimaryAction.resolve(
+            canSubmitDraft: canSubmitDraft,
+            canStopCurrentReply: showsTurnStopButton
+        )
+    }
+
+    var canInterruptSelectedSession: Bool {
+        guard showsTurnStopButton else {
+            return false
+        }
+        return sessionStore.webSocketStatus == .connected && !sessionStore.isStoppingSelectedTurn
+    }
+
+    private var supportsRunningControlTray: Bool {
+        guard showsTurnStopButton, let session = sessionStore.selectedSession else { return false }
+        return sessionStore.supportsCodexThreadManagement(session)
+    }
+
     var showsRunningControlRow: Bool {
-        guard showsTurnStopButton, let session = sessionStore.selectedSession,
-              sessionStore.supportsCodexThreadManagement(session) else { return false }
+        guard supportsRunningControlTray else { return false }
         // 追加消息时，右侧已被发送键占用，停止和投递操作仍放在状态栏。
         return !usesPhoneGlassDock || primaryComposerAction != .stopCurrentReply || phoneTurnPresentation == .statusRow
     }
@@ -1614,9 +1647,11 @@ extension ComposerView {
     @ViewBuilder
     var composerStatusTray: some View {
         if showsRunningControlRow {
+            let stopping = sessionStore.isStoppingSelectedTurn
             let statusLabel = Label(
-                canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
-                systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
+                stopping ? L10n.text("ui.stopping_current_reply")
+                    : (canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting")),
+                systemImage: stopping ? "hourglass" : (canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle")
             )
             .foregroundStyle(.secondary)
             .lineLimit(1)

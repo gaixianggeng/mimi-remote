@@ -53,6 +53,7 @@ enum CameraAttachmentAccess {
 
 struct CameraAttachmentPickerRequest: Identifiable, Equatable {
     let id = UUID()
+    let host: HostScope
     let targetScope: ComposerDraftScopeKey
 }
 

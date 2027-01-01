@@ -36,6 +36,7 @@ extension SessionStore {
     private func hasActiveIdleComposerActivity(for sessionID: SessionID) -> Bool {
         let scope = ComposerDraftScopeKey.session(sessionID)
         return !composerDraft(for: scope).isEmpty || fileUploadStore.hasBlockingJob(for: scope)
+            || photoPreparations.isPreparing(scope)
     }
 
     func observeIdleWriter(_ observation: IdleWriterObservation) async {

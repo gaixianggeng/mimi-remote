@@ -56,7 +56,11 @@ extension ComposerView {
             guard isPhoneDetailActive else { return }
             captureDraftForQuote(request)
         })
-        return AnyView(composerDraftObservers(preflight))
+        let photos = AnyView(preflight.onReceive(sessionStore.photoPreparations.completed) { batch in
+            guard batch.scope == activeComposerDraftScope else { return }
+            composerState.attachments.append(contentsOf: batch.inputs)
+        })
+        return AnyView(composerDraftObservers(photos))
     }
 
     // MARK: 输入卡

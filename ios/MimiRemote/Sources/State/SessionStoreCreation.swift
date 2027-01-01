@@ -838,6 +838,7 @@ extension SessionStore {
         guard draft.isLocalDraft else {
             return
         }
+        photoPreparations.cancel(.session(draft.id))
         conversationStore.reset(sessionID: draft.id)
         logStore.reset(sessionID: draft.id)
         removeSession(draft.id)
