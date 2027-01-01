@@ -17,7 +17,7 @@
 
 ### Windows 首次安装、升级与回滚
 
-Windows 安装要求 Windows 10/11 x64 和当前桌面用户权限。选择 Codex 时再安装并登录受支持的 CLI。Windows 的 Codex App Server 由 agentd 管理，通过本机 loopback WebSocket 通信。
+Windows 安装要求 Windows 10 22H2 或 Windows 11 x64 和当前桌面用户权限。请先安装系统累积更新。[早期 Windows 10 验收](https://github.com/gaixianggeng/mimi-remote/issues/979)中，19045.2006 上的客户端启动后退出，更新到 19045.6456 后正常启动。选择 Codex 时再安装并登录受支持的 CLI。Windows 的 Codex App Server 由 agentd 管理，通过本机 loopback WebSocket 通信。
 
 从 [GitHub Releases](https://github.com/gaixianggeng/mimi-remote/releases/latest) 下载同版本的 `Mimi-Remote-Setup-*.exe`、`.sha256` 和 `.metadata.json`。在 PowerShell 中验证摘要和签名状态：
 
@@ -31,6 +31,10 @@ $setup = Get-Item .\Mimi-Remote-Setup-*.exe
 
 安装器按用户安装到 `%LOCALAPPDATA%\Programs\Mimi Remote`。它回读当前用户计划任务的 SID、Limited 权限及唯一的无窗口宿主动作，然后在一次启动操作中等待经鉴权的核心服务就绪。首次安装时可选择一个现有目录，同时授予扫描和浏览权限。跳过确认或静默新装会保存待确认状态并阻止配对。覆盖安装沿用原 Token、目录授权和确认状态。配置位于 `%APPDATA%\mimi-remote`，日志位于 `%LOCALAPPDATA%\Mimi Remote\logs`。
 
+开始菜单的 **Mimi Remote** 打开 `app\MimiRemote.exe`。默认登录后在通知区域启动，可在「设置」关闭。关闭窗口收进托盘，从托盘退出客户端后，后台服务继续运行。
+
+回滚时校验上一正式版本的安装包，然后用同一个 Windows 用户覆盖安装到原路径。旧版恢复 Go 托盘和同名开始菜单、登录入口。WinUI 客户端检测到旧托盘程序恢复后退出。`app\` 和无窗口宿主文件可能保留在磁盘上。重新升级时，安装器会接管这些文件和快捷方式。
+
 Windows 防火墙规则和 LAN 监听默认不启用。用户确认工作区并明确选择 LAN 访问后，签名安装器会检查网络是否为“专用网络”。获准后，它创建限于 Private profile 和 `LocalSubnet` 的规则。
 
 公共网络、规则过宽或未获管理员授权时，安装器关闭应用的 LAN 入口，保留环回和其他已配置的通道。它只清理当前用户由本版安装器创建的规则。旧规则或其他软件创建的规则请在 Windows 防火墙中核对归属。静默安装不会请求 UAC。也可在 Tailscale 已就绪后启用它，再重启一次：
@@ -40,7 +44,7 @@ Windows 防火墙规则和 LAN 监听默认不启用。用户确认工作区并�
 & "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe" restart --no-pair --wait 30s
 ```
 
-安装包还内置与 agentd 同版本的 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。没装 Tailscale、也没开 LAN（例如处在 Public 网络）时，在托盘控制面板点“开启 Tailcat”，或在托盘菜单选“开启 Tailcat…”。确认后 agentd 启动辅助程序，托盘以 agentd 回读的运行状态为准。随后在“配对设备”中点“用 Tailcat”生成 Tailcat 二维码；Tailscale 和局域网都没有开启或不可用时，会直接显示 Tailcat 二维码。Tailcat 只发起出站连接，不新增防火墙规则：能直连时点对点，否则经 DERP 中继转发，默认中继由 Tailscale 运营。
+安装包内置与 agentd 同版本的 Tailcat 辅助程序 `mimi-tailcat-experiment.exe`，默认关闭。在「连接」页启用内置连接后，打开「连接手机」生成配对二维码。Tailcat 通过出站连接工作，能直连时点对点，否则经 DERP 中继转发。默认中继由 Tailscale 运营。
 
 辅助程序的身份、已配对设备和本机控制通道 `control.sock` 保存在 `%APPDATA%\mimi-remote\tailcat`，由用户配置文件的 ACL 保护；控制通道使用 Windows 10 1803 起内置的 AF_UNIX socket。agentd 停止或重启时，通过控制通道让辅助程序正常退出。计划任务和辅助程序各自的 kill-on-close Job Object 负责兜底，agentd 异常退出也不会留下进程。升级和卸载前，安装器会等待辅助程序退出，必要时强制结束。`agentd doctor` 的 `tailcat` 项报告辅助程序是否存在及其版本，缺失时重新运行同版本安装器。关闭 Tailcat 会断开正在使用它的设备，不影响 Tailscale 和 LAN 连接。
 
@@ -65,7 +69,7 @@ $agentd = "$env:LOCALAPPDATA\Programs\Mimi Remote\agentd.exe"
 
 #### Windows 托盘与 App 的维护调用约定
 
-- 正式签名发行版的 UI（托盘 `mimi-remote-tray.exe` 与随同正式发布的签名 WinUI 客户端 `Mimi-Remote-Client-<version>-win-x64.zip`）均在编译期嵌入同版本的发布者证书 SHA-256 指纹（托盘通过 `-X main.releasePublisherSHA256=...`，WinUI 通过 `AssemblyMetadata("MimiReleasePublisherSha256", ...)`），并要求正式发行版本号一致；不从磁盘自身路径回退读取发布者签名。验证 `agentd.exe` 身份后，按参数数组调用 `installer-maintenance modify`（普通桌面用户权限），并在退出后继续通过同一个已验证且保持句柄固定的 `agentd.exe` 回读 `status --json --runtime --network-policy`（WinUI 同步回读对应 stage 的 `preflight`，LAN 维护成功且就绪时在同一固定会话内通过已验证代理签发 `pair --network lan --qr-only --json`，并在向导抢占窗口焦点期间暂存已验证票据直至回到同一页面与传输方式时展示，页面导航离开、切换传输或过期即作废）确认 `workspace_confirmed` 与 LAN 状态。任何身份校验失败（含 Modify 非零退出报告身份不匹配或回读阶段触发的身份拒绝）均视为终态：立即清除已验证标记、不继续执行状态/预检回读，并在托盘（`agentController`）与 WinUI（`ClientContext` / `AgentClient`）各维护唯一权威维护拒绝锁存器，在进程启动点直接拦截所有后续常规刷新、排队命令与动作，直至完成一次新的已验证维护运行或重启应用；WinUI 同时抑制维护向导返回焦点触发的常规页面激活预检，确保图像被拒绝或缺失已验证预检时不会跨焦点往返调用常规 `AgentClient`。
+- 安装包内的 `app\MimiRemote.exe` 和独立的 `Mimi-Remote-Client-<version>-win-x64.zip` 共用 WinUI 发布流程。正式签名时通过 `AssemblyMetadata("MimiReleasePublisherSha256", ...)` 嵌入同版本的发布者证书 SHA-256 指纹。维护操作要求发行版本一致，不从自身磁盘路径推断发布者。下文提到的 Go 托盘指保留的兼容实现，新安装包只包含 WinUI 客户端及其托盘。验证 `agentd.exe` 身份后，按参数数组调用 `installer-maintenance modify`（普通桌面用户权限），并在退出后继续通过同一个已验证且保持句柄固定的 `agentd.exe` 回读 `status --json --runtime --network-policy`（WinUI 同步回读对应 stage 的 `preflight`，LAN 维护成功且就绪时在同一固定会话内通过已验证代理签发 `pair --network lan --qr-only --json`，并在向导抢占窗口焦点期间暂存已验证票据直至回到同一页面与传输方式时展示，页面导航离开、切换传输或过期即作废）确认 `workspace_confirmed` 与 LAN 状态。任何身份校验失败（含 Modify 非零退出报告身份不匹配或回读阶段触发的身份拒绝）均视为终态：立即清除已验证标记、不继续执行状态/预检回读，并在托盘（`agentController`）与 WinUI（`ClientContext` / `AgentClient`）各维护唯一权威维护拒绝锁存器，在进程启动点直接拦截所有后续常规刷新、排队命令与动作，直至完成一次新的已验证维护运行或重启应用；WinUI 同时抑制维护向导返回焦点触发的常规页面激活预检，确保图像被拒绝或缺失已验证预检时不会跨焦点往返调用常规 `AgentClient`。
 - 桌面端从活跃安装位置读取 `maintenance-identity.p7m`（托盘固定使用自身同目录；WinUI 按与常规 `AgentClient` 相同的来源发现当前安装目录，支持自定义安装目标并拒绝 UNC 路径，但将其严格视为未受信候选目录，不读取或执行卸载/修改命令行）。`maintenance-identity.p7m` 是带内容的 CMS SignedData，UTF-8 JSON 的 schema 为 `mimi.windows.maintenance/v1`。用发布渠道预置信任的代码签名发布者验证唯一签名人和证书链，再核对预期安装版本 `version`、固定角色名 `broker=agentd.exe` 与 `maintenance=Mimi-Remote-Maintenance.exe`。`broker_sha256` 和 `maintenance_sha256` 均指完整签名文件。启动代理前，用同一打开文件校验 Authenticode（WinTrust 强制 `WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000`）和摘要，固定路径各级目录与映像直至维护与状态回读全部完成。旧签名收据、可写元数据及任意系统信任的其他发布者均不能替代这些校验。
 - 进程映像绑定与残余风险：Windows 用户态 Win32 没有按文件句柄直接 `fexecve` 的原语。托盘、WinUI 客户端与 `agentd` 在非提权拉起维护代理或维护向导时，采用 `FILE_SHARE_READ` 目录与映像句柄固定、`\\?\Volume{GUID}` 卷路径、`CreateProcessW(CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT)`（显式句柄继承白名单），并在 `ResumeThread` 前核对 `QueryFullProcessImageNameW(PROCESS_NAME_NATIVE)` 与已验证句柄的 `GetFinalPathNameByHandleW(VOLUME_NAME_NT)` 一致（含 8.3 短路径规范化后指向同一非重解析文件标识）、且重新打开的映像具有相同的 `VolumeSerialNumber` 与 `FileIndex`；任一不匹配即 `TerminateProcess` 失败关闭，不让目标代码运行。`Mimi-Remote-Maintenance.exe` 在 `modify` 模式下同样从 `{srcexe}` 句柄保留 `\\?\Volume{GUID}` 卷路径（`VOLUME_NAME_GUID`），在启动前以 `FILE_SHARE_READ`（`fmShareDenyWrite`）固定同目录 `agentd.exe`、拒绝重解析点并校验其卷 GUID 最终路径一致，随后 `stop`、`installer-maintenance` 与 `up --installer-bootstrap` 全部仅通过该已固定句柄对应的 `\\?\Volume{GUID}` 路径启动（盘符路径仅保留给 Windows 防火墙与计划任务 API 所需）；因 Inno Setup 6 Pascal Script 在维持无控制台输出捕获契约（`ExecAndCaptureOutput`）下不具备安全的原生结构体指针封送以执行 `CREATE_SUSPENDED` 挂起前核验，向导内部子进程依赖 UI/代理与向导自身全程持有的 `FILE_SHARE_READ` 目录与映像句柄固定，不重新解析盘符。经卷 GUID 启动的 `agentd` 在防火墙策略查询时从已验证文件句柄派生规范盘符路径（`GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`），在受管服务对端归属校验时比较文件标识（`VolumeSerialNumber` + `FileIndex`）与非重解析句柄的规范内核原生路径，避免卷 GUID、盘符与 8.3 短路径字面不一致，同时拒绝不同文件标识的副本。残余风险：已获得本机管理员权限、`SeDebugPrivilege` 或内核过滤驱动能力的攻击者可跨用户态边界篡改进程，超出普通桌面用户隔离模型；该进程绑定逻辑在 `windows-latest` CI 上由 Go 与 .NET 原生测试实测校验。
 - 生命周期固定与 UAC 边界：短时只读回读（`status`、`preflight`、`pair`）绑定到 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job Object 并通过 `QueryInformationJobObject(JobObjectBasicAccountingInformation)` 确认 `ActiveProcesses == 0`（取消或超时后在有界时间内等待全部子进程树退出并只排空一次输出管道）。交互式 `installer-maintenance modify` 同样绑定 Job Object 与 I/O 完成端口并在释放目录/映像固定句柄前通过 `ActiveProcesses == 0` 确认全部向导子进程退出，但不设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、也不在 WinUI 关闭或托盘等待期间强杀正在应用变更的 Inno 进程，避免在停止服务后、重启服务前中断向导，或使提权防火墙规则与注册表标记失步；WinUI 在维护运行期间也会阻止直接退出窗口。UAC 审批通过后由系统 AppInfo 启动的短时提权子进程（`enable-lan` / `disable-lan`）位于非提权 Job Object 之外，其在 `configure-firewall.ps1` 中独立验证 `maintenance-identity.p7m` 的 CMS 密码学签名（`SignedCms.CheckSignature($true)`）、把唯一签名人叶证书的 SHA-256 精确固定为编译进签名维护映像的发布者指纹（不构建系统证书链）、核对收据 schema/版本/角色并拒绝重解析点，并在规则核验完成前自行校验并持有 `agentd.exe` 与 `Mimi-Remote-Maintenance.exe` 的 `FileShare.Read` 句柄锁。
@@ -422,10 +426,10 @@ Windows 安装器可选配置以下 Authenticode Secrets：
 
 | Secret | 内容 | 权限边界 |
 | --- | --- | --- |
-| `WINDOWS_SIGN_PFX` | Windows 代码签名证书与私钥导出的 PFX，再整体 base64 | 只用于签名两份 `.exe` 和最终安装器 |
+| `WINDOWS_SIGN_PFX` | Windows 代码签名证书与私钥导出的 PFX，再整体 base64 | 用于签名自有可执行文件、安装器和卸载器 |
 | `WINDOWS_SIGN_PFX_PASSWORD` | PFX 导出密码 | 只在 Windows release job 的临时文件生命周期内使用 |
 
-Windows verify job 会构建 release 二进制、编译 Inno Setup，并验证 SHA-256、内嵌文件和签名模式；元数据版本和内置 Tailcat 辅助程序的版本都必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、摘要和元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。
+Windows verify job 构建后台程序和自包含 WinUI 客户端，编译 Inno Setup，并校验 SHA-256、载荷清单和签名模式。安装包、Tailcat 辅助程序和 WinUI 客户端的版本必须与 tag 一致。验证通过后，独立的 `publish-windows` job 把安装器、客户端 ZIP、各自的摘要和安装包元数据上传到同一个 GitHub Release。PFX 临时文件不会进入 artifact。两个 Secret 都存在时强制验证 Authenticode；两个都缺失时构建明确标记的 `unsigned-release`。未签名产物也会随 Release 上传，不能使用受信维护入口。
 
 Studio 会在构建前解码到内存盘上的临时 `0700` 目录，确认 PKCS#12 确实包含 `Developer ID Application` 证书、密码可解密、`.p8` 是有效 PKCS#8 私钥，并校验 Key ID/Issuer 格式；不会打印证书正文或私钥。Studio 会先生成并公证 universal Mac DMG，再由 GoReleaser 构建 Darwin 二进制、完成 Developer ID 签名及 Apple 公证、生成归档、摘要和 Formula。Linux 实包检查通过后，发布任务核对签名回执及草稿附件并公开同一 GitHub Release。普通 snapshot 不读取 Apple 私钥。
 
