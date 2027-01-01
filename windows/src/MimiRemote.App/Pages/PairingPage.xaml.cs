@@ -13,6 +13,8 @@ public sealed partial class PairingPage : ClientPage
         InitializeComponent();
     }
 
+    private void PairImageOpened(object sender, RoutedEventArgs args) => PairImage.StartBringIntoView();
+
     private void SelectTransportClicked(object sender, RoutedEventArgs args)
     {
         if (sender is FrameworkElement { Tag: string id })
