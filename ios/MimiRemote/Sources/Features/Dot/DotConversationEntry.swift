@@ -6,6 +6,19 @@ struct DotAvailability: Decodable, Equatable {
     var latestReplyId: String?
 }
 
+/// Generic Dots character from https://learn.chatgpt.com/docs/dots, tinted with the host theme.
+struct DotMark: View {
+    let size: CGFloat
+
+    var body: some View {
+        Image("DotMark")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 struct DotConversationShortcut {
     let hostName: String
     let hasNewReply: Bool
@@ -81,11 +94,9 @@ struct DotConversationEntry: View {
                 if let shortcut {
                     Button(action: shortcut.open) {
                         HStack(spacing: 12) {
-                            Image(systemName: "bubble.left.and.bubble.right.fill")
-                                .font(.body)
+                            DotMark(size: 24)
                                 .foregroundStyle(tokens.accentText)
                                 .frame(width: 30, height: 30)
-                                .accessibilityHidden(true)
                             Text(L10n.text("ui.dot_title")).font(.body.weight(.semibold))
                             if shortcut.hasNewReply {
                                 Text(L10n.text("ui.dot_new_reply"))

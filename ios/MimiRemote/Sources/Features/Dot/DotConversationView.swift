@@ -86,10 +86,8 @@ struct DotConversationView: View {
                 if model.snapshot == nil && model.problem == nil {
                     ProgressView(L10n.text("ui.loading"))
                 } else {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.largeTitle)
+                    DotMark(size: 44)
                         .foregroundStyle(tokens.accentText)
-                        .accessibilityHidden(true)
                     Text(L10n.text("ui.dot_intro")).font(.title3.weight(.semibold))
                     Text(L10n.text("ui.dot_intro_detail"))
                         .foregroundStyle(tokens.secondaryText)

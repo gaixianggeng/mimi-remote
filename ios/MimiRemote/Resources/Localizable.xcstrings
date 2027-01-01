@@ -16109,6 +16109,22 @@
         }
       }
     },
+    "ui.dot_filter_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch and hold to filter sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按可筛选会话。"
+          }
+        }
+      }
+    },
     "ui.dot_intro": {
       "localizations": {
         "en": {

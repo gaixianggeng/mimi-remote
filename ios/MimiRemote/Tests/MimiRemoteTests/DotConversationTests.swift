@@ -1,8 +1,22 @@
+import UIKit
 import XCTest
 @testable import MimiRemote
 
 @MainActor
 final class DotConversationTests: XCTestCase {
+    func testDotDockUsesTemplateMarkAndNoSeparateFilterButton() throws {
+        let mark = try XCTUnwrap(UIImage(named: "DotMark"))
+        XCTAssertEqual(mark.renderingMode, .alwaysTemplate)
+        for focused in [false, true] {
+            XCTAssertFalse(CompactDockLayoutPolicy.showsFilterMenu(
+                mode: .all, isSearchFocused: focused, dotEnabled: true
+            ))
+        }
+        XCTAssertTrue(CompactDockLayoutPolicy.showsFilterMenu(
+            mode: .all, isSearchFocused: false, dotEnabled: false
+        ))
+    }
+
     func testCompactDockKeepsSearchWhileFocusedOrShowingResults() {
         XCTAssertTrue(CompactDockLayoutPolicy.showsDot(isSearchFocused: false, hasQuery: false))
         XCTAssertFalse(CompactDockLayoutPolicy.showsDot(isSearchFocused: true, hasQuery: false))
