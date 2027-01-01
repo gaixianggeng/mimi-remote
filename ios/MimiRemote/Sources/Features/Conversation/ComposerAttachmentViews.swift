@@ -553,6 +553,29 @@ struct FileImporterPresentationState: Equatable {
     }
 }
 
+/// 靠屏幕边缘时，系统会把箭头限制在弹窗圆角内。让弹窗能延伸到输入栏边缘，
+/// 给箭头留出空间，锚点仍由 SwiftUI 跟随按钮移动。保留系统的垂直边距和避让行为。
+struct AddContentPopoverMargins: UIViewControllerRepresentable {
+    final class Controller: UIViewController {
+        override func viewWillLayoutSubviews() {
+            super.viewWillLayoutSubviews()
+            guard let popover = parent?.popoverPresentationController else { return }
+            var margins = popover.popoverLayoutMargins
+            let inset: CGFloat = 8
+            guard margins.left != inset || margins.right != inset else { return }
+            margins.left = inset
+            margins.right = inset
+            popover.popoverLayoutMargins = margins
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {}
+}
+
 struct AddContentPanel: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -752,6 +775,10 @@ struct AddContentPanel: View {
         }
     }
 
+    private static let sourceActionHeight: CGFloat = 72
+    private static let sourceActionBottomPadding: CGFloat = 6
+    private static let listActionHeight: CGFloat = 52
+
     private func standardRootActions(tokens: ThemeTokens) -> some View {
         VStack(spacing: 0) {
             if showsAttachmentActions {
@@ -785,41 +812,45 @@ struct AddContentPanel: View {
                 }
 
                 Divider()
-                    .padding(.vertical, 6)
+                    .padding(.top, Self.sourceActionBottomPadding)
             }
 
             if showsSkillActions {
                 compactListActionButton(
                     title: L10n.text("ui.plugin"),
-                    subtitle: pluginShortcuts.isEmpty ? L10n.text("ui.view_installed_codex_plugins") : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count),
+                    detail: pluginShortcuts.isEmpty ? nil : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count),
                     systemImage: "at",
+                    accessibilityIdentifier: "composer.addContent.plugins",
                     tokens: tokens
                 ) {
                     page = .plugins
                 }
+                Divider()
                 compactListActionButton(
                     title: "Skill",
-                    subtitle: skillShortcuts.isEmpty ? L10n.text("ui.add_structured_workflow") : L10n.plural("ui.skills_available_count", count: skillShortcuts.count),
+                    detail: skillShortcuts.isEmpty ? nil : L10n.plural("ui.skills_available_count", count: skillShortcuts.count),
                     systemImage: "wand.and.stars",
                     accessibilityIdentifier: "composer.addContent.skills",
                     tokens: tokens
                 ) {
                     page = .skills
                 }
+                Divider()
             }
             if showsPermissionSettings {
                 compactListActionButton(
                     title: L10n.text("ui.permission_mode"),
-                    subtitle: selectedPermissionMode.title,
+                    detail: selectedPermissionMode.title,
                     systemImage: selectedPermissionMode.systemImage,
                     tokens: tokens
                 ) {
                     page = .permissions
                 }
+                Divider()
             }
             compactListActionButton(
                 title: L10n.text("ui.shortcut_phrase"),
-                subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
+                hint: L10n.text("ui.insert_frequently_used_task_templates"),
                 systemImage: "bolt.fill",
                 accessibilityIdentifier: "composer.addContent.shortcuts",
                 tokens: tokens
@@ -869,6 +900,7 @@ struct AddContentPanel: View {
                     title: L10n.text("ui.plugin"),
                     subtitle: pluginShortcuts.isEmpty ? L10n.text("ui.view_installed_codex_plugins") : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count),
                     systemImage: "at",
+                    accessibilityIdentifier: "composer.addContent.plugins",
                     tokens: tokens
                 ) {
                     page = .plugins
@@ -950,31 +982,20 @@ struct AddContentPanel: View {
         tokens: ThemeTokens,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-        return Button(action: action) {
-            VStack(spacing: 6) {
+        Button(action: action) {
+            VStack(spacing: 8) {
                 Image(systemName: systemImage)
-                    .font(themeStore.uiFont(size: 17, weight: .semibold))
+                    .font(themeStore.uiFont(size: 27, weight: .medium))
                     .foregroundStyle(tokens.accent)
-                    .frame(width: 38, height: 38)
-                    .background(innerIconCircleFill(tokens: tokens), in: Circle())
-
+                    .frame(minHeight: 32)
                 Text(title)
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(.subheadline, weight: .medium))
                     .foregroundStyle(tokens.primaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            // 视觉内容保持紧凑，但整个格子都能点击，避免牺牲触控命中区域。
-            .frame(maxWidth: .infinity, minHeight: 80)
-            .background(innerCardFill(tokens: tokens), in: shape)
-            .overlay {
-                shape.strokeBorder(
-                    innerCardBorder(tokens: tokens),
-                    lineWidth: increasedContrast ? 1.0 : 0.75
-                )
-            }
-            .contentShape(shape)
+            .frame(maxWidth: .infinity, minHeight: Self.sourceActionHeight)
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(title)
@@ -984,43 +1005,59 @@ struct AddContentPanel: View {
 
     private func compactListActionButton(
         title: String,
-        subtitle: String,
+        detail: String? = nil,
+        hint: String = "",
         systemImage: String,
         accessibilityIdentifier: String = "",
         tokens: ThemeTokens,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: systemImage)
-                    .font(themeStore.uiFont(size: 16, weight: .semibold))
+                    .font(themeStore.uiFont(size: 20, weight: .medium))
                     .foregroundStyle(tokens.accent)
-                    .frame(width: 36, height: 36)
-                    .background(innerIconCircleFill(tokens: tokens), in: Circle())
+                    .frame(minWidth: 28)
+                    .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(themeStore.uiFont(.callout, weight: .semibold))
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(themeStore.uiFont(.caption))
+                let label = Text(title)
+                    .font(themeStore.uiFont(.body, weight: .medium))
+                    .foregroundStyle(tokens.primaryText)
+                if let detail {
+                    let value = Text(detail)
+                        .font(themeStore.uiFont(.subheadline))
                         .foregroundStyle(tokens.secondaryText)
-                        .lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            label.fixedSize()
+                            Spacer(minLength: 0)
+                            value.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            label
+                            value
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    label.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Image(systemName: "chevron.right")
-                    .font(themeStore.uiFont(.caption2, weight: .bold))
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
                     .foregroundStyle(tokens.tertiaryText)
+                    .accessibilityHidden(true)
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 56)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: Self.listActionHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
+        .accessibilityHint(hint)
         .accessibilityIdentifier(accessibilityIdentifier)
     }
 
@@ -1418,8 +1455,10 @@ struct AddContentPanel: View {
         // `.height` 只负责 iPhone 上 Popover 的 Sheet 退化；原生 Popover 本身由
         // `.presentationSizing(.fitted)` 按真实内容测量，二者都不会再撑到旧的 512pt。
         let listActionCount = (showsSkillActions ? 2 : 0) + (showsPermissionSettings ? 1 : 0) + 1
-        let attachmentActionsHeight: CGFloat = showsAttachmentActions ? 93 : 0
-        return 32 + attachmentActionsHeight + CGFloat(listActionCount * 56)
+        let attachmentHeight = showsAttachmentActions
+            ? Self.sourceActionHeight + Self.sourceActionBottomPadding + 1 : 0
+        let dividers = CGFloat(listActionCount - 1)
+        return 32 + attachmentHeight + CGFloat(listActionCount) * Self.listActionHeight + dividers
     }
 
     private static let shortcuts = [

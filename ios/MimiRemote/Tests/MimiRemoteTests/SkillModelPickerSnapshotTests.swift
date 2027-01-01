@@ -1551,6 +1551,64 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         }
     }
 
+    func testAddContentPopoverInNarrowAndExpandedComposer() async throws {
+        for expanded in [false, true] {
+            let capture = try await captureRealComposerModelPicker(
+                label: "add-narrow-expanded-\(expanded)",
+                windowSize: CGSize(width: 344, height: 780),
+                horizontalSizeClass: .compact,
+                verticalSizeClass: .regular,
+                phoneKeyboardVisible: expanded,
+                colorScheme: .light,
+                interfaceStyle: .glass,
+                increasedContrast: false,
+                dynamicTypeSize: .large,
+                triggerKind: .addContent
+            )
+            XCTAssertFalse(capture.isAdaptedSheet)
+            XCTAssertTrue(capture.reopenedAfterDismiss)
+        }
+    }
+
+    func testAddContentUsesSheetForAccessibilitySizes() async throws {
+        let capture = try await captureRealComposerModelPicker(
+            label: "add-accessibility",
+            windowSize: CGSize(width: 390, height: 844),
+            horizontalSizeClass: .compact,
+            verticalSizeClass: .regular,
+            phoneKeyboardVisible: false,
+            colorScheme: .light,
+            interfaceStyle: .glass,
+            increasedContrast: true,
+            dynamicTypeSize: .accessibility3,
+            triggerKind: .addContent
+        )
+        XCTAssertTrue(capture.isAdaptedSheet)
+        XCTAssertTrue(capture.reopenedAfterDismiss)
+    }
+
+    // 系统可能因圆角或屏幕边距将箭头挤离 sourceRect。对亮色面板直接测量箭尖上方
+    // 的横截面。条纹背景在这里为深色，展开态则有一层输入卡，按局部亮度差取边缘。
+    private func assertAddContentArrow(
+        in image: UIImage,
+        trigger: CGRect,
+        anchor: CGRect
+    ) throws {
+        XCTAssertEqual(anchor.midX, trigger.midX, accuracy: 1)
+        XCTAssertEqual(trigger.minY - anchor.minY, 6, accuracy: 1)
+        let y = anchor.minY - 4
+        let start = Int(trigger.midX.rounded()) - 16
+        let background = try XCTUnwrap(sampleRGB(in: image, at: CGPoint(x: CGFloat(start), y: y)))
+        let slice = (start...start + 32).filter { x in
+            guard let color = sampleRGB(in: image, at: CGPoint(x: CGFloat(x), y: y)) else { return false }
+            return color.r - background.r > 0.12
+        }
+        let left = try XCTUnwrap(slice.first, "按钮上方找不到箭头")
+        let right = try XCTUnwrap(slice.last)
+        XCTAssertLessThan(right - left, 18, "箭尖不能与面板底边或输入栏相连")
+        XCTAssertEqual(CGFloat(left + right + 1) / 2, trigger.midX, accuracy: 1.5)
+    }
+
     private enum RealComposerTriggerKind {
         case model
         case addContent
@@ -1577,6 +1635,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let modelTriggerBridge: ComposerModelEntryTriggerBridge
         let addContentTriggerBridge: ComposerModelEntryTriggerBridge
         let availableWidth: CGFloat
+        let composerInset: CGFloat
         let horizontalSizeClass: UserInterfaceSizeClass
         let phoneKeyboardVisible: Bool?
         let colorScheme: ColorScheme
@@ -1622,6 +1681,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     .environment(\.composerModelEntryTriggerBridge, modelTriggerBridge)
                     .environment(\.composerAddContentEntryTriggerBridge, addContentTriggerBridge)
                     .defaultAppStorage(defaults)
+                    .padding(.horizontal, composerInset)
                     .padding(.bottom, 16)
             }
             .environmentObject(sessionStore)
@@ -1679,13 +1739,18 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let triggerBridge = triggerKind == .model ? modelTriggerBridge : addContentTriggerBridge
         let stripeSplitX: CGFloat = horizontalSizeClass == .compact ? (windowSize.width / 2) : 210
         let stripeSplitY: CGFloat = horizontalSizeClass == .compact ? 220 : 280
+        let composerInset = triggerKind == .addContent ? ConversationLayout(
+            containerWidth: windowSize.width,
+            horizontalSizeClass: horizontalSizeClass
+        ).composerHorizontalInset : 0
         let rootView = RealComposerHarnessView(
             sessionStore: sessionStore,
             themeStore: themeStore,
             defaults: defaults,
             modelTriggerBridge: modelTriggerBridge,
             addContentTriggerBridge: addContentTriggerBridge,
-            availableWidth: windowSize.width,
+            availableWidth: windowSize.width - 2 * composerInset,
+            composerInset: composerInset,
             horizontalSizeClass: horizontalSizeClass,
             phoneKeyboardVisible: phoneKeyboardVisible,
             colorScheme: colorScheme,
@@ -1742,6 +1807,20 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         let presentedImage = renderWindowImage(window, scale: 1)
         exportDebugImageIfRequested(presentedImage, name: label)
+        if triggerKind == .addContent {
+            let attachment = XCTAttachment(image: presentedImage)
+            attachment.name = label
+            add(attachment)
+            if !isAdaptedSheet && colorScheme == .light {
+                let popover = try XCTUnwrap(presented.popoverPresentationController)
+                let source = try XCTUnwrap(popover.sourceView)
+                try assertAddContentArrow(
+                    in: presentedImage,
+                    trigger: triggerFrame,
+                    anchor: source.convert(popover.sourceRect, to: window)
+                )
+            }
+        }
 
         // 面板纯内边距区横跨竖向条纹边界 `stripeSplitX`：
         // 左侧背后是深色条纹、右侧背后是亮色条纹，一次采样同时测得面板底色、左右透光差和竖向边界模糊度。

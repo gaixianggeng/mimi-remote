@@ -33091,13 +33091,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "@plugin"
+            "value": "Plugins"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "@ 插件"
+            "value": "插件"
           }
         }
       }
@@ -33128,13 +33128,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld installed plugin"
+                  "value": "%lld installed"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld installed plugins"
+                  "value": "%lld installed"
                 }
               }
             }
@@ -33146,7 +33146,7 @@
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld 个已安装插件"
+                  "value": "%lld 个已安装"
                 }
               }
             }
@@ -45914,13 +45914,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld available skill"
+                  "value": "%lld available"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld available skills"
+                  "value": "%lld available"
                 }
               }
             }
@@ -45932,7 +45932,7 @@
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld 个可用 Skill"
+                  "value": "%lld 个可用"
                 }
               }
             }
