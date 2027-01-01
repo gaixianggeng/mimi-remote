@@ -831,20 +831,6 @@ struct ComposerView: View {
         sessionStore.saveComposerSendMode(mode, for: scope)
     }
 
-    func restoreComposerModelSelection(for scope: ComposerDraftScopeKey) {
-        if let snapshot = sessionStore.composerModelSelection(for: scope) {
-            composerState.restoreModelSelectionSnapshot(snapshot)
-            return
-        }
-
-        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu
-            ?? normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider)
-        composerState.updateTurnOptions { options in
-            applyPreferredDefaultModel(runtimeProvider: runtimeProvider, to: &options)
-            sessionStore.selectedSession?.agyModel?.synchronize(&options, previous: nil, catalog: modelOptionsForMenu)
-        }
-    }
-
     func restoreComposerPermissionSelection(for scope: ComposerDraftScopeKey) {
         let snapshot = sessionStore.restoredComposerPermissionSelection(
             for: scope,

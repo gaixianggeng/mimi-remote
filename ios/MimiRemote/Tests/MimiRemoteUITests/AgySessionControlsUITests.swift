@@ -111,7 +111,12 @@ final class AgySessionControlsUITests: XCTestCase {
         row.press(forDuration: 0.9)
         let more = app.buttons["更多操作"].firstMatch
         tapWhenReady(more)
-        XCTAssertTrue(app.buttons["提醒"].firstMatch.waitForExistence(timeout: 5))
+        let reminder = app.buttons["提醒"].firstMatch
+        // iPad 上长按菜单还在展开时，第一次点按可能仍停在父菜单。
+        if !reminder.waitForExistence(timeout: 2), more.exists, more.isHittable {
+            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(reminder.waitForExistence(timeout: 5))
     }
 
     // iPad 可能同时保留浮层和下方的内联卡。只操作前台的一份。
