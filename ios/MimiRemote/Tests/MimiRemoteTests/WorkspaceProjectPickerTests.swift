@@ -49,11 +49,11 @@ final class WorkspaceProjectPickerTests: XCTestCase {
         XCTAssertTrue(WorkspacePickerSections(projects: projects, query: "Linked").others.isEmpty)
 
         // 配置为 Git 仓库自身的扫描根目录（如单仓库/monorepo）不能因为存在子目录而被隐藏。
-        let gitRoot = AgentProject(id: "mono", name: "Monorepo", path: "/Monorepo", isScanRoot: true, isGitRepo: true)
-        let srcDir = AgentProject(id: "src", name: "src", path: "/Monorepo/src")
+        let gitRoot = AgentProject(id: "mono", name: "My Monorepo", path: "/repo", isScanRoot: true, isGitRepo: true)
+        let srcDir = AgentProject(id: "src", name: "src", path: "/repo/src")
         let monoSections = WorkspacePickerSections(projects: [gitRoot, srcDir], query: "")
         XCTAssertEqual(monoSections.others.map(\.id), ["mono", "src"])
-        XCTAssertEqual(WorkspacePickerSections(projects: [gitRoot, srcDir], query: "Monorepo").others.map(\.id), ["mono"])
+        XCTAssertEqual(WorkspacePickerSections(projects: [gitRoot, srcDir], query: "My Monorepo").others.map(\.id), ["mono"])
     }
 
     func testCanonicalWorkspaceAndDriveBoundaries() {
