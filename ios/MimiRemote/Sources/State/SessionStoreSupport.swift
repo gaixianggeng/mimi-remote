@@ -216,6 +216,7 @@ struct SessionListFirstPageInFlight {
     let traversalControl: SessionListFirstPageTraversalControl
     let requestLineage: SessionListRead
     var fillsPresentationWindow: Bool = true
+    var libraryOwner: UUID? = nil
 }
 
 struct SessionListFirstPageCacheEntry {
@@ -234,10 +235,24 @@ struct SessionListGeneration: Hashable {
 struct SessionLibraryIndexRefreshJob {
     let id: UUID
     let hostScope: HostScope
-    let routeGeneration: Int
+    let generation: SessionListGeneration
     let authoritative: Bool
     let onlyRuntime: String?
     let task: Task<Void, Never>
+    let pullTarget: SessionLibraryPull?
+    let firstPage: SessionLibrarySignal
+    let finished: SessionLibrarySignal
+    let watchdog: Task<Void, Never>
+
+    @MainActor
+    func wait(for pull: SessionLibraryPull?) async {
+        if let pull {
+            let matches = pullTarget?.workspaceID == pull.workspaceID && pullTarget?.runtime == pull.runtime
+            await (matches ? firstPage : finished).wait(until: pull.deadline)
+        } else {
+            await finished.wait()
+        }
+    }
 }
 
 struct HistoryFirstPageInFlight {

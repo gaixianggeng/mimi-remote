@@ -47,17 +47,25 @@ struct SessionIndexCacheBannerModel: Equatable {
     static func resolve(
         appStore: AppStore,
         sessionStore: SessionStore,
+        visiblePreviews: [AgentSession]? = nil,
         now: Date? = nil,
         calendar: Calendar = .autoupdatingCurrent,
         locale: Locale = .autoupdatingCurrent
     ) -> Self? {
+        if visiblePreviews?.isEmpty == true { return nil }
+        let refreshingVisible = visiblePreviews?.contains { row in
+            sessionStore.sessionLibraryPendingRuntimes.contains(
+                SessionStore.normalizedRuntimeProvider(row.runtimeProvider ?? row.source)
+            )
+        } ?? sessionStore.isRefreshingSessionLibraryIndex
+        let oldestVisible = visiblePreviews?.compactMap { sessionStore.sessionIndexConfirmedAtByID[$0.id] }.min()
         let isSyncing = sessionStore.isEstablishingConnection
             || sessionStore.isLoading
-            || sessionStore.isRefreshingSessionLibraryIndex
+            || refreshingVisible
             || appStore.connectionStatus == .testing
         return resolve(
             isShowingCachedSessionIndex: sessionStore.isShowingCachedSessionIndex,
-            capturedAt: sessionStore.cachedSessionIndexCapturedAt,
+            capturedAt: oldestVisible ?? sessionStore.cachedSessionIndexCapturedAt,
             isSyncing: isSyncing,
             isNetworkUnavailable: sessionStore.isNetworkUnavailable,
             now: now ?? sessionStore.sessionListNow(),
@@ -76,11 +84,13 @@ struct SessionIndexCacheStatusBannerRow: View {
 
     let tokens: ThemeTokens
     let isEmbeddedCompactScroll: Bool
+    let visiblePreviews: [AgentSession]
 
     var body: some View {
         if let model = SessionIndexCacheBannerModel.resolve(
             appStore: appStore,
-            sessionStore: sessionStore
+            sessionStore: sessionStore,
+            visiblePreviews: visiblePreviews
         ) {
             let banner = SessionIndexCacheStatusStrip(model: model, tokens: tokens)
                 .frame(maxWidth: WorkspaceStripLayout.maxContentWidth - 40, alignment: .leading)

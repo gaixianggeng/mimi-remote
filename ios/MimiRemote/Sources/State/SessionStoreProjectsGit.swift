@@ -1256,63 +1256,13 @@ extension SessionStore {
         }
     }
 
-    /// 为单一全局侧栏加载跨工作区轻量索引。只取 thread/list 首屏，不读取任何消息历史。
-    func refreshSessionLibraryIndex(authoritative: Bool = false, onlyRuntime: String? = nil) async {
-        let hostScope = appStore.activeHostScope
-        let generation = appStore.connectionGeneration
-        while !Task.isCancelled, generation == appStore.connectionGeneration {
-            if let existing = sessionLibraryIndexRefreshJob {
-                // 同一电脑重建隧道也要发起新一轮，不能把已退役任务的退出当作刷新完成。
-                guard existing.hostScope == hostScope, existing.routeGeneration == generation else {
-                    existing.task.cancel()
-                    retireSessionLibraryIndexRefreshJob(id: existing.id)
-                    continue
-                }
-
-                await existing.task.value
-                retireSessionLibraryIndexRefreshJob(id: existing.id)
-                guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return }
-                if existing.onlyRuntime != onlyRuntime || (authoritative && !existing.authoritative) {
-                    // 手动权威刷新可以等待正在执行的弱刷新，但不能被它冒充完成。
-                    continue
-                }
-                return
-            }
-
-            let jobID = UUID()
-            let task = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled, self.appStore.connectionGeneration == generation else { return }
-                await self.performSessionLibraryIndexRefresh(
-                    jobID: jobID,
-                    onlyRuntime: onlyRuntime,
-                    authoritative: authoritative,
-                    hostScope: hostScope
-                )
-            }
-            sessionLibraryIndexRefreshJob = SessionLibraryIndexRefreshJob(
-                id: jobID,
-                hostScope: hostScope,
-                routeGeneration: generation,
-                authoritative: authoritative,
-                onlyRuntime: onlyRuntime,
-                task: task
-            )
-            await task.value
-            retireSessionLibraryIndexRefreshJob(id: jobID)
-            return
-        }
-    }
-
-    private func retireSessionLibraryIndexRefreshJob(id: UUID) {
-        guard sessionLibraryIndexRefreshJob?.id == id else { return }
-        sessionLibraryIndexRefreshJob = nil
-    }
-
-    private func performSessionLibraryIndexRefresh(
+    func performSessionLibraryIndexRefresh(
         jobID: UUID,
         onlyRuntime: String?,
         authoritative: Bool,
-        hostScope: HostScope
+        hostScope: HostScope,
+        pull: SessionLibraryPull?,
+        firstPage: SessionLibrarySignal
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else { return }
@@ -1322,15 +1272,33 @@ extension SessionStore {
         settlePreviousDiscoveryBeforeRefresh()
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
+        var coverage = SessionLibraryCoverage()
         defer {
-            if onlyRuntime == nil, appStore.activeHostScope == hostScope, appStore.connectionGeneration == generation,
-               !Task.isCancelled, succeededRequestCount > 0 {
-                lastSessionLibraryIndexRefreshAt = sessionListNow()
+            if appStore.activeHostScope == hostScope, appStore.connectionGeneration == generation,
+               !Task.isCancelled, sessionLibraryIndexRefreshJob?.id == jobID {
+                let now = sessionListNow()
+                if onlyRuntime == nil, succeededRequestCount > 0 { lastSessionLibraryIndexRefreshAt = now }
+                for runtime in coverage.responded.subtracting(coverage.incomplete) {
+                    sessionLibrarySuccessAt[runtime] = now
+                }
+                if let onlyRuntime {
+                    sessionLibraryRetryAt[onlyRuntime] = nil
+                } else {
+                    sessionLibraryRetryAt.removeAll()
+                }
+                for runtime in coverage.incomplete {
+                    sessionLibraryRetryAt[runtime] = now.addingTimeInterval(15)
+                }
             }
         }
         // 全局“最近历史”以 8 条为基础，并有界补入派生只读会话；“进行中”不能沿用数量限制。
         // 每个工作区读取标准 20 条轻量索引，不加载消息正文，在可见性和弱网成本间取 MVP 平衡。
-        let workspaces = recentWorkspaces
+        var workspaces = recentWorkspaces
+        let priorityID = pull.flatMap { $0.workspaceID ?? selectedProjectID }
+        if let id = priorityID, !workspaces.contains(where: { $0.id == id }),
+           let selected = ensureWorkspaceForKnownProjectID(id) {
+            workspaces.insert(selected, at: 0)
+        }
         let consistency: SessionListConsistency = authoritative ? .authoritative : .fastIndexed
         guard let client = try? clientFactory() else {
             return
@@ -1339,7 +1307,9 @@ extension SessionStore {
         var primaryRuntimeProvider: String?
         if onlyRuntime == nil {
             scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
-            primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+            if !authoritative {
+                primaryRuntimeProvider = try? await primarySessionRuntimeProvider(client: client)
+            }
         }
         guard !Task.isCancelled, !isAppInBackground, appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, sessionLibraryIndexRefreshJob?.id == jobID else { return }
@@ -1356,7 +1326,8 @@ extension SessionStore {
 
         // 所有工作区先确认目录归属，浏览来源优先；只移动原有补查，不重复请求。
         let priorityScope = sessionLibraryPriorityScope
-        let priorityWorkspace = workspaces.first { workspace in
+        let visibleWorkspace = workspaces.first { $0.id == priorityID }
+        let priorityWorkspace = visibleWorkspace ?? workspaces.first { workspace in
             priorityScope?.hostScope == hostScope
                 && priorityScope?.workspaceID == workspace.id
                 && priorityScope?.workspacePath == standardizedSessionListPath(workspace.path)
@@ -1384,14 +1355,28 @@ extension SessionStore {
                 workspace: workspace,
                 consistency: consistency,
                 restartFromFirst: authoritative,
-                preferredRuntimeProvider: workspace.id == priorityWorkspace?.id ? priorityScope?.runtimeProvider : nil,
+                preferredRuntimeProvider: pull?.runtime ?? (workspace.id == priorityWorkspace?.id ? priorityScope?.runtimeProvider : nil),
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
                 generation: generation,
-                skippingRuntimes: skippedRuntimes
+                skippingRuntimes: skippedRuntimes.union(coverage.directoryTimeouts),
+                coverage: coverage
             ) { entry in
                 pages.addDirectoryEntry(entry)
+                if let pull, !firstPage.fired,
+                   (pull.workspaceID == nil || pull.workspaceID == workspace.id),
+                   (pull.runtime == nil || pull.runtime == entry.runtimeProvider),
+                   self.hasListableSessionLibraryPage(entry) {
+                    self.commitOrDeferSessionLibraryDirectoryBatch(
+                        pages.takeDirectory(), hostScope: hostScope, generation: generation,
+                        consistency: consistency, restartsFromFirst: true, settlement: .firstUsablePage
+                    )
+                    needsFirstLibraryContent = false
+                    needsPriorityContent = false
+                    firstPage.fire()
+                    return
+                }
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
                 guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
@@ -1417,7 +1402,9 @@ extension SessionStore {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
-            skippedRuntimes.formUnion(outcome.failedHandshakeRuntimes)
+            coverage = outcome.coverage
+            skippedRuntimes.formUnion(coverage.paused)
+            settleLibraryRuntimes(coverage.paused)
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
             succeededRequestCount += outcome.succeededRequestCount
         }
@@ -1432,6 +1419,11 @@ extension SessionStore {
             restartsFromFirst: authoritative,
             settlement: onlyRuntime == nil && succeededRequestCount > 0 ? .completedDirectoryPhase : nil
         )
+
+        if succeededRequestCount > 0, pull?.runtime == nil { firstPage.fire() }
+        let previewChecks = authoritative ? globalPreviewChecks(afterTimeouts: coverage.directoryTimeouts) : []
+        skippedRuntimes.formUnion(coverage.directoryTimeouts.subtracting(previewChecks))
+        settleLibraryRuntimes(skippedRuntimes)
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
         // agentd 返回的每一项都已经过项目、browse_root 与 git common-dir 裁剪；
@@ -1450,8 +1442,9 @@ extension SessionStore {
             // 已删除的会话（反之亦然）。
             var discoveredByRuntime: [String: Set<SessionID>] = [:]
             var completedRuntimes: Set<String> = []
+            var incompleteGlobalRuntimes: Set<String> = []
             // 各渠道先取第一页再补后续页，避免 Claude 首屏排在 Codex 四页之后。
-            // 只在首轮与遍历结束时发布，兼顾首屏速度和隐藏 Tab 的重算成本；请求仍串行。
+            // 只在首轮与遍历结束时发布，兼顾首屏速度和隐藏 Tab 的重算成本。
             var cursorsByRuntime: [String: String] = [:]
             var cursorRestartedRuntimes: Set<String> = []
             // 4 页上限按渠道计，cursor 失效从首页重走时重新计数，重走的遍历也能走完（#792）。
@@ -1463,12 +1456,22 @@ extension SessionStore {
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
                 !skippedRuntimes.contains($0) && ($0 != "codex" || !controlledGlobalDiscoveryUnavailable)
             }
+            if let runtime = pull?.runtime, let index = pendingRuntimes.firstIndex(of: runtime) {
+                pendingRuntimes.remove(at: index)
+                pendingRuntimes.insert(runtime, at: 0)
+            }
             var round = 0
             while !pendingRuntimes.isEmpty {
                 var continuingRuntimes: [String] = []
-                for runtimeProvider in pendingRuntimes {
+                @MainActor func fetchGlobal(_ runtimeProvider: String) async {
+                    defer {
+                        if sessionLibraryIndexRefreshJob?.id == jobID, !continuingRuntimes.contains(runtimeProvider) {
+                            settleLibraryRuntimes([runtimeProvider])
+                        }
+                    }
                     let cursor = cursorsByRuntime[runtimeProvider]
-                    guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return }
+                    guard appStore.activeHostScope == hostScope,
+                          appStore.connectionGeneration == generation, !Task.isCancelled else { return }
                     let hostRequestStartedAt = sessionListNow()
                     do {
                         let archiveSnapshot = archiveReconciliationSnapshot(consistency: consistency)
@@ -1494,6 +1497,10 @@ extension SessionStore {
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }
+                        coverage.recordPage(page, runtime: runtimeProvider)
+                        if SessionLibraryCoverage.isIncomplete(page) {
+                            incompleteGlobalRuntimes.insert(runtimeProvider)
+                        }
                         let currentRows = page.sessions.filter { canApplyDiscoveredSession($0, from: discoveryRead) }
                         reconcileArchivedSessions(currentRows, snapshot: archiveSnapshot)
                         recordCarStatusHostObservation(at: sessionListNow())
@@ -1502,6 +1509,18 @@ extension SessionStore {
                         discoveredSessionIDs.formUnion(pageSessionIDs)
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
                         pages.addGlobalPage(SessionsPage(sessions: page.sessions, requestedAt: hostRequestStartedAt))
+                        if let pull, !firstPage.fired,
+                           pull.runtime == nil || pull.runtime == runtimeProvider,
+                           currentRows.contains(where: {
+                               (pull.workspaceID == nil || pull.workspaceID == $0.projectID) && isListableSession($0)
+                           }) {
+                            commitOrDeferControlledGlobalSessions(
+                                pages.globalSnapshot(), ids: discoveredSessionIDs, revokedSessionIDs: [],
+                                settledControlledGlobalIDs: nil, hostScope: hostScope, generation: generation,
+                                authoritative: true, discoveryRead: discoveryRead
+                            )
+                            firstPage.fire()
+                        }
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
                         observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(
                             listMeta: page.listMeta,
@@ -1515,9 +1534,12 @@ extension SessionStore {
                         guard page.hasMore,
                               let nextCursor = page.nextCursor,
                               nextCursor != cursor,
+                              !previewChecks.contains(runtimeProvider),
                               pageCountByRuntime[runtimeProvider, default: 0] < 4 else {
-                            if !page.hasMore { completedRuntimes.insert(runtimeProvider) }
-                            continue
+                            if !page.hasMore, !incompleteGlobalRuntimes.contains(runtimeProvider) {
+                                completedRuntimes.insert(runtimeProvider)
+                            }
+                            return
                         }
                         cursorsByRuntime[runtimeProvider] = nextCursor
                         continuingRuntimes.append(runtimeProvider)
@@ -1535,9 +1557,10 @@ extension SessionStore {
                             // 已见的会话仍算本轮证据，撤权照旧只认完整遍历。
                             cursorsByRuntime[runtimeProvider] = nil
                             pageCountByRuntime[runtimeProvider] = 0
+                            incompleteGlobalRuntimes.remove(runtimeProvider)
                             observedPageIndexByRuntime[runtimeProvider] = 0
                             continuingRuntimes.append(runtimeProvider)
-                            continue
+                            return
                         }
                         // 旧 agentd 对 Codex 无 cwd thread/list 的能力拒绝只缓存 Codex。
                         // 其他 runtime 仍须在本轮和后续刷新中继续各走自己的目录。
@@ -1545,7 +1568,8 @@ extension SessionStore {
                             controlledGlobalDiscoveryUnavailable = true
                         }
                         // 本轮跳过可选通道，不代表宿主传输失败，也不能结算该通道的旧会话。
-                        if (error as? HarnessNativeUnavailableError) == .directoryNotConfigured { continue }
+                        if (error as? HarnessNativeUnavailableError) == .directoryNotConfigured { return }
+                        coverage.recordFailure(error, runtime: runtimeProvider, directory: false)
                         if !isCancellationError(error) {
                             if Self.carStatusHostDidRespond(to: error) {
                                 recordCarStatusHostObservation(at: sessionListNow())
@@ -1555,6 +1579,9 @@ extension SessionStore {
                         }
                     }
                 }
+                await visitLibraryRuntimes(pendingRuntimes, concurrently: pull != nil, operation: fetchGlobal)
+                guard !Task.isCancelled, appStore.activeHostScope == hostScope,
+                      appStore.connectionGeneration == generation else { return }
                 pendingRuntimes = continuingRuntimes
                 if round == 0, !pendingRuntimes.isEmpty {
                     // 首屏仅增加已确认的结果。删除旧会话仍在各渠道完整遍历后统一结算。
@@ -1657,6 +1684,7 @@ extension SessionStore {
                   appStore.isConfigured else {
                 return
             }
+            invalidateSessionLibraryForNetworkChange()
             scheduleNetworkPathChangeRecovery()
             return
         }
@@ -1667,6 +1695,7 @@ extension SessionStore {
         networkRecoveryTask = nil
 
         if status == .unsatisfied {
+            invalidateSessionLibraryForNetworkChange()
             // 网络已明确不可用时立即结束搜索 loading，并用 generation 阻止 transport 的迟到响应落地。
             cancelRemoteSessionSearchRequestsPreservingResults()
             suspendExternalLiveSync()
@@ -1788,10 +1817,9 @@ extension SessionStore {
             guard await appStore.verifyTailcatForNetworkRecovery(route, observed: observed, isCurrent: isCurrent),
                   mayResumeTraffic() else { return }
         }
-        if changedPath {
-            await appStore.probeActiveRuntimeConnections(timeout: 3)
-            guard mayResumeTraffic() else { return }
-        }
+        // 从离线恢复时本地端点也可能没有变化。复用已有探测，不打断仍在传输的会话。
+        await appStore.probeActiveRuntimeConnections(timeout: 3)
+        guard mayResumeTraffic() else { return }
 
         resumeNativeHarnessHostEvents()
         let isConnectionFailed: Bool
@@ -1952,7 +1980,12 @@ extension SessionStore {
             await refreshUntilLoaded(maxWait: 10, autoAttach: true)
             return
         }
-        guard selectedProjectID != nil else { return }
+        guard selectedProjectID != nil else {
+            if !recentWorkspaces.isEmpty, canAutomaticallyRefreshSessionList {
+                await refreshSessionLibraryIndexIfStale()
+            }
+            return
+        }
         // 可见轮询在离线期间不会发 REST；恢复后补一次轻量刷新，不等待原轮询 sleep 到期。
         await refreshSelectedProjectSessions(showLoading: false)
     }

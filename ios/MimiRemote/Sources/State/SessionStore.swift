@@ -719,7 +719,21 @@ final class SessionStore: ObservableObject {
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
     var missingRunningSessionReconciliationTasksByID: [SessionID: Task<Void, Never>] = [:]
-    var lastSessionLibraryIndexRefreshAt: Date?
+    var libraryPullBudget: Duration = .seconds(5)
+    var libraryUpgradeBudget: Duration = .milliseconds(1500)
+    // 允许两个完整的列表请求超时后跳过慢渠道，仍为其余通道留出处理时间。
+    var libraryTraversalBudget: Duration = .seconds(150)
+    var sessionLibrarySuccessAt: [String: Date] = [:]
+    var sessionLibraryRetryAt: [String: Date] = [:]
+    var lastSessionLibraryIndexRefreshAt: Date? {
+        didSet {
+            if lastSessionLibraryIndexRefreshAt == nil {
+                sessionLibrarySuccessAt.removeAll()
+                sessionLibraryRetryAt.removeAll()
+            }
+        }
+    }
+    var sessionLibraryPendingRuntimes: Set<String> = []
     /// 本进程内已完成目录首轮或超时放行的电脑；断连后保留，暖切回不再等待。
     @Published var settledInitialSessionLibraryProfileIDs: Set<String> = []
     var initialSessionLibraryGateTimeoutScheduledProfileIDs: Set<String> = []
@@ -728,6 +742,14 @@ final class SessionStore: ObservableObject {
     @Published private(set) var isRefreshingSessionLibraryIndex = false
     var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob? {
         didSet {
+            oldValue?.watchdog.cancel()
+            oldValue?.firstPage.fire()
+            oldValue?.finished.fire()
+            if let job = sessionLibraryIndexRefreshJob {
+                sessionLibraryPendingRuntimes = job.onlyRuntime.map { [$0] } ?? Set(RuntimeFeatureSupport.runtimeProviders)
+            } else if !sessionLibraryPendingRuntimes.isEmpty {
+                sessionLibraryPendingRuntimes = []
+            }
             let isRefreshing = sessionLibraryIndexRefreshJob != nil
             if isRefreshingSessionLibraryIndex != isRefreshing {
                 isRefreshingSessionLibraryIndex = isRefreshing

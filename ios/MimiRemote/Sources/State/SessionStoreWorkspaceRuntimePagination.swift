@@ -123,7 +123,7 @@ enum DeferredSessionLibraryCommit {
 }
 
 struct DirectoryScopedLibraryRefreshOutcome {
-    var failedHandshakeRuntimes: Set<String> = []
+    var coverage: SessionLibraryCoverage
     var fetchedSessionIDs: Set<SessionID> = []
     /// 只有真正取得目录响应才计数；原生 deepseek 协调器不计入。
     var succeededRequestCount = 0
@@ -595,12 +595,13 @@ extension SessionStore {
         client: any SessionStoreAPIClient
     ) async throws -> String {
         let generation = sessionListGeneration
-        let runtime = await availableSessionRuntimeProviders(client: client).first
-        guard isCurrentSessionListRequest(generation) else { throw CancellationError() }
-        guard let runtime else {
-            throw CodexAppServerSessionRuntimeError.gatewayUnavailable
+        for runtime in RuntimeFeatureSupport.runtimeProviders {
+            guard isCurrentSessionListRequest(generation) else { throw CancellationError() }
+            let available = try? await client.runtimeChannelAvailable(runtimeProvider: runtime)
+            guard isCurrentSessionListRequest(generation) else { throw CancellationError() }
+            if available == true { return runtime }
         }
-        return runtime
+        throw CodexAppServerSessionRuntimeError.gatewayUnavailable
     }
 
     func workspaceDirectoryScopeKey(
@@ -953,21 +954,28 @@ extension SessionStore {
         hostScope: HostScope,
         generation: Int,
         skippingRuntimes: Set<String> = [],
-        collectPage: (SessionLibraryDirectoryBatchEntry) -> Void
+        coverage: SessionLibraryCoverage = SessionLibraryCoverage(),
+        collectPage: @escaping @MainActor (SessionLibraryDirectoryBatchEntry) -> Void
     ) async -> DirectoryScopedLibraryRefreshOutcome {
         @MainActor func isCurrent() -> Bool {
             appStore.activeHostScope == hostScope && appStore.connectionGeneration == generation
                 && !isAppInBackground && !Task.isCancelled
         }
-        var outcome = DirectoryScopedLibraryRefreshOutcome()
+        var outcome = DirectoryScopedLibraryRefreshOutcome(coverage: coverage)
         let runtimes = RuntimeFeatureSupport.runtimeProviders
         let orderedRuntimes = runtimes.filter { $0 == preferredRuntimeProvider }
             + runtimes.filter { $0 != preferredRuntimeProvider }
-        for runtimeProvider in orderedRuntimes where !skippingRuntimes.contains(runtimeProvider) {
-            guard isCurrent() else { return outcome }
-            if runtimeProvider != "codex",
-               (try? await client.runtimeChannelAvailable(runtimeProvider: runtimeProvider)) != true { continue }
-            guard isCurrent() else { return outcome }
+        @MainActor func fetch(_ runtimeProvider: String) async {
+            guard isCurrent() else { return }
+            if runtimeProvider != "codex" {
+                do {
+                    guard try await client.runtimeChannelAvailable(runtimeProvider: runtimeProvider) else { return }
+                } catch {
+                    outcome.coverage.recordFailure(error, runtime: runtimeProvider, directory: true)
+                    return
+                }
+            }
+            guard isCurrent() else { return }
             // 只有选中工作区的主渠道由 15 秒前台轮询维护，可以复用；
             // 其他渠道没有别的刷新来源，每轮都必须查询。主渠道未知时也不能跳过。
             if consistency == .fastIndexed, workspace.id == selectedProjectID,
@@ -978,7 +986,7 @@ extension SessionStore {
                 if !cached.isEmpty {
                     // 复用也是本轮目录依据；否则后续全局撤权会误删这些仍有效的行。
                     outcome.fetchedSessionIDs.formUnion(cached.map(\.id))
-                    continue
+                    return
                 }
             }
             // deepseek 由原生通道承接时走协调器：它管代次、single-flight 与失败保留旧页。
@@ -992,7 +1000,7 @@ extension SessionStore {
                 outcome.fetchedSessionIDs.formUnion(directoryScopedSessions(
                     workspaceID: workspace.id, runtimeProvider: runtimeProvider
                 ).map(\.id))
-                continue
+                return
             }
             let result = await sessionLibraryPage(
                 workspace: workspace,
@@ -1001,10 +1009,11 @@ extension SessionStore {
                 restartFromFirst: restartFromFirst,
                 client: client,
                 hostScope: hostScope,
-                onHandshakeFailure: { outcome.failedHandshakeRuntimes.insert(runtimeProvider) }
+                onFailure: { outcome.coverage.recordFailure($0, runtime: runtimeProvider, directory: true) }
             )
-            guard isCurrent() else { return outcome }
-            guard let page = result.page else { continue }
+            guard isCurrent() else { return }
+            guard let page = result.page else { return }
+            outcome.coverage.recordPage(page, runtime: runtimeProvider)
             outcome.succeededRequestCount += 1
             outcome.fetchedSessionIDs.formUnion(page.sessions.filter {
                 Self.normalizedRuntimeProvider($0.runtimeProvider ?? $0.source) == runtimeProvider
@@ -1017,6 +1026,11 @@ extension SessionStore {
                 requestLineage: result.requestLineage
             ))
         }
+        await visitLibraryRuntimes(
+            orderedRuntimes.filter { !skippingRuntimes.contains($0) },
+            concurrently: consistency == .authoritative,
+            operation: fetch
+        )
         return outcome
     }
 
