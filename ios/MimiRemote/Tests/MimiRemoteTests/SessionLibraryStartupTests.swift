@@ -200,6 +200,103 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex"])
     }
 
+    func testBootstrapShowsLiveSessionsWhileAnotherWorkspaceIsStillLoading() async {
+        let first = AgentWorkspace(project: makeProject(id: "bootstrap-first"))
+        let other = AgentWorkspace(project: makeProject(id: "bootstrap-other"))
+        let live = makeSession(id: "fast", projectID: first.id, title: "首行", status: "history", source: "codex")
+        let later = makeSession(id: "slow", projectID: other.id, title: "补齐", status: "history", source: "codex")
+        let timer = InitialLibrarySleepGate()
+        let delayed = InitialLibrarySleepGate()
+        let requested = expectation(description: "继续补查其余工作区")
+        let client = MockSessionStoreClient(projects: [first.project, other.project], sessions: [])
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == other.id {
+                requested.fulfill()
+                await delayed.wait(0)
+                return SessionsPage(sessions: [later])
+            }
+            return SessionsPage(sessions: [live])
+        }
+        let app = makeIsolatedAppStore()
+        app.endpoint = "http://localhost:8000"
+        app.token = UUID().uuidString
+        app.markLiveConnectionEstablished()
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: makeRecentWorkspaceStore(workspaces: [first, other], endpoint: app.endpoint),
+            clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+            sessionListSleep: { await timer.wait($0) }
+        )
+        store.selectedProjectID = first.id
+
+        await store.refreshAll(autoAttach: true)
+        await fulfillment(of: [requested], timeout: 5)
+        XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(app.activeHostScope.profileID))
+        XCTAssertEqual(store.sessionLibrarySessions.map(\.id), [live.id])
+        XCTAssertNil(store.lastSessionLibraryIndexRefreshAt)
+        XCTAssertNil(store.selectedSessionID)
+#if !targetEnvironment(macCatalyst)
+        let start = ContinuousClock.now
+        let launch = ColdLaunch(start: start)
+        XCTAssertNil(launch.stage(
+            app: app, sessions: store, route: .sessions, bootstrapped: false,
+            hasExternalDestination: false, now: start
+        ))
+        XCTAssertEqual(launch.stage(
+            app: app, sessions: store, route: .session(id: "target", source: .sessions),
+            bootstrapped: false, hasExternalDestination: false, now: start
+        ), .restoring)
+#endif
+        await delayed.release()
+        if let job = store.sessionLibraryIndexRefreshJob { await job.task.value }
+        XCTAssertEqual(client.requestedWorkspaceIDs, [first.id, other.id])
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), [live.id, later.id])
+        await timer.release()
+    }
+
+    func testBootstrapRequiresCurrentVisiblePageBeforeReleasingInitialLibrary() async {
+        enum Scenario: CaseIterable { case empty, child, search, superseded, staleRequest, revoked }
+        for scenario in Scenario.allCases {
+            let workspace = AgentWorkspace(project: makeProject(id: "bootstrap-gate"))
+            var row = makeSession(id: "row", projectID: workspace.id, title: "首行", status: "history", source: "codex")
+            if scenario == .child { row.parentThreadID = "parent" }
+            let page = SessionsPage(sessions: scenario == .empty ? [] : [row])
+            let timer = InitialLibrarySleepGate()
+            let client = MockSessionStoreClient(projects: [workspace.project], sessions: [])
+            let app = makeIsolatedAppStore()
+            let store = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                recentWorkspaceStore: makeRecentWorkspaceStore(workspaces: [workspace], endpoint: app.endpoint),
+                clientFactory: { client }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied),
+                sessionListSleep: { await timer.wait($0) }
+            )
+            // 隔离目录阶段成功放行和超时放行，单独检查 bootstrap 的提交。
+            store.lastSessionLibraryIndexRefreshAt = store.sessionListNow()
+            if scenario == .empty {
+                store.setCachedPreviewSessionIDs([row.id])
+                store.sessions = [row]
+            }
+            client.workspacePageHandler = { _, _ in
+                await MainActor.run {
+                    switch scenario {
+                    case .empty, .child: break
+                    case .search: store.sessionSearchQuery = "unmatched"
+                    case .superseded: _ = store.reserveSelectionIntent()
+                    case .staleRequest: _ = store.beginSessionPageRequest(projectID: workspace.id)
+                    case .revoked: app.markCredentialsInvalid()
+                    }
+                }
+                return page
+            }
+            await store.refreshAll(autoAttach: true)
+            client.workspacePageHandler = nil
+            XCTAssertEqual(client.requestedWorkspaceIDs, [workspace.id], "\(scenario)")
+            XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains(app.activeHostScope.profileID), "\(scenario)")
+            store.sessionSearchQuery = ""
+            await timer.release()
+        }
+    }
+
     func testInitialLibraryGateWaitsForAllDirectoryRuntimesBeforeGlobalDiscovery() async {
         let workspace = AgentWorkspace(project: makeProject(id: "gate-success"))
         let sleep = InitialLibrarySleepGate()

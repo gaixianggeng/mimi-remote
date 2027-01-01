@@ -1287,8 +1287,55 @@ extension SessionStore {
         )
     }
 
+    var isStoppingSelectedTurn: Bool {
+        guard let session = selectedSession, session.isRunning, let turn = session.activeTurnID else { return false }
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
+        return pendingTurnInterrupts[lease]?.turnID == turn
+    }
+
+    // 同一轮可能从按钮、键盘和正文菜单发起中断。切换会话不会撤销已下发的命令。
+    private func awaitInterruptConfirmation(lease: HostSessionLease, turnID: TurnID) {
+        let delay = interruptConfirmationTimeout
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self, self.pendingTurnInterrupts[lease]?.turnID == turnID else { return }
+            self.clearTurnInterrupt(lease: lease)
+            guard self.appStore.activeHostScope == lease.hostScope,
+                  self.selectedSessionID == lease.sessionID,
+                  self.selectedSession?.activeTurnID == turnID,
+                  self.selectedSession?.isRunning == true else { return }
+            // 没有确认只能允许手动重试，不能据此宣告结束或放行排队的消息。
+            self.setStatusMessage(L10n.text("ui.stop_confirmation_timeout"))
+        }
+        pendingTurnInterrupts[lease]?.timeout.cancel()
+        pendingTurnInterrupts[lease] = PendingTurnInterrupt(turnID: turnID, timeout: timeout)
+    }
+
+    func clearTurnInterrupt(lease: HostSessionLease) {
+        guard let pending = pendingTurnInterrupts[lease] else { return }
+        pending.timeout.cancel()
+        pendingTurnInterrupts[lease] = nil
+        if lease.hostScope == appStore.activeHostScope,
+           lease.sessionID == selectedSessionID,
+           statusMessage == L10n.text("ui.stopping_current_reply") {
+            setStatusMessage(nil)
+        }
+    }
+
+    func reconcilePendingTurnInterrupts() {
+        guard !pendingTurnInterrupts.isEmpty else { return }
+        for (lease, pending) in pendingTurnInterrupts {
+            let session = sessionsByID[lease.sessionID]
+            if lease.hostScope != appStore.activeHostScope || session?.isRunning != true
+                || session?.activeTurnID != pending.turnID {
+                clearTurnInterrupt(lease: lease)
+            }
+        }
+    }
+
     func interruptSelectedTurn() {
-        guard let session = selectedSession, session.isRunning, canControlSession(session) else {
+        guard let session = selectedSession, session.isRunning, canControlSession(session),
+              !isStoppingSelectedTurn else {
             return
         }
         guard let activeTurnID = session.activeTurnID else {
@@ -1304,6 +1351,10 @@ extension SessionStore {
             setErrorMessage(L10n.text("ui.failed_to_stop_current_reply_websocket_not_connected"))
             return
         }
+        awaitInterruptConfirmation(
+            lease: HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id),
+            turnID: activeTurnID
+        )
         AppDiagnostics.record(
             stage: .interrupt,
             result: .started,

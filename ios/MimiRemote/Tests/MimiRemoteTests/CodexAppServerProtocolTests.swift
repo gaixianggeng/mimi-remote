@@ -2702,6 +2702,7 @@ final class CodexAppServerProtocolTests: XCTestCase {
         }
         XCTAssertEqual(metadata.sessionID, "thread-1")
         XCTAssertEqual(approval.kind, CodexMCPToolApprovalProtocol.kind)
+        XCTAssertEqual(approval.title, "linear · save_issue")
         XCTAssertTrue(approval.body?.contains("save_issue") == true)
         XCTAssertEqual(
             approval.availableDecisions,
@@ -2717,6 +2718,18 @@ final class CodexAppServerProtocolTests: XCTestCase {
         )
         XCTAssertTrue(summary.canAcceptMCPToolForSession)
         XCTAssertTrue(summary.canAlwaysAllowMCPTool)
+    }
+
+    func testMCPApprovalSummaryUsesOnlyMatchingIdentifiers() {
+        let message = #"Allow the linear MCP server to run tool "save_issue"?"# + "\n\nfixture-arguments"
+        let target = CodexMCPToolApprovalProtocol.displayTarget
+        XCTAssertEqual(target("linear", nil, message), "linear · save_issue")
+        XCTAssertEqual(target("linear", "read_issue", message), "linear · read_issue")
+        XCTAssertFalse(target("other", nil, message).contains("save_issue"))
+        XCTAssertFalse(target("linear", "read_issue(arg)", message).contains("read_issue"))
+        XCTAssertFalse(target("linear", nil, "Run fixture-arguments").contains("fixture-arguments"))
+        XCTAssertFalse(target("linear", nil, #"Allow the linear MCP server to run tool "foo(arg)"?"#).contains("arg"))
+        XCTAssertEqual(target(nil, nil, message), L10n.text("ui.mcp_tool_call"))
     }
 
     func testCodexMcpToolElicitationDoesNotInventPersistentTrustChoices() throws {

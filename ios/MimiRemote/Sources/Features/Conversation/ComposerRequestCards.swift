@@ -729,6 +729,9 @@ struct PendingApprovalActionCard: View {
                         .lineLimit(approval.isFromSubagent ? nil : 2)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    if approval.kind == CodexMCPToolApprovalProtocol.kind {
+                        approvalSummary(tokens: tokens)
+                    }
                     if let riskLabel {
                         Text(riskLabel)
                             .font(themeStore.uiFont(.caption2, weight: .semibold))
@@ -879,11 +882,30 @@ struct PendingApprovalActionCard: View {
         }
     }
 
+    private var mcpScopes: String {
+        var scopes: [String] = []
+        if approval.hasDecisionContext {
+            if approval.canApproveOnce { scopes.append(L10n.text("ui.allow_once")) }
+            if approval.canAcceptMCPToolForSession { scopes.append(L10n.text("ui.allow_for_this_session")) }
+            if approval.canAlwaysAllowMCPTool { scopes.append(L10n.text("ui.always_allow_this_tool")) }
+        }
+        scopes.append(L10n.text("ui.reject"))
+        return scopes.joined(separator: " · ")
+    }
+
+    @ViewBuilder
     private func approvalSummary(tokens: ThemeTokens) -> some View {
-        Text(summaryTitle)
+        Text(verbatim: summaryTitle)
             .font(themeStore.uiFont(.body, weight: .semibold))
             .foregroundStyle(tokens.primaryText)
             .fixedSize(horizontal: false, vertical: true)
+        if approval.kind == CodexMCPToolApprovalProtocol.kind {
+            Text(mcpScopes)
+                .font(themeStore.uiFont(.caption))
+                .foregroundStyle(tokens.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("approval.mcpScopes")
+        }
     }
 
     private func approvalDetailsDisclosure(_ text: String, tokens: ThemeTokens, scrollsDetails: Bool) -> some View {
@@ -1057,42 +1079,23 @@ struct PendingApprovalActionCard: View {
                     .accessibilityIdentifier("approval.allowAlwaysScopeNotice")
             }
         }
-
-        if approval.canAcceptMCPToolForSession {
-            sessionTrustButton(
-                title: L10n.text("ui.allow_for_this_session"),
-                systemImage: "clock.badge.checkmark",
-                decision: "acceptForSession",
-                identifier: "approval.allowMCPForSession",
-                accessibilityHint: L10n.text("ui.codex_saves_this_choice_on_the_mac"),
-                tokens: tokens
-            )
-        }
-
-        if approval.canAlwaysAllowMCPTool {
-            sessionTrustButton(
-                title: L10n.text("ui.always_allow_this_tool"),
-                systemImage: "checkmark.shield",
-                decision: "acceptAlways",
-                identifier: "approval.alwaysAllowMCPTool",
-                accessibilityHint: L10n.text("ui.codex_saves_this_choice_on_the_mac"),
-                tokens: tokens
-            )
-        }
-
-        if approval.canAcceptMCPToolForSession || approval.canAlwaysAllowMCPTool {
-            Label(
-                L10n.text("ui.codex_saves_this_choice_on_the_mac"),
-                systemImage: "macbook.and.iphone"
-            )
-            .font(themeStore.uiFont(.footnote))
-            .foregroundStyle(tokens.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-        }
     }
 
     @ViewBuilder
     private func primaryApprovalButtons(tokens: ThemeTokens) -> some View {
+        if approval.canAcceptMCPToolForSession || approval.canAlwaysAllowMCPTool {
+            HStack(spacing: 8) {
+                immediateApprovalButtons(tokens: tokens)
+                MCPTrustOptions(approval: approval, isSending: isSendingDecision, onDecision: onDecision)
+                    .id(approval)
+            }
+        } else {
+            immediateApprovalButtons(tokens: tokens)
+        }
+    }
+
+    @ViewBuilder
+    private func immediateApprovalButtons(tokens: ThemeTokens) -> some View {
         if approval.canApproveOnce {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
@@ -1195,9 +1198,128 @@ struct PendingApprovalActionCard: View {
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!isEnabled)
         .accessibilityIdentifier("approval.approveOnce")
-        .accessibilityLabel(L10n.text("ui.approval_36f0d72e"))
+        .accessibilityLabel(approval.kind == CodexMCPToolApprovalProtocol.kind ? title : L10n.text("ui.approval_36f0d72e"))
         .accessibilityValue(approval.hasDecisionContext ? L10n.text("ui.available") : L10n.text("ui.approval_details_not_available"))
         .accessibilityHint(approval.hasDecisionContext ? L10n.text("ui.approve_this_request") : L10n.text("ui.approval_details_are_missing_and_cannot_be_approved"))
+    }
+}
+
+/// 操作范围不会随同位置的新请求复用。只有显式确认后才发出长期授权。
+private struct MCPTrustOptions: View {
+    let approval: ApprovalSummary
+    let isSending: Bool
+    let onDecision: (String) -> Void
+    @State private var showingOptions = false
+    @State private var confirmationReady = false
+    @State private var choice: Scope?
+
+    private enum Scope: String, CaseIterable {
+        case session = "acceptForSession"
+        case always = "acceptAlways"
+
+        var title: String {
+            self == .session ? L10n.text("ui.allow_for_this_session") : L10n.text("ui.always_allow_this_tool")
+        }
+
+        var notice: String {
+            self == .session ? L10n.text("ui.mcp_session_permission_notice") : L10n.text("ui.mcp_always_permission_notice")
+        }
+
+        func supported(by approval: ApprovalSummary) -> Bool {
+            self == .session ? approval.canAcceptMCPToolForSession : approval.canAlwaysAllowMCPTool
+        }
+    }
+
+    var body: some View {
+        Button {
+            choice = nil
+            confirmationReady = false
+            showingOptions = true
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.text("ui.mcp_more_permissions"))
+        .accessibilityIdentifier("approval.mcpOptions")
+        .disabled(isSending || !approval.hasDecisionContext)
+        .sheet(isPresented: $showingOptions) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(verbatim: approval.title)
+                            .font(.headline)
+                        if let choice {
+                            Text(choice.notice)
+                                .font(.body)
+                                .accessibilityIdentifier("approval.mcpScopeNotice")
+                        } else {
+                            ForEach(Scope.allCases.filter { $0.supported(by: approval) }, id: \.rawValue) { scope in
+                                Button {
+                                    choice = scope
+                                } label: {
+                                    HStack {
+                                        Text(scope.title)
+                                        Spacer()
+                                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                                    }
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                                }
+                                .accessibilityIdentifier(scope == .session ? "approval.allowMCPForSession" : "approval.alwaysAllowMCPTool")
+                                .accessibilityHint(scope.notice)
+                            }
+                            Text(L10n.text("ui.codex_saves_this_choice_on_the_mac"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if let choice {
+                        confirmationButton(for: choice)
+                    }
+                }
+                .navigationTitle(choice == nil ? L10n.text("ui.mcp_more_permissions") : L10n.text("ui.confirm_permission"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L10n.text("ui.cancel")) { showingOptions = false }
+                            .accessibilityIdentifier("approval.cancelMCPTrust")
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    // 确认键固定在底部，避开上一页两行选项。小窗口或辅助字号可能使热区重叠，
+    // 在连续点按结束前保持禁用，不能让选择范围的第二次点按直接授予权限。
+    private func confirmationButton(for scope: Scope) -> some View {
+        Button {
+            guard confirmationReady, choice == scope, scope.supported(by: approval),
+                  approval.hasDecisionContext, !isSending, showingOptions else { return }
+            confirmationReady = false
+            showingOptions = false
+            onDecision(scope.rawValue)
+        } label: {
+            Text(scope.title)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!confirmationReady || isSending || !approval.hasDecisionContext || !scope.supported(by: approval))
+        .accessibilityIdentifier("approval.confirmMCPTrust")
+        .padding()
+        .task(id: scope) {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard !Task.isCancelled, showingOptions, choice == scope else { return }
+            confirmationReady = true
+        }
     }
 }
 

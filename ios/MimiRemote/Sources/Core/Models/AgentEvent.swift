@@ -1780,7 +1780,13 @@ struct CodexAppServerEventProjector {
             return L10n.text("ui.agent_requests_elevated_privileges")
         case "user_input":
             return L10n.text("ui.agent_requests_additional_input")
-        case "mcp_elicitation", CodexMCPToolApprovalProtocol.kind:
+        case CodexMCPToolApprovalProtocol.kind:
+            return CodexMCPToolApprovalProtocol.displayTarget(
+                server: firstString(in: params, keys: ["serverName"]),
+                tool: firstString(in: params, keys: ["toolName", "tool_name"]),
+                message: firstString(in: params, keys: ["message"])
+            )
+        case "mcp_elicitation":
             let server = firstString(in: params, keys: ["serverName"]) ?? L10n.text("ui.mcp_service")
             return L10n.format("ui.value_requests_user_confirmation", server)
         default:
