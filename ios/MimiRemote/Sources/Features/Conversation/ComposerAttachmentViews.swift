@@ -657,6 +657,7 @@ struct AddContentPanel: View {
                         errorMessage: skillCatalog == nil ? capabilityErrorMessage : skillCatalog?.errorMessage,
                         isRefreshing: skillCatalog == nil ? isRefreshingCapabilities : skillCatalog?.requestID != nil,
                         maxListHeight: 320,
+                        subtitle: skillCountLabel,
                         usesTranslucentChrome: usesTranslucentInnerChrome,
                         onBack: {
                             searchText = ""
@@ -763,185 +764,121 @@ struct AddContentPanel: View {
         }
     }
 
+    private var pluginCountLabel: String? {
+        pluginShortcuts.isEmpty ? nil : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count)
+    }
+
+    private var skillCountLabel: String? {
+        skillShortcuts.isEmpty ? nil : L10n.plural("ui.skills_available_count", count: skillShortcuts.count)
+    }
+
+    private var actionHeight: CGFloat {
+        max(72, themeStore.scaledFontSize(66))
+    }
+
+    private static let separatorPadding: CGFloat = 8
+
     @ViewBuilder
     private func rootActions(tokens: ThemeTokens) -> some View {
         if dynamicTypeSize.isAccessibilitySize {
             ScrollView {
-                accessibleRootActions(tokens: tokens)
+                actionGroups(tokens: tokens)
             }
             .scrollIndicators(.hidden)
         } else {
-            standardRootActions(tokens: tokens)
+            actionGroups(tokens: tokens)
         }
     }
 
-    private static let sourceActionHeight: CGFloat = 72
-    private static let sourceActionBottomPadding: CGFloat = 6
-    private static let listActionHeight: CGFloat = 52
-
-    private func standardRootActions(tokens: ThemeTokens) -> some View {
-        VStack(spacing: 0) {
+    private func actionGroups(tokens: ThemeTokens) -> some View {
+        // 每组只平分实际可用的入口。大字号时按相同顺序逐行展示。
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 0))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
+        return VStack(spacing: 0) {
             if showsAttachmentActions {
-                LazyVGrid(columns: sourceActionColumns, spacing: 8) {
-                    sourceActionButton(
+                layout {
+                    rootActionButton(
                         title: L10n.text("ui.file"),
-                        subtitle: L10n.text("ui.select_pdf_text_or_source_file"),
+                        hint: L10n.text("ui.select_pdf_text_or_source_file"),
                         systemImage: "paperclip",
                         accessibilityIdentifier: "composer.addContent.file",
                         tokens: tokens,
                         action: onPickFile
                     )
                     if showsCameraAction {
-                        sourceActionButton(
+                        rootActionButton(
                             title: L10n.text("ui.camera"),
-                            subtitle: L10n.text("ui.take_a_photo_to_attach_to_the_message"),
+                            hint: L10n.text("ui.take_a_photo_to_attach_to_the_message"),
                             systemImage: "camera",
                             accessibilityIdentifier: "composer.addContent.camera",
                             tokens: tokens,
                             action: onCapturePhoto
                         )
                     }
-                    sourceActionButton(
+                    rootActionButton(
                         title: L10n.text("ui.pictures"),
-                        subtitle: L10n.text("ui.select_from_photo_gallery_multiple_selections_possible"),
+                        hint: L10n.text("ui.select_from_photo_gallery_multiple_selections_possible"),
                         systemImage: "photo.on.rectangle.angled",
                         accessibilityIdentifier: "composer.addContent.photos",
                         tokens: tokens,
                         action: onPickPhotos
                     )
                 }
-
                 Divider()
-                    .padding(.top, Self.sourceActionBottomPadding)
+                    .padding(.vertical, Self.separatorPadding)
             }
 
-            if showsSkillActions {
-                compactListActionButton(
-                    title: L10n.text("ui.plugin"),
-                    detail: pluginShortcuts.isEmpty ? nil : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count),
-                    systemImage: "at",
-                    accessibilityIdentifier: "composer.addContent.plugins",
-                    tokens: tokens
-                ) {
-                    page = .plugins
-                }
-                Divider()
-                compactListActionButton(
-                    title: "Skill",
-                    detail: skillShortcuts.isEmpty ? nil : L10n.plural("ui.skills_available_count", count: skillShortcuts.count),
-                    systemImage: "wand.and.stars",
-                    accessibilityIdentifier: "composer.addContent.skills",
-                    tokens: tokens
-                ) {
-                    page = .skills
-                }
-                Divider()
-            }
-            if showsPermissionSettings {
-                compactListActionButton(
-                    title: L10n.text("ui.permission_mode"),
-                    detail: selectedPermissionMode.title,
-                    systemImage: selectedPermissionMode.systemImage,
-                    tokens: tokens
-                ) {
-                    page = .permissions
-                }
-                Divider()
-            }
-            compactListActionButton(
-                title: L10n.text("ui.shortcut_phrase"),
-                hint: L10n.text("ui.insert_frequently_used_task_templates"),
-                systemImage: "bolt.fill",
-                accessibilityIdentifier: "composer.addContent.shortcuts",
-                tokens: tokens
-            ) {
-                page = .shortcuts
-            }
-        }
-    }
-
-    private func accessibleRootActions(tokens: ThemeTokens) -> some View {
-        VStack(spacing: 0) {
-            if showsAttachmentActions {
-                accessibleListActionButton(
-                    title: L10n.text("ui.file"),
-                    subtitle: L10n.text("ui.select_pdf_text_or_source_file"),
-                    systemImage: "paperclip",
-                    showsDisclosure: false,
-                    accessibilityIdentifier: "composer.addContent.file",
-                    tokens: tokens,
-                    action: onPickFile
-                )
-                if showsCameraAction {
-                    accessibleListActionButton(
-                        title: L10n.text("ui.camera"),
-                        subtitle: L10n.text("ui.take_a_photo_to_attach_to_the_message"),
-                        systemImage: "camera",
-                        showsDisclosure: false,
-                        accessibilityIdentifier: "composer.addContent.camera",
+            layout {
+                if showsSkillActions {
+                    rootActionButton(
+                        title: L10n.text("ui.plugin"),
+                        hint: L10n.text("ui.view_installed_codex_plugins"),
+                        value: pluginCountLabel,
+                        systemImage: "at",
+                        accessibilityIdentifier: "composer.addContent.plugins",
                         tokens: tokens,
-                        action: onCapturePhoto
-                    )
+                        showsDisclosure: true
+                    ) {
+                        page = .plugins
+                    }
+                    rootActionButton(
+                        title: "Skill",
+                        hint: L10n.text("ui.add_structured_workflow"),
+                        value: skillCountLabel,
+                        systemImage: "wand.and.stars",
+                        accessibilityIdentifier: "composer.addContent.skills",
+                        tokens: tokens,
+                        showsDisclosure: true
+                    ) {
+                        page = .skills
+                    }
                 }
-                accessibleListActionButton(
-                    title: L10n.text("ui.pictures"),
-                    subtitle: L10n.text("ui.select_from_photo_gallery_multiple_selections_possible"),
-                    systemImage: "photo.on.rectangle.angled",
-                    showsDisclosure: false,
-                    accessibilityIdentifier: "composer.addContent.photos",
+                if showsPermissionSettings {
+                    rootActionButton(
+                        title: L10n.text("ui.permission_mode"),
+                        hint: selectedPermissionMode.detail,
+                        value: selectedPermissionMode.title,
+                        systemImage: selectedPermissionMode.systemImage,
+                        accessibilityIdentifier: "composer.addContent.permissions",
+                        tokens: tokens,
+                        showsDisclosure: true
+                    ) {
+                        page = .permissions
+                    }
+                }
+                rootActionButton(
+                    title: L10n.text("ui.shortcut_phrase"),
+                    hint: L10n.text("ui.insert_frequently_used_task_templates"),
+                    systemImage: "bolt",
+                    accessibilityIdentifier: "composer.addContent.shortcuts",
                     tokens: tokens,
-                    action: onPickPhotos
-                )
-                Divider()
-                    .padding(.vertical, 6)
-            }
-            if showsSkillActions {
-                accessibleListActionButton(
-                    title: L10n.text("ui.plugin"),
-                    subtitle: pluginShortcuts.isEmpty ? L10n.text("ui.view_installed_codex_plugins") : L10n.plural("ui.plugins_installed_count", count: pluginShortcuts.count),
-                    systemImage: "at",
-                    accessibilityIdentifier: "composer.addContent.plugins",
-                    tokens: tokens
+                    showsDisclosure: true
                 ) {
-                    page = .plugins
+                    page = .shortcuts
                 }
-                accessibleListActionButton(
-                    title: "Skill",
-                    subtitle: skillShortcuts.isEmpty ? L10n.text("ui.add_structured_workflow") : L10n.plural("ui.skills_available_count", count: skillShortcuts.count),
-                    systemImage: "wand.and.stars",
-                    accessibilityIdentifier: "composer.addContent.skills",
-                    tokens: tokens
-                ) {
-                    page = .skills
-                }
-            }
-            if showsPermissionSettings {
-                accessibleListActionButton(
-                    title: L10n.text("ui.permission_mode"),
-                    subtitle: selectedPermissionMode.title,
-                    systemImage: selectedPermissionMode.systemImage,
-                    tokens: tokens
-                ) {
-                    page = .permissions
-                }
-            }
-            accessibleListActionButton(
-                title: L10n.text("ui.shortcut_phrase"),
-                subtitle: L10n.text("ui.insert_frequently_used_task_templates"),
-                systemImage: "bolt.fill",
-                accessibilityIdentifier: "composer.addContent.shortcuts",
-                tokens: tokens
-            ) {
-                page = .shortcuts
             }
         }
-    }
-
-    private var sourceActionColumns: [GridItem] {
-        Array(
-            repeating: GridItem(.flexible(minimum: 72), spacing: 8),
-            count: showsCameraAction ? 3 : 2
-        )
     }
 
     private func innerCardFill(tokens: ThemeTokens) -> Color {
@@ -974,91 +911,49 @@ struct AddContentPanel: View {
             : tokens.selectionFill
     }
 
-    private func sourceActionButton(
+    @ViewBuilder
+    private func rootActionButton(
         title: String,
-        subtitle: String,
+        hint: String,
+        value: String? = nil,
         systemImage: String,
         accessibilityIdentifier: String,
         tokens: ThemeTokens,
+        showsDisclosure: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .font(themeStore.uiFont(size: 27, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .frame(minHeight: 32)
-                Text(title)
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, minHeight: Self.sourceActionHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(title)
-        .accessibilityHint(subtitle)
-        .accessibilityIdentifier(accessibilityIdentifier)
-    }
-
-    private func compactListActionButton(
-        title: String,
-        detail: String? = nil,
-        hint: String = "",
-        systemImage: String,
-        accessibilityIdentifier: String = "",
-        tokens: ThemeTokens,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(themeStore.uiFont(size: 20, weight: .medium))
-                    .foregroundStyle(tokens.accent)
-                    .frame(minWidth: 28)
-                    .accessibilityHidden(true)
-
-                let label = Text(title)
-                    .font(themeStore.uiFont(.body, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                if let detail {
-                    let value = Text(detail)
-                        .font(themeStore.uiFont(.subheadline))
-                        .foregroundStyle(tokens.secondaryText)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) {
-                            label.fixedSize()
-                            Spacer(minLength: 0)
-                            value.fixedSize()
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            label
-                            value
-                        }
+        if dynamicTypeSize.isAccessibilitySize {
+            accessibleListActionButton(
+                title: title,
+                subtitle: value ?? hint,
+                systemImage: systemImage,
+                showsDisclosure: showsDisclosure,
+                accessibilityIdentifier: accessibilityIdentifier,
+                tokens: tokens,
+                action: action
+            )
+        } else {
+            Button(action: action) {
+                VStack(spacing: 8) {
+                    Image(systemName: systemImage)
+                        .font(themeStore.uiFont(size: 26, weight: .medium))
+                        .foregroundStyle(tokens.accent)
+                        .frame(height: themeStore.scaledFontSize(32))
+                    Text(title)
+                        .font(themeStore.uiFont(.subheadline, weight: .medium))
+                        .foregroundStyle(tokens.primaryText)
+                        .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    label.frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                Image(systemName: "chevron.right")
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .accessibilityHidden(true)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: actionHeight)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: Self.listActionHeight)
-            .contentShape(Rectangle())
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(title)
+            .accessibilityValue(value ?? "")
+            .accessibilityHint(hint)
+            .accessibilityIdentifier(accessibilityIdentifier)
         }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint(hint)
-        .accessibilityIdentifier(accessibilityIdentifier)
     }
 
     private func accessibleListActionButton(
@@ -1444,7 +1339,7 @@ struct AddContentPanel: View {
     private var pageSubtitle: String {
         switch page {
         case .root: return L10n.text("ui.add_context_for_the_next_message")
-        case .plugins: return L10n.text("ui.reference_the_installed_codex_plug_in_on_mac")
+        case .plugins: return pluginCountLabel ?? L10n.text("ui.reference_the_installed_codex_plug_in_on_mac")
         case .skills: return L10n.text("ui.selected_and_sent_as_structured_capabilities")
         case .permissions: return selectedPermissionMode.detail
         case .shortcuts: return L10n.text("ui.click_to_insert_input_box")
@@ -1454,11 +1349,8 @@ struct AddContentPanel: View {
     private var standardRootPanelHeight: CGFloat {
         // `.height` 只负责 iPhone 上 Popover 的 Sheet 退化；原生 Popover 本身由
         // `.presentationSizing(.fitted)` 按真实内容测量，二者都不会再撑到旧的 512pt。
-        let listActionCount = (showsSkillActions ? 2 : 0) + (showsPermissionSettings ? 1 : 0) + 1
-        let attachmentHeight = showsAttachmentActions
-            ? Self.sourceActionHeight + Self.sourceActionBottomPadding + 1 : 0
-        let dividers = CGFloat(listActionCount - 1)
-        return 32 + attachmentHeight + CGFloat(listActionCount) * Self.listActionHeight + dividers
+        let attachments = showsAttachmentActions ? actionHeight + 2 * Self.separatorPadding + 1 : 0
+        return 32 + attachments + actionHeight
     }
 
     private static let shortcuts = [

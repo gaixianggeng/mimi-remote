@@ -1587,6 +1587,34 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertTrue(capture.reopenedAfterDismiss)
     }
 
+    private func assertAddContentGrid(in view: UIView) throws {
+        let identifiers = ["file", "camera", "photos", "plugins", "skills", "shortcuts"]
+            .map { "composer.addContent." + $0 }
+        let labels = [
+            L10n.text("ui.file"), L10n.text("ui.camera"), L10n.text("ui.pictures"),
+            L10n.text("ui.plugin"), "Skill", L10n.text("ui.shortcut_phrase")
+        ]
+        let buttons = findAccessibilityElements(identifiers: Set(identifiers), in: view)
+        let frames = try zip(identifiers, labels).map { identifier, label in
+            let button = try XCTUnwrap(buttons[identifier], identifier)
+            XCTAssertEqual(button.accessibilityLabel, label, identifier)
+            return button.accessibilityFrame
+        }
+        XCTAssertGreaterThanOrEqual(frames[0].width, 44)
+        XCTAssertGreaterThanOrEqual(frames[0].height, 44)
+        for (index, frame) in frames.enumerated() {
+            let column = index % 3
+            XCTAssertEqual(frame.width, frames[0].width, accuracy: 1)
+            XCTAssertEqual(frame.height, frames[0].height, accuracy: 1)
+            XCTAssertEqual(frame.midX, frames[column].midX, accuracy: 1)
+            XCTAssertEqual(frame.midY, frames[index - column].midY, accuracy: 1)
+            if column > 0 {
+                XCTAssertGreaterThan(frame.minX, frames[index - 1].maxX)
+            }
+        }
+        XCTAssertGreaterThan(frames[3].minY, frames[0].maxY)
+    }
+
     // 系统可能因圆角或屏幕边距将箭头挤离 sourceRect。对亮色面板直接测量箭尖上方
     // 的横截面。条纹背景在这里为深色，展开态则有一层输入卡，按局部亮度差取边缘。
     private func assertAddContentArrow(
@@ -1690,6 +1718,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environment(\.colorScheme, colorScheme)
             .environment(\.themeInterfaceStyle, interfaceStyle)
             .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .environment(\.accessibilityEnabled, true)
         }
     }
 
@@ -1811,6 +1840,9 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
             let attachment = XCTAttachment(image: presentedImage)
             attachment.name = label
             add(attachment)
+            if !isAdaptedSheet {
+                try assertAddContentGrid(in: window)
+            }
             if !isAdaptedSheet && colorScheme == .light {
                 let popover = try XCTUnwrap(presented.popoverPresentationController)
                 let source = try XCTUnwrap(popover.sourceView)
