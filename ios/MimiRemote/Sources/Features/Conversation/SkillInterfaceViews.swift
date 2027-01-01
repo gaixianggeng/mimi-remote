@@ -94,6 +94,7 @@ struct SkillSelectionContent: View {
     let errorMessage: String?
     let isRefreshing: Bool
     let maxListHeight: CGFloat
+    var subtitle: String? = nil
     var usesTranslucentChrome: Bool = false
     let onBack: (() -> Void)?
     let onToggle: (SkillCapability) -> Void
@@ -208,7 +209,7 @@ struct SkillSelectionContent: View {
             Text(L10n.text("ui.skills"))
                 .font(themeStore.uiFont(.headline, weight: .semibold))
                 .foregroundStyle(tokens.primaryText)
-            Text(L10n.text("ui.once_selected_it_will_be_sent_with_the"))
+            Text(subtitle ?? L10n.text("ui.once_selected_it_will_be_sent_with_the"))
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(tokens.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)

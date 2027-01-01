@@ -18,6 +18,7 @@
 | 场景 | 怎样尝试 | 用户应看到的结果 | 依据 |
 | --- | --- | --- | --- |
 | iPhone 会话输入框 | 收起键盘，点入输入框，输入文字后清空，再查看运行中的会话 | 收起时「＋」与麦克风各自独立，两端等大、留白对称。展开后，左上角的状态与输入文字左缘对齐。「＋」、模型、权限从左向右等距排列，只有语音、发送或停止按钮靠右，避免把相关设置隔开 | [#1753](https://github.com/gaixianggeng/mimi-remote/issues/1753) |
+| iPhone 会话「+」面板 | 在窄屏、常规宽度下分别收起和展开输入框，点「+」并关闭重开 | 箭尖与「+」竖直对齐，中间留空，左下圆角平滑。常规字号下六个入口排成两行三列，每格图标在上、名称在下，大小和间距一致。插件和 Skill 的数量放在各自选择页。辅助功能大字号保留带文字的滚动列表 | [#1771](https://github.com/gaixianggeng/mimi-remote/issues/1771) · [弹窗回归](../../ios/MimiRemote/Tests/MimiRemoteTests/SkillModelPickerSnapshotTests.swift) |
 
 ## 历史回归
 
