@@ -84,7 +84,7 @@ struct WorkspacePickerSections {
         }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let visible = candidates.filter { project in
-            if project.isScanRoot == true && project.lastSessionAt == nil &&
+            if project.isScanRoot == true && project.isGitRepo != true && project.lastSessionAt == nil &&
                 candidates.contains(where: {
                     $0.id != project.id && PickerPath.contains(project.path, $0.path)
                 }) { return false }
