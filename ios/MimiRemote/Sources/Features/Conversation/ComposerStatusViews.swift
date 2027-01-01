@@ -1607,8 +1607,8 @@ extension ComposerView {
     var showsRunningControlRow: Bool {
         guard showsTurnStopButton, let session = sessionStore.selectedSession,
               sessionStore.supportsCodexThreadManagement(session) else { return false }
-        // 已启用的独立停止键表示本机可控。离线或追加时仍保留连接状态、投递和停止入口。
-        return !(usesPhoneGlassDock && primaryComposerAction == .stopCurrentReply && canInterruptSelectedSession)
+        // 追加消息时，右侧已被发送键占用，停止和投递操作仍放在状态栏。
+        return !usesPhoneGlassDock || primaryComposerAction != .stopCurrentReply || phoneTurnPresentation == .statusRow
     }
 
     @ViewBuilder

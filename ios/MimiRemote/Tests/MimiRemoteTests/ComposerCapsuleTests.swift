@@ -187,6 +187,37 @@ final class ComposerCapsuleTests: XCTestCase {
         }
     }
 
+    func testPhoneGlassInterruptionsContinueFromPresentationGap() {
+        let pulse = PhoneComposerPulse()
+        pulse.trigger(.press)
+        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 8.4, accuracy: 0.01)
+        pulse.trigger(.submit)
+        XCTAssertEqual(pulse.event.initialGap(current: 6.4, resting: 10), 6.4)
+        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 1.6)
+        pulse.trigger(.entry)
+        XCTAssertEqual(pulse.event.initialGap(current: 14.7, resting: 10), 14.7)
+        pulse.trigger(.press)
+        pulse.trigger(.cancel)
+        XCTAssertEqual(pulse.event.initialGap(current: 5.3, resting: 10), 5.3)
+        XCTAssertEqual(pulse.event.initialGap(current: 10, resting: 10), 1.6)
+    }
+
+    func testPhoneKeepsTurnFeedbackInPlaceBetweenReceiptAndSubscription() {
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: .sending), .connecting)
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .connecting, readiness: nil), .connecting)
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .connected, readiness: nil), .stop)
+    }
+
+    func testPhoneRetainsStatusRowOnDisconnectOrFailure() {
+        for readiness in [ConversationReadiness.disconnected, .reconnecting, .failed, .loadingHistory] {
+            XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: readiness), .statusRow)
+        }
+        XCTAssertEqual(PhoneTurnPresentation.resolve(status: .disconnected, readiness: nil), .statusRow)
+        for status in [WebSocketStatus.failed("Offline"), .agyAdapterFailed("Failed")] {
+            XCTAssertEqual(PhoneTurnPresentation.resolve(status: status, readiness: .sending), .statusRow)
+        }
+    }
+
     func testPhoneGlassPressCancelsWithoutCuttingOffASubmission() {
         let pulse = PhoneComposerPulse()
         pulse.trigger(.entry)

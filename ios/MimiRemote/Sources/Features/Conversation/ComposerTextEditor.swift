@@ -372,17 +372,21 @@ struct ComposerTextView: UIViewRepresentable {
             // 外部清空/恢复草稿时才同步 UIKit 文本；用户正常输入由 delegate 单向写回，
             // 避免中文 marked text 和光标位置在 SwiftUI 重算时被反复重置。
             let previousText = uiView.text ?? ""
-            let selectedRange = uiView.selectedRange
-            uiView.text = text
+            // 提交桥已同步清空过编辑器。此时只推进修订，避免再触发一轮 TextKit 排版和选区通知。
+            // 输入法组词仍需显式收敛；规范等价但 UTF-16 不同的外部文本也要真正替换。
+            if uiView.hasMarkedText || !previousText.utf16.elementsEqual(text.utf16) {
+                let selectedRange = uiView.selectedRange
+                uiView.text = text
+                uiView.selectedRange = TextSelectionPolicy.rangeAfterExternalTextSync(
+                    previousText: previousText,
+                    nextText: text,
+                    previousRange: selectedRange
+                )
+            }
             coordinator.lastSyncedText = text
             coordinator.resetVisibleInput(text)
             coordinator.lastAppliedExternalRevision = externalTextRevision
             coordinator.updateCompositionState(false)
-            uiView.selectedRange = TextSelectionPolicy.rangeAfterExternalTextSync(
-                previousText: previousText,
-                nextText: text,
-                previousRange: selectedRange
-            )
             coordinator.reportContentHeight(for: uiView)
         }
     }
@@ -436,7 +440,7 @@ struct ComposerTextView: UIViewRepresentable {
         private var pendingCompositionState: Bool?
         private var isCompositionStateReportScheduled = false
         private var lastSkillQuery: ComposerSkillQuery?
-        private var pendingSkillQuery: ComposerSkillQuery?
+        private weak var pendingSkillEditor: UITextView?
         private var isSkillQueryReportScheduled = false
         private var isRetiredFromComposer = false
         private var hasVisibleInput = false
@@ -523,7 +527,7 @@ struct ComposerTextView: UIViewRepresentable {
             updateCompositionState(false)
             // 失焦是最后兜底边界，保证 UIKit 文本不会滞留在旧 draft 之外。
             syncCommittedTextIfNeeded(textView.text ?? "", force: true)
-            publishSkillQuery(nil)
+            updateSkillQuery(for: nil)
             parent.onEditingStateChange?(false)
         }
 
@@ -606,29 +610,23 @@ struct ComposerTextView: UIViewRepresentable {
             }
         }
 
-        private func updateSkillQuery(for textView: UITextView) {
-            let query = textView.hasMarkedText
-                ? nil
-                : ComposerSkillQuery.match(text: textView.text ?? "", selectedRange: textView.selectedRange)
-            publishSkillQuery(query)
-        }
-
-        private func publishSkillQuery(_ query: ComposerSkillQuery?) {
-            guard !isRetiredFromComposer else { return }
-            guard query != lastSkillQuery else { return }
-            lastSkillQuery = query
-            pendingSkillQuery = query
+        private func updateSkillQuery(for textView: UITextView?) {
+            pendingSkillEditor = textView
             guard !isSkillQueryReportScheduled else { return }
             isSkillQueryReportScheduled = true
-            // 光标和正文经常在同一个输入事件里连续变化；只把这一拍的最终查询交给 SwiftUI。
+            // 一次键入常有选区和正文两次回调。等两者稳定后才扫描一次，失焦和组词期间清空候选。
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.isRetiredFromComposer else {
-                    return
-                }
+                guard let self, !self.isRetiredFromComposer else { return }
                 self.isSkillQueryReportScheduled = false
-                let latestQuery = self.pendingSkillQuery
-                self.pendingSkillQuery = nil
-                self.parent.onSkillQueryChange(latestQuery)
+                let editor = self.pendingSkillEditor
+                self.pendingSkillEditor = nil
+                let query = editor.flatMap { view -> ComposerSkillQuery? in
+                    guard !view.hasMarkedText else { return nil }
+                    return ComposerSkillQuery.match(text: view.text ?? "", selectedRange: view.selectedRange)
+                }
+                guard query != self.lastSkillQuery else { return }
+                self.lastSkillQuery = query
+                self.parent.onSkillQueryChange(query)
             }
         }
 
@@ -637,7 +635,7 @@ struct ComposerTextView: UIViewRepresentable {
             pendingContentHeight = nil
             pendingCompositionState = nil
             lastSkillQuery = nil
-            pendingSkillQuery = nil
+            pendingSkillEditor = nil
         }
 
         private func visibleContentHeight(for textView: UITextView, widthChanged: Bool) -> CGFloat {

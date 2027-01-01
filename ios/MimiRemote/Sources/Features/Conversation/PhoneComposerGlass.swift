@@ -9,6 +9,14 @@ final class PhoneComposerPulse {
         let kind: Kind
         let followsPress: Bool
         fileprivate let sequence: UInt
+
+        static let heldGap: CGFloat = 1.6
+
+        func initialGap(current: CGFloat, resting: CGFloat) -> CGFloat {
+            // 已结束的长按会重置到初值，需续上贴合位置。中断动画则沿用当前帧，避免快点时跳变。
+            guard current == resting else { return current }
+            return followsPress ? Self.heldGap : resting - 1.6
+        }
     }
 
     private(set) var event = Event(kind: .cancel, followsPress: false, sequence: 0)
@@ -39,7 +47,31 @@ struct ComposerSubmitButtonStyle: ButtonStyle {
     }
 }
 
-/// 只对三片玻璃做布局动画。上面的编辑器、菜单锚点和命中区使用固定间距。
+/// 背景直接使用输入栏已确定的尺寸。动画只改变三片玻璃的位置与中片宽度，
+/// 不逐帧测量子视图，也不改变上层编辑器、菜单锚点和命中区。
+private struct PhoneGlassLayout: Layout {
+    let diameter: CGFloat
+    let gap: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: diameter * 3, height: diameter))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let inset = (CompactBottomDockMetrics.interItemSpacing - gap) * 0.22
+        let side = ProposedViewSize(width: diameter, height: diameter)
+        let centerWidth = max(0, bounds.width - 2 * (inset + diameter + gap))
+        let x = bounds.minX + inset
+        let y = bounds.maxY - diameter
+        subviews[0].place(at: CGPoint(x: x, y: y), proposal: side)
+        subviews[1].place(
+            at: CGPoint(x: x + diameter + gap, y: bounds.minY),
+            proposal: ProposedViewSize(width: centerWidth, height: bounds.height)
+        )
+        subviews[2].place(at: CGPoint(x: bounds.maxX - inset - diameter, y: y), proposal: side)
+    }
+}
+
 @available(iOS 26.0, *)
 private struct PhoneComposerGlass: View {
     @Environment(\.colorScheme) private var scheme
@@ -50,18 +82,27 @@ private struct PhoneComposerGlass: View {
     private var gap: CGFloat { CompactBottomDockMetrics.interItemSpacing }
 
     var body: some View {
+        let glass = Glass.regular.tint(scheme == .dark ? Color.white.opacity(0.08) : nil)
+        let button = Color.clear.glassEffect(glass, in: Circle())
+        let field = Color.clear.glassEffect(glass, in: .rect(cornerRadius: diameter / 2))
         GlassEffectContainer(spacing: 8.5) {
             if reduceMotion {
-                surfaces(spacing: gap)
+                PhoneGlassLayout(diameter: diameter, gap: gap) {
+                    button
+                    field
+                    button
+                }
             } else {
                 let event = pulse.event
                 KeyframeAnimator(initialValue: gap, trigger: event) { spacing in
-                    surfaces(spacing: spacing)
+                    PhoneGlassLayout(diameter: diameter, gap: spacing) {
+                        button
+                        field
+                        button
+                    }
                 } keyframes: { current in
-                    // 长按结束后，KeyframeAnimator 会从初值重新起步。显式衔接按住的间距，
-                    // 滑出时才不会直接跳回静止位置。其余动作首帧即内收，打断回弹时不反向拉开。
-                    let held: CGFloat = 1.6
-                    let start = min(current, event.followsPress ? held : gap - 1.6)
+                    let held = PhoneComposerPulse.Event.heldGap
+                    let start = event.initialGap(current: current, resting: gap)
                     MoveKeyframe(start)
                     if event.kind == .cancel {
                         CubicKeyframe(gap, duration: 0.16, startVelocity: 0, endVelocity: 0)
@@ -83,20 +124,6 @@ private struct PhoneComposerGlass: View {
         }
     }
 
-    private func surfaces(spacing: CGFloat) -> some View {
-        let glass = Glass.regular.tint(scheme == .dark ? Color.white.opacity(0.08) : nil)
-        let button = Color.clear
-            .frame(width: diameter, height: diameter)
-            .glassEffect(glass, in: Circle())
-        return HStack(alignment: .bottom, spacing: spacing) {
-            button
-            Color.clear
-                .glassEffect(glass, in: .rect(cornerRadius: diameter / 2))
-            button
-        }
-        // 两侧玻璃分担约两成位移；图标、光标和点击区域保持原位。
-        .padding(.horizontal, (gap - spacing) * 0.22)
-    }
 }
 
 extension ComposerView {

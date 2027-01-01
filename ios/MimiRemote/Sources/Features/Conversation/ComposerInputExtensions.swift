@@ -393,6 +393,22 @@ enum PhoneComposerTrailingAction: Equatable {
     case stop
 }
 
+enum PhoneTurnPresentation: Equatable {
+    case stop
+    case connecting
+    case statusRow
+
+    static func resolve(status: WebSocketStatus, readiness: ConversationReadiness?) -> Self {
+        switch status {
+        case .connected: return .stop
+        case .connecting: return .connecting
+        // 恢复会话收到回执后还需补历史，此时尚未开始订阅。真正的断线、重连和失败保留状态栏。
+        case .disconnected where readiness == .sending: return .connecting
+        default: return .statusRow
+        }
+    }
+}
+
 enum PhoneComposerPresentation {
     static let bottomPadding: CGFloat = 8
     static let keyboardBottomPadding: CGFloat = 6
@@ -525,6 +541,14 @@ extension ComposerView {
 
     var singleLinePhoneEditorHeight: CGFloat {
         collapsedPhoneCardHeight - 2 * PhoneComposerPresentation.verticalInset
+    }
+
+    var phoneTurnPresentation: PhoneTurnPresentation {
+        let status = sessionStore.webSocketStatus
+        let readiness = status == .disconnected
+            ? sessionStore.selectedSession.map { sessionStore.conversationReadiness(for: $0) }
+            : nil
+        return PhoneTurnPresentation.resolve(status: status, readiness: readiness)
     }
 
     var phoneTrailingAction: PhoneComposerTrailingAction {
@@ -1202,6 +1226,9 @@ extension ComposerView {
 
     func stopCurrentReplyButton(diameter: CGFloat = 36) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let enabled = canInterruptSelectedSession
+        let connecting = usesPhoneGlassDock && phoneTurnPresentation == .connecting
+        let hitSize = usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
 
         return Button {
             sessionStore.interruptSelectedTurn()
@@ -1210,19 +1237,24 @@ extension ComposerView {
                 Circle()
                     .fill(tokens.primaryText)
                     .frame(width: diameter, height: diameter)
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(tokens.inputBackground)
-                    .frame(width: 11, height: 11)
+                if connecting {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(tokens.inputBackground)
+                } else {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(tokens.inputBackground)
+                        .frame(width: 11, height: 11)
+                }
             }
-            .frame(minWidth: usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget,
-                   minHeight: usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget)
+            .frame(minWidth: hitSize, minHeight: hitSize)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .disabled(!canInterruptSelectedSession)
-        .opacity(canInterruptSelectedSession ? 1 : 0.52)
-        .accessibilityLabel(L10n.text("ui.stop_current_reply"))
-        .accessibilityHint(L10n.text("ui.stop_current_reply_hint"))
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.52)
+        .accessibilityLabel(L10n.text(connecting ? "ui.connecting" : "ui.stop_current_reply"))
+        .accessibilityHint(connecting ? "" : L10n.text("ui.stop_current_reply_hint"))
         .accessibilityIdentifier("composer.stopCurrentReply")
     }
 
@@ -1340,7 +1372,7 @@ extension ComposerView {
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {
         case .system:
-            design = .default
+            return base
         case .rounded:
             design = .rounded
         case .serif:

@@ -837,7 +837,9 @@ struct ComposerView: View {
     }
 
     func resetComposerSendModeAfterSubmit(submittedMode: CodexAppServerTurnOptions.CollaborationMode?) {
-        composerState.resetSendModeAfterSubmit()
+        if composerState.sendMode != .standard {
+            composerState.resetSendModeAfterSubmit()
+        }
         collaborationModeSyncBaselineRevision = sendModeChoiceRevision
         persistComposerSendMode(.standard, for: activeComposerDraftScope)
         suppressSubmittedCollaborationMode(submittedMode, for: activeComposerDraftScope)
@@ -924,10 +926,10 @@ struct ComposerView: View {
 
     private func canSubmitDraft(hasText: Bool) -> Bool {
         let goal = composerState.isGoalModeSelected
-        return sessionStore.canSendInSelectedSession
-            && (hasText || (!goal && !composerState.attachments.isEmpty))
+        return (hasText || (!goal && !composerState.attachments.isEmpty))
             && !sessionStore.isLoading
             && (!goal || !sessionStore.isUpdatingThreadGoal)
+            && sessionStore.canSendInSelectedSession
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
             && !clipboardImageState.isPreparing(activeComposerDraftScope)
     }

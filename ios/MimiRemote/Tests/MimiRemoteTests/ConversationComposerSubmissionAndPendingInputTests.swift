@@ -1291,6 +1291,27 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(pulses, 2)
     }
 
+    func testPendingSkillLookupDoesNotReopenAfterFocusEnds() async {
+        var draft = ""
+        var queries: [String?] = []
+        let view = makeComposerTextView(
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            focusRequestID: .constant(nil),
+            onSkillQueryChange: { queries.append($0?.query) }
+        )
+        let coordinator = view.makeCoordinator()
+        let editor = CommandSubmitTextView()
+        editor.text = "$review"
+        editor.selectedRange = NSRange(location: 7, length: 0)
+        coordinator.textViewDidChange(editor)
+        coordinator.textViewDidEndEditing(editor)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertNil(queries.last ?? nil)
+        XCTAssertEqual(draft, "$review")
+    }
+
     func testComposerCoordinatorCoalescesSkillQueryToLatestInput() async {
         var boundText = ""
         var focusRequestID: UUID?
