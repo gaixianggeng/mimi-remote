@@ -244,7 +244,12 @@ extension ComposerView {
     }
 
     var showsCollapsedPermissionWarning: Bool {
-        guard showsInlineNarrowPermissionControl, !dynamicTypeSize.isAccessibilitySize else { return false }
+        if usesPhoneGlassDock {
+            // 复用选项入口的图标，不额外占宽。窄屏和辅助字号同样需要全权限警示。
+            guard composerTurnSettingsPolicy.allowsTurnSettingsEditing else { return false }
+        } else {
+            guard showsInlineNarrowPermissionControl, !dynamicTypeSize.isAccessibilitySize else { return false }
+        }
         return ComposerPermissionMenuLabel.resolve(
             preservesThreadSettings: composerState.turnOptions.preservesThreadPermissionSettings,
             selectedMode: composerState.permissionMode,

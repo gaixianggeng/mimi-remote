@@ -1285,6 +1285,18 @@ struct CodexAppServerTurnPayload: Codable, Hashable {
         .array(input.flatMap(\.appServerJSONValues))
     }
 
+    static func fitsInputLimit(
+        prompt: String, attachments: [CodexAppServerUserInput], limit: Int = maximumEncodedInputBytes
+    ) -> Bool {
+        // 纯文本只有一项，预留 64 字节给 JSON 结构。控制字符的最坏转义为每字节 6 字节。
+        // 这里只提前放行确定能装下的正文。接近上限或有附件时仍以实际编码为准。
+        if attachments.isEmpty, limit >= 64, prompt.utf8.count <= (limit - 64) / 6 {
+            return true
+        }
+        let payload = Self(input: defaultInput(for: prompt) + attachments)
+        return payload.encodedAppServerInputByteCount <= limit
+    }
+
     var encodedAppServerInputByteCount: Int {
         (try? JSONEncoder().encode(appServerInput).count) ?? Int.max
     }

@@ -141,16 +141,38 @@ extension ComposerView {
         modelPickerControl(showsTitle: true, usesCompactTitle: false)
     }
 
+    private var piModelTitle: String {
+        let model = piComposerModel
+        return model?.name ?? model?.id ?? L10n.text("ui.pi_model_unknown")
+    }
+
+    @inline(never)
+    func phoneOptionsBox() -> AnyView {
+        AnyView(presentingModelPicker(from: composerOptionsMenu))
+    }
+
+    var phoneModelMenuItem: some View {
+        Button {
+            showsModelGridPicker = true
+        } label: {
+            Label(L10n.text("ui.model"), systemImage: "cpu")
+            if RuntimeFeatureSupport.isPi(composerRuntimeProvider) {
+                Text(piModelTitle)
+            } else {
+                Text(selectedModelOption?.title ?? selectedModelSummaryTitle)
+            }
+        }
+        .accessibilityIdentifier("composer.model")
+    }
+
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
         let isPi = RuntimeFeatureSupport.isPi(composerRuntimeProvider)
-        let piModel = isPi ? piComposerModel : nil
-        let piTitle = piModel?.name ?? piModel?.id ?? L10n.text("ui.pi_model_unknown")
-        Button {
+        let trigger = Button {
             showsModelGridPicker.toggle()
         } label: {
             if isPi && (showsTitle || usesIntegratedPhoneComposer) {
-                Text(piTitle)
+                Text(piModelTitle)
                     .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
                     .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
                     .lineLimit(1)
@@ -178,43 +200,58 @@ extension ComposerView {
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text(isPi ? "ui.model" : "ui.switch_model_and_inference_strength"))
-        .accessibilityValue(isPi ? piTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
+        .accessibilityValue(isPi ? piModelTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
         .accessibilityHint(L10n.text(isPi ? "ui.pi_model_managed" : "ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
+        presentingModelPicker(from: trigger)
+    }
+
+    private func presentingModelPicker<Trigger: View>(from trigger: Trigger) -> some View {
+        trigger
         #if DEBUG
-        .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
+        .modifier(ComposerModelEntryTriggerRegistration(
+            action: { showsModelGridPicker.toggle() },
+            enabled: composerTurnSettingsPolicy.allowsTurnSettingsEditing
+        ))
         #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            if isPi {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "terminal")
-                        Text("Pi")
-                        switch piModel?.source {
-                        case .live: Text(L10n.text("ui.pi_model_live"))
-                        case .history: Text(L10n.text("ui.pi_model_history"))
-                        case .default: Text(L10n.text("ui.default_model"))
-                        case nil: EmptyView()
-                        }
+            modelPickerPopover
+        }
+    }
+
+    @ViewBuilder
+    var modelPickerPopover: some View {
+        if RuntimeFeatureSupport.isPi(composerRuntimeProvider) {
+            let piModel = piComposerModel
+            let piTitle = piModelTitle
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                    Text("Pi")
+                    switch piModel?.source {
+                    case .live: Text(L10n.text("ui.pi_model_live"))
+                    case .history: Text(L10n.text("ui.pi_model_history"))
+                    case .default: Text(L10n.text("ui.default_model"))
+                    case nil: EmptyView()
                     }
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    Text(piTitle).font(.headline)
-                    if let piModel, piModel.provider != nil || piModel.id != piTitle {
-                        Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
-                            .font(.callout).textSelection(.enabled)
-                    }
-                    Text(L10n.text("ui.pi_model_managed"))
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(18)
-                .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
-                .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
-                .accessibilityIdentifier("composer.piModel")
-            } else {
-                modelGridPickerPopoverContent
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                Text(piTitle).font(.headline)
+                if let piModel, piModel.provider != nil || piModel.id != piTitle {
+                    Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
+                        .font(.callout).textSelection(.enabled)
+                }
+                Text(L10n.text("ui.pi_model_managed"))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(18)
+            .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
+            .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
+            .accessibilityIdentifier("composer.piModel")
+        } else {
+            modelGridPickerPopoverContent
         }
     }
 
@@ -893,9 +930,10 @@ struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
 private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     @Environment(\.composerModelEntryTriggerBridge) private var bridge
     let action: (() -> Void)?
+    var enabled = true
 
     func body(content: Content) -> some View {
-        if let bridge {
+        if enabled, let bridge {
             content.onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
