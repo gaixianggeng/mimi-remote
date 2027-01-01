@@ -348,7 +348,7 @@ struct SessionListView: View {
                     onConnectComputer: onConnectComputer
                 )
             } else {
-                if appStore.isConfigured && !appStore.requiresRePairing {
+                if !isCompactSingleCanvasEmbedded && appStore.isConfigured && !appStore.requiresRePairing {
                     DotConversationEntry()
                         .id(appStore.activeHostScope)
                 }

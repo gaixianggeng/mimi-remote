@@ -15997,6 +15997,22 @@
         }
       }
     },
+    "ui.dot_chat": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat with Dot"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "和 Dot 聊聊"
+          }
+        }
+      }
+    },
     "ui.dot_changed": {
       "localizations": {
         "en": {

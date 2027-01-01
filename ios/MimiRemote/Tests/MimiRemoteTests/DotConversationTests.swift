@@ -3,6 +3,13 @@ import XCTest
 
 @MainActor
 final class DotConversationTests: XCTestCase {
+    func testCompactDockKeepsSearchWhileFocusedOrShowingResults() {
+        XCTAssertTrue(CompactDockLayoutPolicy.showsDot(isSearchFocused: false, hasQuery: false))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsDot(isSearchFocused: true, hasQuery: false))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsDot(isSearchFocused: true, hasQuery: true))
+        XCTAssertFalse(CompactDockLayoutPolicy.showsDot(isSearchFocused: false, hasQuery: true))
+    }
+
     func testSnapshotDecodesHistoryAndReplyReference() throws {
         let data = Data("""
         {"state":"ready","conversationId":"test","messages":[
