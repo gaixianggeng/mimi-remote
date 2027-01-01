@@ -1,8 +1,9 @@
 import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
-import { notificationFrame, type OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
+import { notificationFrame, RpcError, type OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import { logger } from "../util/logging.ts";
+import { isSafeSessionId, type AgySessionOrigin } from "../agy/env.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type { AcpAvailableCommand, AcpSessionOpenResult } from "../acp/types.ts";
 import type { PersistedToolMapping, SteerIdentityRecord } from "../agy/overlay.ts";
@@ -85,7 +86,7 @@ export interface ManagerOptions {
   existingTurnCount?: RuntimeHost["existingTurnCount"];
   existingTurnInfo?: RuntimeHost["existingTurnInfo"];
   hasCustomTitle?: (threadId: string) => boolean;
-  inspectTranscriptState?: (threadId: string) => Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
+  inspectTranscriptState?: (threadId: string, poll?: boolean) => Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?: (threadId: string, options?: { bypassProcessCache?: boolean }) => Promise<TranscriptActivityInfo | undefined>;
   /** 面向全部已附着连接的广播通道（常驻模式下由 main 接到 SessionRegistry.publishAll）。 */
   broadcast?: (frame: OutboundFrame, subscribers: Iterable<Session>) => void;
@@ -99,6 +100,7 @@ export interface ManagerOptions {
 }
 
 export class ThreadManager {
+  private readonly forking = new Set<string>();
   private readonly runtimes = new Map<string, ThreadRuntime>();
   private readonly subscribers = new Map<string, Set<Session>>();
   private readonly subscriptions = new Map<Session, Set<string>>();
@@ -170,10 +172,11 @@ export class ThreadManager {
     return this.runtimes.get(threadId);
   }
 
-  inMemorySessionSnapshots(): ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }> {
-    const out = new Map<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }>();
+  inMemorySessionSnapshots(originFor: (dir?: string) => AgySessionOrigin) {
+    const out = new Map<string, Pick<ThreadRuntime, "cwd" | "createdAt" | "updatedAt" | "title"> & { origin: AgySessionOrigin }>();
     for (const [id, runtime] of this.runtimes) {
       out.set(id, {
+        origin: originFor(runtime.appDataDirName),
         cwd: runtime.cwd,
         createdAt: runtime.createdAt,
         updatedAt: runtime.updatedAt,
@@ -202,6 +205,37 @@ export class ThreadManager {
     const sessionId = await runtime.initializeNewSession();
     this.runtimes.set(sessionId, runtime);
     return runtime;
+  }
+
+  assertNotForking(id: string): void {
+    if (this.forking.has(id)) throw RpcError.invalidParams("正在复制 Antigravity 会话，请稍后重试。");
+  }
+
+  async forkCli(sourceId: string, cwd: string, settings: AgyRunSettings, verifySource: () => Promise<void>): Promise<ThreadRuntime> {
+    this.assertNotForking(sourceId);
+    this.forking.add(sourceId);
+    try {
+      // fork 可能已经产生副作用，不能通过带断线重试的只读 use() 重发。
+      const client = await this.host.acquireClient();
+      try {
+        await verifySource();
+        if (this.runtimes.get(sourceId)?.isBusy()) throw RpcError.invalidParams("请等待当前回合结束后再复制。");
+        const opened = await client.sessionFork(sourceId, cwd);
+        const id = opened?.sessionId;
+        if (!id || typeof id !== "string" || !isSafeSessionId(id) || id === sourceId || this.runtimes.has(id)) {
+          throw RpcError.invalidParams("未确认 Antigravity 副本，请刷新会话列表。");
+        }
+        // fork 不回放历史。以已落盘会话登记，历史照常走 transcript 或一次 load，不能把空数组当成完整历史。
+        const runtime = this.openExisting(id, cwd, settings, null);
+        runtime.initializeForkModel(opened);
+        await client.sessionClose(id).catch(() => {});
+        return runtime;
+      } finally {
+        this.host.releaseClient?.(client);
+      }
+    } finally {
+      this.forking.delete(sourceId);
+    }
   }
 
   openExisting(

@@ -36,6 +36,7 @@ var appServerAgyAllowedMethods = map[string]struct{}{
 	"thread/loaded/list":      {},
 	"thread/start":            {},
 	"thread/resume":           {},
+	"thread/fork":             {},
 	"thread/read":             {},
 	"thread/turns/list":       {},
 	"thread/items/list":       {},
@@ -107,6 +108,10 @@ const agyAuthProbeTimeoutMessage = "Antigravity CLI 登录状态探测超时，�
 
 func (p agyAdapterProbe) supportsMethod(method string) bool {
 	return p.Healthy && p.Capabilities != nil && p.Capabilities.Supports(method)
+}
+
+func (p agyAdapterProbe) forkAvailable() bool {
+	return p.Healthy && !p.suspended && p.Capabilities != nil && p.Capabilities.SupportsSessionFork(p.CLIVersion)
 }
 
 func (p agyAdapterProbe) fullAccessAvailable() bool {
@@ -1093,6 +1098,9 @@ func (r *Router) agyChannelConfig(req *http.Request) appServerChannel {
 	}
 	if !probe.supportsMethod("thread/name/set") {
 		methods = removeAppServerMethod(methods, "thread/name/set")
+	}
+	if !probe.forkAvailable() {
+		methods = removeAppServerMethod(methods, "thread/fork")
 	}
 	if !probe.supportsMethod("turn/steer") {
 		methods = removeAppServerMethod(methods, "turn/steer")

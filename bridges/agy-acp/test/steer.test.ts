@@ -381,6 +381,8 @@ describe("mimi-agy-adapter turn/steer (#1579)", () => {
       agyExecutable: () => "/usr/local/bin/fake-agy",
       probeAgy: async () => ({ version: "1.6.1" }),
       spawnTransport: server.spawnTransport,
+      // The mock transport has no OS process. External changes are written to its real temporary transcript.
+      findExternalHolderPid: async () => null,
       env: () => ({ HOME: fakeHome }),
       ...(extra.externalWritePollMs !== undefined ? { externalWritePollMs: extra.externalWritePollMs } : {}),
       ...(extra.steerHandoffTimeoutMs !== undefined ? { steerHandoffTimeoutMs: extra.steerHandoffTimeoutMs } : {}),

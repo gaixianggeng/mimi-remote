@@ -32,6 +32,9 @@ struct ComposerSkillQuery: Equatable {
         guard tokenRange.length > 0 else {
             return nil
         }
+        // 无空格的长中文段落可能占满整个前缀，只为补全触发符截取字符串。
+        let first = source.character(at: tokenStart)
+        guard first == 0x24 || first == 0x2F else { return nil }
         let token = source.substring(with: tokenRange)
         if token.hasPrefix("$") {
             return ComposerSkillQuery(

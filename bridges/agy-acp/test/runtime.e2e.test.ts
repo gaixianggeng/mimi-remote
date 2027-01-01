@@ -54,6 +54,7 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       agyExecutable: () => "/usr/local/bin/fake-agy",
       probeAgy: async () => ({ version: "1.5.10" }),
       spawnTransport: extra.spawnTransport ?? world.spawnTransport,
+      findExternalHolderPid: world.findExternalHolderPid,
       env,
       fetchRateLimits: extra.fetchRateLimits,
       onAccountSuspended: extra.onAccountSuspended,
@@ -479,7 +480,7 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   });
 
-  test("declares capabilities, sends clientCapabilities: {}, streams turns, usage, auto-title, and slash commands", async () => {
+  test("declares form-only client capabilities, streams turns, usage, auto-title, and slash commands", async () => {
     const world = new FakeAgyWorld();
     let quotaFetches = 0;
     const harness = await createTestHarness(world, {
@@ -509,8 +510,8 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       });
       const threadId = started.thread.id;
       expect(threadId).toBe("fake-agy-session-1");
-      // D6: initialize must send empty clientCapabilities so agy executes its own native tools
-      expect(world.initializePayloads[0]?.clientCapabilities).toEqual({});
+      // D6: no filesystem or terminal delegation, only user-facing forms.
+      expect(world.initializePayloads[0]?.clientCapabilities).toEqual({ elicitation: { form: {} } });
       expect(world.sessions.get(threadId)?.modeId).toBe("accept-edits");
 
       // Wait briefly for async available_commands_update

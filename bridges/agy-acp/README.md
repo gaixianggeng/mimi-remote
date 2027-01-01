@@ -39,9 +39,19 @@ The installer refuses to overwrite an existing file or symlink, including one cr
 
 ## 分层设计
 
-- `src/acp/`：与具体 CLI 无关的标准 ACP v1 stdio JSON-RPC 客户端（`initialize` 固定传 `clientCapabilities: {}`，让 Agent 执行原生工具链与沙箱）。
+- `src/acp/` 实现 ACP v1 stdio JSON-RPC。握手只声明 `elicitation.form`。文件系统和终端继续由 agy 管理，不声明 URL 交互。
 - `src/agy/`：`agy` 专属的环境变量清洗（剥离 `ANTIGRAVITY_*` / `__CFBundleIdentifier`）、CLI 会话数据库过滤（`~/.gemini/antigravity-cli/conversations`）、Git Worktree 仓库归并、模型与思考档位映射、斜杠命令目录及历史回放投影。
 - `src/runtime/` & `src/handlers/`：将会话、回合、流式输出、1M 上下文计量、模式切换（`default / accept-edits / auto / plan`）与工具审批映射为 Mimi `app-server` v2 JSON-RPC 协议。
+
+## 接入边界
+
+- 沿用 [Google Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) 的 `agy acp --stdio`。CLI 和桌面来源按数据目录使用各自的常驻进程。暂未默认启用 `--process-per-session`，启用前需要验证子进程归属、文件占用判断、并发开销及退出回收。
+- 自动审批只选一次性允许或拒绝。需要持久授权时交还用户决策，表单也不会因完全访问而自动提交。命令通知按 ACP 会话 ID 匹配，避免并发发现命令时混用工作区。
+- [结构化提问](https://agentclientprotocol.com/protocol/v1/elicitation) 仅处理当前活动回合中的会话级普通表单，支持文本、数字、布尔和枚举单选或多选。缺少会话归属、URL、敏感或无法表达的结构均返回取消。移动端按字段类型提交，适配器再次校验键、必填项、类型、选项和范围。
+- 复制要求适配器声明 `thread/fork`、宿主检测到 agy 1.6.7 或更新版本、运行中的 ACP 进程声明 `sessionCapabilities.fork`。仅支持同一工作区空闲、可写的 CLI 整会话。副本重新询问权限，不把 Mimi 的回合 ID 当作上游分叉点。结果不明时不自动重发。
+- 模型和档位按会话的选项、设置回执及配置更新同步。界面用 `xhigh` 表达 Extra，发给 agy 时保留原值。`none` 和 `max` 独立处理。当前会话不能改写其他会话的默认模型。
+- 已确认来源的 CLI 详情和历史不等桌面列表。短时复用同一来源的成功结果，并发发现合并请求。超时或降级的合并列表不能作为完整快照。历史摘要只有在已完成、内容完整且没有删减时标为 `full`。图片仅在所在页返回时读取，首次读取长会话仍解析文本及事件顺序。
+- 回合内普通轮询可复用未变化的记录。审批与占用冲突判断保留独立强校验。连续短回合共用额度刷新并保留末次刷新，模型目录失败时短暂退避。默认目录在 agy 1.6.7 起使用 `agy usage --json`，旧版及自定义目录保留支持原目录参数的路径。登录探测仍保留服务停用状态判断。
 
 ## 本地开发与检查
 

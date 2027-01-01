@@ -94,7 +94,12 @@ func sanitizedGatewayTurnParams(runtimeID string, params map[string]any, cwd str
 	}
 	// 默认模型必须交给 app-server 按账号 rollout 决定；gateway 只透传用户显式选择的 model。
 	if effort, ok := gatewayStringParam(safe, "effort"); !ok || strings.TrimSpace(effort) == "" {
-		safe["effort"] = defaultCodexReasoningEffort
+		if runtimeID == appServerRuntimeAgyID {
+			// agy 的思考档位属于当前会话。误填 Codex 默认值还会让恢复中的数据库版本发生变化。
+			delete(safe, "effort")
+		} else {
+			safe["effort"] = defaultCodexReasoningEffort
+		}
 	}
 	return safe
 }

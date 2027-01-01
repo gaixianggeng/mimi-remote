@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { RateLimitSnapshot } from "@mimi/appserver-kit/protocol/codex/v2/RateLimitSnapshot.ts";
 import type { RateLimitWindow } from "@mimi/appserver-kit/protocol/codex/v2/RateLimitWindow.ts";
 import { logger } from "../util/logging.ts";
+import { compareSemver } from "./binary.ts";
 import { resolveAgyDataPaths, sanitizeAgyEnv } from "./env.ts";
 import { AgyUsageSuspended, isAgySuspension, type AgyAccountSuspension } from "./suspension.ts";
 
@@ -13,6 +14,7 @@ const DEFAULT_USAGE_COMMAND_TIMEOUT_MS = 25_000;
 const DEFAULT_USAGE_PRINT_TIMEOUT = "20s";
 const DEFAULT_TTL_MS = 60_000;
 const DEFAULT_FAILURE_COOLDOWN_MS = 15_000;
+const DEFAULT_TURN_REFRESH_MS = 5_000;
 
 interface RawAgyUsageBucket {
   id?: unknown;
@@ -53,8 +55,13 @@ export function unavailableAgyRateLimits(): RateLimitSnapshot {
   } as RateLimitSnapshot;
 }
 
-export function agyUsageCommandArgs(baseEnv: NodeJS.ProcessEnv = process.env): string[] {
+export function agyUsageCommandArgs(baseEnv: NodeJS.ProcessEnv = process.env, version?: string): string[] {
   const paths = resolveAgyDataPaths(baseEnv);
+  // usage 子命令未声明自定义数据目录参数。隔离目录仍走能精确指定账户路径的旧入口。
+  if (version && /^\d+\.\d+\.\d+$/.test(version) && compareSemver(version, "1.6.7") >= 0 &&
+      paths.geminiDirName === ".gemini" && paths.appDataDirName === "antigravity-cli") {
+    return ["usage", "--json"];
+  }
   const args: string[] = [];
   if (paths.geminiDirName !== ".gemini") {
     args.push("--gemini_dir", paths.geminiDirName);
@@ -242,10 +249,12 @@ export function createCliRateLimitsFetcher(
   executable: () => string,
   env: () => NodeJS.ProcessEnv = () => process.env,
   timeoutMs: number = DEFAULT_USAGE_COMMAND_TIMEOUT_MS,
+  version?: () => Promise<string>,
 ): FetchAgyRateLimits {
   return async () => {
     const baseEnv = env();
-    const { stdout, stderr } = await execFileAsync(executable(), agyUsageCommandArgs(baseEnv), {
+    const args = agyUsageCommandArgs(baseEnv, await version?.());
+    const { stdout, stderr } = await execFileAsync(executable(), args, {
       cwd: os.tmpdir(),
       env: sanitizeAgyEnv(baseEnv),
       timeout: timeoutMs,
@@ -270,6 +279,7 @@ export interface AgyRateLimitCatalogOptions {
   fetch: FetchAgyRateLimits;
   ttlMs?: number;
   failureCooldownMs?: number;
+  turnRefreshMs?: number;
   now?: () => number;
   log?: (message: string) => void;
   onUpdated?: (snapshot: RateLimitSnapshot) => void;
@@ -282,11 +292,23 @@ export class AgyRateLimitCatalog {
   private fetchedAt = 0;
   private failedAt = 0;
   private backgroundRefreshEnabled = false;
+  private turnDirty = false;
+  private nextTurnRefresh = 0;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
   private inflight: Promise<RateLimitSnapshot> | undefined;
 
   constructor(private readonly options: AgyRateLimitCatalogOptions) {}
 
+  close(): void {
+    this.backgroundRefreshEnabled = false;
+    this.clearAccountCache();
+  }
+
   clearAccountCache(): void {
+    this.turnDirty = false;
+    this.nextTurnRefresh = 0;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
     this.cached = undefined;
     this.observedPlanType = undefined;
     this.fetchedAt = 0;
@@ -311,13 +333,28 @@ export class AgyRateLimitCatalog {
     });
   }
 
-  /** 回合完成后标记当前额度已过期；常驻服务开启预热时顺带异步刷新，不阻塞回合收尾。 */
+  /** 首轮立即更新。短回合共用冷却窗口，窗口内或在途的新完成事件保留到尾次刷新。 */
   invalidateAfterTurn(): void {
-    this.fetchedAt = 0;
-    if (!this.backgroundRefreshEnabled) return;
-    void this.read().catch(() => {
-      logger.debug("agy.rateLimits.refresh_failed");
-    });
+    if (this.options.accountSuspension?.suspended) return;
+    this.turnDirty = true;
+    this.scheduleTurnRefresh();
+  }
+
+  private scheduleTurnRefresh(): void {
+    if (!this.backgroundRefreshEnabled || !this.turnDirty || this.inflight ||
+        this.refreshTimer || this.options.accountSuspension?.suspended) return;
+    const now = (this.options.now ?? Date.now)();
+    const retryAt = this.failedAt > 0 ? this.failedAt + (this.options.failureCooldownMs ?? DEFAULT_FAILURE_COOLDOWN_MS) : 0;
+    const delay = Math.max(this.nextTurnRefresh, retryAt) - now;
+    if (delay > 0) {
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = undefined;
+        this.scheduleTurnRefresh();
+      }, delay);
+      this.refreshTimer.unref?.();
+      return;
+    }
+    void this.read().catch(() => logger.debug("agy.rateLimits.refresh_failed"));
   }
 
   async read(forceReload = false): Promise<RateLimitSnapshot> {
@@ -329,7 +366,7 @@ export class AgyRateLimitCatalog {
     const cooldownMs = this.options.failureCooldownMs ?? DEFAULT_FAILURE_COOLDOWN_MS;
     const currentTime = now();
 
-    if (!forceReload && this.cached && this.fetchedAt > 0 && currentTime - this.fetchedAt < ttlMs) {
+    if (!forceReload && !this.turnDirty && this.cached && this.fetchedAt > 0 && currentTime - this.fetchedAt < ttlMs) {
       return this.withPlanType(this.cached);
     }
     if (this.inflight) {
@@ -339,6 +376,13 @@ export class AgyRateLimitCatalog {
       return this.cachedOrUnavailable();
     }
 
+    if (this.turnDirty) {
+      if (!forceReload && currentTime < this.nextTurnRefresh) return this.cachedOrUnavailable();
+      this.turnDirty = false;
+      this.nextTurnRefresh = currentTime + (this.options.turnRefreshMs ?? DEFAULT_TURN_REFRESH_MS);
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
+    }
     const previousKey = this.cached ? JSON.stringify(this.cached) : undefined;
     const run = this.options
       .fetch()
@@ -372,7 +416,10 @@ export class AgyRateLimitCatalog {
         return this.cachedOrUnavailable();
       })
       .finally(() => {
-        if (this.inflight === run) this.inflight = undefined;
+        if (this.inflight === run) {
+          this.inflight = undefined;
+          this.scheduleTurnRefresh();
+        }
       });
 
     this.inflight = run;

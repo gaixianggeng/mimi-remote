@@ -216,6 +216,43 @@ final class CodexAppServerConnectionReliabilityTests: XCTestCase {
         XCTAssertNil(pool.transport(at: 0))
     }
 
+    func testHostActivationFinishesHandshakeWhileFullRuntimeDiscoveryIsStillPending() async throws {
+        let full = foregroundConfig(full: true)
+        let (pending, gate) = AsyncStream<Void>.makeStream()
+        defer { gate.finish() }
+        let pool = FakeCodexAppServerTransportPool()
+        let discovering = expectation(description: "started full discovery")
+        let activated = expectation(description: "ready before secondary channels")
+        let bundle = AppServerRuntimeBundle(
+            endpoint: "http://localhost:7777", token: "fixture", preparedConfig: foregroundConfig(full: false),
+            configProvider: {
+                discovering.fulfill()
+                for await _ in pending { break }
+                return full
+            },
+            transportFactory: { pool.make() }
+        )
+        let other = try bundle.runtime(for: "agy")
+        let partial = await other.configSnapshot()
+        XCTAssertNil(partial)
+        let activation = Task {
+            let message = try await bundle.prepareForHostActivation(handshakeTimeout: 2)
+            activated.fulfill()
+            return message
+        }
+        let server = try await waitForFakeAppServerTransport(in: pool, index: 0)
+        let request = try await waitForFakeAppServerRequest(server, method: "initialize")
+        transportResponse(server, id: request.id, result: #"{"userAgent":"synthetic"}"#)
+        await fulfillment(of: [activated, discovering], timeout: 2)
+        gate.finish()
+        let warning = try await activation.value
+        XCTAssertNil(warning)
+        let snapshot = try await bundle.currentConfiguration()
+        XCTAssertNil(snapshot.configScope)
+        XCTAssertEqual(snapshot.channels.map(\.id), ["codex", "claude"])
+        await bundle.shutdownForHostSwitch()
+    }
+
     private func foregroundConfig(full: Bool) -> CodexAppServerConfigResponse {
         let project = AgentProject(id: "foreground", name: "Foreground", path: "/tmp/foreground")
         let baseline = makeDirectAppServerConfig(project: project)

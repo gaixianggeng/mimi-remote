@@ -320,10 +320,13 @@ enum DefaultModelPreferences {
     /// 默认值是本机偏好，不跟随 Host 或会话保存；只有“没有会话快照”时才会被 Composer 使用。
     static func options(
         for runtimeProvider: String,
-        allOptions: [CodexAppServerModelOption]
+        allOptions: [CodexAppServerModelOption],
+        session: AgentSession? = nil
     ) -> [CodexAppServerModelOption] {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         let available = CodexAppServerModelOption.visibleOptions(for: runtime, in: allOptions)
+        // ACP 会话的实际档位可能与账号目录不同。选择器与提交校验必须使用同一份会话能力。
+        if runtime == "agy", let model = session?.agyModel { return available.map(model.menuOption) }
         guard available.isEmpty else {
             return available
         }

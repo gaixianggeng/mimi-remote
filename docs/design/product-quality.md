@@ -18,14 +18,16 @@
 | 场景 | 怎样尝试 | 用户应看到的结果 | 依据 |
 | --- | --- | --- | --- |
 | iOS 会话成员进度卡 | 展开两位运行中成员，再查看不同状态或含后台标记的成员 | 全部仅运行时，人数和状态合并在标题行。成员沿用会话列表的蓝色几何图形，收起再展开仍能识别。混合状态或额外标记保留逐行文字 | [#1772](https://github.com/gaixianggeng/mimi-remote/issues/1772) |
-| iPhone 会话输入框 | 收起键盘，点入输入框，输入文字后清空，再查看运行中的会话 | 收起时「＋」与麦克风各自独立，两端等大、留白对称。展开后，左上角的状态与输入文字左缘对齐。「＋」、模型、权限从左向右等距排列，只有语音、发送或停止按钮靠右，避免把相关设置隔开 | [#1753](https://github.com/gaixianggeng/mimi-remote/issues/1753) |
+| iPhone 会话输入框 | 收起键盘，再点入输入框，试拼音输入、连续打字、发送和按住滑出 | 两端等大、留白对称。玻璃风格保留三段布局，模型和权限放在输入框内的选项菜单。支持液态玻璃且允许动效时，首段拼音和发送有粘连回弹，选字和续输不重复。滑出保留草稿，发送后保留原有焦点，避免打断连续输入。经典风格展开后仍保留原工具栏 | [#1753](https://github.com/gaixianggeng/mimi-remote/issues/1753) · [#1769](https://github.com/gaixianggeng/mimi-remote/issues/1769) |
 | iPhone 会话「+」面板 | 在窄屏、常规宽度下分别收起和展开输入框，点「+」并关闭重开 | 箭尖与「+」竖直对齐，中间留空，左下圆角平滑。常规字号下六个入口排成两行三列，每格图标在上、名称在下，大小和间距一致。插件和 Skill 的数量放在各自选择页。辅助功能大字号保留带文字的滚动列表 | [#1771](https://github.com/gaixianggeng/mimi-remote/issues/1771) · [弹窗回归](../../ios/MimiRemote/Tests/MimiRemoteTests/SkillModelPickerSnapshotTests.swift) |
 
 ## 历史回归
 
 | 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
 | --- | --- | --- | --- |
+| iOS Antigravity 会话切换模型 | 让同一型号在账号目录只提供 Low 和 High，在当前会话另提供 Max。选 Max 后发送，再打开另一个会话 | 模型面板与实际发送的档位一致。新会话仍使用自己的默认值，迟到的旧回执不能覆盖用户为下一轮选择的档位 | [会话与发送参数回归](../../ios/MimiRemote/Tests/MimiRemoteTests/AgyReplayReadConnectionTests.swift) |
 | iPhone HTML 预览 | 将同一长页放在末条回复的两段文字之间，聊天贴底时放大、收起工具栏、操作网页再返回 | 比较可见正文时同时核对页首和聊天输入区，避免增加卡片高度却把页首推到屏幕外。关闭和恢复按钮在网页触摸区域之外，返回保留选择 | [#1757](https://github.com/gaixianggeng/mimi-remote/issues/1757) · [预览回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/AgyHTMLPreviewUITests.swift) |
+| iOS MCP 扩展授权 | 在「更多授权选项」分别快速双击「本会话允许」和「始终允许此工具」的中心与下沿，再取消并改选另一范围 | 每次连点都停在确认页，能看清服务、工具和有效范围。确认键避开原选项热区。取消保留原卡片，只有另点确认键才提交 | [#1773](https://github.com/gaixianggeng/mimi-remote/issues/1773) · [审批交互回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/MimiRemotePhysicalSmokeUITests.swift) |
 | iOS 失败消息重试 | 在首次重试尚未返回时再次点按，等新回复回显 | 同一条消息只重新提交一次，原气泡更新为已确认，列表不重复插入。再次失败后仍能重试 | [重试回归用例](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationSendNavigationTests.swift) |
 | iPad 编辑长草稿时开关侧栏 | 在末尾和中间编辑，跨过 860 点宽度来回缩放，收放输入卡，再试选择和拼音组词。分别在键盘展开和收起时回看长稿中段，开关侧栏、在 875 和 935 点间反复缩放，再缩到 472 点后恢复全屏 | 原本可见的插入点重排后仍可见，无需再输入。快速续写不漏字且落在原位置，待选拼音仍可选词，主动回看时同一段文字仍在视野内，收起的键盘不会弹回 | [复现与验收](https://github.com/gaixianggeng/mimi-remote/issues/1733) · [编辑器回归](../../ios/MimiRemote/Tests/MimiRemoteTests/MessageTextSelectionTests.swift) · [布局切换](../../ios/MimiRemote/Tests/MimiRemoteTests/WorkbenchLayoutModeCommitTests.swift) |
 | iOS「我的」页剩余额度 | 最大辅助字号下展开和收起 iPad 侧栏，换用长电脑名，观察刷新前后 | 标题和电脑名可换行，文字与刷新热区分开，刷新中仍有读屏名称。普通字号空间充足时保持同一行 | [#1734](https://github.com/gaixianggeng/mimi-remote/issues/1734) · [额度布局回归](../../ios/MimiRemote/Tests/MimiRemoteTests/TokenUsageCardSnapshotTests.swift) |

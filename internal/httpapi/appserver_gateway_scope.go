@@ -69,6 +69,19 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 	}
+	if runtimeID == appServerRuntimeAgyID && method == "thread/fork" {
+		if !r.agyAdapterProbeSnapshot().forkAvailable() {
+			return validated, fmt.Errorf("当前 Antigravity CLI 或适配器不支持复制会话")
+		}
+		for _, key := range []string{"lastTurnId", "forkPoint", "cursor"} {
+			if _, exists := params[key]; exists {
+				return validated, fmt.Errorf("Antigravity 仅支持复制完整会话")
+			}
+		}
+		if gatewayAllowsNoApproval(runtimeID, method, params) {
+			return validated, fmt.Errorf("Antigravity 副本默认重新询问权限")
+		}
+	}
 	if value, exists := params["lastTurnId"]; method == "thread/fork" && exists {
 		if text, ok := value.(string); !ok || strings.TrimSpace(text) == "" {
 			return validated, fmt.Errorf("thread/fork.lastTurnId 必须是非空字符串")

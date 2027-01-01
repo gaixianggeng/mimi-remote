@@ -1,4 +1,5 @@
 import path from "node:path";
+import { reasoningEffort } from "../agy/efforts.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 
 type Params = Record<string, unknown>;
@@ -24,7 +25,6 @@ export interface PersistedSessionPermissions {
   approvalsReviewer: string;
 }
 
-const KNOWN_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
 const KNOWN_MODES = new Set<AgyModeId>(["default", "accept-edits", "auto", "plan"]);
 
 export function isAgyModeId(value: unknown): value is AgyModeId {
@@ -120,7 +120,7 @@ export function executionPolicyFor(raw: unknown): ExecutionPolicy {
 /**
  * Mimi 权限与协作模式 → Antigravity 原生 `mode`（D2）：
  * - `collaborationMode == "plan"` 或 `readOnly` 沙箱 → `plan`
- * - `dangerFullAccess` + `approvalPolicy == "never"` → `auto`（启动子进程时附带 `--dangerously-skip-permissions`）
+ * - `dangerFullAccess` + `approvalPolicy == "never"` → `auto`（共享进程不放宽启动参数，适配器只允许单次审批）
  * - `approvalsReviewer == "accept_edits"` → `accept-edits`
  * - `approvalsReviewer == "auto_review" | "guardian_subagent"` → `auto`
  * - 其余（请求审批） → `default`
@@ -148,10 +148,10 @@ export function agyModeFor(params: Params, policy: ExecutionPolicy): AgyModeId {
 function effortFor(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim().toLowerCase();
-  if (!trimmed || trimmed === "none") return undefined;
   if (trimmed === "minimal") return "low";
-  if (trimmed === "max") return "xhigh";
-  return KNOWN_EFFORTS.has(trimmed) ? trimmed : undefined;
+  const effort = reasoningEffort(trimmed);
+  if (trimmed && !effort) throw RpcError.invalidParams("Antigravity 不支持该思考档位，请重新选择。");
+  return effort;
 }
 
 export function runSettingsFor(params: Params): AgyRunSettings {

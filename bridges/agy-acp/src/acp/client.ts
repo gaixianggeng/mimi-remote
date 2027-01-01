@@ -6,6 +6,7 @@ import type {
   AcpClientInfo,
   AcpConfigOption,
   AcpContentBlock,
+  AcpElicitationResult,
   AcpInitializeResult,
   AcpPromptResult,
   AcpRequestPermissionParams,
@@ -73,6 +74,7 @@ export class AcpClient {
   private nextId = 1;
   private closed = false;
   private resumeSupported = false;
+  private forkSupported = false;
   private readonly pending = new Map<RequestId, PendingCall>();
   private readonly inboundControllers = new Set<AbortController>();
   private readonly sessionListeners = new Map<string, Set<(update: AcpSessionUpdate) => void>>();
@@ -82,6 +84,10 @@ export class AcpClient {
   private readonly abandonedReplaySessions = new Set<string>();
   private readonly prompting = new Map<string, number>();
   private readonly replayShutdown = new AbortController();
+  private readonly formHandlers = new Map<
+    string,
+    (params: Record<string, unknown>, signal: AbortSignal) => Promise<AcpElicitationResult>
+  >();
   private readonly permissionHandlers = new Map<
     string,
     (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>
@@ -160,6 +166,16 @@ export class AcpClient {
     };
   }
 
+  onElicitation(
+    sessionId: string,
+    handler: (params: Record<string, unknown>, signal: AbortSignal) => Promise<AcpElicitationResult>,
+  ): () => void {
+    this.formHandlers.set(sessionId, handler);
+    return () => {
+      if (this.formHandlers.get(sessionId) === handler) this.formHandlers.delete(sessionId);
+    };
+  }
+
   onPermission(
     sessionId: string,
     handler: (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>,
@@ -183,14 +199,36 @@ export class AcpClient {
       timeoutMs,
       signal,
     )) as AcpInitializeResult;
+    const fork = result?.agentCapabilities?.sessionCapabilities?.fork;
+    this.forkSupported = result?.protocolVersion === 1 && !!fork && typeof fork === "object" && !Array.isArray(fork);
     const resume = result?.agentCapabilities?.sessionCapabilities?.resume;
     this.resumeSupported = result?.protocolVersion === 1 && !!resume && typeof resume === "object" && !Array.isArray(resume);
     return result;
   }
 
   async sessionList(timeoutMs = 15_000, signal?: AbortSignal): Promise<AcpSessionSummary[]> {
-    const res = (await this.call("session/list", {}, timeoutMs, signal)) as { sessions?: AcpSessionSummary[] } | null;
-    return Array.isArray(res?.sessions) ? res.sessions : [];
+    const deadline = performance.now() + timeoutMs;
+    const sessions = new Map<string, AcpSessionSummary>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new RpcError(ErrorCode.internalError, "ACP session/list timed out");
+      const res = await this.call("session/list", cursor ? { cursor } : {}, remaining, signal) as {
+        sessions?: AcpSessionSummary[];
+        nextCursor?: string | null;
+      } | null;
+      if (!Array.isArray(res?.sessions)) throw new RpcError(ErrorCode.internalError, "Invalid ACP session/list response");
+      for (const item of res.sessions) {
+        if (item.sessionId && !sessions.has(item.sessionId)) sessions.set(item.sessionId, item);
+      }
+      cursor = res.nextCursor ?? undefined;
+      if (cursor !== undefined && (typeof cursor !== "string" || seen.has(cursor))) {
+        throw new RpcError(ErrorCode.internalError, "Invalid ACP session/list cursor");
+      }
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return [...sessions.values()];
   }
 
   get canPublishAccountMetadata(): boolean {
@@ -199,6 +237,19 @@ export class AcpClient {
 
   async sessionNew(cwd: string, mcpServers: unknown[] = [], timeoutMs = 20_000): Promise<AcpSessionOpenResult> {
     return (await this.call("session/new", { cwd, mcpServers }, timeoutMs)) as AcpSessionOpenResult;
+  }
+
+  async sessionFork(sessionId: string, cwd: string): Promise<AcpSessionOpenResult> {
+    if (!this.forkSupported) throw RpcError.invalidParams("当前 Antigravity CLI 不支持复制会话。");
+    try {
+      return await this.call("session/fork", { sessionId, cwd, mcpServers: [] }, 30_000) as AcpSessionOpenResult;
+    } catch (error) {
+      if (error instanceof RpcError && error.code === ErrorCode.methodNotFound) {
+        this.forkSupported = false;
+        throw RpcError.invalidParams("当前 Antigravity CLI 不支持复制会话。");
+      }
+      throw error;
+    }
   }
 
   /** ACP v1 的 resume 只恢复连接。仅方法确实不可用时允许调用方改用 load。 */
@@ -460,7 +511,7 @@ export class AcpClient {
     onTimeout?: () => void,
     sessionId?: string,
   ): Promise<unknown> {
-    if (method === "session/new" || method === "session/load" || method === "session/resume" || method === "session/prompt") {
+    if (method === "session/new" || method === "session/fork" || method === "session/load" || method === "session/resume" || method === "session/prompt") {
       this.options.assertAccountAvailable?.();
     }
     if (this.closed) {
@@ -586,6 +637,15 @@ export class AcpClient {
     const controller = new AbortController();
     this.inboundControllers.add(controller);
     try {
+      if (method === "elicitation/create") {
+        const request = params as Record<string, unknown>;
+        const sessionId = request?.sessionId;
+        const handler = typeof sessionId === "string" && this.isPrompting(sessionId)
+          ? this.formHandlers.get(sessionId) : undefined;
+        const result = handler ? await handler(request, controller.signal) : { action: "cancel" };
+        if (!this.closed) this.writeFrame(resultFrame(id, result));
+        return;
+      }
       if (method === "session/request_permission") {
         const reqParams = params as AcpRequestPermissionParams;
         const handler = (reqParams?.sessionId ? this.permissionHandlers.get(reqParams.sessionId) : undefined)
