@@ -141,16 +141,38 @@ extension ComposerView {
         modelPickerControl(showsTitle: true, usesCompactTitle: false)
     }
 
+    private var piModelTitle: String {
+        let model = piComposerModel
+        return model?.name ?? model?.id ?? L10n.text("ui.pi_model_unknown")
+    }
+
+    @inline(never)
+    func phoneOptionsBox() -> AnyView {
+        AnyView(presentingModelPicker(from: composerOptionsMenu))
+    }
+
+    var phoneModelMenuItem: some View {
+        Button {
+            showsModelGridPicker = true
+        } label: {
+            Label(L10n.text("ui.model"), systemImage: "cpu")
+            if RuntimeFeatureSupport.isPi(composerRuntimeProvider) {
+                Text(piModelTitle)
+            } else {
+                Text(selectedModelOption?.title ?? selectedModelSummaryTitle)
+            }
+        }
+        .accessibilityIdentifier("composer.model")
+    }
+
     @ViewBuilder
     func modelPickerControl(showsTitle: Bool, usesCompactTitle: Bool = false) -> some View {
         let isPi = RuntimeFeatureSupport.isPi(composerRuntimeProvider)
-        let piModel = isPi ? piComposerModel : nil
-        let piTitle = piModel?.name ?? piModel?.id ?? L10n.text("ui.pi_model_unknown")
-        Button {
+        let trigger = Button {
             showsModelGridPicker.toggle()
         } label: {
             if isPi && (showsTitle || usesIntegratedPhoneComposer) {
-                Text(piTitle)
+                Text(piModelTitle)
                     .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
                     .foregroundStyle(themeStore.tokens(for: colorScheme).conversationPrimaryText)
                     .lineLimit(1)
@@ -178,43 +200,58 @@ extension ComposerView {
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text(isPi ? "ui.model" : "ui.switch_model_and_inference_strength"))
-        .accessibilityValue(isPi ? piTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
+        .accessibilityValue(isPi ? piModelTitle : modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
         .accessibilityHint(L10n.text(isPi ? "ui.pi_model_managed" : "ui.select_the_model_to_use_in_the_next"))
         .accessibilityIdentifier("composer.model")
+        presentingModelPicker(from: trigger)
+    }
+
+    private func presentingModelPicker<Trigger: View>(from trigger: Trigger) -> some View {
+        trigger
         #if DEBUG
-        .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
+        .modifier(ComposerModelEntryTriggerRegistration(
+            action: { showsModelGridPicker.toggle() },
+            enabled: composerTurnSettingsPolicy.allowsTurnSettingsEditing
+        ))
         #endif
         .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            if isPi {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "terminal")
-                        Text("Pi")
-                        switch piModel?.source {
-                        case .live: Text(L10n.text("ui.pi_model_live"))
-                        case .history: Text(L10n.text("ui.pi_model_history"))
-                        case .default: Text(L10n.text("ui.default_model"))
-                        case nil: EmptyView()
-                        }
+            modelPickerPopover
+        }
+    }
+
+    @ViewBuilder
+    var modelPickerPopover: some View {
+        if RuntimeFeatureSupport.isPi(composerRuntimeProvider) {
+            let piModel = piComposerModel
+            let piTitle = piModelTitle
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                    Text("Pi")
+                    switch piModel?.source {
+                    case .live: Text(L10n.text("ui.pi_model_live"))
+                    case .history: Text(L10n.text("ui.pi_model_history"))
+                    case .default: Text(L10n.text("ui.default_model"))
+                    case nil: EmptyView()
                     }
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    Text(piTitle).font(.headline)
-                    if let piModel, piModel.provider != nil || piModel.id != piTitle {
-                        Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
-                            .font(.callout).textSelection(.enabled)
-                    }
-                    Text(L10n.text("ui.pi_model_managed"))
-                        .font(.footnote).foregroundStyle(.secondary)
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(18)
-                .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
-                .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
-                .accessibilityIdentifier("composer.piModel")
-            } else {
-                modelGridPickerPopoverContent
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                Text(piTitle).font(.headline)
+                if let piModel, piModel.provider != nil || piModel.id != piTitle {
+                    Text([piModel.provider, piModel.id].compactMap { $0 }.joined(separator: "/"))
+                        .font(.callout).textSelection(.enabled)
+                }
+                Text(L10n.text("ui.pi_model_managed"))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(18)
+            .frame(idealWidth: 310, maxWidth: 360, alignment: .leading)
+            .presentationCompactAdaptation(dynamicTypeSize.isAccessibilitySize ? .sheet : .popover)
+            .accessibilityIdentifier("composer.piModel")
+        } else {
+            modelGridPickerPopoverContent
         }
     }
 
@@ -401,8 +438,9 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
-        // 已有 Harness 会话的双空值代表继承该会话。用户点目录默认项时要显式切换。
-        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider), sessionStore.selectedSession?.isLocalDraft == false {
+        // 已有 Harness 和 agy 会话会接收模型回执。显式点击目录默认项后保留用户选的档位。
+        if sessionStore.selectedSession?.isLocalDraft == false,
+           RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) || option.runtimeProvider == "agy" {
             selectModel(option, effort: effort)
             return
         }
@@ -421,7 +459,7 @@ extension ComposerView {
     var modelOptionsForMenu: [CodexAppServerModelOption] {
         let catalog = sessionStore.appServerModelOptions
         if let runtime = selectedSessionRuntimeProviderForModelMenu {
-            return DefaultModelPreferences.options(for: runtime, allOptions: catalog)
+            return DefaultModelPreferences.options(for: runtime, allOptions: catalog, session: sessionStore.selectedSession)
         }
         return catalog.isEmpty ? CodexAppServerModelOption.builtInFallback : catalog.filter { !$0.hidden }
     }
@@ -480,6 +518,20 @@ extension ComposerView {
             return "codex"
         }
         return normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
+    }
+
+    func restoreComposerModelSelection(for scope: ComposerDraftScopeKey) {
+        if let snapshot = sessionStore.composerModelSelection(for: scope) {
+            composerState.restoreModelSelectionSnapshot(snapshot)
+            return
+        }
+
+        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu
+            ?? normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider)
+        composerState.updateTurnOptions { options in
+            applyPreferredDefaultModel(runtimeProvider: runtimeProvider, to: &options)
+            sessionStore.selectedSession?.agyModel?.synchronize(&options, previous: nil, catalog: modelOptionsForMenu)
+        }
     }
 
     func clampModelSelectionToSelectedSessionRuntime() {
@@ -893,9 +945,10 @@ struct ComposerAddContentEntryTriggerRegistration: ViewModifier {
 private struct ComposerModelEntryTriggerRegistration: ViewModifier {
     @Environment(\.composerModelEntryTriggerBridge) private var bridge
     let action: (() -> Void)?
+    var enabled = true
 
     func body(content: Content) -> some View {
-        if let bridge {
+        if enabled, let bridge {
             content.onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame in
@@ -996,5 +1049,26 @@ struct ComposerModelCapsule: View {
         } else {
             label.fixedSize()
         }
+    }
+}
+
+extension AgySessionModel {
+    /// 只跟随服务端默认值或上一次已确认的值，保留用户给下一轮单独选好的型号和档位。
+    func synchronize(
+        _ options: inout CodexAppServerTurnOptions,
+        previous: AgySessionModel?,
+        catalog: [CodexAppServerModelOption]
+    ) {
+        guard options.runtimeProvider == "agy", options.pendingModelOptionID == nil,
+              options.model == nil || (previous != nil && options.model == previous?.model
+                  && options.reasoningEffort == previous?.effort),
+              let choice = catalog.first(where: { $0.runtimeProvider == "agy" && $0.model == model && !$0.hidden })
+        else { return }
+        let current = menuOption(choice)
+        let confirmed = effort.flatMap { current.supportedReasoningEfforts.contains($0.rawValue) ? $0 : nil }
+        ModelReasoningGridCatalog.applySelection(
+            option: current, effort: confirmed, preservesServerDefault: false,
+            fallbackRuntimeProvider: "agy", to: &options
+        )
     }
 }

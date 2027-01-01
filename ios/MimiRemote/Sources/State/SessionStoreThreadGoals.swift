@@ -5,6 +5,7 @@ enum RuntimeCapabilityField: Hashable {
     case goals
     case permissionInheritance
     case steer
+    case duplicate
 }
 
 struct RuntimeCapabilityProbeHistory {
@@ -218,7 +219,8 @@ extension SessionStore {
             if observation[.availability] == nil
                 || observation[.goals] == nil
                 || observation[.permissionInheritance] == nil
-                || observation[.steer] == nil {
+                || observation[.steer] == nil
+                || (provider == "agy" && observation[.duplicate] == nil) {
                 allObserved = false
             }
         }
@@ -287,7 +289,7 @@ extension SessionStore {
         guard let available = try? await client.runtimeChannelAvailable(runtimeProvider: provider),
               isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
         guard available else {
-            return [.availability: false, .goals: false, .permissionInheritance: false, .steer: false]
+            return [.availability: false, .goals: false, .permissionInheritance: false, .steer: false, .duplicate: false]
         }
         var decisions: [RuntimeCapabilityField: Bool] = [.availability: true]
         decisions[.goals] = try? await client.runtimeSupportsThreadGoals(runtimeProvider: provider)
@@ -295,6 +297,9 @@ extension SessionStore {
         decisions[.permissionInheritance] = try? await client.runtimeSupportsPreserveThreadPermissions(runtimeProvider: provider)
         guard isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
         decisions[.steer] = try? await client.runtimeSupportsTurnSteer(runtimeProvider: provider)
+        if provider == "agy", isCurrentRuntimeCapabilityProbe(probe) {
+            decisions[.duplicate] = try? await client.runtimeSupportsAgyDuplicate()
+        }
         return decisions
     }
 
@@ -309,6 +314,7 @@ extension SessionStore {
             .goals: threadGoalRuntimeProviders,
             .permissionInheritance: preserveThreadPermissionRuntimeProviders,
             .steer: turnSteerRuntimeProviders,
+            .duplicate: agyDuplicateAvailable ? ["agy"] : [],
         ]
         var nativeHarnessAvailability: Bool?
         var didObserveAvailability = false
@@ -342,6 +348,9 @@ extension SessionStore {
         }
         if let providers = projections[.steer], turnSteerRuntimeProviders != providers {
             turnSteerRuntimeProviders = providers
+        }
+        if let supported = projections[.duplicate]?.contains("agy"), agyDuplicateAvailable != supported {
+            agyDuplicateAvailable = supported
         }
         if runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
            runtimeChannelDiagnosticsByProvider != diagnostics {

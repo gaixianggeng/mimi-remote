@@ -4,8 +4,7 @@ import { errorText, logger } from "../util/logging.ts";
 import type { AcpSessionOpenResult } from "../acp/types.ts";
 import { SharedReadonlyAcp } from "./binary.ts";
 import { isAgySuspension } from "./suspension.ts";
-
-const KNOWN_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+import { AGY_EFFORTS, configOption, effortChoices, reasoningEffort } from "./efforts.ts";
 
 function buildModel(
   id: string,
@@ -49,16 +48,13 @@ function buildModel(
 function effortsForBaseModel(
   baseId: string,
   availableIds: ReadonlySet<string>,
-  fallbackEfforts: readonly string[],
 ): string[] {
-  if (availableIds.size === 0) {
-    return [...fallbackEfforts];
-  }
-  const suffixed = KNOWN_EFFORTS.filter((effort) => availableIds.has(`${baseId}-${effort}`));
+  const suffixed = AGY_EFFORTS.filter((effort) => availableIds.has(`${baseId}-${effort}`)
+    || (effort === "xhigh" && availableIds.has(`${baseId}-extra`)));
   if (suffixed.length > 0) {
     return [...suffixed];
   }
-  for (const effort of KNOWN_EFFORTS) {
+  for (const effort of AGY_EFFORTS) {
     if (baseId.endsWith(`-${effort}`) && availableIds.has(baseId)) {
       return [effort];
     }
@@ -72,14 +68,12 @@ function effortsForBaseModel(
  */
 export function catalogAgyModels(openResult: AcpSessionOpenResult): Model[] {
   const configOptions = openResult.configOptions ?? [];
-  const modelOpt = configOptions.find((opt) => opt.id === "model" || opt.category === "model");
-  const thoughtOpt = configOptions.find((opt) => opt.id === "thought_level" || opt.category === "thought_level");
+  const modelOpt = configOption(configOptions, "model");
+  const thoughtOpt = configOption(configOptions, "thought_level");
   const availableModels = openResult.models?.availableModels ?? [];
   const availableIds = new Set(availableModels.map((entry) => entry.modelId));
-  const fallbackEfforts = (thoughtOpt?.options ?? [])
-    .map((entry) => entry.value)
-    .filter((value) => (KNOWN_EFFORTS as readonly string[]).includes(value));
-  const preferredEffort = thoughtOpt?.currentValue;
+  const fallbackEfforts = [...effortChoices(thoughtOpt).keys()];
+  const preferredEffort = reasoningEffort(thoughtOpt?.currentValue);
 
   if (modelOpt?.options?.length) {
     const out: Model[] = [];
@@ -89,7 +83,10 @@ export function catalogAgyModels(openResult: AcpSessionOpenResult): Model[] {
       if (!id) continue;
       const isDefault = !defaultMarked && id === modelOpt.currentValue;
       if (isDefault) defaultMarked = true;
-      const efforts = effortsForBaseModel(id, availableIds, fallbackEfforts);
+      // 当前模型以该会话实际公布的选项为准。其他模型按其独立的变体列表展示。
+      const efforts = isDefault && thoughtOpt?.options
+        ? fallbackEfforts
+        : effortsForBaseModel(id, availableIds);
       out.push(buildModel(id, option.name || id, option.description ?? "", isDefault, efforts, preferredEffort));
     }
     if (!defaultMarked && out[0]) {
@@ -144,6 +141,7 @@ export class ModelCatalog {
   observeSessionOpen(openResult: AcpSessionOpenResult): void {
     const parsed = catalogAgyModels(openResult);
     if (parsed.length > 0) {
+      this.inflight = undefined;
       this.cached = parsed;
       this.fetchedAt = Date.now();
       this.failedAt = 0;
@@ -164,20 +162,24 @@ export class ModelCatalog {
       return this.cached;
     }
     if (this.inflight) return this.inflight;
-    if (!forceReload && !this.cached && this.failedAt > 0 && now - this.failedAt < cooldownMs) {
-      return [];
+    if (!forceReload && this.failedAt > 0 && now - this.failedAt < cooldownMs) {
+      return this.cached ?? [];
     }
-    const run = this.options
-      .discover()
+    const run: Promise<Model[]> = Promise.resolve()
+      .then(() => this.options.discover())
       .then((models) => {
+        if (this.inflight !== run) return this.cached ?? models;
         if (models.length > 0) {
           this.cached = models;
           this.fetchedAt = Date.now();
           this.failedAt = 0;
+        } else {
+          this.failedAt = Date.now();
         }
         return models.length > 0 ? models : (this.cached ?? []);
       })
       .catch((error) => {
+        if (this.inflight !== run) return this.cached ?? [];
         this.failedAt = Date.now();
         if (!isAgySuspension(error)) this.options.log?.(`agy model discovery failed: ${errorText(error)}`);
         if (this.cached) return this.cached;

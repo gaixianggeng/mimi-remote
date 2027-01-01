@@ -89,6 +89,21 @@ final class FileAttachmentModelsTests: XCTestCase {
         XCTAssertFalse(presentation.isPresented)
     }
 
+    func testPlainTextFastPathPreservesEncodedInputLimits() {
+        typealias Payload = CodexAppServerTurnPayload
+        let escaped = String(repeating: "\u{0000}", count: 80)
+        let exact = Payload(prompt: escaped).encodedAppServerInputByteCount
+        XCTAssertLessThanOrEqual(exact, 64 + escaped.utf8.count * 6)
+        XCTAssertTrue(Payload.fitsInputLimit(prompt: escaped, attachments: [], limit: exact))
+        XCTAssertFalse(Payload.fitsInputLimit(prompt: escaped, attachments: [], limit: exact - 1))
+        XCTAssertTrue(Payload.fitsInputLimit(prompt: "你好 🐈", attachments: []))
+        XCTAssertTrue(Payload.fitsInputLimit(prompt: String(repeating: "x", count: 100), attachments: [], limit: exact))
+        let file = CodexAppServerUserInput.uploadedFile(makeFile())
+        let size = Payload(input: [.text("a"), file]).encodedAppServerInputByteCount
+        XCTAssertTrue(Payload.fitsInputLimit(prompt: " a ", attachments: [file], limit: size))
+        XCTAssertFalse(Payload.fitsInputLimit(prompt: "a", attachments: [file], limit: size - 1))
+    }
+
     func testUploadedFilePersistsAsLocalOnlyInputType() throws {
         let file = makeFile()
         let input = CodexAppServerUserInput.uploadedFile(file)

@@ -854,6 +854,8 @@ extension CodexAppServerSessionRuntime {
         )
         if runtimeProvider == "pi" {
             session.piModel = thread["piModel"].map { PiSessionModel($0) } ?? cached?.piModel
+        } else if runtimeProvider == "agy" {
+            session.agyModel = AgySessionModel(thread["agyModel"]) ?? cached?.agyModel
         }
         if supportsSessionState, let connection {
             session.codexStateConnection = connection.stateID

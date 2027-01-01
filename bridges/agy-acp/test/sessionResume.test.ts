@@ -75,7 +75,7 @@ async function setup(behavior: FakeAgyBehavior = {}, origin = cli, transcript = 
   const history = async () => (await rpc<{ data: Turn[] }>("thread/turns/list", { itemsView: "full", sortDirection: "asc" })).data;
   const calls = () => world.calls.filter(({ params }) => params.sessionId === threadId);
   const methods = () => calls().map(({ method }) => method);
-  return { cwd, db, logs, rpc, start, history, calls, methods, events };
+  return { cwd, db, logs, rpc, start, history, calls, methods, events, world };
 }
 
 test("desktop resume uses its own transcript and mode and sends just one prompt", async () => {
@@ -165,6 +165,25 @@ test("a database-only cache invalidated during resume cannot reserve a stale ord
   await expect(h.start()).rejects.toThrow('"retryable":true');
   expect(h.methods()).toEqual(["session/load", "session/close", "session/resume", "session/close"]);
   expect(JSON.stringify(h.events)).not.toContain("turn/started");
+});
+
+test("a shorter replay during a database-only model change closes before setting or sending", async () => {
+  const h = await setup({}, cli, false);
+  expect(await h.history()).toHaveLength(1);
+  const stored = h.world.sessions.get(threadId)!;
+  const original = stored.replayUpdates;
+  stored.replayUpdates = [];
+  stored.postLoadReplayUpdates = [];
+  const request = { model: "gemini-4-hydrogen", effort: "low" };
+  await expect(h.start(request)).rejects.toThrow('"accepted":false');
+  await expect(h.start(request)).rejects.toThrow('"accepted":false');
+  expect(h.methods()).toEqual(["session/load", "session/close", "session/load", "session/close", "session/load", "session/close"]);
+  expect(JSON.stringify(h.events)).not.toContain("turn/started");
+
+  stored.replayUpdates = original;
+  const { turn } = await h.start(request);
+  expect(turn.id).toBe(`${threadId}:turn:2`);
+  expect(h.methods().filter((m) => m === "session/prompt")).toHaveLength(1);
 });
 
 test("empty resume result still applies explicit restrictions and model controls before prompt", async () => {

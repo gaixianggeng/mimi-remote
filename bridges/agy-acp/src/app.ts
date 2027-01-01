@@ -17,6 +17,8 @@ import { AgyCatalog, AgyHistoryStore, createAcpSessionBackend, type AgySessionBa
 import { acpCommandDiscovery, CommandCatalog, type DiscoverAgyCommands } from "./agy/commands.ts";
 import { appDataDirForOrigin, defaultAgyExecutable } from "./agy/env.ts";
 import { GitRepoIndex } from "./agy/git.ts";
+import { hydrateItemEntries, hydrateTurns } from "./agy/historyMedia.ts";
+import type { InspectExternalActivityOptions } from "./agy/transcript.ts";
 import { summarizeTurn } from "./agy/history.ts";
 import { acpModelDiscovery, ModelCatalog, type DiscoverAgyModels } from "./agy/models.ts";
 import { AgyOverlay } from "./agy/overlay.ts";
@@ -70,6 +72,7 @@ export interface AppOptions {
   spawnTransport?: SpawnAgyTransport;
   probeAgy?: ProbeAgy;
   sessionBackend?: AgySessionBackend;
+  findExternalHolderPid?: InspectExternalActivityOptions["findExternalHolderPid"];
   discoverModels?: DiscoverAgyModels;
   discoverCommands?: DiscoverAgyCommands;
   fetchRateLimits?: FetchAgyRateLimits;
@@ -145,6 +148,8 @@ export function createApp(options: AppOptions): App {
         return runtime?.isBusy() === true || runtime?.hasLiveProcess() === true;
       },
       options.onOtherListDiagnostic,
+      undefined,
+      options.findExternalHolderPid,
     );
 
   const discoverModels = options.discoverModels ?? acpModelDiscovery(cliSharedAcp);
@@ -157,13 +162,14 @@ export function createApp(options: AppOptions): App {
   });
 
   const rateLimits = new AgyRateLimitCatalog({
-    fetch: options.fetchRateLimits ?? createCliRateLimitsFetcher(agyExecutable, env),
+    fetch: options.fetchRateLimits ?? createCliRateLimitsFetcher(agyExecutable, env, undefined, () => agyGate.ensure()),
     log: options.log,
     accountSuspension: cliSuspension,
     onUpdated: (snapshot) => managerRef?.broadcast("account/rateLimits/updated", { rateLimits: snapshot }),
   });
 
-  const originFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? "other" : "cli";
+  const originFor = (appDataDirName?: string): "other" | "cli" =>
+    otherAppDataDir !== cliAppDataDir && appDataDirName === otherAppDataDir ? "other" : "cli";
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
@@ -207,7 +213,7 @@ export function createApp(options: AppOptions): App {
       historyRef?.persistedTurnInfo(threadId, cwd, originFor(appDataDirName))
       ?? Promise.resolve({ nativeTurnCount: 0, maxTurnOrdinal: 0 }),
     hasCustomTitle: (threadId) => Boolean(overlay.get(threadId)?.customTitle?.trim()),
-    inspectTranscriptState: (threadId) => catalogRef?.transcriptStateDetailed(threadId) ?? Promise.resolve({ kind: "missing" as const }),
+    inspectTranscriptState: (threadId, poll) => catalogRef?.transcriptStateDetailed(threadId, poll) ?? Promise.resolve({ kind: "missing" as const }),
     externalActivity: (threadId, opts) => catalogRef?.externalActivity(threadId, opts) ?? Promise.resolve(undefined),
   });
   managerRef = manager;
@@ -216,7 +222,7 @@ export function createApp(options: AppOptions): App {
     backend,
     git,
     overlay,
-    inMemorySessions: () => manager.inMemorySessionSnapshots(),
+    inMemorySessions: () => manager.inMemorySessionSnapshots(originFor),
   });
   catalogRef = catalog;
   const history: AgyHistoryStore = new AgyHistoryStore(
@@ -233,6 +239,7 @@ export function createApp(options: AppOptions): App {
   const activeTurnId = (threadId: string) => manager.get(threadId)?.activeTurnId;
   const threads = createThreadHandlers(catalog, history, {
     activeTurnId,
+    agyModel: (threadId) => manager.get(threadId)?.agyModel,
     hasLiveProcess: (threadId) => manager.get(threadId)?.hasLiveProcess() ?? false,
     loadedThreadIds: () => manager.loadedThreadIds(),
     onExternalActivity: (threadId, info) => manager.observeExternalActivity(threadId, info),
@@ -308,10 +315,17 @@ export function createApp(options: AppOptions): App {
     ["thread/list", (params) => threads.list(params)],
     ["thread/read", (params) => threads.read(params)],
     ["thread/loaded/list", () => threads.loaded()],
-    ["thread/turns/list", (params) => historyHandlers.turns(params)],
-    ["thread/items/list", (params) => historyHandlers.items(params)],
+    ["thread/turns/list", async (params) => {
+      const page = await historyHandlers.turns(params);
+      return { ...page, data: await hydrateTurns(page.data) };
+    }],
+    ["thread/items/list", async (params) => {
+      const page = await historyHandlers.items(params);
+      return { ...page, data: await hydrateItemEntries(page.data) };
+    }],
     ["thread/start", (params, context) => turns.threadStart(params, context)],
     ["thread/resume", (params, context) => turns.threadResume(params, context)],
+    ["thread/fork", (params, context) => turns.threadFork(params, context)],
     ["turn/start", (params, context) => turns.turnStart(params, context)],
     ["turn/steer", (params, context) => turns.turnSteer(params, context)],
     ["turn/interrupt", (params) => turns.turnInterrupt(params)],
@@ -329,6 +343,7 @@ export function createApp(options: AppOptions): App {
     async close() {
       await Promise.allSettled([manager.closeAll(), cliSharedAcp.close(), otherSharedAcp.close()]);
       closed = true;
+      rateLimits.close();
       await overlay.flush().catch(() => {});
     },
   };

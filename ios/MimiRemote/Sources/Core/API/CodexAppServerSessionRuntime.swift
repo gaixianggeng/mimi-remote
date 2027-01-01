@@ -1458,7 +1458,13 @@ actor CodexAppServerSessionRuntime {
         let config = try await ensureConfig()
         var options = CodexAppServerTurnOptions.default
         options.threadSource = reason.rawValue
-        options.preservesThreadPermissionSettings = supportsPreserveThreadPermissions(in: config)
+        if runtimeProvider == "agy" {
+            guard reason == .duplicate, lastTurnID == nil, RuntimeFeatureSupport.agyDuplicateAvailable(in: config) else {
+                throw CodexAppServerSessionRuntimeError.gatewayUnavailable
+            }
+            options.runtimeProvider = "agy"
+        }
+        options.preservesThreadPermissionSettings = runtimeProvider != "agy" && supportsPreserveThreadPermissions(in: config)
         if !options.preservesThreadPermissionSettings {
             ComposerPermissionMode.requestApproval.apply(to: &options)
         }
@@ -4194,6 +4200,13 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
+        if notification.method == "_mimi/agy/modelChanged" {
+            if runtimeProvider == "agy", let id = notification.params?["threadId"]?.stringValue,
+               let model = AgySessionModel(notification.params) {
+                _ = withUpdatedSession(id, emitting: .local) { $0.agyModel = model }
+            }
+            return
+        }
         if notification.method == "_mimi/pi/modelChanged" {
             if runtimeProvider == "pi", let id = notification.params?["threadId"]?.stringValue {
                 _ = withUpdatedSession(id, emitting: .local) {

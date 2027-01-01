@@ -5,7 +5,7 @@ extension ComposerView {
         composerState.draft.isEmpty && composerState.attachments.isEmpty
             && activeComposerDraftScope == currentComposerDraftScope
             && !isComposerTextComposing && !isVoiceTranscribing && !isVoicePressActive
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+            && !isPreparingComposerImages
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
     }
 

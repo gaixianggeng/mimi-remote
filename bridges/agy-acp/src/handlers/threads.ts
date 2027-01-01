@@ -6,9 +6,12 @@ import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { decodeCursor, encodeCursor, readDirection, readLimit, type Direction } from "@mimi/appserver-kit/util/cursor.ts";
 import type { AgyCatalog, AgyHistoryStore, AgyThreadListMeta, SessionRecord } from "../agy/catalog.ts";
 import type { TranscriptActivityInfo } from "../agy/transcript.ts";
+import { hydrateTurns } from "../agy/historyMedia.ts";
+import type { SessionModels } from "../runtime/sessionModels.ts";
 import { USER_AGENT } from "../version.ts";
 
 export type AdapterThread = Thread & {
+  agyModel?: SessionModels["snapshot"];
   canAcceptDirectInput: boolean;
   cwdMissing?: boolean;
   claudeOwner?: Record<string, unknown>;
@@ -49,7 +52,7 @@ export function toThread(
   return {
     id: record.id,
     sessionId: record.id,
-    forkedFromId: null,
+    forkedFromId: record.forkedFromId ?? null,
     parentThreadId: null,
     preview: record.preview,
     ephemeral: false,
@@ -109,6 +112,7 @@ function compare(a: [number, string], b: [number, string]): number {
 }
 
 export interface LiveSource {
+  agyModel?(threadId: string): SessionModels["snapshot"];
   activeTurnId(threadId: string): string | undefined;
   hasLiveProcess(threadId: string): boolean;
   loadedThreadIds(): string[];
@@ -116,6 +120,8 @@ export interface LiveSource {
 }
 
 export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistoryStore, liveSource?: LiveSource) {
+  // 仅保留排序键。即使第二页的次序不变，也只从本次已通过目录筛选的记录中取值。
+  let lastOrder: { sign: number; keys: [number, string][] } | undefined;
   const liveStateOf = async (threadId: string): Promise<{ live: LiveState; holderActive: boolean }> => {
     if (liveSource?.activeTurnId(threadId) !== undefined) {
       return {
@@ -159,22 +165,38 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
 
       const key = (record: SessionRecord): [number, string] => [byCreated ? record.createdAt : record.updatedAt, record.id];
       const sign = direction === "desc" ? -1 : 1;
-      const { records: candidates, listMeta } = await catalog.list(readDirs(params.cwd), archived);
-      const records = candidates
-        .filter((record) => record.archived === archived)
-        .filter((record) => !search || `${record.name ?? ""}\n${record.preview}`.toLowerCase().includes(search))
-        .sort((a, b) => sign * compare(key(a), key(b)));
-
-      const start = cursor
-        ? records.findIndex((record) => {
-            const order = sign * compare(key(record), [cursor.v, cursor.id]);
-            return cursor.incl ? order >= 0 : order > 0;
-          })
-        : 0;
-      const page = start < 0 ? [] : records.slice(start, start + limit);
+      const dirs = readDirs(params.cwd);
+      const select = async (continuing: boolean) => {
+        const { records: candidates, listMeta } = await catalog.list(dirs, archived, continuing);
+        const matching = candidates.filter((record) => record.archived === archived &&
+          (!search || `${record.name ?? ""}\n${record.preview}`.toLowerCase().includes(search)));
+        const order = continuing ? lastOrder : undefined;
+        const byId = new Map(matching.map((record) => [record.id, record]));
+        let records: SessionRecord[];
+        if (order && sign === order.sign && order.keys.length === matching.length &&
+          order.keys.every(([value, id]) => {
+            const row = byId.get(id);
+            return row && key(row)[0] === value;
+          })) {
+          records = order.keys.map(([, id]) => byId.get(id)!);
+        } else {
+          records = matching.sort((a, b) => sign * compare(key(a), key(b)));
+          lastOrder = { sign, keys: records.map(key) };
+        }
+        const start = cursor
+          ? records.findIndex((record) => {
+              const order = sign * compare(key(record), [cursor.v, cursor.id]);
+              return cursor.incl ? order >= 0 : order > 0;
+            })
+          : 0;
+        const page = start < 0 ? [] : records.slice(start, start + limit);
+        return { page, hasMore: start >= 0 && start + limit < records.length, listMeta };
+      };
+      let selected = await select(Boolean(cursor));
+      if (cursor && await catalog.listPageChanged(selected.page)) selected = await select(false);
+      const { page, hasMore, listMeta } = selected;
       const last = page[page.length - 1];
       const first = page[0];
-      const hasMore = start >= 0 && start + limit < records.length;
 
       const data = await Promise.all(
         page.map(async (record) => {
@@ -214,8 +236,10 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
         liveStateOf(threadId),
         catalog.resolveListPreview(record),
       ]);
-      const turns = params.includeTurns === true ? await history.turns(threadId, running, holderActive) : [];
-      return { thread: toThread(preview === record.preview ? record : { ...record, preview }, turns, live) };
+      const turns = params.includeTurns === true ? await hydrateTurns(await history.turns(threadId, running, holderActive)) : [];
+      const thread = toThread(preview === record.preview ? record : { ...record, preview }, turns, live);
+      if (!holderActive) thread.agyModel = liveSource?.agyModel?.(threadId);
+      return { thread };
     },
 
     loaded(): ThreadLoadedListResponse {

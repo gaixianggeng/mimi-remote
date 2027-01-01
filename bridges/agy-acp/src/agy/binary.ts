@@ -203,7 +203,7 @@ export async function startAgyAcpClient(
     ...clientOptions,
     clientInfo: { name: ADAPTER_NAME, version: ADAPTER_VERSION },
     // 固定不声明 fs / terminal 反向委托（D6）。
-    clientCapabilities: {},
+    clientCapabilities: { elicitation: { form: {} } },
   });
   try {
     await client.initialize(initOptions?.timeoutMs, initOptions?.signal);

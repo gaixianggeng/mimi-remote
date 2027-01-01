@@ -68,6 +68,12 @@ func (c AdapterCapabilities) AgySupported(version string) bool {
 	return minimum == "" || claudebridge.Compare(version, minimum) >= 0
 }
 
+// SupportsSessionFork 只向手机公布已验证过的 CLI 版本，执行前还需核对该进程的 ACP fork 能力。
+func (c AdapterCapabilities) SupportsSessionFork(version string) bool {
+	parsed, ok := ParseVersion(version)
+	return ok && claudebridge.Compare(parsed, "1.6.7") >= 0 && c.Supports("thread/fork")
+}
+
 func (c AdapterCapabilities) Supports(method string) bool {
 	for _, declared := range c.Methods {
 		if declared == method {

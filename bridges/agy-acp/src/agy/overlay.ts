@@ -76,6 +76,7 @@ export interface TurnAttemptRecord {
 }
 
 interface OverlayEntry {
+  forkedFromId?: string;
   customTitle?: string;
   preview?: string;
   createdAt?: number;
@@ -455,6 +456,7 @@ export class AgyOverlay {
       createdAt?: number;
       updatedAt?: number;
       customTitle?: string;
+      forkedFromId?: string;
       turnOutcome?: { turnId: string; status: "failed" | "interrupted"; error?: string | null };
       steerIdentityUpdate?: {
         attemptId: string;
@@ -681,6 +683,7 @@ export class AgyOverlay {
       ...(patch.preview && !current.preview ? { preview: patch.preview } : {}),
       ...(patch.createdAt !== undefined && current.createdAt === undefined ? { createdAt: patch.createdAt } : {}),
       ...(patch.updatedAt !== undefined ? { updatedAt: Math.max(current.updatedAt ?? 0, patch.updatedAt) } : {}),
+      ...(patch.forkedFromId ? { forkedFromId: patch.forkedFromId } : {}),
       ...(patch.customTitle !== undefined ? { customTitle: patch.customTitle } : {}),
       ...(turnOutcomes ? { turnOutcomes } : {}),
       ...(archivedTurnAttempts ? { archivedTurnAttempts } : {}),
