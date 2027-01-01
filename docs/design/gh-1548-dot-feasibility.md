@@ -2,6 +2,8 @@
 
 [Issue #1548](https://github.com/gaixianggeng/mimi-remote/issues/1548) · 2026-12-31 至 2027-01-01（UTC） · 可行性验证
 
+[个人主机试用说明](../operations/dot.md)介绍客户端入口、订阅、权限和停用方法。以下实测使用独立探针。
+
 ## 结论
 
 Mimi 通过 [MCP Events](https://developers.openai.com/plugins/build/mcp-events) 能与 Dot 连续收发消息。只要事先允许在指定 Mac 上委派一次只读任务，本次实测中就能从 Mimi 临时给出题目，收到独立 Codex 任务的结果并在同一会话继续追问。仅订阅消息收发时，Dot 拒绝了本地委派。仅预授权委派时，Dot 拒绝查看另一条已有会话，连标题和状态也没有查询。

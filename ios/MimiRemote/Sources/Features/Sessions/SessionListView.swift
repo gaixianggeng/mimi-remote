@@ -348,6 +348,10 @@ struct SessionListView: View {
                     onConnectComputer: onConnectComputer
                 )
             } else {
+                if appStore.isConfigured && !appStore.requiresRePairing {
+                    DotConversationEntry()
+                        .id(appStore.activeHostScope)
+                }
                 SessionListRenderBoundary(
                     store: sessionStore,
                     scope: appStore.activeHostScope,

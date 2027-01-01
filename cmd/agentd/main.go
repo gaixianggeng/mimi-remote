@@ -23,6 +23,7 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/diagnosticlog"
 	"github.com/gaixianggeng/mimi-remote/internal/doctor"
+	"github.com/gaixianggeng/mimi-remote/internal/dot"
 	"github.com/gaixianggeng/mimi-remote/internal/httpapi"
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
 	agentsetup "github.com/gaixianggeng/mimi-remote/internal/setup"
@@ -1080,6 +1081,14 @@ func serve(cfg config.Config, registry *projects.Registry, checker *doctor.Check
 		upstream := startOptionalCodex(serviceCtx, cfg, checker.ConfigPath())
 		defer upstream.Shutdown()
 		routerOptions.AppServerSSH = upstream
+	}
+	if cfg.Dot.Socket != "" {
+		dotServer, err := dot.Start(serviceCtx, cfg.Dot.Socket, cfg.Dot.HTTPSProxyPort)
+		if err != nil {
+			return fmt.Errorf("Dot: %w", err)
+		}
+		defer dotServer.Close()
+		routerOptions.Dot = dotServer.Store
 	}
 	routerOptions.ConfigPath = checker.ConfigPath()
 	if diagnostics != nil {
