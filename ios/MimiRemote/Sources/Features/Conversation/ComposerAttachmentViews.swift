@@ -350,6 +350,7 @@ struct AttachmentPreviewSheet: View {
 
 struct PhotoLibraryPickerRequest: Identifiable {
     let id = UUID()
+    let host: HostScope
     let selectionLimit: Int
     let targetScope: ComposerDraftScopeKey
 }
@@ -524,9 +525,9 @@ enum AddContentPanelPage: Equatable {
 }
 
 enum PendingAddContentAction: Equatable {
-    case camera(targetScope: ComposerDraftScopeKey)
+    case camera(targetScope: ComposerDraftScopeKey, host: HostScope)
     case files(targetScope: ComposerDraftScopeKey)
-    case photos(targetScope: ComposerDraftScopeKey, selectionLimit: Int)
+    case photos(targetScope: ComposerDraftScopeKey, selectionLimit: Int, host: HostScope)
 }
 
 struct FileImporterRequest: Identifiable, Equatable {
@@ -1544,6 +1545,45 @@ struct ComposerImageAttachmentThumbnail: View {
                     maxPixelSize: 180
                 )
             }
+        }
+    }
+}
+
+struct ComposerPhotoProgress: View {
+    let preparations: ComposerPhotoPreparations
+    let scope: ComposerDraftScopeKey
+
+    var body: some View {
+        if let status = preparations.status(for: scope) {
+            HStack(spacing: 8) {
+                if let error = status.error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .accessibilityHidden(true)
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L10n.text(status.showWaitHint ? "ui.wait_for_image_processing_to_complete" : "ui.processing"))
+                    Text(verbatim: "\(status.processed)/\(status.count)")
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 0)
+                Button {
+                    guard preparations.status(for: scope)?.id == status.id else { return }
+                    preparations.cancel(scope)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text(status.error == nil ? "ui.cancel" : "ui.close"))
+                .accessibilityIdentifier("composer.cancelPhotoPreparation")
+            }
+            .font(.callout)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("composer.photoPreparation")
         }
     }
 }

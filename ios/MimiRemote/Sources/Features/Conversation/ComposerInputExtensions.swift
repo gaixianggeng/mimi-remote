@@ -464,14 +464,15 @@ enum PhoneComposerPresentation {
     static func trailingAction(
         canSubmitDraft: Bool,
         isStopPrimaryAction: Bool,
-        isVoiceActive: Bool = false
+        isVoiceActive: Bool = false,
+        preparingImages: Bool = false
     ) -> PhoneComposerTrailingAction {
         // 实时转写会在录音结束前产生可发送的草稿。保留结束录音按钮直到转写完成。
         if isVoiceActive { return .voice }
         if isStopPrimaryAction {
             return .stop
         }
-        return canSubmitDraft ? .send : .voice
+        return canSubmitDraft || preparingImages ? .send : .voice
     }
 
     /// iPhone 常规输入态在占位符里带出当前工作区名，减少多工作区并行时的发错风险。
@@ -531,7 +532,8 @@ extension ComposerView {
         PhoneComposerPresentation.trailingAction(
             canSubmitDraft: canSubmitDraft,
             isStopPrimaryAction: primaryComposerAction == .stopCurrentReply,
-            isVoiceActive: isVoiceActive
+            isVoiceActive: isVoiceActive,
+            preparingImages: isPreparingComposerImages
         )
     }
 
@@ -1184,6 +1186,7 @@ extension ComposerView {
 
     func stopCurrentReplyButton(diameter: CGFloat = 36) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let stopping = sessionStore.isStoppingSelectedTurn
 
         return Button {
             sessionStore.interruptSelectedTurn()
@@ -1192,18 +1195,24 @@ extension ComposerView {
                 Circle()
                     .fill(tokens.primaryText)
                     .frame(width: diameter, height: diameter)
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(tokens.inputBackground)
-                    .frame(width: 11, height: 11)
+                if stopping {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(tokens.inputBackground)
+                } else {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(tokens.inputBackground)
+                        .frame(width: 11, height: 11)
+                }
             }
             .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!canInterruptSelectedSession)
-        .opacity(canInterruptSelectedSession ? 1 : 0.52)
-        .accessibilityLabel(L10n.text("ui.stop_current_reply"))
-        .accessibilityHint(L10n.text("ui.stop_current_reply_hint"))
+        .opacity(canInterruptSelectedSession || stopping ? 1 : 0.52)
+        .accessibilityLabel(stopping ? L10n.text("ui.stopping_current_reply") : L10n.text("ui.stop_current_reply"))
+        .accessibilityHint(stopping ? "" : L10n.text("ui.stop_current_reply_hint"))
         .accessibilityIdentifier("composer.stopCurrentReply")
     }
 
@@ -1769,6 +1778,11 @@ extension ComposerView {
 
     func presentPhotoLibraryPicker() {
         let targetScope = activeComposerDraftScope
+        guard !sessionStore.photoPreparations.isPreparing(targetScope) else {
+            showsAddContentPanel = false
+            sessionStore.photoPreparations.showWaitHint(for: targetScope)
+            return
+        }
         guard targetScope != .none else {
             attachmentErrorMessage = L10n.text("ui.select_a_workspace_before_adding_files")
             showsAddContentPanel = false
@@ -1783,13 +1797,19 @@ extension ComposerView {
 
         pendingAddContentAction = .photos(
             targetScope: targetScope,
-            selectionLimit: availableCount
+            selectionLimit: availableCount,
+            host: sessionStore.appStore.activeHostScope
         )
         showsAddContentPanel = false
     }
 
     func presentCameraAttachmentPicker() {
         let targetScope = activeComposerDraftScope
+        guard !sessionStore.photoPreparations.isPreparing(targetScope) else {
+            showsAddContentPanel = false
+            sessionStore.photoPreparations.showWaitHint(for: targetScope)
+            return
+        }
         guard targetScope != .none else {
             attachmentErrorMessage = L10n.text("ui.select_a_workspace_before_adding_files")
             showsAddContentPanel = false
@@ -1801,7 +1821,7 @@ extension ComposerView {
             return
         }
 
-        pendingAddContentAction = .camera(targetScope: targetScope)
+        pendingAddContentAction = .camera(targetScope: targetScope, host: sessionStore.appStore.activeHostScope)
         showsAddContentPanel = false
     }
 

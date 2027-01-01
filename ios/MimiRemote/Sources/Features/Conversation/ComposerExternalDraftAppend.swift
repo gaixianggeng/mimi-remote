@@ -5,7 +5,7 @@ extension ComposerView {
         guard request.scope == activeComposerDraftScope,
               sessionStore.activeComposerInstanceID == composerInstanceID else { return }
         let editing = composerTextSubmitBridge.isEditing ? composerTextSubmitBridge.snapshotForSubmit() : nil
-        guard editing?.isComposing != true, !clipboardImageState.isPreparing(activeComposerDraftScope) else {
+        guard editing?.isComposing != true, !isPreparingComposerImages else {
             request.isBusy = true
             return
         }

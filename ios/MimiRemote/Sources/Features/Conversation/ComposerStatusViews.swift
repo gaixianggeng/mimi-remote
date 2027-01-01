@@ -1604,13 +1604,19 @@ extension ComposerView {
         }
     }
 
+    var showsRunningControlTray: Bool {
+        guard showsTurnStopButton, let session = sessionStore.selectedSession else { return false }
+        return sessionStore.supportsCodexThreadManagement(session)
+    }
+
     @ViewBuilder
     var composerStatusTray: some View {
-        if showsTurnStopButton,
-           let session = sessionStore.selectedSession, sessionStore.supportsCodexThreadManagement(session) {
+        if showsRunningControlTray {
+            let stopping = sessionStore.isStoppingSelectedTurn
             let statusLabel = Label(
-                canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting"),
-                systemImage: canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle"
+                stopping ? L10n.text("ui.stopping_current_reply")
+                    : (canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting")),
+                systemImage: stopping ? "hourglass" : (canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle")
             )
             .foregroundStyle(.secondary)
             .lineLimit(1)
