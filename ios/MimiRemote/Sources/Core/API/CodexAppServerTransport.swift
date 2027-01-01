@@ -127,11 +127,13 @@ protocol SessionWebSocketClient: AnyObject {
     func sendCtrlC(expectedTurnID: TurnID) -> Bool
     func sendApprovalDecision(approvalID: String, decision: String, message: String?) -> Bool
     func sendUserInputResponse(requestID: String, answers: [String: [String]]) -> Bool
+    func cancelUserInput(requestID: String) -> Bool
     func acknowledgeAppliedEvent(_ event: AgentEvent)
 }
 
 extension SessionWebSocketClient {
     var turnDeliveryMode: TurnDeliveryMode { .direct }
+    func cancelUserInput(requestID: String) -> Bool { false }
     var onWillReplayEvents: (@MainActor () -> Void)? {
         get { nil }
         set {}

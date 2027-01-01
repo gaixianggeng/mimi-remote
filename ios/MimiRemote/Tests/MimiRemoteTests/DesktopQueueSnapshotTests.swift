@@ -7,6 +7,14 @@ import XCTest
 @MainActor
 final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testFullAccessPhoneComposerExpandsWithoutLosingThePermissionAction() async throws {
+        try await checkFullAccessPhoneComposer(style: .classic)
+    }
+
+    func testPhoneGlassKeepsPermissionWarningAndButtonSizeWhenEditing() async throws {
+        try await checkFullAccessPhoneComposer(style: .glass)
+    }
+
+    private func checkFullAccessPhoneComposer(style: ThemeInterfaceStyle) async throws {
         let store = SessionStore(
             appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
             clientFactory: { throw MockError.unimplemented }, webSocketFactory: { MockWebSocketClient() }
@@ -27,16 +35,25 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         ]
         var heights: [CGFloat] = []
         for editing in [false, true] {
-            let image = try await render(width: 402, scheme: .light, padding: 8, inspect: { window in
+            let image = try await render(width: 402, scheme: .light, padding: 8, style: style, inspect: { window in
                 let controls = self.findAccessibilityElements(
-                    identifiers: ["composer.addContent", "composer.voice", "composer.permission"], in: window
+                    identifiers: ["composer.addContent", "composer.voice", "composer.permission", "composer.options"],
+                    in: window
                 )
                 let add = try XCTUnwrap(controls["composer.addContent"]).accessibilityFrame
                 let voice = try XCTUnwrap(controls["composer.voice"]).accessibilityFrame
-                let permission = try XCTUnwrap(controls["composer.permission"]).accessibilityFrame
+                let key = style == .glass ? "composer.options" : "composer.permission"
+                let permissionControl = try XCTUnwrap(controls[key])
+                let permission = permissionControl.accessibilityFrame
+                if style == .glass {
+                    let value = try XCTUnwrap(permissionControl.accessibilityValue)
+                    XCTAssertTrue(value.contains(ComposerPermissionMode.fullAccess.title))
+                    XCTAssertGreaterThanOrEqual(permission.width, 44)
+                    XCTAssertGreaterThanOrEqual(permission.minX, add.maxX)
+                }
                 XCTAssertEqual(add.midY, voice.midY, accuracy: 1)
                 XCTAssertEqual(add.width, voice.width, accuracy: 1)
-                XCTAssertEqual(voice.height, editing ? 44 : 48, accuracy: 1)
+                XCTAssertEqual(voice.height, style == .classic && editing ? 44 : 48, accuracy: 1)
                 let bounds = window.convert(window.bounds, to: window.screen.coordinateSpace)
                 XCTAssertEqual(add.minX - bounds.minX, bounds.maxX - voice.maxX, accuracy: 1)
                 XCTAssertLessThanOrEqual(permission.maxX, voice.minX)
@@ -50,12 +67,16 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
             }
             heights.append(image.size.height)
             let attachment = XCTAttachment(image: image)
-            attachment.name = editing ? "composer-open" : "composer-closed"
+            attachment.name = "composer-\(style.rawValue)-\(editing ? "open" : "closed")"
             attachment.lifetime = .keepAlways
             add(attachment)
         }
         XCTAssertEqual(store.activePermissionProfileBySessionID[session.id]?.id, ":danger-full-access")
-        XCTAssertGreaterThan(heights[1], heights[0])
+        if style == .glass {
+            XCTAssertEqual(heights[1], heights[0], accuracy: 1)
+        } else {
+            XCTAssertGreaterThan(heights[1], heights[0])
+        }
     }
 
     func testVoiceRecoveryActionMovesBelowTheNoticeWhenSpaceIsLimited() async throws {
@@ -336,7 +357,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testControlledReplyWithDraftOnPhone() async throws {
         let store = controlledPhoneStore()
         store.appendComposerDraftText("也检查一下深色模式", to: .session(try XCTUnwrap(store.selectedSessionID)))
-        let image = try await render(width: 390, scheme: .light) {
+        // 草稿恢复后会出现追加操作栏，按最终高度截图，避免按空编辑器的高度裁切。
+        let image = try await render(width: 390, scheme: .light, style: .glass, remeasureAfterLayout: true) {
             ComposerView(availableWidth: 358)
                 .environmentObject(store)
                 .transaction { $0.disablesAnimations = true }
@@ -347,6 +369,64 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testPhoneComposerActionPlacement() async throws {
+        try await checkPhoneComposerActions(style: .classic)
+    }
+
+    func testGlassPhoneKeepsOfflineFeedbackWithKeyboardDismissed() async throws {
+        let store = controlledPhoneStore()
+        for status in [WebSocketStatus.disconnected, .failed("Offline")] {
+            store.webSocketStatus = status
+            _ = try await render(width: 320, scheme: .dark, padding: 8, style: .glass, inspect: { window in
+                let controls = self.findAccessibilityElements(
+                    identifiers: ["composer.stopCurrentReply", "composer.controllable"], in: window
+                )
+                let status = try XCTUnwrap(controls["composer.controllable"]).accessibilityFrame
+                let stop = try XCTUnwrap(controls["composer.stopCurrentReply"]).accessibilityFrame
+                XCTAssertLessThanOrEqual(status.maxY, stop.minY)
+            }) {
+                ComposerView(availableWidth: 304)
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environment(\.horizontalSizeClass, .compact)
+                    .environment(\.phoneConversationKeyboardVisible, false)
+                    .environment(\.accessibilityEnabled, true)
+            }
+        }
+    }
+
+    func testGlassPhonePreservesModeAlongsideFullAccess() async throws {
+        for mode in [ComposerSendMode.plan, .goal] {
+            let store = controlledPhoneStore()
+            let id = try XCTUnwrap(store.selectedSessionID)
+            store.activePermissionProfileBySessionID[id] = .init(id: ":danger-full-access")
+            store.saveComposerSendMode(mode, for: .session(id))
+            let image = try await render(width: 320, scheme: .dark, padding: 8, style: .glass, inspect: { window in
+                let nodes = self.findAccessibilityElements(identifiers: ["composer.options"], in: window)
+                let control = try XCTUnwrap(nodes["composer.options"])
+                let value = try XCTUnwrap(control.accessibilityValue)
+                XCTAssertTrue(value.contains(ComposerPermissionMode.fullAccess.title))
+                XCTAssertTrue(value.contains(L10n.text(mode == .plan ? "ui.planning_mode" : "ui.target_task")))
+                XCTAssertGreaterThanOrEqual(control.accessibilityFrame.width, 44)
+            }) {
+                ComposerView(availableWidth: 304)
+                    .environmentObject(store)
+                    .environmentObject(store.conversationStore)
+                    .environment(\.horizontalSizeClass, .compact)
+                    .environment(\.phoneConversationKeyboardVisible, true)
+                    .environment(\.accessibilityEnabled, true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "full-access-\(mode.rawValue)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    func testGlassPhoneComposerActionPlacement() async throws {
+        try await checkPhoneComposerActions(style: .glass)
+    }
+
+    private func checkPhoneComposerActions(style: ThemeInterfaceStyle) async throws {
         let suite = "PhoneComposer.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -363,7 +443,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let usage = AppServerTokenUsageSample.Breakdown(inputTokens: 56_000, outputTokens: 0, totalTokens: 56_000)
         store.recordContextWindowUsage(.init(total: usage, last: usage, modelContextWindow: 100_000), sessionID: id)
         for width: CGFloat in [402, 368, 320] {
-            let image = try await render(width: width, scheme: .dark, padding: 8, inspect: { window in
+            let image = try await render(width: width, scheme: .dark, padding: 8, style: style, inspect: { window in
                 let keys = [
                     "addContent", "model", "permission", "stopCurrentReply", "options",
                     "contextWindow", "textInput", "controllable"
@@ -374,13 +454,24 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     return window.convert(node.accessibilityFrame, from: window.screen.coordinateSpace)
                 }
                 let add = try frame("addContent")
-                let model = try frame("model")
                 let stop = try frame("stopCurrentReply")
-                XCTAssertEqual(model.minX - add.maxX, 4, accuracy: 1)
-                XCTAssertEqual(model.midY, add.midY, accuracy: 1)
                 XCTAssertEqual(stop.midY, add.midY, accuracy: 1)
                 XCTAssertEqual(width - stop.maxX, add.minX, accuracy: 1)
                 let editor = try frame("textInput")
+                if style == .glass {
+                    let options = try frame("options")
+                    XCTAssertEqual(add.width, stop.width, accuracy: 1)
+                    XCTAssertGreaterThanOrEqual(stop.width, 44)
+                    XCTAssertLessThanOrEqual(add.maxX, editor.minX)
+                    XCTAssertLessThanOrEqual(editor.maxX, options.minX)
+                    XCTAssertLessThanOrEqual(options.maxX, stop.minX)
+                    XCTAssertEqual(options.midY, editor.midY, accuracy: 1)
+                    XCTAssertNil(controls["composer.controllable"], "停止键可用时不重复插入状态行")
+                    return
+                }
+                let model = try frame("model")
+                XCTAssertEqual(model.minX - add.maxX, 4, accuracy: 1)
+                XCTAssertEqual(model.midY, add.midY, accuracy: 1)
                 let status = try frame("controllable")
                 XCTAssertGreaterThanOrEqual(status.minY - 8, 10)
                 XCTAssertEqual(status.minX, editor.minX, accuracy: 2)
@@ -402,7 +493,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
                     .defaultAppStorage(defaults)
             }
             let attachment = XCTAttachment(image: image)
-            attachment.name = "running-\(Int(width))"
+            attachment.name = "running-\(style.rawValue)-\(Int(width))"
             attachment.lifetime = .keepAlways
             add(attachment)
         }
@@ -422,7 +513,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     func testLargeTextAndLongDraft() async throws {
-        let image = try await render(width: 320, scheme: .dark, remeasureMultilineInput: true) {
+        let image = try await render(width: 320, scheme: .dark, remeasureAfterLayout: true) {
             DesktopQueueComposer(
                 state: DesktopQueueState(
                     available: true, text: "检查提交，\n整理今天的进展并列出尚未完成的工作。",
@@ -630,7 +721,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     private func render<Content: View>(
         width: CGFloat, scheme: ColorScheme, padding: CGFloat = 16, preset: ThemePreset = .codex,
-        remeasureMultilineInput: Bool = false, inspect: ((UIWindow) async throws -> Void)? = nil,
+        style: ThemeInterfaceStyle? = nil,
+        remeasureAfterLayout: Bool = false, inspect: ((UIWindow) async throws -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) async throws -> UIImage {
         let suite = "DesktopQueueSnapshotTests.\(UUID().uuidString)"
@@ -638,6 +730,7 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         let theme = ThemeStore(defaults: defaults)
         theme.preset = preset
+        if let style { theme.interfaceStyle = style }
         theme.mode = scheme == .light ? .light : .dark
         let view = VStack(spacing: 16, content: content)
             .padding(padding)
@@ -666,8 +759,8 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         host.view.frame = window.bounds
         window.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(250))
-        if remeasureMultilineInput {
-            // 多行输入框在真实窗口取得目标宽度后才会确定行高。
+        if remeasureAfterLayout {
+            // 等待真实窗口中的多行文本和已恢复草稿的操作栏确定高度。
             size = host.sizeThatFits(in: proposal)
             window.frame = CGRect(origin: .zero, size: size)
             host.view.frame = window.bounds

@@ -53,29 +53,27 @@ export type DiscoverAgyCommands = (cwd: string, sandbox: boolean) => Promise<Acp
 export function acpCommandDiscovery(sharedAcp: SharedReadonlyAcp): DiscoverAgyCommands {
   return async (cwd, _sandbox) =>
     sharedAcp.use(async (client) => {
-      let observed: AcpAvailableCommand[] = [];
-      let targetSessionId: string | undefined;
-      let notifyCommands: (() => void) | undefined;
-      const waitForCommands = new Promise<void>((resolve) => {
-        notifyCommands = resolve;
-      });
-      const unsubscribe = sharedAcp.subscribeUpdates((sessionId, update) => {
-        if (targetSessionId && sessionId !== targetSessionId) return;
-        if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
-          observed = update.availableCommands;
-          notifyCommands?.();
-        }
+      // session/new 的通知可以早于回执。共享进程上其他会话也会在此时推送命令。
+      const early = new Map<string, AcpAvailableCommand[]>();
+      let target: string | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const pending = Promise.withResolvers<AcpAvailableCommand[]>();
+      const unsubscribe = sharedAcp.subscribeUpdates((id, update) => {
+        if (update.sessionUpdate !== "available_commands_update" || !Array.isArray(update.availableCommands)) return;
+        if (target === undefined) early.set(id, update.availableCommands);
+        else if (id === target) pending.resolve(update.availableCommands);
       });
       try {
-        const open = await client.sessionNew(cwd);
-        targetSessionId = open.sessionId;
-        if (observed.length === 0) {
-          await Promise.race([waitForCommands, new Promise<void>((resolve) => setTimeout(resolve, 800))]);
-        }
-        await client.sessionClose(open.sessionId).catch(() => {});
-        return observed;
+        target = (await client.sessionNew(cwd)).sessionId;
+        const commands = early.get(target);
+        early.clear();
+        if (commands) return commands;
+        timer = setTimeout(() => pending.resolve([]), 800);
+        return await pending.promise;
       } finally {
         unsubscribe();
+        if (timer) clearTimeout(timer);
+        if (target) await client.sessionClose(target).catch(() => {});
       }
     });
 }

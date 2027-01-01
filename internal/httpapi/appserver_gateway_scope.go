@@ -36,6 +36,7 @@ func (r *Router) supportsCodexIdleRelease() bool {
 
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {
 	validated := appServerGatewayValidatedParams{}
+	claudeSkillList := runtimeID == appServerRuntimeClaudeID && method == "skills/list"
 	committedPendingUse := false
 	defer func() {
 		if !committedPendingUse {
@@ -66,6 +67,19 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			if override, present := params[key]; present && override != nil {
 				return validated, fmt.Errorf("%s 不能与 %s 同时发送", gatewayPreserveThreadPermissionsParam, key)
 			}
+		}
+	}
+	if runtimeID == appServerRuntimeAgyID && method == "thread/fork" {
+		if !r.agyAdapterProbeSnapshot().forkAvailable() {
+			return validated, fmt.Errorf("当前 Antigravity CLI 或适配器不支持复制会话")
+		}
+		for _, key := range []string{"lastTurnId", "forkPoint", "cursor"} {
+			if _, exists := params[key]; exists {
+				return validated, fmt.Errorf("Antigravity 仅支持复制完整会话")
+			}
+		}
+		if gatewayAllowsNoApproval(runtimeID, method, params) {
+			return validated, fmt.Errorf("Antigravity 副本默认重新询问权限")
 		}
 	}
 	if value, exists := params["lastTurnId"]; method == "thread/fork" && exists {
@@ -141,6 +155,10 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 		validated.cwd = cwd
+		if claudeSkillList {
+			// Forward the authorized target, so a client path alias cannot change before the adapter reads it.
+			validated.cwd = scope.realPath
+		}
 		validated.hasCWD = true
 		validated.cwdScope = scope
 		validated.cwdScopeOK = true
@@ -183,7 +201,7 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 	}
-	if cwd, ok := gatewayStringParam(params, "cwd"); ok {
+	if cwd, ok := gatewayStringParam(params, "cwd"); ok && !claudeSkillList {
 		scope, pendingManagedPath, scopeOK := r.gatewayScopeForPathWithPendingUse(cwd, gatewayMethodNeedsManagedPendingUse(method))
 		if !scopeOK && method == "thread/list" {
 			scope, scopeOK = r.gatewayReadOnlyScopeForHistoryPath(cwd)

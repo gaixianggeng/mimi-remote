@@ -373,9 +373,16 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
 
         func settleScroll() {
             let deadline = ProcessInfo.processInfo.systemUptime + 1
-            repeat {
+            // 键盘过渡期间 UIKit 可能在下一轮布局才滚动到光标。
+            // 连续三次布局的视口都不动后，再设置或断言阅读位置。
+            var stablePasses = 0
+            while stablePasses < 3 && ProcessInfo.processInfo.systemUptime < deadline {
+                let previousBounds = input.bounds
                 mini.pump()
-            } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+                let settled = !input.isScrollAnimating && input.bounds == previousBounds
+                stablePasses = settled ? stablePasses + 1 : 0
+            }
+            XCTAssertEqual(stablePasses, 3, "键盘过渡后编辑区的尺寸和滚动位置应当稳定")
             XCTAssertFalse(input.isScrollAnimating)
         }
 

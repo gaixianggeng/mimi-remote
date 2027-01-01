@@ -129,6 +129,9 @@ func gatewayPolicyErrorFromAdmission(id *json.RawMessage, err error) *appServerG
 
 func (p *appServerGatewayPolicy) methodAllowed(method string) bool {
 	_, ok := appServerAllowedMethodsForRuntime(p.runtimeID)[method]
+	if ok && method == "skills/list" && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID {
+		return p.router != nil && p.router.claudeBridgeProbe().supportsClaudeSkillsList()
+	}
 	return ok
 }
 
@@ -353,6 +356,9 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		}
 		if !scopeOK {
 			return fmt.Errorf("%s.cwd 必须来自已授权工作区", method)
+		}
+		if p.runtimeID == appServerRuntimeAgyID && (thread.cwd != cwd || thread.scopeID != scope.id) {
+			return fmt.Errorf("Antigravity 仅允许在原工作区复制会话")
 		}
 		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 			method: method, cwd: cwd, scopeID: scope.id, threadID: threadID,

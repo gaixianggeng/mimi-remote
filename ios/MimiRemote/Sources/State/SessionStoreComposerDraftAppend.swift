@@ -37,6 +37,7 @@ extension SessionStore {
     }
 
     func removeComposerDraft(for scope: ComposerDraftScopeKey) {
+        photoPreparations.cancel(scope)
         composerDraftCache.remove(scope: scope)
     }
 

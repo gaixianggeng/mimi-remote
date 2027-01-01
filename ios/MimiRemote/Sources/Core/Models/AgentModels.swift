@@ -119,6 +119,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
     var harnessModelSelection: HarnessModelSelection?
     // Pi 在电脑上选模型，不把展示值写进草稿或下一次提交。
     var piModel: PiSessionModel?
+    var agyModel: AgySessionModel?
     var createdAt: Date?
     var updatedAt: Date?
     var recencyAt: Date?

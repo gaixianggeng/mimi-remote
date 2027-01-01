@@ -1,6 +1,8 @@
+import { deferredMediaInputs, hydrateMediaInputs, type TranscriptMedia } from "./historyMedia.ts";
 import { projectSwarmHistory, refreshHistoryRosters } from "./swarmTracker.ts";
 import { parseAgyChildToolCallId, swarmAddChildSessionIds, type AgySwarmMember } from "./swarm.ts";
 import { execFile } from "node:child_process";
+import type { Stats } from "node:fs";
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -19,7 +21,6 @@ const execFileAsync = promisify(execFile);
 const EXTERNAL_BUSY_WINDOW_MS = 90_000;
 const EXTERNAL_RUNNING_TOOL_WINDOW_MS = 10 * 60_000;
 const POST_CANCEL_FLUSH_GRACE_MS = 5_000;
-const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
 const TAIL_READ_BYTES = 64 * 1024;
 const LARGE_TAIL_READ_BYTES = 256 * 1024;
 export const PREVIEW_HEAD_CHUNK_BYTES = 16 * 1024;
@@ -30,11 +31,6 @@ interface TranscriptToolCall {
   call_id?: string;
   name?: string;
   args?: Record<string, unknown>;
-}
-
-interface TranscriptMedia {
-  mime_type?: string;
-  uri?: string;
 }
 
 interface TranscriptStep {
@@ -179,7 +175,7 @@ function isNotExistError(error: unknown): boolean {
 }
 
 type TranscriptPathLookupResult =
-  | { kind: "present"; path: string }
+  | { kind: "present"; path: string; info: Stats }
   | { kind: "missing" }
   | { kind: "error"; reason: string; error?: string };
 
@@ -199,7 +195,7 @@ async function resolveTranscriptPathDetailed(
       if (!info.isFile()) {
         return { kind: "error", reason: "transcript_not_a_file" };
       }
-      if (info.size > 0) return { kind: "present", path: candidate };
+      if (info.size > 0) return { kind: "present", path: candidate, info };
     } catch (error) {
       if (isNotExistError(error)) {
         continue;
@@ -615,77 +611,112 @@ function normalizePromptCompare(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+interface SnapshotEntry {
+  info: Stats;
+  bytes: Buffer;
+  snapshot: TranscriptTurnSnapshot;
+}
+
+function sameFile(a: Stats, b: Stats): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
+}
+
+function sameVersion(a: Stats, b: Stats): boolean {
+  return sameFile(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+
+/** 仅普通后台轮询使用。保留原始字节验证追加前缀，不能仅凭文件变大推断旧行没改。 */
+export class TranscriptPollCache {
+  private readonly entries = new Map<string, SnapshotEntry>();
+  private total = 0;
+
+  get(file: string): SnapshotEntry | undefined {
+    return this.entries.get(file);
+  }
+
+  forget(file: string): void {
+    const old = this.entries.get(file);
+    if (old) this.total -= old.bytes.length;
+    this.entries.delete(file);
+  }
+
+  remember(file: string, entry: SnapshotEntry): void {
+    this.forget(file);
+    if (entry.bytes.length > MAX_SNAPSHOT_BYTES) return;
+    while (this.entries.size >= 8 || this.total + entry.bytes.length > MAX_SNAPSHOT_BYTES) {
+      const oldest = this.entries.keys().next().value;
+      if (!oldest) break;
+      this.forget(oldest);
+    }
+    this.entries.set(file, entry);
+    this.total += entry.bytes.length;
+  }
+}
+
+function parseSnapshot(filePath: string, info: Stats, bytes: Buffer, prior?: SnapshotEntry): TranscriptSnapshotResult {
+  const prefix = prior && sameFile(prior.info, info) && bytes.length > prior.bytes.length &&
+    prior.bytes.at(-1) === 10 && bytes.subarray(0, prior.bytes.length).equals(prior.bytes) ? prior : undefined;
+  const snapshot: TranscriptTurnSnapshot = {
+    path: filePath,
+    size: info.size,
+    mtimeMs: info.mtimeMs,
+    userInputs: prefix?.snapshot.userInputs.slice() ?? [],
+    userInputStepIndices: prefix?.snapshot.userInputStepIndices?.slice() ?? [],
+    lastStepIndex: prefix?.snapshot.lastStepIndex ?? null,
+    plannerResponseCount: prefix?.snapshot.plannerResponseCount ?? 0,
+    stepCount: prefix?.snapshot.stepCount ?? 0,
+  };
+  for (const line of bytes.toString("utf8", prefix?.bytes.length ?? 0).split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let step: TranscriptStep;
+    try {
+      step = JSON.parse(trimmed);
+    } catch {
+      return { kind: "error", reason: "malformed_transcript" };
+    }
+    if (!step || typeof step !== "object" || Array.isArray(step)) {
+      return { kind: "error", reason: "malformed_transcript" };
+    }
+    snapshot.stepCount++;
+    if (typeof step.step_index === "number") snapshot.lastStepIndex = step.step_index;
+    if (step.type === "USER_INPUT") {
+      snapshot.userInputs.push(normalizePromptCompare(formatTranscriptUserText(step.content ?? "")));
+      snapshot.userInputStepIndices!.push(typeof step.step_index === "number" ? step.step_index : null);
+    } else if (step.type === "PLANNER_RESPONSE") {
+      snapshot.plannerResponseCount++;
+    }
+  }
+  return { kind: "present", snapshot };
+}
+
 export async function snapshotTranscriptStateDetailed(
   sessionId: string,
   origin: AgySessionOrigin,
   env: NodeJS.ProcessEnv = process.env,
+  pollCache?: TranscriptPollCache,
 ): Promise<TranscriptSnapshotResult> {
-  const resolved = await resolveTranscriptPathDetailed(sessionId, origin, env);
-  if (resolved.kind !== "present") {
-    return resolved;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const resolved = await resolveTranscriptPathDetailed(sessionId, origin, env);
+    if (resolved.kind !== "present") return resolved;
+    const { path: file, info } = resolved;
+    const prior = pollCache?.get(file);
+    if (prior && sameVersion(prior.info, info)) return { kind: "present", snapshot: prior.snapshot };
+    pollCache?.forget(file);
+    try {
+      const bytes = await readFile(file);
+      if (bytes.length !== info.size || !sameVersion(info, await stat(file))) continue;
+      const result = parseSnapshot(file, info, bytes, prior);
+      if (result.kind === "present") pollCache?.remember(file, { info, bytes, snapshot: result.snapshot });
+      return result;
+    } catch (error) {
+      if (isNotExistError(error)) continue;
+      return { kind: "error", reason: "transcript_read_failed" };
+    }
   }
-  const filePath = resolved.path;
-  try {
-    const [info, raw] = await Promise.all([stat(filePath), readFile(filePath, "utf8")]);
-    if (!info.isFile()) {
-      return { kind: "error", reason: "transcript_not_a_file" };
-    }
-    const userInputs: string[] = [];
-    const userInputStepIndices: Array<number | null> = [];
-    let lastStepIndex: number | null = null;
-    let plannerResponseCount = 0;
-    let stepCount = 0;
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch (error) {
-        return {
-          kind: "error",
-          reason: "malformed_transcript",
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { kind: "error", reason: "malformed_transcript" };
-      }
-      const step = parsed as TranscriptStep;
-      stepCount += 1;
-      if (typeof step.step_index === "number") {
-        lastStepIndex = step.step_index;
-      }
-      if (step.type === "USER_INPUT") {
-        userInputs.push(normalizePromptCompare(formatTranscriptUserText(step.content ?? "")));
-        userInputStepIndices.push(typeof step.step_index === "number" ? step.step_index : null);
-      } else if (step.type === "PLANNER_RESPONSE") {
-        plannerResponseCount += 1;
-      }
-    }
-    return {
-      kind: "present",
-      snapshot: {
-        path: filePath,
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-        userInputs,
-        userInputStepIndices,
-        lastStepIndex,
-        plannerResponseCount,
-        stepCount,
-      },
-    };
-  } catch (error) {
-    if (isNotExistError(error)) {
-      return { kind: "missing" };
-    }
-    return {
-      kind: "error",
-      reason: "transcript_read_failed",
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+  return { kind: "error", reason: "transcript_changed_during_read" };
 }
 
 export async function snapshotTranscriptState(
@@ -995,34 +1026,6 @@ export async function readTranscriptFirstUserPreview(
   }
 }
 
-function inferImageMime(uri: string, declared?: string): string {
-  const lower = uri.toLowerCase();
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".webp")) return "image/webp";
-  if (lower.endsWith(".gif")) return "image/gif";
-  if (lower.endsWith(".png")) return "image/png";
-  return declared && declared.startsWith("image/") ? declared : "image/png";
-}
-
-async function loadMediaInputs(mediaList: readonly TranscriptMedia[] | undefined): Promise<UserInput[]> {
-  if (!mediaList || mediaList.length === 0) return [];
-  const out: UserInput[] = [];
-  for (const entry of mediaList) {
-    const uri = entry.uri?.trim();
-    if (!uri) continue;
-    try {
-      const info = await stat(uri);
-      if (!info.isFile() || info.size <= 0 || info.size > MAX_MEDIA_BYTES) continue;
-      const bytes = await readFile(uri);
-      const mime = inferImageMime(uri, entry.mime_type);
-      out.push({ type: "image", url: `data:${mime};base64,${bytes.toString("base64")}` });
-    } catch {
-      // 附件已被清理或不可读时跳过，不阻塞整段历史加载。
-    }
-  }
-  return out;
-}
-
 function decodeToolArgs(rawArgs: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!rawArgs) return {};
   const decoded: Record<string, unknown> = {};
@@ -1098,6 +1101,7 @@ export async function readTranscriptTurns(
   holderActive = false,
   members: readonly AgySwarmMember[] = [],
   requireComplete = false,
+  deferMedia = false,
 ): Promise<Turn[]> {
   const raw = await readFile(transcriptPath, "utf8");
   const steps: TranscriptStep[] = [];
@@ -1166,10 +1170,10 @@ export async function readTranscriptTurns(
         draft.userStepIndex = step.step_index;
       }
       const text = formatTranscriptUserText(step.content ?? "");
-      const mediaInputs = await loadMediaInputs(step.media);
+      const mediaInputs = deferredMediaInputs(step.media);
       const content: UserInput[] = [];
       if (text) content.push({ type: "text", text, text_elements: [] });
-      content.push(...mediaInputs);
+      content.push(...(deferMedia ? mediaInputs : await hydrateMediaInputs(mediaInputs)));
       if (content.length > 0) {
         draft.userSeq += 1;
         draft.items.push({

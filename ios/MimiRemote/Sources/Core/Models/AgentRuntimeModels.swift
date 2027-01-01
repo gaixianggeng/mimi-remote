@@ -1,5 +1,31 @@
 import Foundation
 
+/// 仅属于当前会话的 ACP 配置回执。与目录中的账号默认模型分开，不写入索引缓存。
+struct AgySessionModel: Hashable {
+    let model: String
+    let effort: CodexAppServerReasoningEffort?
+    let supportedEfforts: [String]?
+
+    init?(_ value: CodexAppServerJSONValue?) {
+        guard let model = value?["model"]?.stringValue?.trimmedNonEmpty else { return nil }
+        self.model = model
+        effort = value?["reasoningEffort"]?.stringValue.flatMap(CodexAppServerReasoningEffort.init(rawValue:))
+        supportedEfforts = value?["supportedReasoningEfforts"]?.arrayValue?.compactMap {
+            $0.stringValue.flatMap(CodexAppServerReasoningEffort.init(rawValue:))?.rawValue
+        }
+    }
+
+    func menuOption(_ option: CodexAppServerModelOption) -> CodexAppServerModelOption {
+        guard option.runtimeProvider == "agy", option.model == model, let supportedEfforts else { return option }
+        return CodexAppServerModelOption(
+            id: model, title: option.title, provider: option.provider, runtimeProvider: option.runtimeProvider,
+            description: option.description, isDefault: option.isDefault, supportedReasoningEfforts: supportedEfforts,
+            defaultReasoningEffort: effort?.rawValue, serviceTiers: option.serviceTiers,
+            defaultServiceTier: option.defaultServiceTier, supportsPersonality: option.supportsPersonality, hidden: option.hidden
+        )
+    }
+}
+
 // 用量、审批、事件和连接状态模型从会话/消息展示模型中拆出。
 struct UsageSummary: Codable, Hashable {
     let inputTokens: Int?
@@ -768,6 +794,28 @@ struct CodexQuotaNotice: Equatable {
     }
 }
 
+extension CodexMCPToolApprovalProtocol {
+    /// 仅供展示。审批能力始终取自服务端声明，不能从提示文本推导权限。
+    static func displayTarget(server: String?, tool: String?, message: String?) -> String {
+        func identifier(_ value: String?) -> String? {
+            guard let value, !value.isEmpty, value.utf8.count <= 128,
+                  value.range(of: "[^A-Za-z0-9_.-]", options: .regularExpression) == nil else { return nil }
+            return value
+        }
+
+        guard let server = identifier(server) else { return L10n.text("ui.mcp_tool_call") }
+        if let tool = identifier(tool) { return "\(server) · \(tool)" }
+        // Codex 的 form 请求可能只在首行固定问句里携带工具名。不要把后面的参数或 URL 放进摘要。
+        let prefix = "Allow the \(server) MCP server to run tool \""
+        if tool == nil, let line = message?.prefix(while: { !$0.isNewline }),
+           line.hasPrefix(prefix), line.hasSuffix("\"?"), line.count > prefix.count + 2,
+           let name = identifier(String(line.dropFirst(prefix.count).dropLast(2))) {
+            return "\(server) · \(name)"
+        }
+        return L10n.format("ui.value_requests_user_confirmation", server)
+    }
+}
+
 struct ApprovalSummary: Codable, Hashable {
     let id: String
     let title: String
@@ -950,6 +998,52 @@ struct AgentUserInputRequest: Identifiable, Codable, Hashable {
     }
 }
 
+struct AgyFormField: Codable, Hashable {
+    let required: Bool
+    let type: String
+    let minimum: Double?
+    let maximum: Double?
+
+    init(schema: [String: CodexAppServerJSONValue], required: Bool) {
+        func limit(_ key: String) -> Double? {
+            switch schema[key] {
+            case .int(let number): return Double(number)
+            case .double(let number): return number
+            default: return nil
+            }
+        }
+        self.required = required
+        type = schema["type"]?.stringValue ?? "string"
+        switch type {
+        case "array": minimum = limit("minItems"); maximum = limit("maxItems")
+        case "string": minimum = limit("minLength"); maximum = limit("maxLength")
+        default: minimum = limit("minimum"); maximum = limit("maximum")
+        }
+    }
+
+    // required 要求字段存在。允许零选的必填数组要发 []，未填的可选字段仍省略。
+    var submitsEmptyArray: Bool {
+        required && type == "array" && (minimum ?? 0) == 0 && (maximum ?? 0) >= 0
+    }
+
+    func accepts(_ answers: [String]) -> Bool {
+        guard let first = answers.first else { return !required || submitsEmptyArray }
+        let value: Double
+        switch type {
+        case "integer":
+            guard let input = Int64(first), (-9_007_199_254_740_991...9_007_199_254_740_991).contains(input) else { return false }
+            value = Double(input)
+        case "number":
+            guard let input = Double(first), input.isFinite else { return false }
+            value = input
+        case "array": value = Double(answers.count)
+        case "string": value = Double(first.unicodeScalars.count)
+        default: return true
+        }
+        return value >= (minimum ?? -.infinity) && value <= (maximum ?? .infinity)
+    }
+}
+
 struct AgentUserInputQuestion: Identifiable, Codable, Hashable {
     let id: String
     let header: String
@@ -958,6 +1052,7 @@ struct AgentUserInputQuestion: Identifiable, Codable, Hashable {
     let isSecret: Bool
     let options: [AgentUserInputOption]
     let multiSelect: Bool?
+    var agyField: AgyFormField?
 
     init(
         id: String,
@@ -966,7 +1061,8 @@ struct AgentUserInputQuestion: Identifiable, Codable, Hashable {
         isOther: Bool,
         isSecret: Bool,
         options: [AgentUserInputOption],
-        multiSelect: Bool? = nil
+        multiSelect: Bool? = nil,
+        agyField: AgyFormField? = nil
     ) {
         self.id = id
         self.header = header
@@ -975,6 +1071,7 @@ struct AgentUserInputQuestion: Identifiable, Codable, Hashable {
         self.isSecret = isSecret
         self.options = options
         self.multiSelect = multiSelect
+        self.agyField = agyField
     }
 
     var allowsMultipleSelection: Bool { multiSelect == true }

@@ -194,18 +194,21 @@ extension SessionStore {
         let claudeSessionID = "debug-session-claude"
         // MCP 审批样例只在显式 Debug 参数下出现，用于真机检查 Codex 声明的
         // 一次、会话和永久信任入口；不连接真实 MCP，也不会写入用户授权配置。
+        let mcpMessage = #"Allow the linear MCP server to run tool "save_issue"?"# + "\n\nfixture-arguments"
         let mcpApproval = appStore.shouldSeedDebugMCPApprovalUI
             ? ApprovalSummary(
                 id: "debug-mcp-tool-approval",
-                title: L10n.text("ui.mcp_tool_call"),
-                body: #"Allow the linear MCP server to run tool "save_issue"?"#,
+                title: CodexMCPToolApprovalProtocol.displayTarget(server: "linear", tool: nil, message: mcpMessage),
+                body: mcpMessage,
                 kind: CodexMCPToolApprovalProtocol.kind,
+                risk: "high",
                 count: 1,
                 availableDecisions: ["accept", "acceptForSession", "acceptAlways", "decline"]
             )
             : nil
         // 配合 --debug-seed-ui 在离线工作台复现 AGY 电脑持有，不依赖真实会话。
         let agyDesktop = ProcessInfo.processInfo.arguments.contains("--debug-seed-agy-desktop")
+        let agyCLI = ProcessInfo.processInfo.arguments.contains("--debug-seed-agy-cli")
         let sessions = [
             AgentSession(
                 id: selectedSessionID,
@@ -216,8 +219,8 @@ extension SessionStore {
                 status: mcpApproval == nil
                     ? SessionStatus.completed.rawValue
                     : SessionStatus.waitingForApproval.rawValue,
-                source: agyDesktop ? "agy" : "debug",
-                runtimeProvider: agyDesktop ? "agy" : "codex",
+                source: agyDesktop || agyCLI ? "agy" : "debug",
+                runtimeProvider: agyDesktop || agyCLI ? "agy" : "codex",
                 resumeID: selectedSessionID,
                 createdAt: now.addingTimeInterval(-60 * 40),
                 updatedAt: now.addingTimeInterval(-60 * 3),
@@ -275,6 +278,9 @@ extension SessionStore {
         var seededSessions: [AgentSession] = (appStore.shouldSeedDebugDenseWorkspaceUI
             ? sessions + debugDenseWorkspaceSessions(workspace: mimiDemo, now: now)
             : sessions) + debugSpawnedSessions(parentID: claudeSessionID, workspace: mimiDemo, now: now)
+        if agyCLI, let index = seededSessions.firstIndex(where: { $0.id == selectedSessionID }) {
+            seedDebugAgyCLI(&seededSessions[index])
+        }
         if agyDesktop, let index = seededSessions.firstIndex(where: { $0.id == selectedSessionID }) {
             seededSessions[index].status = SessionStatus.running.rawValue
             seededSessions[index].canAcceptDirectInput = false
@@ -301,6 +307,7 @@ extension SessionStore {
         setRecentWorkspacesIfChanged([mimiDemo, sampleApp])
         // 固定能力数据让真机 UI 回归可以离线验证两个 Skill 入口的多选/取消；
         // 仅存在于 Debug 内存种子，不读取用户目录，也不会写回服务端。
+        capabilityListOrigin = CapabilityListOrigin(hostScope: appStore.activeHostScope, cwd: mimiDemo.path)
         capabilityList = CapabilityListResponse(
             path: mimiDemo.path,
             skills: [
@@ -380,7 +387,7 @@ extension SessionStore {
             // 队列样例需要处于可控的运行中会话，才能同时验收“排队（默认）/引导”切换；
             // 普通 Debug 工作台仍保留原来的观察态样例，不改变其接管流程覆盖。
             setSessionControlState(.takenOver, sessionID: runningSessionID)
-        } else if appStore.shouldSeedDebugMCPApprovalUI {
+        } else if appStore.shouldSeedDebugMCPApprovalUI || agyCLI {
             // 审批按钮只属于已接管会话；真机 UI 样例必须进入可操作态，才能覆盖完整决策入口。
             setSessionControlState(.takenOver, sessionID: selectedSessionID)
         }
@@ -930,6 +937,14 @@ extension SessionStore {
             )
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
+                // 后台会话库会复用主渠道，不会再次提交这页。只提前结束首屏等待，其余目录照常补查。
+                if autoAttach, !result.isFromCache, foregroundLease.sessionID == nil,
+                   canUpdateForeground(foregroundLease), probeScope.canVerify(appStore),
+                   connectionTermination == nil, !isNetworkUnavailable, !isAppInBackground,
+                   !settledInitialSessionLibraryProfileIDs.contains(hostScope.profileID),
+                   hasVisibleBootstrapSession(result, workspaceID: workspace.id) {
+                    settleInitialSessionLibrary(profileID: hostScope.profileID)
+                }
             }
             if !result.isFromCache && !result.isStale {
                 reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
@@ -997,6 +1012,17 @@ extension SessionStore {
             }
         }
         return finish(settledConnectionFirstLoadOutcome)
+    }
+
+    private func hasVisibleBootstrapSession(_ result: SessionListFirstPageResult, workspaceID: String) -> Bool {
+        // 搜索有独立的展示状态。普通列表只认本页命中的联机行，稀疏页合入后可能继承子会话身份。
+        guard !isSessionSearchActive else { return false }
+        return result.page.sessions.contains { row in
+            guard SessionIndexStore.isSession(row, inRuntime: result.runtimeProvider),
+                  let current = sessionsByID[row.id], current.projectID == workspaceID,
+                  SessionIndexStore.isSession(current, inRuntime: result.runtimeProvider) else { return false }
+            return isListableLiveSession(current) && !current.isLocalDraft
+        }
     }
 
     private var settledConnectionFirstLoadOutcome: ConnectionFirstLoadOutcome {
@@ -1335,7 +1361,7 @@ extension SessionStore {
 
     @discardableResult
     func duplicateSessionInCurrentWorkspace(_ session: AgentSession) async -> Bool {
-        guard supportsCodexThreadManagement(session) else {
+        guard supportsSessionDuplicate(session) else {
             setStatusMessage(L10n.text("ui.the_current_running_channel_does_not_support_manual"))
             return false
         }

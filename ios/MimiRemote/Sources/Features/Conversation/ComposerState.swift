@@ -39,6 +39,21 @@ enum ComposerDraftScopeKey: Hashable {
 
 }
 
+struct ManualSkillInputRequest: Identifiable {
+    struct Target: Equatable {
+        let selection: SessionSelectionLease
+        let runtimeProvider: String
+        let cwd: String?
+    }
+
+    let id = UUID()
+    let target: Target
+
+    func accepts(_ current: Target?, presentedID: UUID?) -> Bool {
+        id == presentedID && target == current
+    }
+}
+
 struct ComposerTransientSelectionCheckpoint {
     let instanceID: UUID
     let scopeRevision: UInt64
@@ -305,10 +320,13 @@ enum DefaultModelPreferences {
     /// 默认值是本机偏好，不跟随 Host 或会话保存；只有“没有会话快照”时才会被 Composer 使用。
     static func options(
         for runtimeProvider: String,
-        allOptions: [CodexAppServerModelOption]
+        allOptions: [CodexAppServerModelOption],
+        session: AgentSession? = nil
     ) -> [CodexAppServerModelOption] {
         let runtime = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         let available = CodexAppServerModelOption.visibleOptions(for: runtime, in: allOptions)
+        // ACP 会话的实际档位可能与账号目录不同。选择器与提交校验必须使用同一份会话能力。
+        if runtime == "agy", let model = session?.agyModel { return available.map(model.menuOption) }
         guard available.isEmpty else {
             return available
         }
@@ -1205,6 +1223,40 @@ struct ComposerState {
 
     mutating func addAttachment(_ input: CodexAppServerUserInput) {
         attachments.append(input)
+    }
+
+    mutating func addManualSkill(_ input: CodexAppServerUserInput) {
+        guard case .skill = input, !attachments.contains(input) else { return }
+        addAttachment(input)
+    }
+
+    func skillAttachmentIndex(for skill: SkillCapability, requiresExactName: Bool) -> Int? {
+        attachments.firstIndex { input in
+            guard case .skill(let name, let path) = input else { return false }
+            return skill.matchesAttachment(name: name, path: path, requiresExactName: requiresExactName)
+        }
+    }
+
+    func selectedSkillPaths(in catalog: [SkillCapability], requiresExactName: Bool) -> Set<String> {
+        // 选择面板按路径标记行。Claude 先核对名称，避免手填项勾选同路径的另一条命令。
+        Set(catalog.compactMap { skill -> String? in
+            guard skillAttachmentIndex(for: skill, requiresExactName: requiresExactName) != nil else { return nil }
+            return skill.path
+        })
+    }
+
+    func selectedSkillCount(requiresExactName: Bool) -> Int {
+        if requiresExactName {
+            let skills = attachments.filter { input in
+                if case .skill = input { return true }
+                return false
+            }
+            return Set(skills).count
+        }
+        return Set(attachments.compactMap { input -> String? in
+            guard case .skill(_, let path) = input else { return nil }
+            return path
+        }).count
     }
 
     mutating func removeAttachment(id: CodexAppServerUserInput.ID) {

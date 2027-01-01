@@ -29,6 +29,7 @@ export interface FakeStoredSession {
 export interface FakeAgyBehavior {
   sessions?: FakeStoredSession[];
   sessionCapabilities?: (appDataDirName: string) => Record<string, unknown> | undefined;
+  onFork?: (session: FakeStoredSession) => "disconnect" | "unsupported" | undefined;
   onResume?: (session: FakeStoredSession) =>
     | { result: object }
     | { error: { code: number; message: string } }
@@ -36,12 +37,16 @@ export interface FakeAgyBehavior {
     | "disconnectAfterReply";
   commands?: AcpAvailableCommand[];
   beforeListReply?: (appDataDirName: string) => Promise<void>;
+  listPage?: (cursor: unknown) => { sessions: AcpSessionSummary[]; nextCursor?: string };
+  onConfigSet?: (session: FakeStoredSession, configId: string, value: string) => void;
+  configOptions?: (session: FakeStoredSession) => AcpConfigOption[];
   sessionNewMeta?: () => Promise<Record<string, unknown>>;
   sessionNewError?: { code: number; message: string; data?: unknown };
   onPrompt?: (ctx: {
     session: FakeStoredSession;
     prompt: AcpContentBlock[];
     emitUpdate: (update: AcpSessionUpdate) => void;
+    elicit: (params: Record<string, unknown>) => Promise<unknown>;
     requestPermission: (
       toolCall: { toolCallId: string; title?: string; kind?: string; rawInput?: Record<string, unknown> },
       options: AcpPermissionOption[],
@@ -91,6 +96,19 @@ const DEFAULT_CONFIG_OPTIONS: AcpConfigOption[] = [
   },
 ];
 
+function currentOptions(session: FakeStoredSession): AcpConfigOption[] {
+  const options = structuredClone(DEFAULT_CONFIG_OPTIONS);
+  for (const option of options) {
+    if (option.id === "model") option.currentValue = session.model;
+    if (option.id === "mode") option.currentValue = session.modeId;
+    if (option.id === "thought_level") {
+      option.currentValue = session.thoughtLevel;
+      if (session.model === "gemini-4-hydrogen") option.options?.push({ value: "xhigh", name: "Extra" });
+    }
+  }
+  return session.model === "gemini-pro-orchestrator" ? options.filter((o) => o.id !== "thought_level") : options;
+}
+
 const DEFAULT_AVAILABLE_MODELS = [
   { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
@@ -116,6 +134,14 @@ const DEFAULT_COMMANDS: AcpAvailableCommand[] = [
 
 export class FakeAgyWorld {
   readonly sessions = new Map<string, FakeStoredSession>();
+  // 合成会话只应看到本场景的持有者。真实主机的进程数量和并行构建不能影响回合时序。
+  readonly holders = new Map<string, number>();
+  readonly holderChecks: Array<{ sessionId: string; fresh: boolean }> = [];
+  readonly findExternalHolderPid = async (sessionId: string, own: ReadonlySet<number>, opts?: { bypassCache?: boolean }) => {
+    this.holderChecks.push({ sessionId, fresh: opts?.bypassCache === true });
+    const pid = this.holders.get(sessionId);
+    return pid && !own.has(pid) ? pid : null;
+  };
   readonly calls: Array<{ appDataDirName: string; method: string; params: Record<string, unknown> }> = [];
   readonly spawns: SpawnAgyAcpOptions[] = [];
   readonly initializePayloads: Array<Record<string, unknown>> = [];
@@ -212,7 +238,7 @@ export class FakeAgyWorld {
               updatedAt: s.updatedAt,
             }));
           await this.behavior.beforeListReply?.(currentAppDataDir);
-          sendFrame({ jsonrpc: "2.0", id, result: { sessions: summaries } });
+          sendFrame({ jsonrpc: "2.0", id, result: this.behavior.listPage?.(params.cursor) ?? { sessions: summaries } });
           return;
         }
 
@@ -250,7 +276,7 @@ export class FakeAgyWorld {
                   { id: "plan", name: "Plan" },
                 ],
               },
-              configOptions: structuredClone(DEFAULT_CONFIG_OPTIONS),
+              configOptions: (this.behavior.configOptions ?? currentOptions)(stored),
               ...(meta ? { _meta: meta } : {}),
             },
           });
@@ -265,6 +291,25 @@ export class FakeAgyWorld {
               size: 1_048_576,
             });
           });
+          return;
+        }
+
+        case "session/fork": {
+          const source = this.sessions.get(String(params.sessionId));
+          if (!source) {
+            sendFrame({ jsonrpc: "2.0", id, error: { code: -32002, message: "Session not found" } });
+            return;
+          }
+          const failure = this.behavior.onFork?.(source);
+          if (failure === "unsupported") {
+            sendFrame({ jsonrpc: "2.0", id, error: { code: -32601, message: "Unknown method" } });
+            return;
+          }
+          const sessionId = `fake-agy-session-${this.nextSessionNum++}`;
+          const stored = { ...structuredClone(source), sessionId, cwd: String(params.cwd) };
+          this.sessions.set(sessionId, stored);
+          if (failure === "disconnect") stdout.end();
+          else sendFrame({ jsonrpc: "2.0", id, result: { sessionId, configOptions: currentOptions(stored) } });
           return;
         }
 
@@ -293,7 +338,7 @@ export class FakeAgyWorld {
               sessionId,
               models: { availableModels: DEFAULT_AVAILABLE_MODELS, currentModelId: `${stored.model}-${stored.thoughtLevel}` },
               modes: { currentModeId: stored.modeId, availableModes: [] },
-              configOptions: structuredClone(DEFAULT_CONFIG_OPTIONS),
+              configOptions: (this.behavior.configOptions ?? currentOptions)(stored),
             },
           });
           for (const trailing of stored.postLoadReplayUpdates ?? []) {
@@ -322,8 +367,10 @@ export class FakeAgyWorld {
           if (stored) {
             if (configId === "model") stored.model = value;
             if (configId === "thought_level") stored.thoughtLevel = value;
+            this.behavior.onConfigSet?.(stored, configId, value);
           }
-          sendFrame({ jsonrpc: "2.0", id, result: { configOptions: structuredClone(DEFAULT_CONFIG_OPTIONS) } });
+          const configOptions = stored ? (this.behavior.configOptions ?? currentOptions)(stored) : [];
+          sendFrame({ jsonrpc: "2.0", id, result: { configOptions } });
           return;
         }
 
@@ -367,6 +414,13 @@ export class FakeAgyWorld {
             emitUpdate(sessionId, update);
           };
 
+          const elicit = (params: Record<string, unknown>) => {
+            const reqId = `acp-form-${++this.nextServerReqId}`;
+            return new Promise<unknown>((resolve) => {
+              pendingServerReqs.set(reqId, resolve);
+              sendFrame({ jsonrpc: "2.0", id: reqId, method: "elicitation/create", params: { sessionId, ...params } });
+            });
+          };
           const requestPermission = (
             toolCall: { toolCallId: string; title?: string; kind?: string; rawInput?: Record<string, unknown> },
             permOptions: AcpPermissionOption[],
@@ -391,6 +445,7 @@ export class FakeAgyWorld {
                 prompt,
                 emitUpdate: recordAndEmit,
                 requestPermission,
+                elicit,
                 signal: abort.signal,
               });
             } else {

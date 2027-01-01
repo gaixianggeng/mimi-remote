@@ -3246,6 +3246,96 @@
         }
       }
     },
+    "ui.agy_form_characters": {
+      "comment": "Input constraints for an Antigravity question.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Characters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "字符数"
+          }
+        }
+      }
+    },
+    "ui.agy_form_integer": {
+      "comment": "Input constraints for an Antigravity question.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Whole number"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "整数"
+          }
+        }
+      }
+    },
+    "ui.agy_form_number": {
+      "comment": "Input constraints for an Antigravity question.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Number"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字"
+          }
+        }
+      }
+    },
+    "ui.agy_form_optional": {
+      "comment": "Input constraints for an Antigravity question.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选填"
+          }
+        }
+      }
+    },
+    "ui.agy_form_required": {
+      "comment": "Input constraints for an Antigravity question.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Required"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必填"
+          }
+        }
+      }
+    },
     "ui.ai_usage": {
       "comment": "Settings section title grouping account usage for supported AI runtimes.",
       "extractionState": "stale",
@@ -20969,23 +21059,6 @@
         }
       }
     },
-    "ui.has_been_called_with_this_round": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Called during this turn"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已在本回合调用"
-          }
-        }
-      }
-    },
     "ui.headless_no_quota_percentage_yet": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -28064,6 +28137,40 @@
         }
       }
     },
+    "ui.mcp_always_permission_notice": {
+      "comment": "Clarifies the scope of a persistent grant before confirmation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex saves this choice on your computer. Future sessions may use this tool without asking again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 会在电脑上保存此选择，后续会话调用此工具时也可能不再询问。"
+          }
+        }
+      }
+    },
+    "ui.mcp_more_permissions": {
+      "comment": "Secondary MCP permission choices.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More permission options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多授权选项"
+          }
+        }
+      }
+    },
     "ui.mcp_server_not_found": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -28112,6 +28219,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "MCP 服务请求补充信息"
+          }
+        }
+      }
+    },
+    "ui.mcp_session_permission_notice": {
+      "comment": "Clarifies the scope of a session grant before confirmation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Further calls to this tool in this session won’t ask again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本会话后续调用此工具时，无需再确认。"
           }
         }
       }
@@ -31185,13 +31309,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Once selected, it will be sent with the message as a structured capability."
+            "value": "Sent with your message"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "选择后会作为结构化能力随消息发送"
+            "value": "随消息发送"
           }
         }
       }
@@ -33492,13 +33616,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "@plugin"
+            "value": "Plugins"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "@ 插件"
+            "value": "插件"
           }
         }
       }
@@ -33529,13 +33653,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld installed plugin"
+                  "value": "%lld installed"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld installed plugins"
+                  "value": "%lld installed"
                 }
               }
             }
@@ -33547,7 +33671,7 @@
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld 个已安装插件"
+                  "value": "%lld 个已安装"
                 }
               }
             }
@@ -45952,7 +46076,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shortcut phrase"
+            "value": "Phrases"
           }
         },
         "zh-Hans": {
@@ -46204,6 +46328,40 @@
         }
       }
     },
+    "ui.skill_attachment": {
+      "comment": "Fallback for a skill attached to a message, regardless of execution status.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能附件"
+          }
+        }
+      }
+    },
+    "ui.skill_attachment_value": {
+      "comment": "VoiceOver label for an attached skill. %@ is the display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skill attachment, %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "技能附件 %@"
+          }
+        }
+      }
+    },
     "ui.skill_name": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -46238,19 +46396,19 @@
         }
       }
     },
-    "ui.skill_value_has_been_called": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+    "ui.skill_not_listed": {
+      "comment": "The current picker does not list this attached skill. It may still be usable.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Skill %@ called"
+            "value": "Not listed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已调用 Skill %@"
+            "value": "未在列表中"
           }
         }
       }
@@ -46281,13 +46439,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld available skill"
+                  "value": "%lld available"
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld available skills"
+                  "value": "%lld available"
                 }
               }
             }
@@ -46299,7 +46457,7 @@
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld 个可用 Skill"
+                  "value": "%lld 个可用"
                 }
               }
             }
@@ -47177,6 +47335,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止 App"
+          }
+        }
+      }
+    },
+    "ui.stop_confirmation_timeout": {
+      "comment": "Shown when an interrupt has not been confirmed for the current turn.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop hasn’t been confirmed. You can try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没收到停止确认，可以重试。"
           }
         }
       }

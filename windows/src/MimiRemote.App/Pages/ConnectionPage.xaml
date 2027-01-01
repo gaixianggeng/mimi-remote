@@ -1,48 +1,110 @@
-<local:ClientPage xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:MimiRemote.App" xmlns:toolkit="using:CommunityToolkit.WinUI.Controls" x:Class="MimiRemote.App.Pages.ConnectionPage">
-    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Spacing="14" Padding="0,0,0,20">
-            <StackPanel Spacing="8">
-                <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}"/>
+<local:ClientPage x:Class="MimiRemote.App.Pages.ConnectionPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:MimiRemote.App" xmlns:core="using:MimiRemote.Core">
+    <Grid x:Name="Browser">
+        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Spacing="12" Padding="0,0,0,16">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <Button Content="配对设备" Click="Pair" Style="{StaticResource AccentButtonStyle}"/>
+                    <Button Content="刷新" Click="Refresh"/>
+                </StackPanel>
                 <ProgressBar IsIndeterminate="True" Visibility="{x:Bind ViewModel.IsBusy, Mode=OneWay}"/>
-                <InfoBar IsOpen="{x:Bind ViewModel.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Failed), Mode=OneWay}"/>
+                <InfoBar IsOpen="{x:Bind ViewModel.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Notice, Mode=OneWay}"
+                    Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Failed), Mode=OneWay}"/>
+                <Border Style="{StaticResource NativeCardStyle}" Padding="16">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="{x:Bind Workspace.DeviceSummary, Mode=OneWay}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap"/>
+                        <ItemsControl ItemsSource="{x:Bind Workspace.Clients, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="core:OnlineClient">
+                                    <StackPanel Spacing="4" Padding="0,8">
+                                        <TextBlock Text="{x:Bind Name}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                                        <TextBlock Text="{x:Bind Channels}" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{x:Bind Scope}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="仅统计当前连接。App 的选择只影响会话列表。" TextWrapping="Wrap"
+                            Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                </Border>
+                <TextBlock Text="连接方式" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0"/>
+                <Button x:Name="tailcatButton" Tag="tailcat" AutomationProperties.Name="内置连接" Style="{StaticResource WorkspaceButton}" Click="SelectModule">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <FontIcon Glyph="&#xE774;" FontSize="20" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock Text="内置连接" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="{x:Bind ViewModel.ConnectionState, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        </StackPanel>
+                        <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12"/>
+                    </Grid>
+                </Button>
+                <Button x:Name="tailscaleButton" Tag="tailscale" AutomationProperties.Name="Tailscale" Style="{StaticResource WorkspaceButton}" Click="SelectModule">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <FontIcon Glyph="&#xE8D7;" FontSize="20" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock Text="Tailscale" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="{x:Bind ViewModel.TailscaleStatus, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        </StackPanel>
+                        <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12"/>
+                    </Grid>
+                </Button>
+                <Button x:Name="lanButton" Tag="lan" AutomationProperties.Name="同一局域网" Style="{StaticResource WorkspaceButton}" Click="SelectModule">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <FontIcon Glyph="&#xE701;" FontSize="20" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock Text="同一局域网" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                            <TextBlock Text="{x:Bind ViewModel.LanStatus, Mode=OneWay}" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        </StackPanel>
+                        <FontIcon Grid.Column="2" Glyph="&#xE76C;" FontSize="12"/>
+                    </Grid>
+                </Button>
             </StackPanel>
-            <toolkit:SettingsCard Header="内置连接" Description="{x:Bind ViewModel.ConnectionState, Mode=OneWay}">
-                <Button Content="{x:Bind ViewModel.ToggleTitle, Mode=OneWay}" Command="{x:Bind ViewModel.ToggleCommand}"/>
-            </toolkit:SettingsCard>
-            <toolkit:SettingsExpander IsEnabled="{x:Bind ViewModel.Relay.IsIdle, Mode=OneWay}" Header="中转服务" Description="优先直连，无法直连时通过中转连接。" IsExpanded="True">
-                <toolkit:SettingsExpander.Items>
-                    <toolkit:SettingsCard ContentAlignment="Vertical" HorizontalContentAlignment="Stretch">
-                        <StackPanel Spacing="12" Padding="0">
-                            <ComboBox Header="选择中转" SelectedIndex="{x:Bind ViewModel.Choice, Mode=TwoWay}" HorizontalAlignment="Stretch">
-                                <x:String>默认 Tailcat 自带</x:String>
-                                <x:String>自建中转</x:String>
-                                <x:String>Mimi 中转</x:String>
-                            </ComboBox>
-                            <TextBox Header="DERP Map HTTPS 地址" Text="{x:Bind ViewModel.Address, Mode=TwoWay}" Visibility="{x:Bind ViewModel.Custom, Mode=OneWay}" PlaceholderText="https://relay.example.com/derpmap.json"/>
-                            <TextBlock Text="Mimi 中转：已开通的手机会自动切换，没开通的继续走免费线路。" TextWrapping="Wrap"/>
-                            <Button Content="应用中转设置" Command="{x:Bind ViewModel.ApplyRelayCommand}"/>
-                        </StackPanel>
-                    </toolkit:SettingsCard>
-                </toolkit:SettingsExpander.Items>
-            </toolkit:SettingsExpander>
-            <InfoBar IsOpen="{x:Bind ViewModel.Relay.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Relay.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Relay.Failed), Mode=OneWay}"/>
-            <ProgressBar IsIndeterminate="True" Visibility="{x:Bind ViewModel.Relay.IsBusy, Mode=OneWay}"/>
-            <toolkit:SettingsExpander IsEnabled="{x:Bind ViewModel.Network.IsIdle, Mode=OneWay}" Header="其他连接方式" Description="Tailscale 需要在电脑和手机上安装并登录。" IsExpanded="True">
-                <toolkit:SettingsExpander.Items>
-                    <toolkit:SettingsCard Header="允许 Tailscale 连接">
-                        <ToggleSwitch IsOn="{x:Bind ViewModel.Tailscale, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}" AutomationProperties.Name="允许 Tailscale 连接"/>
-                    </toolkit:SettingsCard>
-                    <toolkit:SettingsCard Header="允许局域网连接">
-                        <ToggleSwitch IsOn="{x:Bind ViewModel.Lan, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}" AutomationProperties.Name="允许局域网连接"/>
-                    </toolkit:SettingsCard>
-                    <toolkit:SettingsCard ContentAlignment="Vertical" HorizontalContentAlignment="Stretch">
-                        <StackPanel Spacing="12" Padding="0">
-                            <Button Content="应用连接方式" Command="{x:Bind ViewModel.ApplyNetworkCommand}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}"/>
-                        </StackPanel>
-                    </toolkit:SettingsCard>
-                </toolkit:SettingsExpander.Items>
-            </toolkit:SettingsExpander>
-            <InfoBar IsOpen="{x:Bind ViewModel.Network.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Network.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Network.Failed), Mode=OneWay}"/>
-        </StackPanel>
-    </ScrollViewer>
+        </ScrollViewer>
+        <Border x:Name="Inspector" Grid.Column="1" Style="{StaticResource NativeCardStyle}" Padding="16" Visibility="Collapsed">
+            <Grid RowSpacing="14">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                <TextBlock x:Name="InspectorTitle" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" Margin="0,0,40,0" TextWrapping="Wrap"/>
+                <Button x:Name="CloseInspector" HorizontalAlignment="Right" Style="{StaticResource SubtleButtonStyle}"
+                    AutomationProperties.Name="关闭详情" ToolTipService.ToolTip="关闭详情 (Esc)">
+                    <FontIcon Glyph="&#xE711;" FontSize="14"/>
+                </Button>
+                <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Spacing="12">
+                        <ContentControl HorizontalContentAlignment="Stretch" x:Name="Builtin" IsEnabled="{x:Bind ViewModel.Relay.IsIdle, Mode=OneWay}">
+                            <StackPanel Spacing="12">
+                                <TextBlock Text="{x:Bind ViewModel.ConnectionState, Mode=OneWay}" TextWrapping="Wrap"/>
+                                <Button Content="{x:Bind ViewModel.ToggleTitle, Mode=OneWay}" Command="{x:Bind ViewModel.ToggleCommand}"/>
+                                <TextBlock Text="优先直连，无法直连时使用中转。" TextWrapping="Wrap"/>
+                                <ComboBox Header="选择中转" SelectedIndex="{x:Bind ViewModel.Choice, Mode=TwoWay}" HorizontalAlignment="Stretch">
+                                    <x:String>默认 Tailcat 自带</x:String>
+                                    <x:String>自建中转</x:String>
+                                    <x:String>Mimi 中转</x:String>
+                                </ComboBox>
+                                <TextBox Header="DERP Map HTTPS 地址" Text="{x:Bind ViewModel.Address, Mode=TwoWay}" Visibility="{x:Bind ViewModel.Custom, Mode=OneWay}" PlaceholderText="https://relay.example.com/derpmap.json"/>
+                                <TextBlock Text="已开通 Mimi 中转的手机会自动切换，其他手机继续走免费线路。" TextWrapping="Wrap"/>
+                                <Button Content="应用中转设置" Command="{x:Bind ViewModel.ApplyRelayCommand}"/>
+                                <InfoBar IsOpen="{x:Bind ViewModel.Relay.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Relay.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Relay.Failed), Mode=OneWay}"/>
+                                <ProgressBar IsIndeterminate="True" Visibility="{x:Bind ViewModel.Relay.IsBusy, Mode=OneWay}"/>
+                            </StackPanel>
+                        </ContentControl>
+                        <ContentControl HorizontalContentAlignment="Stretch" x:Name="Network" IsEnabled="{x:Bind ViewModel.Network.IsIdle, Mode=OneWay}">
+                            <StackPanel Spacing="12">
+                                <TextBlock x:Name="NetworkHint" TextWrapping="Wrap"/>
+                                <ToggleSwitch Header="允许 Tailscale 连接" IsOn="{x:Bind ViewModel.Tailscale, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}"/>
+                                <ToggleSwitch Header="允许局域网连接" IsOn="{x:Bind ViewModel.Lan, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}"/>
+                                <Button Content="应用连接方式" Command="{x:Bind ViewModel.ApplyNetworkCommand}" IsEnabled="{x:Bind ViewModel.NetworkAvailable, Mode=OneWay}"/>
+                                <InfoBar IsOpen="{x:Bind ViewModel.Network.NoticeOpen, Mode=TwoWay}" Message="{x:Bind ViewModel.Network.Notice, Mode=OneWay}" Severity="{x:Bind local:ClientPage.NoticeSeverity(ViewModel.Network.Failed), Mode=OneWay}"/>
+                            </StackPanel>
+                        </ContentControl>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+    </Grid>
 </local:ClientPage>

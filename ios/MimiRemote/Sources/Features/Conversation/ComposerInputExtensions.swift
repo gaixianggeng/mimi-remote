@@ -393,7 +393,24 @@ enum PhoneComposerTrailingAction: Equatable {
     case stop
 }
 
+enum PhoneTurnPresentation: Equatable {
+    case stop
+    case connecting
+    case statusRow
+
+    static func resolve(status: WebSocketStatus, readiness: ConversationReadiness?) -> Self {
+        switch status {
+        case .connected: return .stop
+        case .connecting: return .connecting
+        // 恢复会话收到回执后还需补历史，此时尚未开始订阅。真正的断线、重连和失败保留状态栏。
+        case .disconnected where readiness == .sending: return .connecting
+        default: return .statusRow
+        }
+    }
+}
+
 enum PhoneComposerPresentation {
+    static let glassActionDiameter: CGFloat = 38
     static let bottomPadding: CGFloat = 8
     static let keyboardBottomPadding: CGFloat = 6
     static let minimumBottomScreenMargin: CGFloat = 38
@@ -464,14 +481,15 @@ enum PhoneComposerPresentation {
     static func trailingAction(
         canSubmitDraft: Bool,
         isStopPrimaryAction: Bool,
-        isVoiceActive: Bool = false
+        isVoiceActive: Bool = false,
+        preparingImages: Bool = false
     ) -> PhoneComposerTrailingAction {
         // 实时转写会在录音结束前产生可发送的草稿。保留结束录音按钮直到转写完成。
         if isVoiceActive { return .voice }
         if isStopPrimaryAction {
             return .stop
         }
-        return canSubmitDraft ? .send : .voice
+        return canSubmitDraft || preparingImages ? .send : .voice
     }
 
     /// iPhone 常规输入态在占位符里带出当前工作区名，减少多工作区并行时的发错风险。
@@ -527,30 +545,44 @@ extension ComposerView {
         collapsedPhoneCardHeight - 2 * PhoneComposerPresentation.verticalInset
     }
 
+    var phoneTurnPresentation: PhoneTurnPresentation {
+        let status = sessionStore.webSocketStatus
+        let readiness = status == .disconnected
+            ? sessionStore.selectedSession.map { sessionStore.conversationReadiness(for: $0) }
+            : nil
+        return PhoneTurnPresentation.resolve(status: status, readiness: readiness)
+    }
+
     var phoneTrailingAction: PhoneComposerTrailingAction {
         PhoneComposerPresentation.trailingAction(
             canSubmitDraft: canSubmitDraft,
             isStopPrimaryAction: primaryComposerAction == .stopCurrentReply,
-            isVoiceActive: isVoiceActive
+            isVoiceActive: isVoiceActive,
+            preparingImages: isPreparingComposerImages
         )
     }
 
     func phoneTrailingActionControl(standalone: Bool) -> some View {
         let action = phoneTrailingAction
+        let transition = AnyTransition.scale(scale: 0.85).combined(with: .opacity)
         return ZStack {
             switch action {
             case .voice:
                 microphoneControlBox(standalone: standalone)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .transition(transition)
             case .stop where standalone:
-                stopCurrentReplyButton(diameter: collapsedPhoneCardHeight)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                stopCurrentReplyButton(diameter: usesPhoneGlassDock ? PhoneComposerPresentation.glassActionDiameter : collapsedPhoneCardHeight)
+                    .transition(transition)
+            case .send where usesPhoneGlassDock:
+                submitDraftButton(showLabels: false)
+                    .transition(transition)
             case .send, .stop:
                 submitControlBox()
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                    .transition(transition)
             }
         }
-        .animation(reduceMotion ? nil : composerMotionAnimation, value: action)
+        // 玻璃本身已经在回弹。旧图标应当立即消失，避免深浅相反的图标交叠。
+        .animation(reduceMotion || usesPhoneGlassDock ? nil : composerMotionAnimation, value: action)
     }
 
     func integratedPhoneComposerCard(tokens: ThemeTokens) -> some View {
@@ -561,6 +593,25 @@ extension ComposerView {
             draft: composerState,
             requiresAttention: phoneComposerNeedsAttention
         )
+        return phoneCardContents(tokens: tokens, singleLine: singleLine)
+            .tint(tokens.accent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 0, abs(measuredPhoneComposerCardHeight - height) > 0.5 {
+                    measuredPhoneComposerCardHeight = height
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func phoneCardContents(tokens: ThemeTokens, singleLine: Bool) -> some View {
+        if usesPhoneGlassDock {
+            glassPhoneComposerBox(tokens: tokens, idle: singleLine)
+        } else {
+            classicPhoneCard(tokens: tokens, singleLine: singleLine)
+        }
+    }
+
+    private func classicPhoneCard(tokens: ThemeTokens, singleLine: Bool) -> some View {
         let shape = RoundedRectangle(
             cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
@@ -614,14 +665,6 @@ extension ComposerView {
                 .padding(.leading, singleLine ? 0 : 4)
                 .padding(.bottom, singleLine ? 0 : 4)
         }
-        .tint(tokens.accent)
-        .onGeometryChange(for: CGFloat.self) { geometry in
-            geometry.size.height
-        } action: { height in
-            if height > 0, abs(measuredPhoneComposerCardHeight - height) > 0.5 {
-                measuredPhoneComposerCardHeight = height
-            }
-        }
         .animation(reduceMotion ? nil : composerMotionAnimation, value: singleLine)
     }
 
@@ -634,6 +677,10 @@ extension ComposerView {
     func addContentButton(standalone: Bool) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let anchorSize = standalone ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
+        // 保持整个按钮的命中区域，只把手机弹窗的定位框收窄到按钮顶部中点。
+        let anchor: PopoverAttachmentAnchor = usesIntegratedPhoneComposer
+            ? .rect(.rect(CGRect(x: (anchorSize - 1) / 2, y: -6, width: 1, height: 1)))
+            : .rect(.bounds)
         ZStack {
             Button {
                 showsAddContentPanel.toggle()
@@ -643,13 +690,13 @@ extension ComposerView {
                         .font(themeStore.uiFont(size: 19, weight: .medium))
                         .foregroundStyle(tokens.conversationPrimaryText)
                         .frame(width: anchorSize, height: anchorSize)
-                        .modifier(
-                            composerCardSurfaceModifier(
-                                shape: Circle(),
-                                tokens: tokens,
-                                ignoresVoiceAccentBorder: true
-                            )
-                        )
+                        .background {
+                            if !usesPhoneGlassDock {
+                                Color.clear.modifier(composerCardSurfaceModifier(
+                                    shape: Circle(), tokens: tokens, ignoresVoiceAccentBorder: true
+                                ))
+                            }
+                        }
                         .contentShape(Circle())
                 } else {
                     Image(systemName: "plus")
@@ -673,9 +720,16 @@ extension ComposerView {
         #if DEBUG
         .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
         #endif
-        .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
+        .popover(
+            isPresented: $showsAddContentPanel,
+            attachmentAnchor: anchor,
+            arrowEdge: .bottom
+        ) {
+            let request = composerSkillRequest
+            let manualTarget = manualSkillInputTarget
+            let skills = enabledSkillShortcuts
             AddContentPanel(
-                skillShortcuts: enabledSkillShortcuts,
+                skillShortcuts: skills,
                 pluginShortcuts: installedPluginShortcuts,
                 capabilityErrorMessage: sessionStore.capabilityErrorMessage,
                 isRefreshingCapabilities: sessionStore.isRefreshingCapabilities,
@@ -692,7 +746,7 @@ extension ComposerView {
                 showsInteractivePromptShortcut: sessionStore.appStore.allowsA2UIArtifact
                     && RuntimeFeatureSupport.appServerRuntimeProviders.contains(composerRuntimeProvider),
                 usesFloatingGlass: composerUsesFloatingGlassSurface,
-                selectedSkillPaths: selectedSkillPaths,
+                selectedSkillPaths: selectedSkillPaths(in: skills),
                 onPickFile: {
                     presentFileImporter()
                 },
@@ -703,11 +757,12 @@ extension ComposerView {
                     presentPhotoLibraryPicker()
                 },
                 onToggleSkill: { skill in
+                    guard canSelectCatalogSkill(skill, from: request) else { return }
                     toggleSkillAttachment(skill)
                 },
                 onManualAddSkill: {
                     showsAddContentPanel = false
-                    showsManualSkillInputSheet = true
+                    presentManualSkillInput(for: manualTarget)
                 },
                 onPluginShortcut: { plugin in
                     composerState.insertPluginMention(plugin.presentationName)
@@ -725,8 +780,19 @@ extension ComposerView {
                     composerState.insertShortcut(shortcut)
                     clearVoiceTransientStatus()
                     showsAddContentPanel = false
+                },
+                skillCatalog: composerClaudeSkillCatalog,
+                onRefreshSkills: {
+                    guard let request else { return }
+                    Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 }
             )
+            .background {
+                if usesIntegratedPhoneComposer {
+                    AddContentPopoverMargins()
+                        .allowsHitTesting(false)
+                }
+            }
             .environmentObject(themeStore)
             .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
             .onDisappear {
@@ -905,110 +971,15 @@ extension ComposerView {
 
     func resetPhoneComposerAfterSubmit() {
         guard usesNarrowComposerLayout else { return }
-        // takeDraftForSubmit 已清空稳定草稿；iPhone 不再移除编辑器，而是同步清空同一个
-        // UITextView 并回到一行。先清 UIKit 再失焦，防止旧正文被结束编辑回调写回。
+        // 先同步清空 UIKit 文本，避免结束编辑的回调写回旧草稿。玻璃输入栏保留原有焦点。
         composerTextExternalRevision += 1
-        composerTextSubmitBridge.resetTextAfterSubmit(to: composerState.draft)
+        composerTextSubmitBridge.resetTextAfterSubmit(to: composerState.draft, keepingFocus: usesPhoneGlassDock)
         measuredComposerTextHeight = 0
         activeSkillQuery = nil
-        if phoneKeyboardVisible != nil {
-            // iPhone 集成底栏发送后立刻收起键盘并收回单行胶囊。
-            composerTextSubmitBridge.resignFirstResponder()
+        if usesPhoneGlassDock {
+            pulsePhoneGlass(.submit)
+        } else if phoneKeyboardVisible != nil {
             isComposerTextEditing = false
-        }
-    }
-
-    @ViewBuilder
-    var attachmentStrip: some View {
-        if !composerState.attachments.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    let ids = composerState.attachmentIDs
-                    ForEach(Array(composerState.attachments.enumerated()), id: \.offset) { index, item in
-                        attachmentChip(item, id: ids[index], index: index)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    func attachmentChip(_ item: CodexAppServerUserInput, id: String, index: Int) -> some View {
-        switch item {
-        case .skill(let name, let path):
-            let capability = enabledSkillShortcuts.first { $0.path == path || $0.name == name }
-            SkillAttachmentToken(
-                metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
-                onOpen: canPreviewAttachment(item) ? { previewAttachment(item, at: index) } : nil,
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        case .image(let url, _):
-            ComposerImageAttachmentThumbnail(
-                id: id,
-                source: .dataURL(url),
-                accessibilityLabel: item.previewText,
-                canPreview: canPreviewAttachment(item),
-                onPreview: { previewAttachment(item, at: index) },
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        case .localImage(let path, _):
-            ComposerImageAttachmentThumbnail(
-                id: id,
-                source: .localPath(path),
-                accessibilityLabel: item.previewText,
-                canPreview: canPreviewAttachment(item),
-                onPreview: { previewAttachment(item, at: index) },
-                onRemove: { removeAttachment(item, at: index) }
-            )
-            .environmentObject(themeStore)
-        default:
-            HStack(spacing: 6) {
-                Button {
-                    previewAttachment(item, at: index)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: attachmentSymbol(for: item))
-                        Text(item.previewText)
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(!canPreviewAttachment(item))
-
-                Button {
-                    removeAttachment(item, at: index)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .accessibilityLabel(L10n.text("ui.remove"))
-                }
-                .buttonStyle(.plain)
-            }
-            .font(themeStore.uiFont(.caption))
-            .composerCapsule(horizontalPadding: 9)
-        }
-    }
-
-    func removeAttachment(_ item: CodexAppServerUserInput, at index: Int) {
-        composerState.removeAttachment(at: index)
-        if previewingAttachment?.id == item.id {
-            previewingAttachment = nil
-        }
-    }
-
-    @ViewBuilder
-    var attachmentErrorNotice: some View {
-        if let attachmentErrorMessage {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle")
-                Text(attachmentErrorMessage)
-                    .lineLimit(2)
-                Spacer(minLength: 0)
-            }
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(.red)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1100,6 +1071,7 @@ extension ComposerView {
                     runtimePresentation: runtimePresentation,
                     isSubmitting: sessionStore.isUserInputResponsePending(request),
                     draft: pendingUserInputDraftBinding(for: request),
+                    onCancel: { sessionStore.respondToUserInput(request, answers: nil) },
                     onSubmit: { answers in
                         sessionStore.respondToUserInput(request, answers: answers)
                     }
@@ -1250,17 +1222,25 @@ extension ComposerView {
                 }
             }
             .foregroundStyle(foreground)
-            .frame(height: 44)
+            .frame(height: usesPhoneGlassDock ? collapsedPhoneCardHeight : 44)
             .padding(.horizontal, showLabels ? 18 : 0)
-            .frame(minWidth: 44)
+            .frame(minWidth: usesPhoneGlassDock ? collapsedPhoneCardHeight : 44)
             .background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fill)
-                    .padding(4)
+                if usesPhoneGlassDock {
+                    let diameter = PhoneComposerPresentation.glassActionDiameter
+                    Circle().fill(fill).frame(width: diameter, height: diameter)
+                } else {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(fill)
+                        .padding(4)
+                }
             }
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .buttonStyle(ComposerSubmitButtonStyle(
+            reduceMotion: reduceMotion,
+            pulse: animatesPhoneGlass ? phoneComposerPulse : nil
+        ))
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!enabled)
         .accessibilityLabel(isGoalMode ? L10n.text("ui.send_target_task") : (composerState.voiceDraftNeedsReview ? L10n.text("ui.confirm_sending_voice_draft") : L10n.text("ui.send")))
@@ -1269,6 +1249,10 @@ extension ComposerView {
 
     func stopCurrentReplyButton(diameter: CGFloat = 36) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let enabled = canInterruptSelectedSession
+        let connecting = usesPhoneGlassDock && phoneTurnPresentation == .connecting
+        let hitSize = usesPhoneGlassDock ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
+        let stopping = sessionStore.isStoppingSelectedTurn
 
         return Button {
             sessionStore.interruptSelectedTurn()
@@ -1277,18 +1261,29 @@ extension ComposerView {
                 Circle()
                     .fill(tokens.primaryText)
                     .frame(width: diameter, height: diameter)
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(tokens.inputBackground)
-                    .frame(width: 11, height: 11)
+                if stopping {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(tokens.inputBackground)
+                } else if connecting {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(tokens.inputBackground)
+                } else {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(tokens.inputBackground)
+                        .frame(width: 11, height: 11)
+                }
             }
-            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .frame(minWidth: hitSize, minHeight: hitSize)
             .contentShape(Circle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .disabled(!canInterruptSelectedSession)
-        .opacity(canInterruptSelectedSession ? 1 : 0.52)
-        .accessibilityLabel(L10n.text("ui.stop_current_reply"))
-        .accessibilityHint(L10n.text("ui.stop_current_reply_hint"))
+        .disabled(!enabled)
+        .opacity(enabled || stopping ? 1 : 0.52)
+        .accessibilityLabel(stopping ? L10n.text("ui.stopping_current_reply")
+            : L10n.text(connecting ? "ui.connecting" : "ui.stop_current_reply"))
+        .accessibilityHint(stopping || connecting ? "" : L10n.text("ui.stop_current_reply_hint"))
         .accessibilityIdentifier("composer.stopCurrentReply")
     }
 
@@ -1406,7 +1401,7 @@ extension ComposerView {
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {
         case .system:
-            design = .default
+            return base
         case .rounded:
             design = .rounded
         case .serif:
@@ -1854,6 +1849,11 @@ extension ComposerView {
 
     func presentPhotoLibraryPicker() {
         let targetScope = activeComposerDraftScope
+        guard !sessionStore.photoPreparations.isPreparing(targetScope) else {
+            showsAddContentPanel = false
+            sessionStore.photoPreparations.showWaitHint(for: targetScope)
+            return
+        }
         guard targetScope != .none else {
             attachmentErrorMessage = L10n.text("ui.select_a_workspace_before_adding_files")
             showsAddContentPanel = false
@@ -1868,13 +1868,19 @@ extension ComposerView {
 
         pendingAddContentAction = .photos(
             targetScope: targetScope,
-            selectionLimit: availableCount
+            selectionLimit: availableCount,
+            host: sessionStore.appStore.activeHostScope
         )
         showsAddContentPanel = false
     }
 
     func presentCameraAttachmentPicker() {
         let targetScope = activeComposerDraftScope
+        guard !sessionStore.photoPreparations.isPreparing(targetScope) else {
+            showsAddContentPanel = false
+            sessionStore.photoPreparations.showWaitHint(for: targetScope)
+            return
+        }
         guard targetScope != .none else {
             attachmentErrorMessage = L10n.text("ui.select_a_workspace_before_adding_files")
             showsAddContentPanel = false
@@ -1886,7 +1892,7 @@ extension ComposerView {
             return
         }
 
-        pendingAddContentAction = .camera(targetScope: targetScope)
+        pendingAddContentAction = .camera(targetScope: targetScope, host: sessionStore.appStore.activeHostScope)
         showsAddContentPanel = false
     }
 

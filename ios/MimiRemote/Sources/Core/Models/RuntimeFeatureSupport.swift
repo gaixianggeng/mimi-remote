@@ -68,6 +68,14 @@ enum RuntimeFeatureSupport {
             && steerProviders.contains(CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider))
     }
 
+    static func agyDuplicateAvailable(in config: CodexAppServerConfigResponse) -> Bool {
+        config.channels.contains { channel in
+            let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(channel.runtimeID ?? channel.id)
+            return provider == "agy" && channel.enabled != false && channel.gatewayAvailable
+                && channel.methods?.contains("thread/fork") == true
+        }
+    }
+
     static func requiresDeepSeekFullAccess(_ options: CodexAppServerTurnOptions) -> Bool {
         // 继承既有线程设置不改变权限；显式只读/工作区档位必须拒绝，不能自动提升。
         isDeepSeek(options.runtimeProvider)

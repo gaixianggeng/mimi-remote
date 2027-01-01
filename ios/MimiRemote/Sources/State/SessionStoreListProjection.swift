@@ -369,6 +369,7 @@ extension SessionStore {
                 && sessionsByID[item.id]?.hasInferredNotificationDirectory == true
         )
         projected.piModel = item.piModel
+        projected.agyModel = item.agyModel
         projected.codexReceipt = item.codexReceipt
         projected.codexPageNotices = item.codexPageNotices
         projected.codexPageReplacedRevisions = item.codexPageReplacedRevisions

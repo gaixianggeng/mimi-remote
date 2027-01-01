@@ -88,6 +88,7 @@ final class SessionStore: ObservableObject {
     @Published var sessions: [AgentSession] = [] {
         didSet {
             rebuildSessionIndexes()
+            reconcilePendingTurnInterrupts()
             synchronizeCarStatusSnapshot()
         }
     }
@@ -224,6 +225,7 @@ final class SessionStore: ObservableObject {
     @Published var preserveThreadPermissionRuntimeProviders: Set<String> = ["codex", "agy"]
     /// 通道声明了 turn/steer 的 Runtime，与可用性一起刷新；引导入口只对这些 Runtime 开放（#1172）。
     @Published var turnSteerRuntimeProviders: Set<String> = ["codex", "claude"]
+    @Published var agyDuplicateAvailable = false
     @Published var accountRateLimitsByRuntime: [String: RateLimitSummary] = [:]
     /// 账号维度的累计用量。与活动历史分开保存：服务端可以给出 lifetime 却不给日粒度历史。
     @Published var accountTokenUsage: AccountTokenUsageSnapshot?
@@ -240,6 +242,9 @@ final class SessionStore: ObservableObject {
     @Published var capabilityList: CapabilityListResponse?
     @Published var isRefreshingCapabilities = false
     @Published var capabilityErrorMessage: String?
+    var capabilityListOrigin: CapabilityListOrigin?
+    var capabilityRefreshRequest: CapabilityRefreshRequest?
+    @Published var claudeSkillCatalogs: [ConversationSkillCatalogKey: ConversationSkillCatalog] = [:]
     /// Claude 会话 `/` 菜单的命令目录，按主机、工作区与执行边界分开缓存（#765）。
     @Published var claudeSlashCommandCatalogs: [ClaudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogState] = [:]
     @Published var isCreatingWorktree = false
@@ -408,6 +413,7 @@ final class SessionStore: ObservableObject {
     let sessionIndexDiskCacheSleep: (UInt64) async throws -> Void
     // 文件上传任务跨 ComposerView 重建持续存在，避免旋转、Split View 或切会话时丢失进度。
     let fileUploadStore: FileUploadStore
+    let photoPreparations = ComposerPhotoPreparations()
     // 草稿跟随 SessionStore 生命周期，避免窗口 resize 或详情页重建时随 ComposerView 的 @State 一起丢失。
     // 不使用 @Published，防止每次键入都触发整个工作台刷新。
     var composerDraftCache = ComposerDraftCache()
@@ -448,6 +454,7 @@ final class SessionStore: ObservableObject {
 
     func clearFileUploadsForConnectionChange() {
         fileUploadStore.cancelAll()
+        photoPreparations.cancelAll()
         latestFileUploadCompletion = nil
         clearAllA2UIArtifacts()
     }
@@ -583,7 +590,13 @@ final class SessionStore: ObservableObject {
     var lastSeenEventSeqBySessionID: [SessionID: EventSequence] = [:]
     var historySnapshotSeqBySessionID: [SessionID: EventSequence] = [:]
     var historyReplayBoundaryBySessionID: [SessionID: HistoryReplayBoundary] = [:]
-    var runtimeEventFlushTasks: [HostSessionLease: Task<Void, Never>] = [:]
+    struct PendingTurnInterrupt {
+        let turnID: TurnID
+        let timeout: Task<Void, Never>
+    }
+    @Published var pendingTurnInterrupts: [HostSessionLease: PendingTurnInterrupt] = [:]
+    var interruptConfirmationTimeout: Duration = .seconds(20)
+    var runtimeEventFlushTasks: [HostSessionLease: ScheduledRuntimeEventFlush] = [:]
     var resumingTurnSelection: SessionSelectionLease?
     /// 记录每个会话当前一次恢复/重开等待的起始时间，供尾部状态行在超过防闪宽限期后如实切换提示。
     @Published var resumingTurnStartedAtBySessionID: [SessionID: Date] = [:]

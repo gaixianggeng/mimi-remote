@@ -188,7 +188,9 @@ extension SessionStore {
             ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         let candidateOptions: [CodexAppServerModelOption]
         if let targetRuntimeProvider {
-            candidateOptions = DefaultModelPreferences.options(for: targetRuntimeProvider, allOptions: appServerModelOptions)
+            candidateOptions = DefaultModelPreferences.options(
+                for: targetRuntimeProvider, allOptions: appServerModelOptions, session: session
+            )
         } else {
             // 没有关联会话且未指定助手的入口，沿用聚合目录给出的默认助手。
             let visible = appServerModelOptions.filter { !$0.hidden }

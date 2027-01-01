@@ -693,7 +693,10 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock { modelOptionsCallCountStorage }
     }
     private var modelOptionsCallCountStorage = 0
-    private(set) var requestedRateLimitProviders: [String] = []
+    private var requestedRateLimitProvidersStorage: [String] = []
+    var requestedRateLimitProviders: [String] {
+        requestLogLock.withLock { requestedRateLimitProvidersStorage }
+    }
 
     init(
         projects: [AgentProject],
@@ -889,7 +892,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func refreshRateLimit(runtimeProvider: String) async throws -> RateLimitSummary? {
-        requestedRateLimitProviders.append(runtimeProvider)
+        requestLogLock.withLock { requestedRateLimitProvidersStorage.append(runtimeProvider) }
         if let rateLimitHandler {
             return try await rateLimitHandler(runtimeProvider)
         }

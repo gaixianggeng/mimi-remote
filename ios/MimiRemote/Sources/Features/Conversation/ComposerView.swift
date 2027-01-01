@@ -17,6 +17,8 @@ enum VoiceTranscriptionDefaults {
 private struct ComposerModelObservation: Equatable {
     let menuOptions: [CodexAppServerModelOption]
     let sessionSelection: HarnessModelSelection?
+    let sessionID: SessionID?
+    let agyModel: AgySessionModel?
 }
 
 /// 合并观察当前草稿/会话的 Runtime 与工作目录：原地切换草稿项目或助手时，
@@ -57,7 +59,7 @@ struct ComposerView: View {
     @State var showsAddContentPanel = false
     @State var showsSkillPicker = false
     @State var showsModelGridPicker = false
-    @State var showsManualSkillInputSheet = false
+    @State var manualSkillInputRequest: ManualSkillInputRequest?
     @State var showsAdvancedOptionsSheet = false
     @State var previewingAttachment: CodexAppServerUserInput?
     @State var goalEditor: ThreadGoalEditorDraft?
@@ -73,6 +75,7 @@ struct ComposerView: View {
     @State var activeVoiceTranscriptionContext: VoiceTranscriptionContext?
     @State var retryableVoiceTranscription: RetryableVoiceTranscription?
     @State var measuredComposerTextHeight: CGFloat = 0
+    @State var phoneComposerPulse = PhoneComposerPulse()
     @State var measuredPhoneComposerCardHeight: CGFloat = 0
     @State var isComposerTextComposing = false
     @State var isComposerTextEditing = false
@@ -150,6 +153,7 @@ struct ComposerView: View {
             resetFollowUpDeliveryToDefault()
         }
         .onChange(of: sessionStore.appStore.activeHostScope) { _, _ in
+            cameraAttachmentAccessIssue = nil
             resetFollowUpDeliveryToDefault()
         }
         .onChange(of: sessionStore.latestCompletedComposerModeReset) { _, event in
@@ -248,6 +252,7 @@ struct ComposerView: View {
             voiceErrorMessage
             voiceNoticeMessage
             attachmentErrorNotice
+            ComposerPhotoProgress(preparations: sessionStore.photoPreparations, scope: activeComposerDraftScope)
             contextWindowNoticeBox()
             FileUploadJobsStrip(store: sessionStore.fileUploadStore, scope: activeComposerDraftScope)
                 .environmentObject(themeStore)
@@ -269,9 +274,15 @@ struct ComposerView: View {
     /// 输入区发起的弹窗、全屏相机、文件选择和确认框。
     func composerPresentations(_ content: AnyView) -> some View {
         content
-        .sheet(isPresented: $showsManualSkillInputSheet) {
+        .onChange(of: manualSkillInputTarget) { _, target in
+            if let request = manualSkillInputRequest, request.target != target {
+                manualSkillInputRequest = nil
+            }
+        }
+        .sheet(item: $manualSkillInputRequest) { request in
             ManualSkillInputSheet { input in
-                composerState.addAttachment(input)
+                guard request.accepts(manualSkillInputTarget, presentedID: manualSkillInputRequest?.id) else { return }
+                composerState.addManualSkill(input)
             }
         }
         .sheet(isPresented: $showsAdvancedOptionsSheet) {
@@ -296,6 +307,7 @@ struct ComposerView: View {
                 presentation: presentation,
                 isSubmitting: sessionStore.isUserInputResponsePending(presentation.request),
                 draft: pendingUserInputDraftBinding(for: presentation.request),
+                onCancel: { sessionStore.respondToUserInput(presentation.request, answers: nil) },
                 onSubmit: { answers in
                     sessionStore.respondToUserInput(presentation.request, answers: answers)
                 }
@@ -331,7 +343,9 @@ struct ComposerView: View {
         }
         .sheet(item: $photoLibraryPickerRequest) { request in
             PhotoLibraryPicker(selectionLimit: request.selectionLimit) { results in
+                guard photoLibraryPickerRequest?.id == request.id else { return }
                 photoLibraryPickerRequest = nil
+                guard request.host == sessionStore.appStore.activeHostScope else { return }
                 guard !results.isEmpty else {
                     return
                 }
@@ -341,6 +355,11 @@ struct ComposerView: View {
         }
         .fullScreenCover(item: $cameraAttachmentPickerRequest) { request in
             CameraAttachmentPicker { result in
+                guard cameraAttachmentPickerRequest?.id == request.id else { return }
+                guard request.host == sessionStore.appStore.activeHostScope else {
+                    cameraAttachmentPickerRequest = nil
+                    return
+                }
                 handleCameraAttachmentCapture(result, targetScope: request.targetScope)
             }
             .ignoresSafeArea()
@@ -448,7 +467,9 @@ struct ComposerView: View {
     func composerDraftObservers(_ content: AnyView) -> some View {
         let modelObservation = ComposerModelObservation(
             menuOptions: modelOptionsForMenu,
-            sessionSelection: sessionStore.selectedSession?.harnessModelSelection
+            sessionSelection: sessionStore.selectedSession?.harnessModelSelection,
+            sessionID: sessionStore.selectedSessionID,
+            agyModel: sessionStore.selectedSession?.agyModel
         )
         let targetObservation = ComposerTargetObservation(
             runtimeProvider: selectedSessionRuntimeProviderForModelMenu,
@@ -510,9 +531,13 @@ struct ComposerView: View {
             }
         }
         .onChange(of: modelObservation) { previous, current in
-            // 目录变化仍需校验全部模型选择；会话投影变化只刷新继承会话模型的选择。
-            guard activeComposerDraftScope == currentComposerDraftScope,
-                  previous.menuOptions != current.menuOptions
+            guard activeComposerDraftScope == currentComposerDraftScope else { return }
+            if previous.sessionID == current.sessionID, let model = current.agyModel {
+                composerState.updateTurnOptions {
+                    model.synchronize(&$0, previous: previous.agyModel, catalog: current.menuOptions)
+                }
+            }
+            guard previous.menuOptions != current.menuOptions
                     || composerState.turnOptions.harnessComposerModelSource == .session
             else {
                 return
@@ -555,6 +580,10 @@ struct ComposerView: View {
 
     @discardableResult
     func submitDraft() -> Bool {
+        guard !sessionStore.photoPreparations.isPreparing(activeComposerDraftScope) else {
+            sessionStore.photoPreparations.showWaitHint(for: activeComposerDraftScope)
+            return false
+        }
         let runtimeProvider = selectedSessionRuntimeProviderForModelMenu ?? composerState.turnOptions.runtimeProvider
         if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) || RuntimeFeatureSupport.isPi(runtimeProvider),
            activeComposerDraftScope == currentComposerDraftScope,
@@ -578,10 +607,9 @@ struct ComposerView: View {
             attachmentErrorMessage = L10n.text("ui.wait_for_image_processing_to_complete")
             return false
         }
-        let pendingPayload = CodexAppServerTurnPayload(
-            input: CodexAppServerTurnPayload.defaultInput(for: composerState.draft) + composerState.attachments
-        )
-        guard pendingPayload.encodedAppServerInputByteCount <= CodexAppServerTurnPayload.maximumEncodedInputBytes else {
+        guard CodexAppServerTurnPayload.fitsInputLimit(
+            prompt: composerState.draft, attachments: composerState.attachments
+        ) else {
             attachmentErrorMessage = L10n.text("ui.message_attachments_are_too_large")
             return false
         }
@@ -803,19 +831,6 @@ struct ComposerView: View {
         sessionStore.saveComposerSendMode(mode, for: scope)
     }
 
-    func restoreComposerModelSelection(for scope: ComposerDraftScopeKey) {
-        if let snapshot = sessionStore.composerModelSelection(for: scope) {
-            composerState.restoreModelSelectionSnapshot(snapshot)
-            return
-        }
-
-        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu
-            ?? normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider)
-        composerState.updateTurnOptions { options in
-            applyPreferredDefaultModel(runtimeProvider: runtimeProvider, to: &options)
-        }
-    }
-
     func restoreComposerPermissionSelection(for scope: ComposerDraftScopeKey) {
         let snapshot = sessionStore.restoredComposerPermissionSelection(
             for: scope,
@@ -830,7 +845,9 @@ struct ComposerView: View {
     }
 
     func resetComposerSendModeAfterSubmit(submittedMode: CodexAppServerTurnOptions.CollaborationMode?) {
-        composerState.resetSendModeAfterSubmit()
+        if composerState.sendMode != .standard {
+            composerState.resetSendModeAfterSubmit()
+        }
         collaborationModeSyncBaselineRevision = sendModeChoiceRevision
         persistComposerSendMode(.standard, for: activeComposerDraftScope)
         suppressSubmittedCollaborationMode(submittedMode, for: activeComposerDraftScope)
@@ -912,23 +929,22 @@ struct ComposerView: View {
     }
 
     var canSubmitDraft: Bool {
-        if composerState.isGoalModeSelected {
-            return canSubmitGoalDraft
-        }
-        return sessionStore.canSendInSelectedSession
-            && hasComposerContentForSubmit
-            && !sessionStore.isLoading
-            && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+        canSubmitDraft(hasText: hasNonWhitespaceComposerTextForSubmit)
     }
 
-    var canSubmitGoalDraft: Bool {
-        sessionStore.canSendInSelectedSession
-            && hasNonWhitespaceComposerTextForSubmit
+    private func canSubmitDraft(hasText: Bool) -> Bool {
+        let goal = composerState.isGoalModeSelected
+        return (hasText || (!goal && !composerState.attachments.isEmpty))
             && !sessionStore.isLoading
-            && !sessionStore.isUpdatingThreadGoal
+            && (!goal || !sessionStore.isUpdatingThreadGoal)
+            && sessionStore.canSendInSelectedSession
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+            && !isPreparingComposerImages
+    }
+
+    private func phoneEditorBeganInput() {
+        guard composerState.attachments.isEmpty, !isVoiceActive, canSubmitDraft(hasText: true) else { return }
+        pulsePhoneGlass(.entry)
     }
 
     var hasNonWhitespaceComposerTextForSubmit: Bool {
@@ -1110,31 +1126,6 @@ struct ComposerView: View {
         voiceInput.isRecording || voiceInput.isPreparing || isVoicePressActive || isVoiceTranscribing
     }
 
-    var showsTurnStopButton: Bool {
-        guard let session = sessionStore.selectedSession else {
-            return false
-        }
-        // 显示状态只跟 active turn 绑定。短暂断线时保持“停止”外观但禁用，
-        // 避免错误切回发送按钮，让用户误以为当前回复已经结束。
-        return session.isRunning &&
-            session.activeTurnID != nil &&
-            sessionStore.canControlSession(session)
-    }
-
-    var primaryComposerAction: ComposerPrimaryAction {
-        ComposerPrimaryAction.resolve(
-            canSubmitDraft: canSubmitDraft,
-            canStopCurrentReply: showsTurnStopButton
-        )
-    }
-
-    var canInterruptSelectedSession: Bool {
-        guard showsTurnStopButton else {
-            return false
-        }
-        return sessionStore.webSocketStatus == .connected
-    }
-
     func syncGoalStatusBarExpansion(from previousGoal: ThreadGoal?, to goal: ThreadGoal?) {
         guard let goal else {
             isGoalStatusExpanded = false
@@ -1174,10 +1165,9 @@ struct ComposerView: View {
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             composerTextArea(tokens: tokens, singleLine: singleLine)
-            voiceReviewNotice
+            if !usesPhoneGlassDock { voiceReviewNotice }
         }
-        // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
-        .padding(.horizontal, singleLine ? 2 : PhoneComposerPresentation.expandedTextInset)
+        .padding(.horizontal, singleLine || usesPhoneGlassDock ? 2 : PhoneComposerPresentation.expandedTextInset)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
@@ -1306,6 +1296,7 @@ struct ComposerView: View {
                 onSkillAutocompleteDismiss: {
                     activeSkillQuery = nil
                 },
+                onFirstVisibleInput: animatesPhoneGlass ? phoneEditorBeganInput : nil,
                 onPasteImages: composerPasteImagesHandler,
                 onEditingStateChange: { editing in
                     if phoneKeyboardVisible == nil { onPadEditingChange?(editing) }
@@ -1333,11 +1324,11 @@ struct ComposerView: View {
                 // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
                 ComposerPromptLabel(
                     prompt: resolvedComposerPlaceholderText,
-                    allowsShortPrompt: singleLine && showsCollapsedPermissionWarning
+                    allowsShortPrompt: usesPhoneGlassDock || (singleLine && showsCollapsedPermissionWarning)
                 )
                     .font(themeStore.uiFont(size: composerInputSize))
                     .foregroundStyle(tokens.conversationTertiaryText)
-                    .lineLimit(singleLine ? 1 : nil)
+                    .lineLimit(singleLine || usesPhoneGlassDock ? 1 : nil)
                     .truncationMode(.tail)
                     .padding(.top, topInset)
                     .allowsHitTesting(false)
@@ -1457,8 +1448,7 @@ struct ComposerView: View {
     }
 
     var composerOptionsMenu: some View {
-        // 「选项」只管这条消息怎么跑：计划 / 目标，窄档再收进权限、投递方式和上下文（#835）。
-        // 模型固定在主工具栏；Skill 在中、宽档平铺，窄档进「+」。
+        // 三段式输入栏把模型、权限和上下文放在同一个菜单，避免占用第二排。
         Menu {
             if composerTurnSettingsPolicy == .unavailable {
                 Section {
@@ -1474,6 +1464,7 @@ struct ComposerView: View {
             }
 
             if composerTurnSettingsPolicy.allowsTurnSettingsEditing {
+                if usesPhoneGlassDock { phoneModelMenuItem }
                 if developerModeEnabled {
                     Button {
                         showsAdvancedOptionsSheet = true
@@ -1502,11 +1493,10 @@ struct ComposerView: View {
                 .accessibilityIdentifier("composer.mode.goal")
             }
 
-            // 窄档没有上下文行，权限按「怎么跑」的语义收进这里（#835 D3）；
-            // iPhone 标准宽度展开栏已直接外露权限胶囊，不再重复放进二级菜单。
+            // 经典展开栏已直接外露权限胶囊，不重复放进二级菜单。
             if usesNarrowComposerLayout,
                composerTurnSettingsPolicy.allowsTurnSettingsEditing,
-               !showsInlineNarrowPermissionControl {
+               !showsInlineNarrowPermissionControl || usesPhoneGlassDock {
                 Divider()
                 makePermissionMenu(presentsAsSubmenu: true)
             }
@@ -1519,12 +1509,23 @@ struct ComposerView: View {
             let selected = (composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected)
                 || composerState.isGoalModeSelected
             let tokens = themeStore.tokens(for: colorScheme)
-            Image(systemName: selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis")
-                .font(themeStore.uiFont(size: 17, weight: .semibold))
-                .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
-                .composerCircle()
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            let warning = usesPhoneGlassDock && showsCollapsedPermissionWarning
+            let symbol = selected ? (composerState.isGoalModeSelected ? "target" : "list.clipboard") : "ellipsis"
+            HStack(spacing: 2) {
+                if warning {
+                    Image(systemName: ComposerPermissionMode.fullAccess.systemImage)
+                        .foregroundStyle(permissionTint(for: .fullAccess))
+                }
+                if selected || !warning {
+                    Image(systemName: symbol)
+                        .foregroundStyle(selected ? tokens.accent : tokens.conversationSecondaryText)
+                }
+            }
+            .font(themeStore.uiFont(size: warning && selected ? 13 : 17, weight: .semibold))
+            .minimumScaleFactor(0.7)
+            .composerCircle()
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .menuOrder(usesNarrowComposerLayout && !showsInlineNarrowPermissionControl ? .fixed : .automatic)
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
@@ -1536,6 +1537,7 @@ struct ComposerView: View {
 
     var composerOptionsAccessibilityValue: String {
         var values: [String] = []
+        if usesPhoneGlassDock && showsCollapsedPermissionWarning { values.append(permissionTitle) }
         if composerTurnSettingsPolicy.allowsTurnSettingsEditing && composerState.isPlanModeSelected {
             values.append(L10n.text("ui.planning_mode"))
         } else if composerState.isGoalModeSelected {
@@ -1625,7 +1627,8 @@ struct ComposerView: View {
     }
 
     var skillPickerButton: some View {
-        Button {
+        let selectedCount = composerState.selectedSkillCount(requiresExactName: composerRuntimeProvider == "claude")
+        return Button {
             showsSkillPicker.toggle()
         } label: {
             let tokens = themeStore.tokens(for: colorScheme)
@@ -1634,32 +1637,38 @@ struct ComposerView: View {
                 Text(verbatim: "Skill")
             }
             .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
-            .foregroundStyle(selectedSkillPaths.isEmpty ? tokens.conversationPrimaryText : tokens.accent)
+            .foregroundStyle(selectedCount == 0 ? tokens.conversationPrimaryText : tokens.accent)
             .composerCapsule()
             .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.select_skill"))
-        .accessibilityValue(selectedSkillPaths.isEmpty ? L10n.text("ui.not_selected") : L10n.plural("ui.skills_selected_count", count: selectedSkillPaths.count))
+        .accessibilityValue(selectedCount == 0 ? L10n.text("ui.not_selected") : L10n.plural("ui.skills_selected_count", count: selectedCount))
         .accessibilityIdentifier("composer.skill")
         .help(L10n.text("ui.select_skill_or_type_in_the_input_box"))
         .popover(isPresented: $showsSkillPicker, arrowEdge: .bottom) {
+            let request = composerSkillRequest
+            let manualTarget = manualSkillInputTarget
+            let catalog = composerClaudeSkillCatalog
+            let skills = enabledSkillShortcuts
             SkillPickerPanel(
-                skills: enabledSkillShortcuts,
-                selectedPaths: selectedSkillPaths,
-                errorMessage: sessionStore.capabilityErrorMessage,
-                isRefreshing: sessionStore.isRefreshingCapabilities,
+                skills: skills,
+                selectedPaths: selectedSkillPaths(in: skills),
+                errorMessage: catalog == nil ? sessionStore.capabilityErrorMessage : catalog?.errorMessage,
+                isRefreshing: catalog == nil ? sessionStore.isRefreshingCapabilities : catalog?.requestID != nil,
                 onToggle: { skill in
+                    guard canSelectCatalogSkill(skill, from: request) else { return }
                     toggleSkillAttachment(skill)
                 },
                 onRefresh: {
-                    Task { await sessionStore.refreshCapabilities(forceReload: true) }
+                    guard let request else { return }
+                    Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 },
                 onManualAdd: {
                     showsSkillPicker = false
                     DispatchQueue.main.async {
-                        showsManualSkillInputSheet = true
+                        presentManualSkillInput(for: manualTarget)
                     }
                 },
                 onDone: {
@@ -1675,8 +1684,7 @@ struct ComposerView: View {
         guard RuntimeFeatureSupport.supportsSkills(for: composerRuntimeProvider) else {
             return []
         }
-        // 菜单直接消费 agentd capabilities，避免写死技能短语；排序后截断，保证菜单稳定且不拖慢 body。
-        return (sessionStore.capabilityList?.skills ?? [])
+        return sessionStore.conversationSkills(for: composerSkillRequest)
             .filter(\.enabled)
             .sorted { lhs, rhs in
                 lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
@@ -1696,15 +1704,12 @@ struct ComposerView: View {
             }
     }
 
-    var selectedSkillPaths: Set<String> {
-        Set(composerState.attachments.compactMap { item in
-            guard case .skill(_, let path) = item else { return nil }
-            return path
-        })
+    func selectedSkillPaths(in skills: [SkillCapability]) -> Set<String> {
+        composerState.selectedSkillPaths(in: skills, requiresExactName: composerRuntimeProvider == "claude")
     }
 
     func addSkillAttachment(_ skill: SkillCapability, closesPanel: Bool = true) {
-        guard !selectedSkillPaths.contains(skill.path) else {
+        guard composerState.skillAttachmentIndex(for: skill, requiresExactName: composerRuntimeProvider == "claude") == nil else {
             if closesPanel {
                 showsAddContentPanel = false
             }
@@ -1719,10 +1724,7 @@ struct ComposerView: View {
     }
 
     func toggleSkillAttachment(_ skill: SkillCapability) {
-        if let index = composerState.attachments.firstIndex(where: { item in
-            guard case .skill(_, let path) = item else { return false }
-            return path == skill.path
-        }) {
+        if let index = composerState.skillAttachmentIndex(for: skill, requiresExactName: composerRuntimeProvider == "claude") {
             composerState.removeAttachment(at: index)
             UISelectionFeedbackGenerator().selectionChanged()
         } else {

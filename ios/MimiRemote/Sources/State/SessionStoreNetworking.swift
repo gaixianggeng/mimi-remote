@@ -224,7 +224,9 @@ protocol SessionStoreAPIClient: FileImageReading {
     func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool
     /// 该 Runtime 的通道是否声明了当前回合引导（turn/steer）；决定是否开放引导入口（#1172）。
     func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool
+    func runtimeSupportsAgyDuplicate() async throws -> Bool
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability]
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse
     func worktreeBranches(path: String) async throws -> WorktreeBranchListResponse
@@ -398,6 +400,8 @@ extension SessionStoreAPIClient {
         return normalized == "codex" || normalized == "agy"
     }
 
+    func runtimeSupportsAgyDuplicate() async throws -> Bool { false }
+
     func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
         let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         return normalized == "codex" || normalized == "claude"
@@ -443,6 +447,10 @@ extension SessionStoreAPIClient {
 
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         throw AgentAPIError.invalidResponse
+    }
+
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
+        throw ClaudeSkillCatalogError.unsupported
     }
 
     func capabilities(path: String?) async throws -> CapabilityListResponse {
@@ -698,6 +706,48 @@ extension SessionStoreAPIClient {
         throw AgentAPIError.invalidResponse
     }
 
+}
+
+struct ScheduledRuntimeEventFlush {
+    let immediate: Bool
+    let task: Task<Void, Never>
+
+    func cancel() { task.cancel() }
+}
+
+/// 只记当前订阅的最近一段正文；合并窗口排空不代表开始了一条新回复。
+struct RuntimeEventUrgency {
+    private struct TextStream: Equatable {
+        let turn: TurnID?
+        let item: String?
+    }
+
+    private var lastText: TextStream?
+
+    mutating func shouldWake(for event: AgentEvent) -> Bool {
+        switch event {
+        case .turnStarted:
+            lastText = nil
+            return false
+        case .turnCompleted:
+            lastText = nil
+            return true
+        case .approvalRequest, .approvalResolved, .userInputRequest, .userInputResolved, .error:
+            return true
+        case .assistantDelta(let delta, let metadata):
+            guard !delta.text.isEmpty, delta.kind == nil || delta.kind == .message || delta.kind == .commentary else {
+                return false
+            }
+            let stream = TextStream(turn: metadata.turnID, item: metadata.itemID ?? metadata.messageID)
+            guard lastText != stream else { return false }
+            lastText = stream
+            return true
+        case .messageCompleted(let message, _):
+            return message.role == .assistant && (message.kind == .message || message.kind == .commentary)
+        default:
+            return false
+        }
+    }
 }
 
 @MainActor
