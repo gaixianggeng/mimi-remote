@@ -24,6 +24,7 @@
 
 | 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
 | --- | --- | --- | --- |
+| iPhone 长会话顶部虚化 | 首次打开自动贴底，在底部短划并松手，再滚到开头、回到底部，退出后重进 | 同一位置的正文坐标与顶部虚化保持一致，状态栏不突然透字。贴顶时首条消息清晰，手动滚过开头才能恢复虚化也算回归 | [#1779](https://github.com/gaixianggeng/mimi-remote/issues/1779) · [时间线回归](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationTimelineRuntimeRegressionTests.swift) |
 | iOS Antigravity 会话切换模型 | 让同一型号在账号目录只提供 Low 和 High，在当前会话另提供 Max。选 Max 后发送，再打开另一个会话 | 模型面板与实际发送的档位一致。新会话仍使用自己的默认值，迟到的旧回执不能覆盖用户为下一轮选择的档位 | [会话与发送参数回归](../../ios/MimiRemote/Tests/MimiRemoteTests/AgyReplayReadConnectionTests.swift) |
 | iPhone HTML 预览 | 将同一长页放在末条回复的两段文字之间，聊天贴底时放大、收起工具栏、操作网页再返回 | 比较可见正文时同时核对页首和聊天输入区，避免增加卡片高度却把页首推到屏幕外。关闭和恢复按钮在网页触摸区域之外，返回保留选择 | [#1757](https://github.com/gaixianggeng/mimi-remote/issues/1757) · [预览回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/AgyHTMLPreviewUITests.swift) |
 | iOS MCP 扩展授权 | 在「更多授权选项」分别快速双击「本会话允许」和「始终允许此工具」的中心与下沿，再取消并改选另一范围 | 每次连点都停在确认页，能看清服务、工具和有效范围。确认键避开原选项热区。取消保留原卡片，只有另点确认键才提交 | [#1773](https://github.com/gaixianggeng/mimi-remote/issues/1773) · [审批交互回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/MimiRemotePhysicalSmokeUITests.swift) |
