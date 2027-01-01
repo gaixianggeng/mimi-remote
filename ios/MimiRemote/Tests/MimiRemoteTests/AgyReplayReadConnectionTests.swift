@@ -214,6 +214,50 @@ final class AgyReplayReadConnectionTests: XCTestCase {
         XCTAssertEqual(declined["action"], .string("decline"))
     }
 
+    func testAgyRequiredArrayPreservesAllowedEmptySelection() async throws {
+        let (runtime, _) = fixture()
+        for minimum in [nil, 0, 1] as [Int64?] {
+            var schema: [String: CodexAppServerJSONValue] = [
+                "type": .string("array"),
+                "items": .object(["type": .string("string"), "enum": .array([.string("Blue")])])
+            ]
+            if let minimum { schema["minItems"] = .int(minimum) }
+            let request = CodexAppServerServerRequest(
+                id: .string("empty-form"), method: "mcpServer/elicitation/request",
+                params: .object([
+                    "threadId": .string("source"), "turnId": .string("turn"), "mode": .string("form"),
+                    "serverName": .string("Antigravity"), "mimiAgyForm": .bool(true),
+                    "requestedSchema": .object([
+                        "type": .string("object"), "required": .array([.string("tags")]),
+                        "properties": .object(["tags": .object(schema), "optional": .object(schema)])
+                    ])
+                ]))
+            var projector = CodexAppServerEventProjector()
+            guard case .userInputRequest(let input, _) = projector.project(request) else {
+                return XCTFail("Expected an agy form")
+            }
+            let tags = try XCTUnwrap(input.questions.first { $0.id == "tags" })
+            var draft = PendingUserInputDraft()
+            let allowsEmpty = minimum != 1
+            XCTAssertEqual(draft.hasAnswer(for: tags), allowsEmpty)
+            XCTAssertEqual(draft.canSubmit(input), allowsEmpty)
+            draft.toggleOption("Blue", for: tags)
+            XCTAssertTrue(draft.canSubmit(input))
+            draft.toggleOption("Blue", for: tags)
+            XCTAssertEqual(draft.canSubmit(input), allowsEmpty)
+            let payload = draft.answerPayload(for: input)
+            XCTAssertNil(payload["optional"])
+            XCTAssertEqual(payload["tags"], allowsEmpty ? [] : nil)
+            let response = await runtime.userInputResponse(for: request, answers: payload)
+            XCTAssertEqual(response["action"], .string(allowsEmpty ? "accept" : "decline"))
+            XCTAssertEqual(response["content"]?["tags"], allowsEmpty ? .array([]) : nil)
+            let skipped = await runtime.userInputResponse(for: request, answers: ["optional": []])
+            XCTAssertEqual(skipped["action"], .string("decline"))
+            let decline = await runtime.userInputResponse(for: request, answers: [:])
+            XCTAssertEqual(decline["action"], .string("decline"))
+        }
+    }
+
     private func replay(_ transport: FakeCodexAppServerTransport, count: Int) {
         for index in 1...count {
             transport.enqueue(#"{"method":"account/rateLimits/updated","params":{},"_alleycat_seq":\#(index)}"#)

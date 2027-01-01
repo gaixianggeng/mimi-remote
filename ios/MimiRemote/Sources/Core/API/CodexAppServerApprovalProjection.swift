@@ -881,13 +881,18 @@ extension CodexAppServerSessionRuntime {
             ])
         }
 
-        let schemaProperties = request.params?.objectValue?["requestedSchema"]?
-            .objectValue?["properties"]?.objectValue ?? [:]
+        let schema = request.params?["requestedSchema"]
+        let schemaProperties = schema?["properties"]?.objectValue ?? [:]
+        let required = Set(schema?["required"]?.arrayValue?.compactMap(\.stringValue) ?? [])
         let content = answers.reduce(into: [String: CodexAppServerJSONValue]()) { result, entry in
-            guard !entry.value.isEmpty else {
+            let propertySchema = schemaProperties[entry.key]?.objectValue ?? [:]
+            if entry.value.isEmpty {
+                guard request.params?["mimiAgyForm"]?.boolValue == true,
+                      AgyFormField(schema: propertySchema, required: required.contains(entry.key)).submitsEmptyArray
+                else { return }
+                result[entry.key] = .array([])
                 return
             }
-            let propertySchema = schemaProperties[entry.key]?.objectValue ?? [:]
             result[entry.key] = mcpElicitationValue(from: entry.value, schema: propertySchema)
         }
         guard !content.isEmpty else {

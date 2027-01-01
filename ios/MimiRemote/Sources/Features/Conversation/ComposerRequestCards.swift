@@ -1391,7 +1391,7 @@ struct PendingUserInputDraft: Equatable {
     }
 
     func hasAnswer(for question: AgentUserInputQuestion) -> Bool {
-        !answers(for: question).isEmpty
+        answers(for: question) != nil
     }
 
     func hasAnyAnswer(in request: AgentUserInputRequest, excluding excludedQuestionID: String? = nil) -> Bool {
@@ -1404,16 +1404,13 @@ struct PendingUserInputDraft: Equatable {
     func answerPayload(for request: AgentUserInputRequest) -> [String: [String]] {
         var payload: [String: [String]] = [:]
         for question in request.questions {
-            let values = answers(for: question)
-            if !values.isEmpty {
-                payload[question.id] = values
-            }
+            payload[question.id] = answers(for: question)
         }
         return payload
     }
 
     func isValid(_ question: AgentUserInputQuestion) -> Bool {
-        question.agyField?.accepts(answers(for: question)) ?? true
+        question.agyField?.accepts(answers(for: question) ?? []) ?? true
     }
 
     func validFormAnswers(for request: AgentUserInputRequest, excluding id: String? = nil) -> Bool {
@@ -1428,7 +1425,7 @@ struct PendingUserInputDraft: Equatable {
         return request.questions.allSatisfy { hasAnswer(for: $0) }
     }
 
-    private func answers(for question: AgentUserInputQuestion) -> [String] {
+    private func answers(for question: AgentUserInputQuestion) -> [String]? {
         let selected = selectedAnswers[question.id] ?? []
         // 选项按服务端给出的顺序生成 payload；Set 只用于去重和快速切换，不能决定传输顺序。
         var values = question.options.map(\.label).filter { selected.contains($0) }
@@ -1436,6 +1433,7 @@ struct PendingUserInputDraft: Equatable {
         if !freeform.isEmpty {
             values.append(freeform)
         }
+        if values.isEmpty && question.agyField?.submitsEmptyArray != true { return nil }
         return values
     }
 }

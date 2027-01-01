@@ -35,7 +35,8 @@ extension SessionStore {
                     "sections": .object([
                         "type": .string("array"), "title": .string("Release notes"),
                         "description": .string("Antigravity\nWhich sections should the release notes include?"),
-                        "minItems": .int(1), "maxItems": .int(2),
+                        "minItems": .int(arguments.contains("--debug-agy-allow-empty-selection") ? 0 : 1),
+                        "maxItems": .int(2),
                         "items": .object(["type": .string("string"), "enum": .array([
                             .string("Installation"), .string("Privacy"), .string("Examples")
                         ])])

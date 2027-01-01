@@ -114,15 +114,32 @@ final class AgySessionControlsUITests: XCTestCase {
         XCTAssertTrue(app.buttons["提醒"].firstMatch.waitForExistence(timeout: 5))
     }
 
+    // iPad 可能同时保留浮层和下方的内联卡。只操作前台的一份。
+    private func visible(_ label: String) throws -> XCUIElement {
+        let buttons = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label))
+        return try XCTUnwrap(buttons.allElementsBoundByIndex.first(where: \.isHittable), label)
+    }
+
+    func testRequiredMultiSelectAllowsZeroWhenMinimumIsZero() throws {
+        app.launchArguments += ["--debug-agy-question", "--debug-agy-allow-empty-selection"]
+        app.launch()
+        XCTAssertTrue(app.buttons["提交"].firstMatch.waitForExistence(timeout: 15))
+        let submit = try visible("提交")
+        XCTAssertTrue(submit.isEnabled)
+        let option = try visible("Installation")
+        XCTAssertFalse(option.isSelected)
+        tapWhenReady(option)
+        XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 3))
+        tapWhenReady(option)
+        XCTAssertTrue(option.wait(for: \.isSelected, toEqual: false, timeout: 3))
+        XCTAssertTrue(submit.isEnabled)
+        capture("Empty selection")
+    }
+
     func testFormHasSeparateCancelAndDeclineAndValidatesSelections() throws {
         app.launchArguments += ["--debug-agy-question", "-appearance.theme.mode", "light"]
         app.launch()
         XCTAssertTrue(app.buttons["提交"].firstMatch.waitForExistence(timeout: 15))
-        // iPad 可能同时保留浮层和下方的内联卡。只操作前台的一份，关闭浮层后需要保留答案。
-        func visible(_ label: String) throws -> XCUIElement {
-            let buttons = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", label))
-            return try XCTUnwrap(buttons.allElementsBoundByIndex.first(where: \.isHittable), label)
-        }
         let submit = app.buttons["提交"].firstMatch
         XCTAssertFalse(submit.isEnabled)
         XCTAssertTrue(try visible("取消").isEnabled)

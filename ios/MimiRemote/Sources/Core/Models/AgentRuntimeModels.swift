@@ -999,8 +999,13 @@ struct AgyFormField: Codable, Hashable {
         }
     }
 
+    // required 要求字段存在。允许零选的必填数组要发 []，未填的可选字段仍省略。
+    var submitsEmptyArray: Bool {
+        required && type == "array" && (minimum ?? 0) == 0 && (maximum ?? 0) >= 0
+    }
+
     func accepts(_ answers: [String]) -> Bool {
-        guard let first = answers.first else { return !required }
+        guard let first = answers.first else { return !required || submitsEmptyArray }
         let value: Double
         switch type {
         case "integer":
