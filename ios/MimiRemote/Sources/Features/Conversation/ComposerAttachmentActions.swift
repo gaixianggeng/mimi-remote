@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -18,10 +19,13 @@ extension ComposerView {
         }
         pendingAddContentAction = nil
         switch action {
-        case .camera(let targetScope):
+        case .camera(let targetScope, let host):
+            guard host == sessionStore.appStore.activeHostScope else { return }
             beginCameraAttachmentCapture(for: targetScope)
-        case .photos(let targetScope, let selectionLimit):
+        case .photos(let targetScope, let selectionLimit, let host):
+            guard host == sessionStore.appStore.activeHostScope else { return }
             photoLibraryPickerRequest = PhotoLibraryPickerRequest(
+                host: host,
                 selectionLimit: selectionLimit,
                 targetScope: targetScope
             )
@@ -62,7 +66,7 @@ extension ComposerView {
 
         switch CameraAttachmentAccess.currentAvailability {
         case .ready:
-            cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(targetScope: targetScope)
+            cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(host: sessionStore.appStore.activeHostScope, targetScope: targetScope)
         case .needsAuthorization:
             requestCameraAttachmentAuthorization(for: targetScope)
         case .denied:
@@ -88,6 +92,7 @@ extension ComposerView {
         guard !isRequestingCameraAuthorization else {
             return
         }
+        let host = sessionStore.appStore.activeHostScope
         isRequestingCameraAuthorization = true
 
         Task { @MainActor in
@@ -95,6 +100,7 @@ extension ComposerView {
             // TCC 的回调会早于权限弹窗完全退场；等待系统过渡结束后再呈现全屏相机。
             try? await Task.sleep(for: .milliseconds(550))
             isRequestingCameraAuthorization = false
+            guard host == sessionStore.appStore.activeHostScope else { return }
 
             guard photoLibraryPickerRequest == nil,
                   cameraAttachmentPickerRequest == nil,
@@ -106,7 +112,7 @@ extension ComposerView {
 
             switch CameraAttachmentAccess.currentAvailability {
             case .ready:
-                cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(targetScope: targetScope)
+                cameraAttachmentPickerRequest = CameraAttachmentPickerRequest(host: sessionStore.appStore.activeHostScope, targetScope: targetScope)
             case .denied, .needsAuthorization:
                 cameraAttachmentAccessIssue = CameraAttachmentAccessIssue(
                     kind: .denied,
@@ -139,33 +145,20 @@ extension ComposerView {
         case .failure(let error):
             attachmentErrorMessage = userFacingAttachmentError(error)
         case .success(.some(let data)):
-            Task {
-                do {
-                    let prepared = try await Task.detached(priority: .userInitiated) {
-                        try ImageAttachmentEncoder.prepare(data)
-                    }.value
-                    let input = CodexAppServerUserInput.image(url: prepared.dataURL, detail: .auto)
-                    let addedCount = addPreparedImageAttachments([input], to: targetScope)
-                    updateBatchAttachmentNotice(
-                        addedCount: addedCount,
-                        failedCount: 0,
-                        skippedCount: max(0, 1 - addedCount),
-                        firstError: nil
-                    )
-                } catch {
-                    attachmentErrorMessage = userFacingAttachmentError(error)
-                }
-            }
+            attachmentErrorMessage = nil
+            sessionStore.preparePickerImages(for: targetScope, count: 1) { _ in data }
         }
     }
 
     @MainActor
     func choosePhotosAfterCameraIssue(_ issue: CameraAttachmentAccessIssue) {
+        let host = sessionStore.appStore.activeHostScope
         cameraAttachmentAccessIssue = nil
 
         Task { @MainActor in
             // confirmationDialog 仍在执行关闭动画；稍后再交给 PHPicker，避免 presenter 冲突。
             try? await Task.sleep(for: .milliseconds(350))
+            guard host == sessionStore.appStore.activeHostScope else { return }
             guard photoLibraryPickerRequest == nil,
                   cameraAttachmentPickerRequest == nil,
                   !fileImporterPresentation.isPresented
@@ -181,6 +174,7 @@ extension ComposerView {
                 return
             }
             photoLibraryPickerRequest = PhotoLibraryPickerRequest(
+                host: host,
                 selectionLimit: availableCount,
                 targetScope: issue.targetScope
             )
@@ -265,32 +259,9 @@ extension ComposerView {
             return
         }
 
-        Task {
-            var preparedInputs: [CodexAppServerUserInput] = []
-            var failedCount = 0
-            var firstError: Error?
-
-            // 串行读取和下采样，避免多张 iPad 截图同时完整解码造成瞬时内存峰值。
-            for result in selectedResults {
-                do {
-                    let data = try await Self.loadImageData(from: result.itemProvider)
-                    let prepared = try await Task.detached(priority: .userInitiated) {
-                        try ImageAttachmentEncoder.prepare(data)
-                    }.value
-                    preparedInputs.append(.image(url: prepared.dataURL, detail: .auto))
-                } catch {
-                    failedCount += 1
-                    firstError = firstError ?? error
-                }
-            }
-
-            let addedCount = addPreparedImageAttachments(preparedInputs, to: targetScope)
-            updateBatchAttachmentNotice(
-                addedCount: addedCount,
-                failedCount: failedCount,
-                skippedCount: skippedCount + max(0, preparedInputs.count - addedCount),
-                firstError: firstError
-            )
+        attachmentErrorMessage = nil
+        sessionStore.preparePickerImages(for: targetScope, count: selectedResults.count, skipped: skippedCount) { index in
+            try await Self.loadImageData(from: selectedResults[index].itemProvider)
         }
     }
 
@@ -428,5 +399,123 @@ enum VoiceInputToggleAction: Equatable {
             return .end
         }
         return .start
+    }
+}
+
+extension ComposerView {
+    var isPreparingComposerImages: Bool {
+        clipboardImageState.isPreparing(activeComposerDraftScope)
+            || sessionStore.photoPreparations.isPreparing(activeComposerDraftScope)
+    }
+}
+
+/// 相机和相册共用同一批次。挂在 SessionStore 上，旋转、切会话或输入框重建都不会解除发送保护。
+@MainActor
+@Observable
+final class ComposerPhotoPreparations {
+    struct Status {
+        let id = UUID()
+        let count: Int
+        var processed = 0
+        var showWaitHint = false
+        var error: String?
+    }
+
+    struct Completion {
+        let scope: ComposerDraftScopeKey
+        let inputs: [CodexAppServerUserInput]
+    }
+
+    let completed = PassthroughSubject<Completion, Never>()
+    fileprivate var statuses: [ComposerDraftScopeKey: Status] = [:]
+    @ObservationIgnored fileprivate var tasks: [ComposerDraftScopeKey: Task<Void, Never>] = [:]
+
+    func status(for scope: ComposerDraftScopeKey) -> Status? { statuses[scope] }
+
+    func isPreparing(_ scope: ComposerDraftScopeKey) -> Bool {
+        guard let status = statuses[scope] else { return false }
+        return status.error == nil
+    }
+
+    func showWaitHint(for scope: ComposerDraftScopeKey) {
+        statuses[scope]?.showWaitHint = true
+    }
+
+    func cancel(_ scope: ComposerDraftScopeKey) {
+        tasks.removeValue(forKey: scope)?.cancel()
+        statuses.removeValue(forKey: scope)
+    }
+
+    func cancelAll() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        statuses.removeAll()
+    }
+}
+
+extension SessionStore {
+    /// 先同步占住草稿，再串行读取和下采样。只在整批完成后追加，取消不会留下半批图片。
+    @discardableResult
+    func preparePickerImages(
+        for scope: ComposerDraftScopeKey, count: Int, skipped: Int = 0,
+        load: @escaping @MainActor (Int) async throws -> Data
+    ) -> Task<Void, Never>? {
+        let jobs = photoPreparations
+        guard scope != .none, count > 0, !jobs.isPreparing(scope) else { return nil }
+        let status = ComposerPhotoPreparations.Status(count: count)
+        let host = appStore.activeHostScope
+        jobs.statuses[scope] = status
+        let task = Task { @MainActor [weak self, weak jobs] in
+            var prepared: [CodexAppServerUserInput] = []
+            var firstFailure: String?
+            for index in 0..<count {
+                do {
+                    try Task.checkCancellation()
+                    let data = try await load(index)
+                    try Task.checkCancellation()
+                    let image = try await Task.detached(priority: .userInitiated) {
+                        try ImageAttachmentEncoder.prepare(data)
+                    }.value
+                    prepared.append(.image(url: image.dataURL, detail: .auto))
+                } catch {
+                    // 只透出应用自有的错误，图片提供方可能携带路径或云端标识。
+                    if firstFailure == nil {
+                        firstFailure = (error as? PhotoLibraryPickerError)?.errorDescription
+                            ?? (error as? ImageAttachmentEncodingError)?.errorDescription
+                            ?? L10n.text("ui.image_reading_failed")
+                    }
+                }
+                guard let jobs, jobs.statuses[scope]?.id == status.id else { return }
+                guard !Task.isCancelled, self?.appStore.activeHostScope == host else {
+                    jobs.cancel(scope)
+                    return
+                }
+                jobs.statuses[scope]?.processed = index + 1
+            }
+            guard let self, let jobs, jobs.statuses[scope]?.id == status.id else { return }
+            var draft = self.composerDraft(for: scope)
+            let accepted = Array(prepared.prefix(ComposerView.availableImageSlots(in: draft.attachments)))
+            if !accepted.isEmpty {
+                // 重读当前草稿，保留编解码期间用户追加的文字。同步通知仍挂载的编辑器，再解除保护。
+                draft.attachments.append(contentsOf: accepted)
+                self.saveComposerDraft(draft, for: scope)
+                jobs.completed.send(.init(scope: scope, inputs: accepted))
+            }
+            guard jobs.statuses[scope]?.id == status.id else { return }
+            jobs.tasks.removeValue(forKey: scope)
+            let omitted = skipped + count - accepted.count
+            if omitted == 0 {
+                jobs.statuses.removeValue(forKey: scope)
+            } else if !accepted.isEmpty {
+                jobs.statuses[scope]?.error = L10n.format(
+                    "ui.pictures_have_been_added_and_have_not_been", accepted.count, omitted
+                )
+            } else {
+                jobs.statuses[scope]?.error = firstFailure
+                    ?? L10n.format("ui.at_most_images_can_be_added_to_each", ComposerView.maximumImageAttachmentCount)
+            }
+        }
+        jobs.tasks[scope] = task
+        return task
     }
 }

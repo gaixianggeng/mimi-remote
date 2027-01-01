@@ -923,7 +923,7 @@ extension UnifiedWorkbenchShell {
         let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
         let canStop = sessionStore.selectedSession.map { session in
             session.id == visibleID && session.isRunning && session.activeTurnID != nil
-                && sessionStore.canControlSession(session)
+                && sessionStore.canControlSession(session) && !sessionStore.isStoppingSelectedTurn
         } ?? false
         let stopCurrentReply: (() -> Void)? = canStop ? { sessionStore.interruptSelectedTurn() } : nil
         return WorkbenchCommandActions(

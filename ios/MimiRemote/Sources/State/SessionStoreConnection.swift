@@ -102,6 +102,7 @@ extension SessionStore {
         }
         let terminalStreamStore = terminalStreamStore
         observeOpeningEvents(on: socket, lease: eventLease, generation: connectionGeneration)
+        var urgency = RuntimeEventUrgency()
         socket.onEvent = { [weak self, terminalStreamStore] event in
             guard let self,
                   self.isCurrentWebSocketConnection(
@@ -121,7 +122,8 @@ extension SessionStore {
                     self.recordEventWatermark(metadata, fallbackSessionID: session.id)
                 }
             }
-            let shouldFlushImmediately = terminalStreamStore.append(scopedEvent, lease: eventLease)
+            let full = terminalStreamStore.append(scopedEvent, lease: eventLease)
+            let shouldFlushImmediately = urgency.shouldWake(for: scopedEvent) || full
             HostSwitchSignpost.event("runtime_event_mailbox_enqueued")
             self.scheduleRuntimeEventFlush(lease: eventLease, immediately: shouldFlushImmediately)
         }
@@ -330,6 +332,7 @@ extension SessionStore {
                    self.sessionsByID[session.id]?.activeTurnID != expectedTurnID {
                     return
                 }
+                self.clearTurnInterrupt(lease: eventLease)
                 if self.statusMessage == L10n.text("ui.stopping_current_reply") {
                     self.setStatusMessage(nil)
                 }
@@ -424,6 +427,12 @@ extension SessionStore {
         credentialFingerprint: String? = nil
     ) {
         let correlation = diagnosticCorrelation(sessionID: sessionID)
+        switch status {
+        case .failed, .agyAdapterFailed, .terminated, .disconnected:
+            clearTurnInterrupt(lease: HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID))
+        case .connected, .connecting:
+            break
+        }
         if writerConflictRetryLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: sessionID),
            status != .connecting {
             writerConflictRetryLease = nil
@@ -1017,12 +1026,14 @@ extension SessionStore {
     func scheduleRuntimeEventFlush(lease: HostSessionLease, immediately: Bool = false) {
         // 一个 session 同时只能有一个“等待 flush”或“正在 drain”的 owner。
         // applyRuntimeEvent 会跨 actor await；仅靠 runtimeEventFlushTasks 不能覆盖那段重入窗口。
-        guard runtimeEventFlushTasks[lease] == nil,
-              !runtimeEventDrainingLeases.contains(lease) else {
-            return
+        guard !runtimeEventDrainingLeases.contains(lease) else { return }
+        if let pending = runtimeEventFlushTasks[lease] {
+            // 只提升一次。即使连续涌入大量关键事件，也不能反复重排已就绪的消费者。
+            guard immediately, !pending.immediate else { return }
+            pending.cancel()
         }
         let delay = immediately ? 0 : runtimeEventFlushDelayNanoseconds
-        runtimeEventFlushTasks[lease] = Task { [weak self] in
+        let task = Task { [weak self] in
             if delay > 0 {
                 do {
                     try await Task.sleep(nanoseconds: delay)
@@ -1030,8 +1041,12 @@ extension SessionStore {
                     return
                 }
             }
-            await self?.flushRuntimeEvents(lease: lease)
+            guard !Task.isCancelled, let self else { return }
+            // 主动排空可以取消等待任务，按时唤醒时则先移除自身，避免取消后续异步处理。
+            self.runtimeEventFlushTasks[lease] = nil
+            await self.flushRuntimeEvents(lease: lease)
         }
+        runtimeEventFlushTasks[lease] = ScheduledRuntimeEventFlush(immediate: immediately, task: task)
     }
 
     func flushRuntimeEvents(lease: HostSessionLease) async {

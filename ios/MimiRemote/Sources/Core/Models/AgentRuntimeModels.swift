@@ -794,6 +794,28 @@ struct CodexQuotaNotice: Equatable {
     }
 }
 
+extension CodexMCPToolApprovalProtocol {
+    /// 仅供展示。审批能力始终取自服务端声明，不能从提示文本推导权限。
+    static func displayTarget(server: String?, tool: String?, message: String?) -> String {
+        func identifier(_ value: String?) -> String? {
+            guard let value, !value.isEmpty, value.utf8.count <= 128,
+                  value.range(of: "[^A-Za-z0-9_.-]", options: .regularExpression) == nil else { return nil }
+            return value
+        }
+
+        guard let server = identifier(server) else { return L10n.text("ui.mcp_tool_call") }
+        if let tool = identifier(tool) { return "\(server) · \(tool)" }
+        // Codex 的 form 请求可能只在首行固定问句里携带工具名。不要把后面的参数或 URL 放进摘要。
+        let prefix = "Allow the \(server) MCP server to run tool \""
+        if tool == nil, let line = message?.prefix(while: { !$0.isNewline }),
+           line.hasPrefix(prefix), line.hasSuffix("\"?"), line.count > prefix.count + 2,
+           let name = identifier(String(line.dropFirst(prefix.count).dropLast(2))) {
+            return "\(server) · \(name)"
+        }
+        return L10n.format("ui.value_requests_user_confirmation", server)
+    }
+}
+
 struct ApprovalSummary: Codable, Hashable {
     let id: String
     let title: String

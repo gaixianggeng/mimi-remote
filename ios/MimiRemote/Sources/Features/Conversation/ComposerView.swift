@@ -152,6 +152,7 @@ struct ComposerView: View {
             resetFollowUpDeliveryToDefault()
         }
         .onChange(of: sessionStore.appStore.activeHostScope) { _, _ in
+            cameraAttachmentAccessIssue = nil
             resetFollowUpDeliveryToDefault()
         }
         .onChange(of: sessionStore.latestCompletedComposerModeReset) { _, event in
@@ -250,6 +251,7 @@ struct ComposerView: View {
             voiceErrorMessage
             voiceNoticeMessage
             attachmentErrorNotice
+            ComposerPhotoProgress(preparations: sessionStore.photoPreparations, scope: activeComposerDraftScope)
             contextWindowNoticeBox()
             FileUploadJobsStrip(store: sessionStore.fileUploadStore, scope: activeComposerDraftScope)
                 .environmentObject(themeStore)
@@ -340,7 +342,9 @@ struct ComposerView: View {
         }
         .sheet(item: $photoLibraryPickerRequest) { request in
             PhotoLibraryPicker(selectionLimit: request.selectionLimit) { results in
+                guard photoLibraryPickerRequest?.id == request.id else { return }
                 photoLibraryPickerRequest = nil
+                guard request.host == sessionStore.appStore.activeHostScope else { return }
                 guard !results.isEmpty else {
                     return
                 }
@@ -350,6 +354,11 @@ struct ComposerView: View {
         }
         .fullScreenCover(item: $cameraAttachmentPickerRequest) { request in
             CameraAttachmentPicker { result in
+                guard cameraAttachmentPickerRequest?.id == request.id else { return }
+                guard request.host == sessionStore.appStore.activeHostScope else {
+                    cameraAttachmentPickerRequest = nil
+                    return
+                }
                 handleCameraAttachmentCapture(result, targetScope: request.targetScope)
             }
             .ignoresSafeArea()
@@ -570,6 +579,10 @@ struct ComposerView: View {
 
     @discardableResult
     func submitDraft() -> Bool {
+        guard !sessionStore.photoPreparations.isPreparing(activeComposerDraftScope) else {
+            sessionStore.photoPreparations.showWaitHint(for: activeComposerDraftScope)
+            return false
+        }
         let runtimeProvider = selectedSessionRuntimeProviderForModelMenu ?? composerState.turnOptions.runtimeProvider
         if RuntimeFeatureSupport.isDeepSeek(runtimeProvider) || RuntimeFeatureSupport.isPi(runtimeProvider),
            activeComposerDraftScope == currentComposerDraftScope,
@@ -935,7 +948,7 @@ struct ComposerView: View {
             && hasComposerContentForSubmit
             && !sessionStore.isLoading
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+            && !isPreparingComposerImages
     }
 
     var canSubmitGoalDraft: Bool {
@@ -944,7 +957,7 @@ struct ComposerView: View {
             && !sessionStore.isLoading
             && !sessionStore.isUpdatingThreadGoal
             && !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope)
-            && !clipboardImageState.isPreparing(activeComposerDraftScope)
+            && !isPreparingComposerImages
     }
 
     var hasNonWhitespaceComposerTextForSubmit: Bool {
@@ -1138,7 +1151,11 @@ struct ComposerView: View {
     }
 
     var primaryComposerAction: ComposerPrimaryAction {
-        ComposerPrimaryAction.resolve(
+        // 已有草稿时选图，避免发送键短暂变成可点的停止键。停止仍由独立的状态栏入口提供。
+        if isPreparingComposerImages, hasComposerContentForSubmit, showsRunningControlTray {
+            return .submit
+        }
+        return ComposerPrimaryAction.resolve(
             canSubmitDraft: canSubmitDraft,
             canStopCurrentReply: showsTurnStopButton
         )
@@ -1148,7 +1165,7 @@ struct ComposerView: View {
         guard showsTurnStopButton else {
             return false
         }
-        return sessionStore.webSocketStatus == .connected
+        return sessionStore.webSocketStatus == .connected && !sessionStore.isStoppingSelectedTurn
     }
 
     func syncGoalStatusBarExpansion(from previousGoal: ThreadGoal?, to goal: ThreadGoal?) {

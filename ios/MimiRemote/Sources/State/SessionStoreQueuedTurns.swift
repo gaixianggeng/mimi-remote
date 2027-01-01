@@ -814,11 +814,12 @@ extension SessionStore {
                 }
             }
         }
+        var urgency = RuntimeEventUrgency()
         socket.onEvent = { [weak self] event in
             guard let self, self.isCurrentQueuedSessionSocket(sessionID: sessionID, generation: generation) else { return }
             // 后台接续也要串行提交，以免切树清空历史后又落入旧分支的回复。
-            let immediately = self.terminalStreamStore.append(event, lease: eventLease)
-            self.scheduleRuntimeEventFlush(lease: eventLease, immediately: immediately)
+            let full = self.terminalStreamStore.append(event, lease: eventLease)
+            self.scheduleRuntimeEventFlush(lease: eventLease, immediately: urgency.shouldWake(for: event) || full)
         }
         socket.onSendAccepted = { [weak self] clientMessageID in
             Task { @MainActor in

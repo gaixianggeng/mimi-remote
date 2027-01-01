@@ -194,12 +194,14 @@ extension SessionStore {
         let claudeSessionID = "debug-session-claude"
         // MCP 审批样例只在显式 Debug 参数下出现，用于真机检查 Codex 声明的
         // 一次、会话和永久信任入口；不连接真实 MCP，也不会写入用户授权配置。
+        let mcpMessage = #"Allow the linear MCP server to run tool "save_issue"?"# + "\n\nfixture-arguments"
         let mcpApproval = appStore.shouldSeedDebugMCPApprovalUI
             ? ApprovalSummary(
                 id: "debug-mcp-tool-approval",
-                title: L10n.text("ui.mcp_tool_call"),
-                body: #"Allow the linear MCP server to run tool "save_issue"?"#,
+                title: CodexMCPToolApprovalProtocol.displayTarget(server: "linear", tool: nil, message: mcpMessage),
+                body: mcpMessage,
                 kind: CodexMCPToolApprovalProtocol.kind,
+                risk: "high",
                 count: 1,
                 availableDecisions: ["accept", "acceptForSession", "acceptAlways", "decline"]
             )
@@ -935,6 +937,14 @@ extension SessionStore {
             )
             if applied, !result.isStale {
                 finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
+                // 后台会话库会复用主渠道，不会再次提交这页。只提前结束首屏等待，其余目录照常补查。
+                if autoAttach, !result.isFromCache, foregroundLease.sessionID == nil,
+                   canUpdateForeground(foregroundLease), probeScope.canVerify(appStore),
+                   connectionTermination == nil, !isNetworkUnavailable, !isAppInBackground,
+                   !settledInitialSessionLibraryProfileIDs.contains(hostScope.profileID),
+                   hasVisibleBootstrapSession(result, workspaceID: workspace.id) {
+                    settleInitialSessionLibrary(profileID: hostScope.profileID)
+                }
             }
             if !result.isFromCache && !result.isStale {
                 reconcileConnectionStatusAfterBusinessSuccess(hostScope: hostScope)
@@ -1002,6 +1012,17 @@ extension SessionStore {
             }
         }
         return finish(settledConnectionFirstLoadOutcome)
+    }
+
+    private func hasVisibleBootstrapSession(_ result: SessionListFirstPageResult, workspaceID: String) -> Bool {
+        // 搜索有独立的展示状态。普通列表只认本页命中的联机行，稀疏页合入后可能继承子会话身份。
+        guard !isSessionSearchActive else { return false }
+        return result.page.sessions.contains { row in
+            guard SessionIndexStore.isSession(row, inRuntime: result.runtimeProvider),
+                  let current = sessionsByID[row.id], current.projectID == workspaceID,
+                  SessionIndexStore.isSession(current, inRuntime: result.runtimeProvider) else { return false }
+            return isListableLiveSession(current) && !current.isLocalDraft
+        }
     }
 
     private var settledConnectionFirstLoadOutcome: ConnectionFirstLoadOutcome {

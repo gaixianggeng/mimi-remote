@@ -27753,6 +27753,40 @@
         }
       }
     },
+    "ui.mcp_always_permission_notice": {
+      "comment": "Clarifies the scope of a persistent grant before confirmation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex saves this choice on your computer. Future sessions may use this tool without asking again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 会在电脑上保存此选择，后续会话调用此工具时也可能不再询问。"
+          }
+        }
+      }
+    },
+    "ui.mcp_more_permissions": {
+      "comment": "Secondary MCP permission choices.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More permission options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多授权选项"
+          }
+        }
+      }
+    },
     "ui.mcp_server_not_found": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -27801,6 +27835,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "MCP 服务请求补充信息"
+          }
+        }
+      }
+    },
+    "ui.mcp_session_permission_notice": {
+      "comment": "Clarifies the scope of a session grant before confirmation.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Further calls to this tool in this session won’t ask again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本会话后续调用此工具时，无需再确认。"
           }
         }
       }
@@ -46900,6 +46951,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "停止 App"
+          }
+        }
+      }
+    },
+    "ui.stop_confirmation_timeout": {
+      "comment": "Shown when an interrupt has not been confirmed for the current turn.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop hasn’t been confirmed. You can try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没收到停止确认，可以重试。"
           }
         }
       }
