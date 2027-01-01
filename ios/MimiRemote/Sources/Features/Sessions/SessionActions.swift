@@ -16,6 +16,7 @@ struct SessionRowActionState: Equatable {
     let isObserving: Bool
     let canTakeOver: Bool
     let supportsCodexThreadManagement: Bool
+    let supportsDuplicate: Bool
     let isDuplicating: Bool
     let isCreatingWorktree: Bool
     let reminder: SessionReminder?
@@ -33,6 +34,7 @@ struct SessionRowActionState: Equatable {
         isObserving: Bool = false,
         allowsTakeOver: Bool = true,
         supportsCodexThreadManagement: Bool = false,
+        supportsDuplicate: Bool = false,
         isDuplicating: Bool = false,
         isCreatingWorktree: Bool = false,
         reminder: SessionReminder? = nil,
@@ -49,6 +51,7 @@ struct SessionRowActionState: Equatable {
         self.isObserving = isObserving
         self.canTakeOver = isObserving && !isProtocolReadOnly && allowsTakeOver
         self.supportsCodexThreadManagement = supportsCodexThreadManagement
+        self.supportsDuplicate = supportsDuplicate || supportsCodexThreadManagement
         self.isDuplicating = isDuplicating
         self.isCreatingWorktree = isCreatingWorktree
         self.reminder = reminder
@@ -69,6 +72,7 @@ struct SessionRowActionState: Equatable {
             isObserving: sessionStore.isSessionObserving(session),
             allowsTakeOver: sessionStore.offersSessionTakeover(session),
             supportsCodexThreadManagement: sessionStore.supportsCodexThreadManagement(session),
+            supportsDuplicate: sessionStore.supportsSessionDuplicate(session),
             isDuplicating: sessionStore.duplicatingSessionIDs.contains(session.id),
             isCreatingWorktree: sessionStore.isCreatingWorktree,
             reminder: sessionStore.sessionReminder(for: session.id),
@@ -483,14 +487,17 @@ struct SessionActionMenuBody: View {
                 } label: {
                     Label(L10n.text("ui.rename"), systemImage: "pencil")
                 }
-
+            }
+            if state.supportsDuplicate {
                 Button {
                     onAction(.duplicate(session))
                 } label: {
                     Label(L10n.text("ui.duplicate_session"), systemImage: "doc.on.doc")
                 }
                 .disabled(!state.canDuplicate)
+            }
 
+            if state.supportsCodexThreadManagement {
                 Button {
                     onAction(.compactContext(session))
                 } label: {

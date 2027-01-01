@@ -224,6 +224,7 @@ protocol SessionStoreAPIClient: FileImageReading {
     func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool
     /// 该 Runtime 的通道是否声明了当前回合引导（turn/steer）；决定是否开放引导入口（#1172）。
     func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool
+    func runtimeSupportsAgyDuplicate() async throws -> Bool
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse
     func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability]
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
@@ -398,6 +399,8 @@ extension SessionStoreAPIClient {
         let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)
         return normalized == "codex" || normalized == "agy"
     }
+
+    func runtimeSupportsAgyDuplicate() async throws -> Bool { false }
 
     func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool {
         let normalized = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider)

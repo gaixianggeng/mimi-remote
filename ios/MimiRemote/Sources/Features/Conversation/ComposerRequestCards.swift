@@ -296,6 +296,27 @@ struct AgentQuestionOtherField: View {
 }
 
 /// 分步提问主体（每次展示当前步骤的一道题，和 Mac Codex Desktop `< 1 of N >` 交互完全对齐）。
+private extension AgyFormField {
+    var guidance: String {
+        var hints = [L10n.text(required ? "ui.agy_form_required" : "ui.agy_form_optional")]
+        switch type {
+        case "integer": hints.append(L10n.text("ui.agy_form_integer"))
+        case "number": hints.append(L10n.text("ui.agy_form_number"))
+        case "string" where minimum != nil || maximum != nil: hints.append(L10n.text("ui.agy_form_characters"))
+        case "array": hints.append(L10n.text("ui.multiple_selections_possible"))
+        default: break
+        }
+        if let minimum, let maximum {
+            hints.append(minimum == maximum ? minimum.formatted() : "\(minimum.formatted())–\(maximum.formatted())")
+        } else if let minimum {
+            hints.append("≥ \(minimum.formatted())")
+        } else if let maximum {
+            hints.append("≤ \(maximum.formatted())")
+        }
+        return hints.joined(separator: " · ")
+    }
+}
+
 struct AgentQuestionStepBody: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -328,8 +349,13 @@ struct AgentQuestionStepBody: View {
                         .foregroundStyle(tokens.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let field = question.agyField {
+                    Text(field.guidance)
+                        .font(themeStore.uiFont(.caption))
+                        .foregroundStyle(draft.isValid(question) || !draft.hasAnswer(for: question) ? tokens.secondaryText : tokens.primaryText)
+                }
                 if !question.options.isEmpty {
-                    if question.allowsMultipleSelection {
+                    if question.allowsMultipleSelection && question.agyField == nil {
                         Text(L10n.text("ui.multiple_selections_possible"))
                             .font(themeStore.uiFont(.caption2))
                             .foregroundStyle(tokens.secondaryText)
@@ -375,7 +401,8 @@ struct AgentQuestionStepBody: View {
                         ),
                         focusedQuestionID: focusedQuestionID,
                         onSubmit: {
-                            guard !isDisabled, draft.hasAnswer(for: question) else { return }
+                            guard !isDisabled, draft.hasAnswer(for: question), draft.isValid(question),
+                                  !isLastStep || draft.validFormAnswers(for: request) else { return }
                             onPrimaryStepAction?()
                         }
                     )
@@ -411,6 +438,7 @@ struct AgentQuestionStepActionBar: View {
     var primaryAccessibilityIdentifier: String?
     @Binding var draft: PendingUserInputDraft
     let onPrepareAction: () -> Void
+    var onCancel: (() -> Bool)?
     let onSubmit: ([String: [String]]) -> Bool
 
     var body: some View {
@@ -420,12 +448,17 @@ struct AgentQuestionStepActionBar: View {
         let isLastStep = clamped >= totalSteps - 1
         let currentQuestion = request.questions.indices.contains(clamped) ? request.questions[clamped] : nil
         let hasCurrentAnswer = currentQuestion.map { draft.hasAnswer(for: $0) } ?? true
-        let canAdvanceOrSubmit = !isSubmitting && !isDisabled && (
+        let field = currentQuestion?.agyField
+        let isValid = currentQuestion.map { draft.isValid($0) } ?? true
+        let canAdvanceOrSubmit = !isSubmitting && !isDisabled && isValid && (!isLastStep || draft.validFormAnswers(for: request)) && (
             isLastStep
                 ? (hasCurrentAnswer || (!allowsEmptySubmission && draft.hasAnyAnswer(in: request)))
                 : hasCurrentAnswer
         )
-        let canSkipCurrentStep = !isSubmitting && !isDisabled && (
+        let canSkipCurrentStep = !isSubmitting && !isDisabled && field?.required != true && (
+            field == nil || !isLastStep || (draft.hasAnyAnswer(in: request, excluding: currentQuestion?.id)
+                && draft.validFormAnswers(for: request, excluding: currentQuestion?.id))
+        ) && (
             !isLastStep
                 || allowsEmptySubmission
                 || draft.hasAnyAnswer(in: request, excluding: currentQuestion?.id)
@@ -438,40 +471,56 @@ struct AgentQuestionStepActionBar: View {
         }()
 
         HStack(spacing: 10) {
+            if field != nil {
+                if let onCancel {
+                    Button(L10n.text("ui.cancel")) {
+                        onPrepareAction()
+                        _ = onCancel()
+                    }
+                    .disabled(isSubmitting || isDisabled)
+                }
+                Button(L10n.text("ui.reject"), role: .destructive) {
+                    onPrepareAction()
+                    _ = onSubmit([:])
+                }
+                .disabled(isSubmitting || isDisabled)
+            }
             Spacer(minLength: 0)
 
-            Button {
-                onPrepareAction()
-                if let currentQuestion {
-                    draft.clearAnswer(for: currentQuestion.id)
-                }
-                if isLastStep {
-                    _ = onSubmit(draft.answerPayload(for: request))
-                } else {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
-                        stepIndex = clamped + 1
+            if field?.required != true {
+                Button {
+                    onPrepareAction()
+                    if let currentQuestion {
+                        draft.clearAnswer(for: currentQuestion.id)
                     }
-                }
-            } label: {
-                Text(L10n.text("ui.skip"))
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(canSkipCurrentStep ? tokens.primaryText : tokens.tertiaryText)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 38)
-                    .background(
-                        tokens.elevatedSurface,
-                        in: Capsule(style: .continuous)
-                    )
-                    .overlay {
-                        Capsule(style: .continuous)
-                            .strokeBorder(tokens.border.opacity(0.85), lineWidth: 1)
+                    if isLastStep {
+                        _ = onSubmit(draft.answerPayload(for: request))
+                    } else {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                            stepIndex = clamped + 1
+                        }
                     }
-                    .contentShape(Capsule(style: .continuous))
+                } label: {
+                    Text(L10n.text("ui.skip"))
+                        .font(themeStore.uiFont(.subheadline, weight: .medium))
+                        .foregroundStyle(canSkipCurrentStep ? tokens.primaryText : tokens.tertiaryText)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 38)
+                        .background(
+                            tokens.elevatedSurface,
+                            in: Capsule(style: .continuous)
+                        )
+                        .overlay {
+                            Capsule(style: .continuous)
+                                .strokeBorder(tokens.border.opacity(0.85), lineWidth: 1)
+                        }
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+                .frame(minHeight: 44)
+                .disabled(!canSkipCurrentStep)
+                .modifier(OptionalAccessibilityIdentifierModifier(identifier: skipAccessibilityIdentifier))
             }
-            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .frame(minHeight: 44)
-            .disabled(!canSkipCurrentStep)
-            .modifier(OptionalAccessibilityIdentifierModifier(identifier: skipAccessibilityIdentifier))
 
             Button {
                 onPrepareAction()
@@ -1464,7 +1513,7 @@ struct PendingUserInputDraft: Equatable {
     }
 
     func hasAnswer(for question: AgentUserInputQuestion) -> Bool {
-        !answers(for: question).isEmpty
+        answers(for: question) != nil
     }
 
     func hasAnyAnswer(in request: AgentUserInputRequest, excluding excludedQuestionID: String? = nil) -> Bool {
@@ -1477,20 +1526,28 @@ struct PendingUserInputDraft: Equatable {
     func answerPayload(for request: AgentUserInputRequest) -> [String: [String]] {
         var payload: [String: [String]] = [:]
         for question in request.questions {
-            let values = answers(for: question)
-            if !values.isEmpty {
-                payload[question.id] = values
-            }
+            payload[question.id] = answers(for: question)
         }
         return payload
     }
 
+    func isValid(_ question: AgentUserInputQuestion) -> Bool {
+        question.agyField?.accepts(answers(for: question) ?? []) ?? true
+    }
+
+    func validFormAnswers(for request: AgentUserInputRequest, excluding id: String? = nil) -> Bool {
+        request.questions.allSatisfy { $0.id == id || isValid($0) }
+    }
+
     func canSubmit(_ request: AgentUserInputRequest) -> Bool {
         guard !request.questions.isEmpty else { return true }
+        if request.questions.first?.agyField != nil {
+            return hasAnyAnswer(in: request) && validFormAnswers(for: request)
+        }
         return request.questions.allSatisfy { hasAnswer(for: $0) }
     }
 
-    private func answers(for question: AgentUserInputQuestion) -> [String] {
+    private func answers(for question: AgentUserInputQuestion) -> [String]? {
         let selected = selectedAnswers[question.id] ?? []
         // 选项按服务端给出的顺序生成 payload；Set 只用于去重和快速切换，不能决定传输顺序。
         var values = question.options.map(\.label).filter { selected.contains($0) }
@@ -1498,6 +1555,7 @@ struct PendingUserInputDraft: Equatable {
         if !freeform.isEmpty {
             values.append(freeform)
         }
+        if values.isEmpty && question.agyField?.submitsEmptyArray != true { return nil }
         return values
     }
 }
@@ -1585,6 +1643,7 @@ struct PendingUserInputActionCard: View {
     let runtimePresentation: SessionRuntimePresentation
     let isSubmitting: Bool
     @Binding var draft: PendingUserInputDraft
+    var onCancel: (() -> Bool)?
     let onSubmit: ([String: [String]]) -> Bool
 
     var body: some View {
@@ -1626,6 +1685,7 @@ struct PendingUserInputActionCard: View {
                 allowsEmptySubmission: allowsEmptySubmission,
                 draft: $draft,
                 onPrepareAction: { focusedQuestionID = nil },
+                onCancel: onCancel,
                 onSubmit: onSubmit
             )
         }
@@ -1717,6 +1777,7 @@ struct PendingUserInputSheet: View {
     let presentation: PendingUserInputPresentation
     let isSubmitting: Bool
     @Binding var draft: PendingUserInputDraft
+    var onCancel: (() -> Bool)?
     let onSubmit: ([String: [String]]) -> Bool
 
     var body: some View {
@@ -1772,6 +1833,11 @@ struct PendingUserInputSheet: View {
                     allowsEmptySubmission: allowsEmptySubmission,
                     draft: $draft,
                     onPrepareAction: { focusedQuestionID = nil },
+                    onCancel: {
+                        guard onCancel?() == true else { return false }
+                        dismiss()
+                        return true
+                    },
                     onSubmit: submitAndDismiss
                 )
                 .frame(maxWidth: 640)

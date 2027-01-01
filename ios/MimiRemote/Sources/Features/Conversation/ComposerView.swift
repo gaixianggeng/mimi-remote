@@ -17,6 +17,8 @@ enum VoiceTranscriptionDefaults {
 private struct ComposerModelObservation: Equatable {
     let menuOptions: [CodexAppServerModelOption]
     let sessionSelection: HarnessModelSelection?
+    let sessionID: SessionID?
+    let agyModel: AgySessionModel?
 }
 
 /// 合并观察当前草稿/会话的 Runtime 与工作目录：原地切换草稿项目或助手时，
@@ -305,6 +307,7 @@ struct ComposerView: View {
                 presentation: presentation,
                 isSubmitting: sessionStore.isUserInputResponsePending(presentation.request),
                 draft: pendingUserInputDraftBinding(for: presentation.request),
+                onCancel: { sessionStore.respondToUserInput(presentation.request, answers: nil) },
                 onSubmit: { answers in
                     sessionStore.respondToUserInput(presentation.request, answers: answers)
                 }
@@ -464,7 +467,9 @@ struct ComposerView: View {
     func composerDraftObservers(_ content: AnyView) -> some View {
         let modelObservation = ComposerModelObservation(
             menuOptions: modelOptionsForMenu,
-            sessionSelection: sessionStore.selectedSession?.harnessModelSelection
+            sessionSelection: sessionStore.selectedSession?.harnessModelSelection,
+            sessionID: sessionStore.selectedSessionID,
+            agyModel: sessionStore.selectedSession?.agyModel
         )
         let targetObservation = ComposerTargetObservation(
             runtimeProvider: selectedSessionRuntimeProviderForModelMenu,
@@ -526,9 +531,13 @@ struct ComposerView: View {
             }
         }
         .onChange(of: modelObservation) { previous, current in
-            // 目录变化仍需校验全部模型选择；会话投影变化只刷新继承会话模型的选择。
-            guard activeComposerDraftScope == currentComposerDraftScope,
-                  previous.menuOptions != current.menuOptions
+            guard activeComposerDraftScope == currentComposerDraftScope else { return }
+            if previous.sessionID == current.sessionID, let model = current.agyModel {
+                composerState.updateTurnOptions {
+                    model.synchronize(&$0, previous: previous.agyModel, catalog: current.menuOptions)
+                }
+            }
+            guard previous.menuOptions != current.menuOptions
                     || composerState.turnOptions.harnessComposerModelSource == .session
             else {
                 return
@@ -820,19 +829,6 @@ struct ComposerView: View {
 
     func persistComposerSendMode(_ mode: ComposerSendMode, for scope: ComposerDraftScopeKey) {
         sessionStore.saveComposerSendMode(mode, for: scope)
-    }
-
-    func restoreComposerModelSelection(for scope: ComposerDraftScopeKey) {
-        if let snapshot = sessionStore.composerModelSelection(for: scope) {
-            composerState.restoreModelSelectionSnapshot(snapshot)
-            return
-        }
-
-        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu
-            ?? normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider)
-        composerState.updateTurnOptions { options in
-            applyPreferredDefaultModel(runtimeProvider: runtimeProvider, to: &options)
-        }
     }
 
     func restoreComposerPermissionSelection(for scope: ComposerDraftScopeKey) {

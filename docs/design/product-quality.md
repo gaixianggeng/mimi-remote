@@ -24,6 +24,7 @@
 
 | 场景 | 容易漏掉的操作 | 复验判据 | 依据 |
 | --- | --- | --- | --- |
+| iOS Antigravity 会话切换模型 | 让同一型号在账号目录只提供 Low 和 High，在当前会话另提供 Max。选 Max 后发送，再打开另一个会话 | 模型面板与实际发送的档位一致。新会话仍使用自己的默认值，迟到的旧回执不能覆盖用户为下一轮选择的档位 | [会话与发送参数回归](../../ios/MimiRemote/Tests/MimiRemoteTests/AgyReplayReadConnectionTests.swift) |
 | iPhone HTML 预览 | 将同一长页放在末条回复的两段文字之间，聊天贴底时放大、收起工具栏、操作网页再返回 | 比较可见正文时同时核对页首和聊天输入区，避免增加卡片高度却把页首推到屏幕外。关闭和恢复按钮在网页触摸区域之外，返回保留选择 | [#1757](https://github.com/gaixianggeng/mimi-remote/issues/1757) · [预览回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/AgyHTMLPreviewUITests.swift) |
 | iOS MCP 扩展授权 | 在「更多授权选项」分别快速双击「本会话允许」和「始终允许此工具」的中心与下沿，再取消并改选另一范围 | 每次连点都停在确认页，能看清服务、工具和有效范围。确认键避开原选项热区。取消保留原卡片，只有另点确认键才提交 | [#1773](https://github.com/gaixianggeng/mimi-remote/issues/1773) · [审批交互回归](../../ios/MimiRemote/Tests/MimiRemoteUITests/MimiRemotePhysicalSmokeUITests.swift) |
 | iOS 失败消息重试 | 在首次重试尚未返回时再次点按，等新回复回显 | 同一条消息只重新提交一次，原气泡更新为已确认，列表不重复插入。再次失败后仍能重试 | [重试回归用例](../../ios/MimiRemote/Tests/MimiRemoteTests/ConversationSendNavigationTests.swift) |

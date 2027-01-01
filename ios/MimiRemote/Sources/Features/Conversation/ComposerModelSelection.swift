@@ -438,8 +438,9 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
-        // 已有 Harness 会话的双空值代表继承该会话。用户点目录默认项时要显式切换。
-        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider), sessionStore.selectedSession?.isLocalDraft == false {
+        // 已有 Harness 和 agy 会话会接收模型回执。显式点击目录默认项后保留用户选的档位。
+        if sessionStore.selectedSession?.isLocalDraft == false,
+           RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) || option.runtimeProvider == "agy" {
             selectModel(option, effort: effort)
             return
         }
@@ -458,7 +459,7 @@ extension ComposerView {
     var modelOptionsForMenu: [CodexAppServerModelOption] {
         let catalog = sessionStore.appServerModelOptions
         if let runtime = selectedSessionRuntimeProviderForModelMenu {
-            return DefaultModelPreferences.options(for: runtime, allOptions: catalog)
+            return DefaultModelPreferences.options(for: runtime, allOptions: catalog, session: sessionStore.selectedSession)
         }
         return catalog.isEmpty ? CodexAppServerModelOption.builtInFallback : catalog.filter { !$0.hidden }
     }
@@ -517,6 +518,20 @@ extension ComposerView {
             return "codex"
         }
         return normalizedRuntimeProvider(session.runtimeProvider ?? session.source)
+    }
+
+    func restoreComposerModelSelection(for scope: ComposerDraftScopeKey) {
+        if let snapshot = sessionStore.composerModelSelection(for: scope) {
+            composerState.restoreModelSelectionSnapshot(snapshot)
+            return
+        }
+
+        let runtimeProvider = selectedSessionRuntimeProviderForModelMenu
+            ?? normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider)
+        composerState.updateTurnOptions { options in
+            applyPreferredDefaultModel(runtimeProvider: runtimeProvider, to: &options)
+            sessionStore.selectedSession?.agyModel?.synchronize(&options, previous: nil, catalog: modelOptionsForMenu)
+        }
     }
 
     func clampModelSelectionToSelectedSessionRuntime() {
@@ -1034,5 +1049,26 @@ struct ComposerModelCapsule: View {
         } else {
             label.fixedSize()
         }
+    }
+}
+
+extension AgySessionModel {
+    /// 只跟随服务端默认值或上一次已确认的值，保留用户给下一轮单独选好的型号和档位。
+    func synchronize(
+        _ options: inout CodexAppServerTurnOptions,
+        previous: AgySessionModel?,
+        catalog: [CodexAppServerModelOption]
+    ) {
+        guard options.runtimeProvider == "agy", options.pendingModelOptionID == nil,
+              options.model == nil || (previous != nil && options.model == previous?.model
+                  && options.reasoningEffort == previous?.effort),
+              let choice = catalog.first(where: { $0.runtimeProvider == "agy" && $0.model == model && !$0.hidden })
+        else { return }
+        let current = menuOption(choice)
+        let confirmed = effort.flatMap { current.supportedReasoningEfforts.contains($0.rawValue) ? $0 : nil }
+        ModelReasoningGridCatalog.applySelection(
+            option: current, effort: confirmed, preservesServerDefault: false,
+            fallbackRuntimeProvider: "agy", to: &options
+        )
     }
 }

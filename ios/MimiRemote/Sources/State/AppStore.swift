@@ -1751,10 +1751,11 @@ final class AppStore: ObservableObject {
         async let configResponse: CodexAppServerConfigResponse = Self.retryingIdempotentTransportRequest(
             deadline: deadline, attemptTimeout: attemptTimeout
         ) { timeout in
-            try await client.appServerConfig(timeout: timeout)
+            try await client.appServerConfig(timeout: timeout, preferCodex: true)
         }
 
         let (version, config) = try await (versionResponse, configResponse)
+        guard config.configScope == nil || config.configScope == "codex" else { throw AgentAPIError.invalidResponse }
         try Task.checkCancellation()
         try version.requireCompatible()
         let (profileTarget, installationID) = try resolveProfileTarget(selection, version: version)

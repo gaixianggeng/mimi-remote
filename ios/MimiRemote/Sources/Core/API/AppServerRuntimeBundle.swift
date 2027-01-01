@@ -213,7 +213,7 @@ final class AppServerRuntimeBundle {
                 allowsA2UIArtifact: allowsA2UIArtifact,
                 transportFactory: transportFactory,
                 requestTimeout: requestTimeout,
-                initialConfig: preparedConfig,
+                initialConfig: preparedConfig.configScope == nil || preparedConfig.configScope == provider ? preparedConfig : nil,
                 configProvider: configProvider,
                 threadRuntimeOwnerLookup: ownerLookup,
                 threadCWDLookup: cwdLookup
@@ -603,6 +603,14 @@ final class AppServerRuntimeBundle {
     @discardableResult
     func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws -> String? {
         let deadline = handshakeTimeout.map { Date().addingTimeInterval($0) }
+        // 快速配置仅供已就绪的 Codex 握手，其他通道随后共用一次完整发现。
+        if let partial = await codex.configSnapshot(), partial.configScope == "codex" {
+            guard Self.channelAvailable(runtimeProvider: "codex", in: partial) else { throw AgentAPIError.invalidResponse }
+            try await codex.prepareForHostActivation(handshakeTimeout: handshakeTimeout)
+            try Task.checkCancellation()
+            _ = try? startConfigRefresh(preferCodex: false)
+            return nil
+        }
         let config = try await currentConfiguration()
         guard let preferred = Self.preferredAvailableRuntimeProvider(in: config) else {
             let diagnostics = Self.channelDiagnostics(in: config)

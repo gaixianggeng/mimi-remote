@@ -10,12 +10,16 @@ export interface AcpInitializeParams {
   protocolVersion: number;
   /**
    * 关键契约：Mimi 是远程移动端客户端，不是拥有未保存 Buffer 的本地 IDE。
-   * 默认传 `{}`（不声明 `fs` 与 `terminal` 反向委托），让 Agent 100% 运行其内置原生工具链、
+   * 仅声明普通表单，不声明 `fs` 与 `terminal` 反向委托，让 Agent 运行其内置原生工具链、
    * 沙箱、Hooks 与子代理，同时照常接收 `session/update` 过程帧与 `session/request_permission`。
    */
   clientCapabilities: Record<string, unknown>;
   clientInfo: AcpClientInfo;
 }
+
+export type AcpElicitationResult =
+  | { action: "cancel" | "decline" }
+  | { action: "accept"; content: Record<string, unknown> };
 
 export interface AcpInitializeResult {
   protocolVersion: number;
