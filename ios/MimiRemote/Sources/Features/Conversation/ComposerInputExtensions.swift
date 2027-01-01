@@ -634,6 +634,10 @@ extension ComposerView {
     func addContentButton(standalone: Bool) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let anchorSize = standalone ? collapsedPhoneCardHeight : ConversationMetrics.hitTarget
+        // 保持整个按钮的命中区域，只把手机弹窗的定位框收窄到按钮顶部中点。
+        let anchor: PopoverAttachmentAnchor = usesIntegratedPhoneComposer
+            ? .rect(.rect(CGRect(x: (anchorSize - 1) / 2, y: -6, width: 1, height: 1)))
+            : .rect(.bounds)
         ZStack {
             Button {
                 showsAddContentPanel.toggle()
@@ -673,7 +677,11 @@ extension ComposerView {
         #if DEBUG
         .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
         #endif
-        .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
+        .popover(
+            isPresented: $showsAddContentPanel,
+            attachmentAnchor: anchor,
+            arrowEdge: .bottom
+        ) {
             let request = composerSkillRequest
             let manualTarget = manualSkillInputTarget
             let skills = enabledSkillShortcuts
@@ -736,6 +744,12 @@ extension ComposerView {
                     Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 }
             )
+            .background {
+                if usesIntegratedPhoneComposer {
+                    AddContentPopoverMargins()
+                        .allowsHitTesting(false)
+                }
+            }
             .environmentObject(themeStore)
             .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
             .onDisappear {
