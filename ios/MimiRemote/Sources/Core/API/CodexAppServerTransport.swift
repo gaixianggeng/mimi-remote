@@ -185,8 +185,8 @@ extension CodexAppServerTransport {
     func sendPing(timeout: TimeInterval) async throws {}
 }
 
-/// 将 WebSocket `sendPing` 的回调、本地超时与任务取消收敛到单次续体恢复。
-private final class CodexWebSocketPingResumer: @unchecked Sendable {
+/// 将 WebSocket 心跳或握手通知的完成、本地超时与任务取消收敛到单次续体恢复。
+private final class CodexWebSocketWriteResumer: @unchecked Sendable {
     private let lock = NSLock()
     private var outcome: Result<Void, Error>?
     private var continuation: CheckedContinuation<Void, Error>?
@@ -325,7 +325,7 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         let currentTask = snapshot.task
         let capturedFingerprint = snapshot.credentialFingerprint
         let boundedTimeout = max(0.05, timeout)
-        let resumer = CodexWebSocketPingResumer()
+        let resumer = CodexWebSocketWriteResumer()
         let timeoutWorkItem = DispatchWorkItem {
             resumer.finish(.failure(URLError(.timedOut)))
         }
@@ -835,23 +835,62 @@ actor CodexAppServerConnection {
                 "requestAttestation": .bool(false)
             ])
         ])
+        let epoch = connectionEpoch
+        let initializeID = nextRequestID()
+        let budget = initializeTimeout.map { max(0.1, $0) } ?? Double(requestTimeoutNanoseconds) / 1e9
+        let deadline = ContinuousClock.now.advanced(by: .seconds(budget))
         do {
             _ = try await sendRequestEnvelope(
-                CodexAppServerRequest(id: nextRequestID(), method: "initialize", params: initializeParams),
+                CodexAppServerRequest(id: initializeID, method: "initialize", params: initializeParams),
                 allowBeforeInitialized: true,
                 timeout: initializeTimeout,
                 preservesCancellation: preservesInitializeCancellation
             )
-            try await sendNotification(CodexAppServerNotification(method: "initialized", params: .object([:])))
+            guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
+            try await sendInitialized(before: deadline, initializeID: initializeID)
+            guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
             isInitialized = true
             lastInboundActivity = .now
-            startHeartbeatLoopIfNeeded(epoch: connectionEpoch)
+            startHeartbeatLoopIfNeeded(epoch: epoch)
         } catch {
+            guard connectionEpoch == epoch else { throw error }
             receiveTask?.cancel()
             receiveTask = nil
             markDisconnected(with: error)
             await transport.close()
             throw error
+        }
+    }
+
+    /// 心跳只在通知发完后开启。沿用 initialize 的剩余时间，避免半开连接挂住全部握手等待者。
+    private func sendInitialized(before deadline: ContinuousClock.Instant, initializeID: CodexAppServerRequestID) async throws {
+        let timeout = CodexAppServerConnectionError.timeout(method: "initialize", id: initializeID)
+        guard ContinuousClock.now < deadline else { throw timeout }
+        try Task.checkCancellation()
+        let notification = CodexAppServerNotification(method: "initialized", params: .object([:]))
+        let text = String(decoding: try encoder.encode(notification), as: UTF8.self)
+        let completion = CodexWebSocketWriteResumer()
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            completion.finish(.failure(timeout))
+        }
+        let write = Task { [transport] in
+            do {
+                try Task.checkCancellation()
+                try await transport.send(text)
+                completion.finish(.success(()))
+            } catch {
+                completion.finish(.failure(CodexAppServerConnectionError.transport(error)))
+            }
+        }
+        defer {
+            timer.cancel()
+            write.cancel()
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { completion.park($0) }
+        } onCancel: {
+            completion.finish(.failure(CancellationError()))
         }
     }
 
