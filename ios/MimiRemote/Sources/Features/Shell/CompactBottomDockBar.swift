@@ -72,6 +72,11 @@ enum CompactDockMeAttentionPolicy {
 
 /// 紧凑单画布底栏文案与控件显隐纯规则，便于单测直接覆盖所有状态组合。
 enum CompactDockLayoutPolicy {
+    /// 收起键盘后保留已有查询，直到用户清空搜索。
+    static func showsDot(isSearchFocused: Bool, hasQuery: Bool) -> Bool {
+        !isSearchFocused && !hasQuery
+    }
+
     /// 全局唯一搜索：无论停在「全部」还是任意项目，搜索框统一展示「搜索会话」。
     static func searchPlaceholder(mode _: CompactCanvasMode) -> String {
         L10n.text("ui.search_session")
@@ -79,9 +84,10 @@ enum CompactDockLayoutPolicy {
 
     static func showsFilterMenu(
         mode: CompactCanvasMode,
-        isSearchFocused: Bool
+        isSearchFocused: Bool,
+        dotEnabled: Bool = false
     ) -> Bool {
-        mode == .all && !isSearchFocused
+        mode == .all && !isSearchFocused && !dotEnabled
     }
 }
 
@@ -112,9 +118,9 @@ enum CompactCrossProjectAttentionPolicy {
     }
 }
 
-/// 紧凑单画布底部三段浮栏（方案 B 精修 · 极简全局搜索）：
+/// 紧凑单画布底部三段浮栏：
 /// - 未配对态：隐藏搜索与 `+`，仅左下保留带警告微点的 `👤` 玻璃圆钮；
-/// - 已配对常态：左 `👤` 玻璃圆钮 + 中弹性全局搜索玻璃胶囊（仅 `.all` 态内嵌筛选菜单）+ 右品牌主色 `+` 圆钮；
+/// - 已配对常态：左 `👤` 玻璃圆钮 + 中间优先进入 Dot，保留全局搜索（「全部」页长按放大镜筛选）+ 右品牌主色 `+` 圆钮；
 /// - 搜索聚焦态：收起左右两钮、右侧露出「取消」，不弹多余作用域浮条，直接全局搜索会话。
 ///
 /// 对 `sessionStore.sessionSearchQuery`、`bridge` 和 `@FocusState` 的读取全部收敛在本视图内部，
@@ -178,11 +184,6 @@ struct CompactBottomDockBar: View {
                     bridge.isSearchFocused = focused
                 }
             }
-            .onChange(of: bridge.isSearchFocused) { _, focused in
-                if isSearchFieldFocused != focused {
-                    isSearchFieldFocused = focused
-                }
-            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("compact.dock")
     }
@@ -212,7 +213,21 @@ struct CompactBottomDockBar: View {
                     meButton
                 }
 
-                searchCapsule
+                if let host = appStore.dotPresentationHost {
+                    DotConversationLauncher(host: host) { shortcut in
+                        if let shortcut, CompactDockLayoutPolicy.showsDot(
+                            isSearchFocused: bridge.isSearchFocused,
+                            hasQuery: sessionStore.isSessionSearchActive
+                        ) {
+                            dotCapsule(shortcut)
+                        } else {
+                            searchCapsule(dotEnabled: shortcut != nil)
+                        }
+                    }
+                    .id(host)
+                } else {
+                    searchCapsule(dotEnabled: false)
+                }
 
                 if bridge.isSearchFocused {
                     cancelSearchButton
@@ -286,12 +301,65 @@ struct CompactBottomDockBar: View {
         .accessibilityIdentifier("compact.dock.me")
     }
 
-    private var searchCapsule: some View {
+    private func dotCapsule(_ shortcut: DotConversationShortcut) -> some View {
+        HStack(spacing: 0) {
+            Button(action: shortcut.open) {
+                HStack(spacing: 8) {
+                    DotMark(size: 24)
+                        .foregroundStyle(tokens.accentText)
+                    ViewThatFits(in: .horizontal) {
+                        Text(L10n.text("ui.dot_chat")).fixedSize()
+                        Text(L10n.text("ui.dot_title"))
+                    }
+                    .font(themeStore.uiFont(size: searchFieldTextSize, weight: .medium))
+                    .lineLimit(1)
+                    .foregroundStyle(tokens.primaryText)
+                    if shortcut.hasNewReply {
+                        Circle()
+                            .fill(tokens.accentText)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .padding(.leading, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: CompactBottomDockMetrics.controlSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(L10n.text("ui.dot_chat"))
+            .accessibilityValue(shortcut.hasNewReply ? L10n.text("ui.dot_new_reply") : "")
+            .accessibilityIdentifier("dot.open")
+
+            Button {
+                bridge.isSearchFocused = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(themeStore.uiFont(size: 16, weight: .medium))
+                    .foregroundStyle(effectiveMode == .all && bridge.hasActiveAllSessionsFilters
+                        ? tokens.accentText : tokens.conversationSecondaryText)
+                    .frame(width: 44, height: CompactBottomDockMetrics.controlSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .contentShape(.contextMenuPreview, Circle())
+            .contextMenu {
+                if effectiveMode == .all { allSessionsFilterItems }
+            }
+            .accessibilityLabel(L10n.text("ui.search_session"))
+            .accessibilityHint(effectiveMode == .all ? L10n.text("ui.dot_filter_hint") : "")
+            .accessibilityIdentifier("compact.dock.openSearch")
+        }
+        .padding(.trailing, 4)
+        .workbenchGlassSurface(shape: Capsule(), tokens: tokens, interactive: true)
+    }
+
+    private func searchCapsule(dotEnabled: Bool) -> some View {
         let currentMode = effectiveMode
         let placeholder = CompactDockLayoutPolicy.searchPlaceholder(mode: currentMode)
         let showsFilter = CompactDockLayoutPolicy.showsFilterMenu(
             mode: currentMode,
-            isSearchFocused: bridge.isSearchFocused
+            isSearchFocused: bridge.isSearchFocused,
+            dotEnabled: dotEnabled
         )
 
         return HStack(spacing: 8) {
@@ -311,6 +379,14 @@ struct CompactBottomDockBar: View {
             .autocorrectionDisabled()
             .submitLabel(.search)
             .focused($isSearchFieldFocused)
+            // 放大镜切换时输入框才加入视图层级。等挂载完成再请求焦点，避免首次点击只展开底栏。
+            .task(id: bridge.isSearchFocused) {
+                if bridge.isSearchFocused { await Task.yield() }
+                guard !Task.isCancelled else { return }
+                if isSearchFieldFocused != bridge.isSearchFocused {
+                    isSearchFieldFocused = bridge.isSearchFocused
+                }
+            }
             .onSubmit { dismissSearchKeyboard() }
             .lineLimit(1)
             .accessibilityIdentifier("compact.dock.search")
@@ -345,52 +421,57 @@ struct CompactBottomDockBar: View {
         .contentShape(Capsule())
     }
 
+    @ViewBuilder
+    private var allSessionsFilterItems: some View {
+        Button {
+            guard !appStore.hasNoConfiguredHost else { return }
+            bridge.refreshRequestToken = UUID()
+        } label: {
+            Label(L10n.text("ui.refresh_session_library"), systemImage: "arrow.clockwise")
+        }
+
+        Section(L10n.text("ui.workspace")) {
+            Button {
+                bridge.workspaceFilterID = "all"
+            } label: {
+                Label(
+                    L10n.text("ui.all_workspaces"),
+                    systemImage: bridge.workspaceFilterID == "all" ? "checkmark" : "folder"
+                )
+            }
+            ForEach(sessionStore.sidebarProjects) { project in
+                Button {
+                    bridge.workspaceFilterID = project.id
+                } label: {
+                    Label(
+                        project.name,
+                        systemImage: bridge.workspaceFilterID == project.id ? "checkmark" : "folder"
+                    )
+                }
+            }
+        }
+
+        Section(L10n.text("ui.status")) {
+            ForEach(SessionLibraryStatusFilter.allCases) { filter in
+                Button {
+                    bridge.statusFilterRawValue = filter.rawValue
+                } label: {
+                    Label(
+                        filter.title,
+                        systemImage: bridge.statusFilterRawValue == filter.rawValue
+                            ? "checkmark"
+                            : "line.3.horizontal.decrease.circle"
+                    )
+                }
+            }
+        }
+    }
+
     private var allSessionsFilterMenu: some View {
         let hasActiveFilters = bridge.hasActiveAllSessionsFilters
 
         return Menu {
-            Button {
-                guard !appStore.hasNoConfiguredHost else { return }
-                bridge.refreshRequestToken = UUID()
-            } label: {
-                Label(L10n.text("ui.refresh_session_library"), systemImage: "arrow.clockwise")
-            }
-
-            Section(L10n.text("ui.workspace")) {
-                Button {
-                    bridge.workspaceFilterID = "all"
-                } label: {
-                    Label(
-                        L10n.text("ui.all_workspaces"),
-                        systemImage: bridge.workspaceFilterID == "all" ? "checkmark" : "folder"
-                    )
-                }
-                ForEach(sessionStore.sidebarProjects) { project in
-                    Button {
-                        bridge.workspaceFilterID = project.id
-                    } label: {
-                        Label(
-                            project.name,
-                            systemImage: bridge.workspaceFilterID == project.id ? "checkmark" : "folder"
-                        )
-                    }
-                }
-            }
-
-            Section(L10n.text("ui.status")) {
-                ForEach(SessionLibraryStatusFilter.allCases) { filter in
-                    Button {
-                        bridge.statusFilterRawValue = filter.rawValue
-                    } label: {
-                        Label(
-                            filter.title,
-                            systemImage: bridge.statusFilterRawValue == filter.rawValue
-                                ? "checkmark"
-                                : "line.3.horizontal.decrease.circle"
-                        )
-                    }
-                }
-            }
+            allSessionsFilterItems
         } label: {
             Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                 .font(themeStore.uiFont(size: 16, weight: .medium))

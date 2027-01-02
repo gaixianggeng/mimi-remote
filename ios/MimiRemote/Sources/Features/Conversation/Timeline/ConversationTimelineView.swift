@@ -270,11 +270,7 @@ struct ConversationTimelineView: View {
                             await loadEarlierHistory(sessionID: sessionID)
                         }
                     },
-                    onTopEdgeSampleChanged: { sample in
-                        if topEdgeSample != sample {
-                            topEdgeSample = sample
-                        }
-                    }
+                    topEdgeSample: $topEdgeSample
                 )
                 .ignoresSafeArea(.container, edges: allowsTopUnderlap ? [.top, .bottom] : [.bottom])
             }

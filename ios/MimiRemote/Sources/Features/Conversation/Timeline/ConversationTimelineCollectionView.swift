@@ -103,6 +103,71 @@ struct ConversationTimelineTopEdgeSample: Equatable {
     var topInset: CGFloat = 0
 }
 
+/// 系统边缘与紧凑导航的加深层共用列表实际采用的顶部留白。
+@MainActor
+final class ConversationTimelineScrollEdges {
+    private let scrollView: UIScrollView
+    private var deepensTopEdge = false
+    private var updateScheduled = false
+    private var topEdgeSample: Binding<ConversationTimelineTopEdgeSample>?
+
+    var appliedSample: ConversationTimelineTopEdgeSample? { topEdgeSample?.wrappedValue }
+
+    init(scrollView: UIScrollView) {
+        self.scrollView = scrollView
+    }
+
+    func configure(
+        allowsTopUnderlap: Bool,
+        deepensTopScrollEdge: Bool,
+        hidesBottomScrollEdge: Bool,
+        topEdgeSample: Binding<ConversationTimelineTopEdgeSample>
+    ) {
+        guard #available(iOS 26.0, *) else { return }
+        let hidesTopEdge = !allowsTopUnderlap || scrollView.adjustedContentInset.top <= 0.5
+        self.topEdgeSample = topEdgeSample
+        deepensTopEdge = !hidesTopEdge && deepensTopScrollEdge
+
+        // 松手后重放暂缓的行更新时，避免反复设置同一组系统效果。
+        let top = scrollView.topEdgeEffect
+        let bottom = scrollView.bottomEdgeEffect
+        if top.style != .soft { top.style = .soft }
+        if top.isHidden != hidesTopEdge { top.isHidden = hidesTopEdge }
+        if bottom.style != .soft { bottom.style = .soft }
+        if bottom.isHidden != hidesBottomScrollEdge { bottom.isHidden = hidesBottomScrollEdge }
+    }
+
+    func detach() {
+        topEdgeSample = nil
+    }
+
+    private var currentSample: ConversationTimelineTopEdgeSample {
+        guard deepensTopEdge else { return ConversationTimelineTopEdgeSample() }
+        let topInset = scrollView.adjustedContentInset.top
+        let underlap = scrollView.contentOffset.y + topInset
+        return ConversationTimelineTopEdgeSample(
+            intensity: WorkbenchTopScrollEdgeBoostRamp.intensity(forUnderlap: underlap),
+            topInset: topInset.rounded()
+        )
+    }
+
+    func updateBoostIfNeeded() {
+        guard !updateScheduled, let appliedSample, appliedSample != currentSample else { return }
+        // 设置 inset、重载和自动贴底都可能在 updateUIViewController 内同步触发 didScroll。
+        // 等本轮更新结束再读最终位置和最新绑定，只与 SwiftUI 的实际值去重。
+        updateScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.updateScheduled = false
+            guard let binding = self.topEdgeSample else { return }
+            let sample = self.currentSample
+            if binding.wrappedValue != sample {
+                binding.wrappedValue = sample
+            }
+        }
+    }
+}
+
 struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
     let listResetKey: Int
     let epoch: Int
@@ -121,7 +186,7 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
     let isDetailActive: Bool
     let scrollController: ConversationTimelineScrollController
     let onReachedHistoryStart: () -> Void
-    let onTopEdgeSampleChanged: (ConversationTimelineTopEdgeSample) -> Void
+    let topEdgeSample: Binding<ConversationTimelineTopEdgeSample>
 
     func makeUIViewController(context: Context) -> ConversationTimelineCollectionViewController {
         ConversationTimelineCollectionViewController()
@@ -146,11 +211,12 @@ struct ConversationTimelineCollectionView: UIViewControllerRepresentable {
             isDetailActive: isDetailActive,
             scrollController: scrollController,
             onReachedHistoryStart: onReachedHistoryStart,
-            onTopEdgeSampleChanged: onTopEdgeSampleChanged
+            topEdgeSample: topEdgeSample
         )
     }
 
     static func dismantleUIViewController(_ controller: ConversationTimelineCollectionViewController, coordinator: ()) {
+        controller.scrollEdges.detach()
         controller.detachChildHostingControllers()
     }
 }
@@ -205,10 +271,8 @@ final class ConversationTimelineCollectionViewController: UIViewController,
     private var lastObservedSafeAreaInsets: UIEdgeInsets = .zero
     private var isDetailActive = true
     private var reducesMotion = false
-    private var deepensTopScrollEdge = false
-    private var lastTopEdgeSample = ConversationTimelineTopEdgeSample()
+    private(set) lazy var scrollEdges = ConversationTimelineScrollEdges(scrollView: collectionView)
     private var onReachedHistoryStart: (() -> Void)?
-    private var onTopEdgeSampleChanged: ((ConversationTimelineTopEdgeSample) -> Void)?
     private var isApplyingProgrammaticBatch = false
     private var panTrackingActive = false
     private weak var scrollController: ConversationTimelineScrollController?
@@ -273,7 +337,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
                 snapToBottomIfNeeded(animated: false)
             }
             reportGeometryAndTailVisibility()
-            emitTopEdgeSampleIfNeeded()
+            scrollEdges.updateBoostIfNeeded()
         }
     }
 
@@ -295,7 +359,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         isDetailActive: Bool,
         scrollController: ConversationTimelineScrollController,
         onReachedHistoryStart: @escaping () -> Void = {},
-        onTopEdgeSampleChanged: @escaping (ConversationTimelineTopEdgeSample) -> Void
+        topEdgeSample: Binding<ConversationTimelineTopEdgeSample>
     ) {
         if !isDetailActive || currentEpoch != epoch || currentListResetKey != listResetKey
             || self.scrollController !== scrollController || scrollController.mode != .readingHistory {
@@ -304,9 +368,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         self.scrollController = scrollController
         self.isDetailActive = isDetailActive
         self.reducesMotion = accessibilityReduceMotion
-        self.deepensTopScrollEdge = deepensTopScrollEdge
         self.onReachedHistoryStart = onReachedHistoryStart
-        self.onTopEdgeSampleChanged = onTopEdgeSampleChanged
         self.environmentBridge = environment
 
         view.backgroundColor = canvasColor
@@ -314,10 +376,11 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         requestedContentInsets = contentInsets
         self.visibleBottomInWindow = visibleBottomInWindow
         applyContentInsetsIfNeeded(resolvedContentInsets(), scrollController: scrollController)
-        configureScrollEdges(
+        scrollEdges.configure(
             allowsTopUnderlap: allowsTopUnderlap,
-            hasTopUnderlapInset: contentInsets.top > 0.5,
-            hidesBottomScrollEdge: hidesBottomScrollEdge
+            deepensTopScrollEdge: deepensTopScrollEdge,
+            hidesBottomScrollEdge: hidesBottomScrollEdge,
+            topEdgeSample: topEdgeSample
         )
         syncLayoutInteractionState(with: scrollController)
 
@@ -357,7 +420,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
 
             bindControllerIfNeeded()
             reportGeometryAndTailVisibility()
-            emitTopEdgeSampleIfNeeded()
+            scrollEdges.updateBoostIfNeeded()
             return
         }
 
@@ -371,7 +434,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
                 environment: environment,
                 environmentToken: environmentToken
             )
-            emitTopEdgeSampleIfNeeded()
+            scrollEdges.updateBoostIfNeeded()
             return
         }
         deferredRowUpdate = nil
@@ -429,7 +492,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         let sentinelChanged = abs(currentTailSentinelHeight - tailSentinelHeight) > 0.5
         let contentChanged = idsChanged || environmentChanged || sentinelChanged || hasContentHashDifference(newRows: rows)
         guard contentChanged else {
-            emitTopEdgeSampleIfNeeded()
+            scrollEdges.updateBoostIfNeeded()
             return
         }
 
@@ -521,7 +584,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
         isApplyingProgrammaticBatch = false
 
         reportGeometryAndTailVisibility()
-        emitTopEdgeSampleIfNeeded()
+        scrollEdges.updateBoostIfNeeded()
     }
 
     // MARK: - UICollectionViewDataSource
@@ -631,7 +694,7 @@ final class ConversationTimelineCollectionViewController: UIViewController,
             }
             reportGeometryAndTailVisibility()
         }
-        emitTopEdgeSampleIfNeeded()
+        scrollEdges.updateBoostIfNeeded()
     }
 
     // MARK: - Gestures
@@ -797,41 +860,6 @@ final class ConversationTimelineCollectionViewController: UIViewController,
                     restoreReadingAfterFit(controller: scrollController, range: scrollRange)
                 }
             }
-        }
-    }
-
-    private func configureScrollEdges(
-        allowsTopUnderlap: Bool,
-        hasTopUnderlapInset: Bool,
-        hidesBottomScrollEdge: Bool
-    ) {
-        if #available(iOS 26.0, *) {
-            collectionView.topEdgeEffect.style = .soft
-            // 仅当存在真实顶部安全区重叠区域时才启用顶部滚动边缘虚化，
-            // 避免无顶栏布局下首条消息顶部被系统 soft edge 误虚化。
-            collectionView.topEdgeEffect.isHidden = !allowsTopUnderlap || !hasTopUnderlapInset
-            collectionView.bottomEdgeEffect.style = .soft
-            collectionView.bottomEdgeEffect.isHidden = hidesBottomScrollEdge
-        }
-    }
-
-    private func emitTopEdgeSampleIfNeeded() {
-        guard deepensTopScrollEdge else {
-            if lastTopEdgeSample != ConversationTimelineTopEdgeSample() {
-                lastTopEdgeSample = ConversationTimelineTopEdgeSample()
-                onTopEdgeSampleChanged?(lastTopEdgeSample)
-            }
-            return
-        }
-        let topInset = collectionView.adjustedContentInset.top
-        let underlap = collectionView.contentOffset.y + topInset
-        let sample = ConversationTimelineTopEdgeSample(
-            intensity: WorkbenchTopScrollEdgeBoostRamp.intensity(forUnderlap: underlap),
-            topInset: topInset.rounded()
-        )
-        if sample != lastTopEdgeSample {
-            lastTopEdgeSample = sample
-            onTopEdgeSampleChanged?(sample)
         }
     }
 

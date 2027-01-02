@@ -1120,7 +1120,7 @@ final class WorkspaceMergedSessionCoordinator {
                     } else {
                         summary.failedCount += 1
                         let message = UserFacingError(error).message
-                        let retainPreview = restartFromFirst && isFirstPage && isRuntimeListTimeout(error)
+                        let retainPreview = restartFromFirst && isFirstPage && SessionStore.isRuntimeListTimeout(error)
                             && !sessionStore.confirmedUnavailableRuntimeProviders.contains(runtime.runtimeProvider)
                         let previous = retainPreview
                             ? updatedSlot.previousRefreshStreams[runtime] : nil
@@ -1139,20 +1139,6 @@ final class WorkspaceMergedSessionCoordinator {
             return true
         }
         return error is HarnessNativeUnavailableError
-    }
-
-    private func isRuntimeListTimeout(_ error: Error) -> Bool {
-        if (error as? HarnessTransportError) == .timedOut { return true }
-        switch error as? CodexAppServerConnectionError {
-        case .timeout?:
-            return true
-        case .outcomeUnknown(let method, _, let cause)?:
-            return method == "thread/list" && cause == L10n.text("ui.request_timed_out_after_sending")
-        case .transport(let underlying)?:
-            return (underlying as? URLError)?.code == .timedOut
-        default:
-            return (error as? URLError)?.code == .timedOut
-        }
     }
 
     private func localActivityCanonicalKeys(

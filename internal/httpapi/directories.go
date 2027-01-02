@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/gaixianggeng/mimi-remote/internal/projects"
 )
 
 // maxDirectoryListEntries 限制单次目录浏览响应的条目数，避免异常巨大的目录拖垮 iPad 端渲染。
@@ -19,7 +21,13 @@ type directoryListRequest struct {
 	Path string `json:"path"`
 }
 
+type directoryRoot struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
 type directoryListResponse struct {
+	Roots      []directoryRoot  `json:"roots,omitempty"`
 	Path       string           `json:"path"`
 	ParentPath *string          `json:"parent_path"`
 	Entries    []directoryEntry `json:"entries"`
@@ -117,6 +125,7 @@ func (r *Router) directoryListHandler(w http.ResponseWriter, req *http.Request) 
 	}
 
 	writeJSON(w, http.StatusOK, directoryListResponse{
+		Roots:      r.directoryRoots(req.Context()),
 		Path:       clientDirectoryPath(realPath),
 		ParentPath: r.browsableParent(realPath),
 		Entries:    entries,
@@ -290,4 +299,47 @@ func skipBrowseDir(name string) bool {
 	default:
 		return false
 	}
+}
+
+// 浏览根、扫描根按配置顺序保留。显式项目只补充尚不可达的路径，绝不把授权扩到父目录。
+func (r *Router) directoryRoots(ctx context.Context) []directoryRoot {
+	var roots []directoryRoot
+	var covered []string
+	seen := make(map[string]bool)
+	add := func(raw string, project bool) {
+		if raw == "" || ctx.Err() != nil {
+			return
+		}
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return
+		}
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil || seen[pickerPathKey(real)] || (project && realPathWithinAny(covered, real)) {
+			return
+		}
+		info, err := os.Stat(real)
+		if err != nil || !info.IsDir() || !r.allowedRealPath(real) {
+			return
+		}
+		seen[pickerPathKey(real)] = true
+		covered = append(covered, real)
+		roots = append(roots, directoryRoot{Name: filepath.Base(real), Path: clientDirectoryPath(real)})
+	}
+	for _, group := range [][]string{r.cfg.BrowseRoots, r.cfg.ScanRoots} {
+		for _, path := range group {
+			add(strings.TrimSpace(path), false)
+		}
+	}
+	// 父目录排在子目录之前，避免项目名称排序让覆盖范围随名称变化。
+	list := r.projects.ListCached()
+	slices.SortStableFunc(list, func(a, b projects.Project) int {
+		return strings.Compare(pickerPathKey(a.RealPath), pickerPathKey(b.RealPath))
+	})
+	for _, p := range list {
+		if !realPathWithinAny(covered, p.RealPath) {
+			add(p.Path, true)
+		}
+	}
+	return roots
 }

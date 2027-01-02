@@ -77,7 +77,14 @@ func (c Config) WorkspaceConfirmed() bool {
 // SourceGeneration identifies the committed document that produced this instance.
 func (c Config) SourceGeneration() string { return c.sourceGeneration }
 
+// DotConfig is opt-in. No tunnel credentials are stored in the host config.
+type DotConfig struct {
+	Socket         string `json:"socket"`
+	HTTPSProxyPort int    `json:"https_proxy_port,omitempty"`
+}
+
 type Config struct {
+	Dot           DotConfig        `json:"dot,omitzero"`
 	Onboarding    OnboardingConfig `json:"onboarding"`
 	Listen        string           `json:"listen"`
 	Network       NetworkConfig    `json:"network"`
@@ -731,6 +738,9 @@ func defaults() Config {
 }
 
 func applyEnv(cfg *Config) {
+	if v := os.Getenv("AGENTD_DOT_SOCKET"); v != "" {
+		cfg.Dot.Socket = v
+	}
 	if v := os.Getenv("AGENTD_LISTEN"); v != "" {
 		cfg.Listen = v
 	} else {
@@ -1014,6 +1024,14 @@ func (c Config) validate(requireProjects bool) error {
 	}
 	if strings.Contains(strings.ToLower(c.Auth.Token), "change-me") {
 		return fmt.Errorf("token 仍是示例占位值，请执行 agentd setup 生成随机 token")
+	}
+	if c.Dot != (DotConfig{}) {
+		if !filepath.IsAbs(c.Dot.Socket) || filepath.Clean(c.Dot.Socket) != c.Dot.Socket || c.Dot.HTTPSProxyPort < 0 || c.Dot.HTTPSProxyPort > 65535 {
+			return fmt.Errorf("dot.socket 必须为绝对路径，dot.https_proxy_port 应为 0 到 65535")
+		}
+		if c.DevInsecure || c.Auth.Token == "" {
+			return fmt.Errorf("Dot 需要启用主机 Bearer 认证")
+		}
 	}
 	if err := validateCapabilities(c.Capabilities); err != nil {
 		return err
