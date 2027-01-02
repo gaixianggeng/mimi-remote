@@ -330,6 +330,54 @@ extension TurnProgressTests {
         XCTAssertNil(store.turnProgress.slot(for: scope, turn: "t"))
     }
 
+    func testMemberHeaderOnlyCombinesIdenticalRunningStatuses() throws {
+        let store = store()
+        let members = ["Conversation", "Delivery"].map {
+            SessionContextSubagent(id: $0, parentThreadID: scope.sessionID, nickname: $0, status: "running")
+        }
+        apply(.init(turnID: "pair", members: members), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "pair"))
+        let pair = slot.content
+        XCTAssertEqual(pair.headerStatus, .running)
+        XCTAssertTrue(pair.allMembersRunning)
+        XCTAssertEqual(pair.members.count, 2)
+        XCTAssertTrue(pair.members.allSatisfy { !pair.showsStatusPill(for: $0) })
+
+        for execution in [
+            ClaudeMemberExecution(background: true, workerRestart: false),
+            ClaudeMemberExecution(background: false, workerRestart: true)
+        ] {
+            var flagged = pair
+            flagged.members[1].relation.claude = execution
+            flagged.indexPresentation()
+            XCTAssertTrue(flagged.members.allSatisfy { flagged.showsStatusPill(for: $0) })
+        }
+
+        var mixed = pair
+        mixed.members[1].inputCount = 2
+        mixed.indexPresentation()
+        XCTAssertFalse(mixed.allMembersRunning)
+        XCTAssertEqual(mixed.counts[.awaitingInput], 2)
+        XCTAssertTrue(mixed.members.allSatisfy { mixed.showsStatusPill(for: $0) })
+        XCTAssertNotEqual(mixed.headerStatus, .running)
+        mixed.members[1].inputCount = 0
+        mixed.members[1].status = .failed
+        mixed.indexPresentation()
+        XCTAssertEqual(mixed.headerStatus, .failed)
+        mixed.members[0].approvals = 1
+        mixed.indexPresentation()
+        XCTAssertEqual(mixed.headerStatus, .awaitingApproval)
+
+        var planned = pair
+        planned.plan = TurnPlanSnapshot(steps: [.init(title: "Review", status: "failed")])
+        planned.indexPresentation()
+        XCTAssertEqual(planned.headerStatus, .failed)
+        XCTAssertTrue(planned.members.allSatisfy { planned.showsStatusPill(for: $0) })
+        store.clearLiveApprovals(parent: scope.sessionID)
+        XCTAssertEqual(slot.content.headerStatus, .awaitingSync)
+        XCTAssertFalse(slot.content.allMembersRunning)
+    }
+
     func testLightAndDarkCardsForStructuredFixtures() throws {
         let suite = "progress-appearance-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -350,6 +398,9 @@ extension TurnProgressTests {
                 .init(title: "核对并行状态", status: "inProgress"),
                 .init(title: "检查断线重连", status: "inProgress")
             ]), []),
+            ("members", nil, ["running", "running"]),
+            ("members-large", nil, ["running", "running"]),
+            ("members-mixed", nil, ["running", "failed"]),
             ("sync", plan, ["running", "completed"]),
             ("history", nil, ["running", "completed"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
@@ -371,6 +422,12 @@ extension TurnProgressTests {
                     statusMessage: status == "failed" ? "用例未通过" : nil,
                     assignment: i == 0 ? "核对会话恢复" : "检查记录"
                 )
+            }
+            if label.hasPrefix("members") {
+                for i in members.indices {
+                    members[i].nickname = i == 0 ? "Conversation" : "Delivery"
+                    members[i].assignment = nil
+                }
             }
             if label == "history" {
                 members[0].priorExecutions = [
@@ -405,7 +462,7 @@ extension TurnProgressTests {
             apply(.init(turnID: "demo", plan: steps, members: members, timestamp: timestamp), to: store)
             if label == "sync" { store.clearLiveApprovals(parent: scope.sessionID) }
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
-            let width: CGFloat = label == "failure-batch" ? 320 : 390
+            let width: CGFloat = ["failure-batch", "members-large"].contains(label) ? 320 : 390
             for appearance in [ColorScheme.light, .dark] {
                 let card = ConversationTurnProgressCard(slot: slot, canNavigate: true)
                     .padding(16)
@@ -413,7 +470,7 @@ extension TurnProgressTests {
                     .background(theme.tokens(for: appearance).conversationCanvasBackground)
                     .environmentObject(theme)
                     .environment(\.colorScheme, appearance)
-                    .environment(\.dynamicTypeSize, ["approval", "failure-batch"].contains(label) ? .accessibility1 : .large)
+                    .environment(\.dynamicTypeSize, ["approval", "failure-batch", "members-large"].contains(label) ? .accessibility1 : .large)
                 let renderer = ImageRenderer(content: card)
                 renderer.scale = 2
                 let image = try XCTUnwrap(renderer.uiImage)
@@ -423,6 +480,10 @@ extension TurnProgressTests {
                     XCTAssertLessThan(image.size.height, 96, "A completed turn should collapse into a single-line strip by default")
                 } else {
                     XCTAssertGreaterThan(image.size.height, 85)
+                }
+                if label == "members" {
+                    XCTAssertGreaterThanOrEqual(image.size.height, 3 * 44 + 32)
+                    XCTAssertLessThan(image.size.height, 190)
                 }
                 if label == "failure-batch" {
                     XCTAssertLessThan(image.size.height, 650, "A collapsed card must not render the entire failure list")
