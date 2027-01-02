@@ -492,7 +492,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             }
         )
         let presenter = OpenWorkspaceSheetPresenter()
-        let model = OpenWorkspaceSheetModel()
+        let model = OpenWorkspaceSheetModel(startsInBrowser: true)
         var opened: [String] = []
         let selection = store.selectedProjectID
         let originalWorkspaces = store.recentWorkspaces
@@ -580,7 +580,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         )
         _ = appStore
 
-        let model = OpenWorkspaceSheetModel()
+        let model = OpenWorkspaceSheetModel(startsInBrowser: true)
         model.attach(sessionStore: sessionStore)
 
         await model.startInitialBrowseIfNeeded()
@@ -623,6 +623,62 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         XCTAssertTrue(model.canOpenTypedPath)
         XCTAssertEqual(model.browsePath, "/Users/me/projects")
         XCTAssertEqual(client.requestedDirectoryPaths, ["", "/Users/me/projects"])
+    }
+
+    @MainActor
+    func testProjectPickerSwitchesRootAndKeepsManualDraft() async throws {
+        let roots = [DirectoryRoot(name: "Code", path: #"C:\Code"#), DirectoryRoot(name: "Work", path: #"D:\Work"#)]
+        let first = DirectoryListResponse(roots: roots, path: roots[0].path, parentPath: nil, entries: [], truncated: nil)
+        let second = DirectoryListResponse(roots: roots, path: roots[1].path, parentPath: nil, entries: [], truncated: nil)
+        let (appStore, store, client) = makeOpenWorkspaceTestStores(
+            directoryListResults: ["": .success(first), roots[1].path: .success(second)]
+        )
+        defer { withExtendedLifetime(appStore) {} }
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertEqual(model.browseRoots, roots)
+        model.isManualPathExpanded = true
+        model.path = #"D:\Work\draft"#
+        await model.browse(to: roots[1].path)
+        XCTAssertEqual(model.browseRootPath, roots[1].path)
+        XCTAssertEqual(client.requestedDirectoryPaths, ["", roots[1].path])
+        model.showsBrowser = false
+        model.showsBrowser = true
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertEqual(model.path, #"D:\Work\draft"#)
+        XCTAssertTrue(model.isManualPathExpanded)
+    }
+
+    @MainActor
+    func testProjectPickerBrowsesExplicitProjectsWithoutDefaultRoot() async throws {
+        let path = "/Users/me/code/project-0"
+        let roots = [DirectoryRoot(name: "project-0", path: path), DirectoryRoot(name: "other", path: "/other")]
+        let page = DirectoryListResponse(roots: roots, path: path, parentPath: nil, entries: [], truncated: nil)
+        let (appStore, store, client) = makeOpenWorkspaceTestStores(
+            directoryListResults: ["": .failure(AgentAPIError.server(status: 400, message: "missing root")), path: .success(page)]
+        )
+        defer { withExtendedLifetime(appStore) {} }
+        let model = OpenWorkspaceSheetModel(startsInBrowser: true)
+        model.attach(sessionStore: store)
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertEqual(client.requestedDirectoryPaths, ["", path])
+        XCTAssertEqual(model.browseRoots, roots)
+        XCTAssertEqual(model.browseRootPath, path)
+    }
+
+    @MainActor
+    func testProjectPickerSelectsExistingWorkspaceWithoutResolve() async throws {
+        let (appStore, store, client) = makeOpenWorkspaceTestStores()
+        defer { withExtendedLifetime(appStore) {} }
+        let existing = try XCTUnwrap(store.sidebarProjects.last)
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        let selected = await model.open(path: existing.path, existingID: existing.id)
+        XCTAssertEqual(selected, existing.id)
+        XCTAssertEqual(store.selectedProjectID, existing.id)
+        XCTAssertTrue(client.requestedResolvePaths.isEmpty)
+        XCTAssertEqual(store.recentWorkspaces.count, 2)
     }
 
     @MainActor
@@ -694,7 +750,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             }
 
             private func presentOpenWorkspaceSheet() {
-                let model = OpenWorkspaceSheetModel()
+                let model = OpenWorkspaceSheetModel(startsInBrowser: true)
                 recorder.createdModels.append(WeakOpenWorkspaceSheetModel(value: model))
                 openWorkspacePresenter.present(model: model)
             }
@@ -973,6 +1029,15 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
             "应能通过生产 WorkspaceRootView 渲染的打开目录按钮弹出 OpenWorkspaceSheet"
         )
 
+        let pickerReady = await waitUntil(timeout: .seconds(4)) {
+            guard let sheet = window.rootViewController?.presentedViewController?.view else { return false }
+            return self.findAccessibilityElement(identifier: "workspace.suggestions.browse", in: sheet) != nil
+        }
+        guard pickerReady, activateAccessibilityElement(
+            identifier: "workspace.suggestions.browse",
+            in: window.rootViewController?.presentedViewController?.view
+        ) else { return XCTFail("应当从统一项目列表进入目录浏览") }
+
         let firstSheetReady = await waitUntil(timeout: .seconds(4)) {
             guard let presentedView = window.rootViewController?.presentedViewController?.view else {
                 return false
@@ -1085,13 +1150,11 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
                     identifier: "workspace.open.cancel",
                     in: presentedView
                 )
-                let currentOpen = self.findAccessibilityElement(
-                    identifier: "workspace.open.current",
+                let picker = self.findAccessibilityElement(
+                    identifier: "workspace.suggestions.browse",
                     in: presentedView
                 )
-                let browseReady = currentOpen.map { !$0.accessibilityTraits.contains(.notEnabled) } ?? false
-                return cancel != nil
-                    && browseReady
+                return cancel != nil && picker != nil
                     && openWorkspacePresenter.presentation != nil
                     && OpenWorkspaceSheetModel.liveInstanceCountForTesting > baselineLiveModelCount
             }
@@ -1195,7 +1258,7 @@ final class WorkspaceStripPresentationTests: XCTestCase, HostedAccessibilityQuer
         }
 
         let presenter = SheetPresenterState()
-        let presentation = OpenWorkspaceSheetPresentation()
+        let presentation = OpenWorkspaceSheetPresentation(model: OpenWorkspaceSheetModel(startsInBrowser: true))
         presenter.presentation = presentation
 
         let rootView = ParentObservingHost(presenter: presenter)

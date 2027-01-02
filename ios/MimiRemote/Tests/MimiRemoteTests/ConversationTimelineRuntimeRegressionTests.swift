@@ -179,6 +179,42 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         }
     }
 
+    func testCompactTimelineRestoresTopBoostAtAutomaticTailWithoutManualScrolling() async throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("需要系统滚动边缘效果") }
+        let fixture = try makeFixture(provider: .codex, compactHeader: true)
+        defer {
+            fixture.tearDown()
+            ConversationTimelineViewport.testingViewObserver = nil
+        }
+        let root = try XCTUnwrap(fixture.host.view)
+        func appliedBoost(_ list: UIScrollView) -> ConversationTimelineTopEdgeSample? {
+            let controller = list.delegate as? ConversationTimelineCollectionViewController
+            return controller?.scrollEdges.appliedSample
+        }
+        func waitForBoostedTail() async throws -> UIScrollView {
+            let list = try await waitForConversationTimelineAtBottom(in: root, timeout: 8) { list in
+                let inset = list.adjustedContentInset.top
+                return inset >= 56 && appliedBoost(list) == .init(intensity: 1, topInset: inset.rounded())
+            }
+            XCTAssertFalse(list.topEdgeEffect.isHidden)
+            XCTAssertEqual(list.topEdgeEffect.style, .soft)
+            return list
+        }
+
+        let list = try await waitForBoostedTail()
+        await scrollToTopAsUser(list)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while appliedBoost(list)?.intensity != 0, ContinuousClock.now < deadline {
+            root.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertEqual(appliedBoost(list)?.intensity, 0)
+        XCTAssertFalse(list.topEdgeEffect.isHidden, "贴顶仅让加深层淡出，系统边缘配置应保持稳定")
+
+        fixture.sessionStore.selectedSessionID = fixture.replacementSessionID
+        _ = try await waitForBoostedTail()
+    }
+
     func testCodexTimelineKeepsReadableViewportAcrossRuntimeUpdates() async throws {
         try await assertRuntimeTimelineUserResults(provider: .codex)
     }
@@ -669,7 +705,8 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
 
     private func makeFixture(
         provider: TimelineRuntimeProviderFixture,
-        hasEarlierHistory: Bool = false
+        hasEarlierHistory: Bool = false,
+        compactHeader: Bool = false
     ) throws -> TimelineRuntimeFixture {
         let appStore = makeIsolatedAppStore()
         let conversationStore = ConversationStore()
@@ -717,6 +754,11 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
         }
         ConversationTimelineViewport.testingViewObserver = { [weak fixture] id, view in
             fixture?.markerViews.setObject(view, forKey: id as NSUUID)
+        }
+        if compactHeader {
+            fixture.host.rootView = AnyView(fixture.host.rootView
+                .environment(\.workbenchHasCompactTabBar, true)
+                .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 56) })
         }
         fixture.mount()
         return fixture

@@ -42,6 +42,12 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             || name.contains("testComposerVisibleWhenInspectorAttachesDuringEditing") {
             app.launchArguments += ["--debug-open-conversation", "--debug-seed-store-ui"]
         }
+        if name.contains("testRunningMembersCollapseAndExpand") {
+            app.launchArguments += [
+                "--debug-open-conversation", "--debug-seed-store-ui", "--debug-seed-member-progress",
+                "-app.language", "zh-Hans"
+            ]
+        }
         if name.contains("testMCPToolApprovalShowsScopedTrustActions") {
             app.launchArguments += ["--debug-seed-mcp-approval-ui", "-app.language", "zh-Hans"]
         }
@@ -1018,6 +1024,28 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         assertCompactModelPickerFitsWindow(landscapePicker)
         dismissPresentedMenuOrPopover()
         XCTAssertEqual(app.state, .runningForeground, "完成紧凑工具栏操作后 App 应保持前台运行")
+    }
+
+    func testRunningMembersCollapseAndExpand() {
+        let header = app.buttons["conversation.progress.toggle"].firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 12))
+        XCTAssertTrue(header.label.contains("协作成员"))
+        XCTAssertTrue(header.label.contains("2 人运行中"))
+        let members = app.buttons.matching(identifier: "conversation.progress.member")
+        func checkExpanded() {
+            for name in ["Conversation", "Delivery"] {
+                let row = members.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
+                XCTAssertTrue(row.waitForExistence(timeout: 5))
+                XCTAssertTrue(row.label.contains("运行中"))
+                XCTAssertGreaterThanOrEqual(row.frame.height, 44)
+            }
+            XCTAssertEqual(members.count, 2)
+        }
+        checkExpanded()
+        header.tap()
+        XCTAssertTrue(members.firstMatch.waitForNonExistence(timeout: 5))
+        header.tap()
+        checkExpanded()
     }
 
     func testMCPToolApprovalShowsScopedTrustActions() throws {

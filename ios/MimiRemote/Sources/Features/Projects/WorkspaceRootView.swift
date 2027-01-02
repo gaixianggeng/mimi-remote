@@ -693,7 +693,7 @@ struct WorkspaceRootView: View {
             bottomContentMargin: suggestionsBottomContentMargin,
             tokens: tokens,
             onOpen: openSuggestedWorkspace,
-            onBrowseOther: presentOpenWorkspaceSheet
+            onBrowseOther: presentDirectoryBrowser
         )
     }
 
@@ -723,7 +723,7 @@ struct WorkspaceRootView: View {
             bottomContentMargin: suggestionsBottomContentMargin,
             tokens: tokens,
             onReload: { Task { await refreshCatalog(force: true) } },
-            onOpenDirectory: presentOpenWorkspaceSheet
+            onOpenDirectory: presentDirectoryBrowser
         )
     }
 
@@ -1105,6 +1105,10 @@ struct WorkspaceRootView: View {
         }
     }
 
+    func presentDirectoryBrowser() {
+        openWorkspacePresenter.present(model: OpenWorkspaceSheetModel(startsInBrowser: true))
+    }
+
     func presentOpenWorkspaceSheet() {
         openWorkspacePresenter.present()
     }
@@ -1126,15 +1130,15 @@ struct WorkspaceRootView: View {
         return sessionStore.sidebarProjects.first { $0.id == selectedWorkspaceID }
     }
 
-    /// 一个工作区都没打开、但电脑端已经给出候选项目时，空态直接列出它们（#554）。
+    /// 成功加载后即使没有候选项目，也要保留直接浏览文件夹的入口。
     /// 目录加载失败时仍走原有的错误空态和「重新加载」。
     var showsWorkspaceSuggestions: Bool {
         if case .failed = catalogLoadState { return false }
-        return !sessionStore.projects.isEmpty
+        return catalogLoadState == .loaded || !sessionStore.projects.isEmpty
     }
 
     func openSuggestedWorkspace(_ project: AgentProject) async -> WorkspaceOpenOutcome {
-        let outcome = await sessionStore.openWorkspaceOutcome(path: project.path)
+        let outcome = await sessionStore.openWorkspaceOutcome(path: WorkspacePathIdentity.hostDirectoryPath(project.path))
         if case .opened(let workspaceID) = outcome {
             // 与「打开文件夹」Sheet 成功后的处理一致：显式切到新工作区。
             selectWorkspace(id: workspaceID)
