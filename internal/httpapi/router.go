@@ -34,6 +34,7 @@ import (
 
 type Router struct {
 	desktopHandoff desktopHandoffControl
+	projectPicker  projectPickerProbe
 	// codexWriterLocks 只在本机共享 App Server 上存在：SSH 与 Windows 受管模式没有可读的锁目录。
 	codexWriterLocks gatewayWriterLockInspector
 
@@ -716,7 +717,7 @@ func (r *Router) projectsHandler(w http.ResponseWriter, req *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
-	projectList := r.projects.List()
+	projectList := r.pickerProjects(req.Context())
 	log.Printf("projects response remote=%s host=%s projects=%d", requestRemoteHost(req), req.Host, len(projectList))
 	writeJSON(w, http.StatusOK, map[string]any{"projects": projectList})
 }

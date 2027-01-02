@@ -198,6 +198,10 @@ struct TurnProgressContent: Equatable {
         var inputCount = 0
         var id: String { relation.id }
 
+        var hasExecutionFlags: Bool {
+            relation.claude?.background == true || relation.claude?.workerRestart == true
+        }
+
         var displayStatus: SubagentProductStatus {
             SubagentStatusPresentation.presentation(status, for: relation, approvals: approvals > 0, input: inputCount > 0)
         }
@@ -212,6 +216,7 @@ struct TurnProgressContent: Equatable {
     private(set) var nameByID: [String: String] = [:]
     private(set) var counts: [SubagentProductStatus: Int] = [:]
     private(set) var attention: [Member] = []
+    private(set) var hasExecutionFlags = false
     private(set) var completedSteps = 0
     private(set) var failedSteps = 0
     private(set) var failedTeamSteps = 0
@@ -241,6 +246,7 @@ struct TurnProgressContent: Equatable {
             }
         }
         counts = totals
+        hasExecutionFlags = members.contains { $0.hasExecutionFlags }
         nameByID = labels
         attention = waiting + failures
         var titles: [String: String] = [:]
