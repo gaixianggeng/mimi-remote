@@ -213,8 +213,8 @@ struct CompactBottomDockBar: View {
                     meButton
                 }
 
-                if appStore.isConfigured && !appStore.requiresRePairing {
-                    DotConversationLauncher { shortcut in
+                if let host = appStore.dotPresentationHost {
+                    DotConversationLauncher(host: host) { shortcut in
                         if let shortcut, CompactDockLayoutPolicy.showsDot(
                             isSearchFocused: bridge.isSearchFocused,
                             hasQuery: sessionStore.isSessionSearchActive
@@ -224,7 +224,7 @@ struct CompactBottomDockBar: View {
                             searchCapsule(dotEnabled: shortcut != nil)
                         }
                     }
-                    .id(appStore.activeHostScope)
+                    .id(host)
                 } else {
                     searchCapsule(dotEnabled: false)
                 }

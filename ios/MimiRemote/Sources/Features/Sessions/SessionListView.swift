@@ -344,9 +344,9 @@ struct SessionListView: View {
                     onConnectComputer: onConnectComputer
                 )
             } else {
-                if !isCompactSingleCanvasEmbedded && appStore.isConfigured && !appStore.requiresRePairing {
-                    DotConversationEntry()
-                        .id(appStore.activeHostScope)
+                if !isCompactSingleCanvasEmbedded, let host = appStore.dotPresentationHost {
+                    DotConversationEntry(host: host)
+                        .id(host)
                 }
                 SessionListRenderBoundary(
                     store: sessionStore,

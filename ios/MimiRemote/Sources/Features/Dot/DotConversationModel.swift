@@ -23,12 +23,12 @@ struct DotMessage: Decodable, Equatable, Identifiable {
     let inReplyTo: String?
 }
 
+@MainActor
 protocol DotConversationServing {
+    var isCurrent: Bool { get }
     func dotSnapshot() async throws -> DotSnapshot
     func sendDotMessage(conversationID: String, clientID: String, text: String) async throws -> DotSnapshot
 }
-
-extension AgentAPIClient: DotConversationServing {}
 
 /// One open sheet owns one draft. Never write messages, errors or the host credentials to disk.
 @MainActor
@@ -51,7 +51,7 @@ final class DotConversationModel {
     private var reviewDraft = false
     private var pending: Attempt?
     private var needsRefresh = true
-    @ObservationIgnored private var readGeneration = 0
+    @ObservationIgnored private var requestGeneration = 0
 
     var draft = ""
     var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -80,29 +80,34 @@ final class DotConversationModel {
     }
 
     func pause() {
-        readGeneration += 1
+        requestGeneration += 1
         refreshing = false
+        sending = false
         needsRefresh = true
     }
 
+    private func accepts(_ generation: Int, from client: any DotConversationServing) -> Bool {
+        generation == requestGeneration && !Task.isCancelled && client.isCurrent
+    }
+
     func refresh(using client: any DotConversationServing) async {
-        guard !refreshing, !sending, !Task.isCancelled else { return }
-        readGeneration += 1
-        let generation = readGeneration
+        guard !refreshing, !sending, !Task.isCancelled, client.isCurrent else { return }
+        requestGeneration += 1
+        let generation = requestGeneration
         refreshing = true
-        defer { if generation == readGeneration { refreshing = false } }
+        defer { if generation == requestGeneration { refreshing = false } }
         do {
             let result = try await client.dotSnapshot()
-            guard generation == readGeneration, !Task.isCancelled else { return }
+            guard accepts(generation, from: client) else { return }
             accept(result)
         } catch {
-            guard generation == readGeneration, !Task.isCancelled else { return }
+            guard accepts(generation, from: client) else { return }
             networkProblem = Self.problem(for: error)
         }
     }
 
     func send(using client: any DotConversationServing) async {
-        guard canSend, let conversationID = snapshot?.conversationId, !Task.isCancelled else { return }
+        guard canSend, let conversationID = snapshot?.conversationId, !Task.isCancelled, client.isCurrent else { return }
         let attempt: Attempt
         if let pending, pending.conversationID == conversationID, pending.text == trimmed {
             // A timed-out POST may already have succeeded. Only an explicit retry reuses this ID.
@@ -110,28 +115,25 @@ final class DotConversationModel {
         } else {
             attempt = Attempt(conversationID: conversationID, clientID: UUID().uuidString, text: trimmed)
         }
-        readGeneration += 1
+        requestGeneration += 1
+        let generation = requestGeneration
         refreshing = false
         sending = true
         pending = attempt
-        defer { sending = false }
+        defer { if generation == requestGeneration { sending = false } }
         do {
             let result = try await client.sendDotMessage(
                 conversationID: attempt.conversationID, clientID: attempt.clientID, text: attempt.text
             )
-            guard !Task.isCancelled else { return }
+            guard accepts(generation, from: client) else { return }
             accept(result)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard accepts(generation, from: client) else { return }
             networkProblem = Self.problem(for: error)
-            await reconcileAfterError(using: client)
+            // Reconcile an uncertain POST without replaying it. Pause retires this read too.
+            guard let result = try? await client.dotSnapshot(), accepts(generation, from: client) else { return }
+            accept(result)
         }
-    }
-
-    private func reconcileAfterError(using client: any DotConversationServing) async {
-        // This read is still inside the send operation. Do not replay the POST from polling.
-        guard let result = try? await client.dotSnapshot(), !Task.isCancelled else { return }
-        accept(result)
     }
 
     private func accept(_ result: DotSnapshot) {

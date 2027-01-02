@@ -1,10 +1,11 @@
 import SwiftUI
 
 struct DotConversationView: View {
+    let host: HostScope
     let hostName: String
-    let client: AgentAPIClient
     let onRead: (String) -> Void
 
+    @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -12,19 +13,19 @@ struct DotConversationView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var model = DotConversationModel()
-    @State private var submission: Task<Void, Never>?
+    @State private var manualRequest: Task<Void, Never>?
     @State private var nearBottom = true
     @State private var unread = false
     @State private var confirmDiscard = false
 
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
     private var messages: [DotMessage] { model.snapshot?.messages ?? [] }
-    private var canSend: Bool { model.canSend && scenePhase == .active }
 
     var body: some View {
+        let connection = DotConnection(appStore, host: host, phase: scenePhase)
         NavigationStack {
             VStack(spacing: 0) {
-                if let issue = model.problem { notice(issue) }
+                if let issue = model.problem { notice(issue, connection: connection) }
                 if messages.isEmpty {
                     introduction
                 } else {
@@ -33,7 +34,7 @@ struct DotConversationView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .safeAreaInset(edge: .bottom, spacing: 0) { composer(connection: connection) }
             .background(tokens.background.ignoresSafeArea())
             .foregroundStyle(tokens.primaryText)
             .navigationBarTitleDisplayMode(.inline)
@@ -60,10 +61,12 @@ struct DotConversationView: View {
         }
         .tint(tokens.accentText)
         .interactiveDismissDisabled(model.sending || !model.trimmed.isEmpty)
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { model.pause(); return }
-            while !Task.isCancelled {
-                await model.refresh(using: client)
+        .task(id: connection?.scope) {
+            guard !Task.isCancelled else { return }
+            pauseRequests()
+            guard let connection else { return }
+            while !Task.isCancelled && connection.isCurrent {
+                await model.refresh(using: connection)
                 do { try await Task.sleep(for: .seconds(model.problem == nil ? 3 : 8)) }
                 catch { return }
             }
@@ -74,10 +77,13 @@ struct DotConversationView: View {
         .onChange(of: nearBottom) { _, visible in
             if visible, let last = messages.last(where: { $0.role == .dot }) { onRead(last.id) }
         }
-        .onDisappear {
-            submission?.cancel()
-            model.pause()
-        }
+        .onDisappear(perform: pauseRequests)
+    }
+
+    private func pauseRequests() {
+        manualRequest?.cancel()
+        manualRequest = nil
+        model.pause()
     }
 
     private var introduction: some View {
@@ -185,8 +191,9 @@ struct DotConversationView: View {
         .accessibilityIdentifier("dot.message")
     }
 
-    private var composer: some View {
+    private func composer(connection: DotConnection?) -> some View {
         @Bindable var state = model
+        let canSend = connection != nil && model.canSend
         return VStack(spacing: 8) {
             if model.tooLong {
                 Text(L10n.text("ui.dot_limit")).font(.footnote).foregroundStyle(tokens.warning)
@@ -198,8 +205,9 @@ struct DotConversationView: View {
                     .padding(.vertical, 11)
                     .accessibilityIdentifier("dot.input")
                 Button {
-                    guard canSend else { return }
-                    submission = Task { await model.send(using: client) }
+                    guard model.canSend, let connection else { return }
+                    manualRequest?.cancel()
+                    manualRequest = Task { await model.send(using: connection) }
                 } label: {
                     Group {
                         if model.sending {
@@ -232,7 +240,7 @@ struct DotConversationView: View {
         .background(tokens.background)
     }
 
-    private func notice(_ issue: DotConversationModel.Problem) -> some View {
+    private func notice(_ issue: DotConversationModel.Problem, connection: DotConnection?) -> some View {
         HStack(spacing: 12) {
             Text(problemLabel(issue))
                 .font(.footnote)
@@ -242,9 +250,13 @@ struct DotConversationView: View {
                 Button(L10n.text("ui.dot_keep_draft")) { model.confirmNewConversation() }
                     .frame(minHeight: 44)
             } else if issue != .unconfirmed {
-                Button(L10n.text("ui.refresh")) { Task { await model.refresh(using: client) } }
-                    .frame(minHeight: 44)
-                    .disabled(model.refreshing || model.sending)
+                Button(L10n.text("ui.refresh")) {
+                    guard let connection, !model.refreshing, !model.sending else { return }
+                    manualRequest?.cancel()
+                    manualRequest = Task { await model.refresh(using: connection) }
+                }
+                .frame(minHeight: 44)
+                .disabled(connection == nil || model.refreshing || model.sending)
             }
         }
         .padding(.horizontal, 16)

@@ -1,3 +1,4 @@
+import os
 import UIKit
 import XCTest
 @testable import MimiRemote
@@ -64,6 +65,119 @@ final class DotConversationTests: XCTestCase {
         client.readError = nil
         await model.refresh(using: client)
         XCTAssertTrue(model.canSend)
+    }
+
+    func testSuspensionKeepsLauncherHostAndDraftUntilForegroundRefresh() async throws {
+        URLProtocol.registerClass(DotRequestRecorder.self)
+        defer {
+            URLProtocol.unregisterClass(DotRequestRecorder.self)
+            DotRequestRecorder.paths.withLock { $0.removeAll() }
+        }
+        let store = makeIsolatedAppStore()
+        _ = try await store.commitConnectionSettings(
+            PreparedConnectionSettings(endpoint: "https://dot.invalid", token: UUID().uuidString)
+        )
+        let host = try XCTUnwrap(store.dotPresentationHost)
+        let connection = try XCTUnwrap(DotConnection(store, host: host, phase: .active))
+        XCTAssertNil(DotConnection(store, host: host, phase: .inactive))
+        XCTAssertNil(DotConnection(store, host: host, phase: .background))
+
+        let model = DotConversationModel()
+        let status = try await connection.dotStatus()
+        XCTAssertTrue(status.enabled)
+        model.draft = "unfinished"
+        await model.refresh(using: connection)
+        XCTAssertTrue(model.canSend)
+
+        store.suspendCredentialsForBackground()
+        XCTAssertFalse(store.isConfigured)
+        XCTAssertEqual(store.dotPresentationHost, host)
+        // The scene can be active before the asynchronous credential restore finishes.
+        XCTAssertNil(DotConnection(store, host: host, phase: .active))
+        XCTAssertFalse(connection.isCurrent)
+        do {
+            _ = try await connection.dotStatus()
+            XCTFail("A suspended launcher must not poll")
+        } catch is CancellationError {}
+        await model.send(using: connection)
+        model.pause()
+        await model.refresh(using: connection)
+        XCTAssertEqual(DotRequestRecorder.paths.withLock { $0 }, ["/api/dot/status", "/api/dot"])
+        XCTAssertFalse(model.canSend)
+        XCTAssertNil(model.problem)
+        XCTAssertEqual(model.draft, "unfinished")
+
+        try await store.restoreCredentialsForForeground()
+        XCTAssertEqual(store.dotPresentationHost, host)
+        let resumed = try XCTUnwrap(DotConnection(store, host: host, phase: .active))
+        XCTAssertNotEqual(resumed.scope, connection.scope)
+        XCTAssertFalse(connection.isCurrent)
+        XCTAssertTrue(resumed.isCurrent)
+        XCTAssertFalse(model.canSend)
+        await model.refresh(using: resumed)
+        XCTAssertTrue(model.canSend)
+        XCTAssertEqual(model.draft, "unfinished")
+        XCTAssertEqual(DotRequestRecorder.paths.withLock { $0 }, ["/api/dot/status", "/api/dot", "/api/dot"])
+    }
+
+    func testHostSwitchUnpairAndInvalidationRetireDotPresentation() async throws {
+        let store = makeIsolatedAppStore()
+        XCTAssertNil(store.dotPresentationHost)
+        _ = try await store.commitConnectionSettings(
+            PreparedConnectionSettings(endpoint: "https://first.invalid", token: UUID().uuidString)
+        )
+        let first = try XCTUnwrap(store.dotPresentationHost)
+        let connection = try XCTUnwrap(DotConnection(store, host: first, phase: .active))
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://second.invalid", token: UUID().uuidString,
+            profileTarget: .newProfile(id: "second", displayName: "Second")
+        ))
+        let second = try XCTUnwrap(store.dotPresentationHost)
+        XCTAssertNotEqual(first, second)
+        XCTAssertFalse(connection.isCurrent)
+        XCTAssertNil(DotConnection(store, host: first, phase: .active))
+        store.markCredentialsInvalid()
+        XCTAssertNil(store.dotPresentationHost)
+        XCTAssertNil(DotConnection(store, host: second, phase: .active))
+        try await store.clearPairing()
+        XCTAssertFalse(store.connectionProfiles.isEmpty)
+        XCTAssertNil(store.dotPresentationHost)
+    }
+
+    func testPauseDuringSendIgnoresLateAuthErrorAndDefersReconciliation() async {
+        let model = DotConversationModel()
+        let client = DotStub()
+        await model.refresh(using: client)
+        model.draft = "keep me"
+        client.onSend = {
+            model.pause()
+            throw AgentAPIError.credentialsInvalid(status: 401)
+        }
+        await model.send(using: client)
+        XCTAssertFalse(model.sending)
+        XCTAssertEqual(model.problem, .unconfirmed)
+        XCTAssertEqual(client.reads, 1)
+        XCTAssertEqual(model.draft, "keep me")
+        XCTAssertFalse(model.canSend)
+        await model.refresh(using: client)
+        XCTAssertEqual(client.reads, 2)
+        XCTAssertTrue(model.canSend)
+        XCTAssertEqual(client.sent.count, 1)
+    }
+
+    func testLateSendSuccessOnlyClearsDraftOnResumedSnapshot() async {
+        let model = DotConversationModel()
+        let client = DotStub()
+        await model.refresh(using: client)
+        model.draft = "keep until confirmed"
+        client.onSend = { model.pause() }
+        await model.send(using: client)
+        XCTAssertEqual(model.draft, "keep until confirmed")
+        XCTAssertFalse(model.canSend)
+        await model.refresh(using: client)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertNil(model.problem)
+        XCTAssertEqual(client.sent.count, 1)
     }
 
     func testTrimsAndCountsScalarsBeforeSending() async {
@@ -137,6 +251,26 @@ final class DotConversationTests: XCTestCase {
     }
 }
 
+private final class DotRequestRecorder: URLProtocol {
+    static let paths = OSAllocatedUnfairLock(initialState: [String]())
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "dot.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        Self.paths.withLock { $0.append(url.path) }
+        let body = url.path == "/api/dot/status"
+            ? #"{"enabled":true,"conversationId":"sample"}"#
+            : #"{"state":"ready","conversationId":"sample","messages":[]}"#
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 private final class DotStub: DotConversationServing {
     struct Send {
         let conversationID: String
@@ -144,21 +278,26 @@ private final class DotStub: DotConversationServing {
         let text: String
     }
 
+    let isCurrent = true
     var state: DotSnapshot.State = .ready
     var conversationID = "first"
     var readError: Error?
     var dropRequest = false
     var loseResponse = false
+    var onSend: (() throws -> Void)?
+    private(set) var reads = 0
     private(set) var sent: [Send] = []
     private var messages: [DotMessage] = []
 
     func dotSnapshot() async throws -> DotSnapshot {
+        reads += 1
         if let readError { throw readError }
         return DotSnapshot(state: state, conversationId: conversationID, messages: messages)
     }
 
     func sendDotMessage(conversationID: String, clientID: String, text: String) async throws -> DotSnapshot {
         sent.append(Send(conversationID: conversationID, id: clientID, text: text))
+        try onSend?()
         if dropRequest { throw URLError(.timedOut) }
         messages.append(DotMessage(
             id: clientID, role: .user, text: text, createdAt: Date(), status: .delivered, inReplyTo: nil

@@ -25,8 +25,52 @@ struct DotConversationShortcut {
     let open: () -> Void
 }
 
+extension AppStore {
+    /// Keep the same sheet through suspension and a retryable Keychain restore.
+    var dotPresentationHost: HostScope? {
+        guard !requiresRePairing,
+              isConfigured || (isCredentialMemorySuspended && canEnterWorkbench) || needsStartupCredentialRecovery
+        else { return nil }
+        return activeHostScope
+    }
+}
+
+/// Scope requests to one foreground credential lifetime. Never retain a token in the sheet.
+@MainActor
+struct DotConnection: DotConversationServing {
+    let scope: ConnectionProbeScope
+    private let store: AppStore
+
+    init?(_ store: AppStore, host: HostScope, phase: ScenePhase) {
+        guard phase == .active, store.activeHostScope == host, store.isConfigured,
+              !store.isCredentialMemorySuspended, !store.requiresRePairing else { return nil }
+        self.store = store
+        scope = ConnectionProbeScope(store)
+    }
+
+    var isCurrent: Bool { scope.canVerify(store) }
+
+    private func client() throws -> AgentAPIClient {
+        guard !Task.isCancelled, isCurrent else { throw CancellationError() }
+        return try store.client()
+    }
+
+    func dotStatus() async throws -> DotAvailability {
+        try await client().dotStatus()
+    }
+
+    func dotSnapshot() async throws -> DotSnapshot {
+        try await client().dotSnapshot()
+    }
+
+    func sendDotMessage(conversationID: String, clientID: String, text: String) async throws -> DotSnapshot {
+        try await client().sendDotMessage(conversationID: conversationID, clientID: clientID, text: text)
+    }
+}
+
 /// Only the open chat fetches message bodies. Each layout mounts one launcher per host.
 struct DotConversationLauncher<Content: View>: View {
+    let host: HostScope
     @ViewBuilder let content: (DotConversationShortcut?) -> Content
 
     @EnvironmentObject private var appStore: AppStore
@@ -51,27 +95,26 @@ struct DotConversationLauncher<Content: View>: View {
     }
 
     var body: some View {
-        let canPoll = phase == .active && !presented
+        let connection = presented ? nil : DotConnection(appStore, host: host, phase: phase)
         content(shortcut)
             .sheet(isPresented: $presented) {
-                if let client = try? appStore.client() {
-                    DotConversationView(hostName: hostName, client: client) { latest in
-                        seenReply = latest
-                        // The launcher pauses polling while the conversation is visible.
-                        availability?.latestReplyId = latest
-                    }
-                    .environmentObject(themeStore)
+                DotConversationView(host: host, hostName: hostName) { latest in
+                    seenReply = latest
+                    // The launcher pauses polling while the conversation is visible.
+                    availability?.latestReplyId = latest
                 }
+                .environmentObject(themeStore)
             }
-            .task(id: canPoll) {
-                guard canPoll, let client = try? appStore.client() else { return }
-                while !Task.isCancelled {
+            .task(id: connection?.scope) {
+                guard let connection else { return }
+                while !Task.isCancelled && connection.isCurrent {
                     do {
-                        let info = try await client.dotStatus()
-                        guard !Task.isCancelled else { return }
+                        let info = try await connection.dotStatus()
+                        guard !Task.isCancelled, connection.isCurrent else { return }
                         if availability != info { availability = info }
                         if !info.enabled { return }
                     } catch AgentAPIError.server(let status, _) where status == 404 || status == 405 {
+                        guard !Task.isCancelled, connection.isCurrent else { return }
                         availability = nil
                         return
                     } catch {
@@ -84,12 +127,13 @@ struct DotConversationLauncher<Content: View>: View {
 }
 
 struct DotConversationEntry: View {
+    let host: HostScope
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        DotConversationLauncher { shortcut in
+        DotConversationLauncher(host: host) { shortcut in
             VStack(spacing: 0) {
                 if let shortcut {
                     Button(action: shortcut.open) {
