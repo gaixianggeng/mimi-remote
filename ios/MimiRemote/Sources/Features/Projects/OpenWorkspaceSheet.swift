@@ -52,6 +52,9 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     /// 手动输入是备用通道，默认折叠成一行，首屏完整留给目录列表。
     @Published var isManualPathExpanded = false
 
+    let startsInBrowser: Bool
+    @Published var showsBrowser = false
+    @Published private(set) var browseRoots: [DirectoryRoot] = []
     @Published var browsePath: String?
     /// 首次不带 path 的浏览落在服务端默认浏览根上，正好是授权边界的下沿。
     /// 记住它，路径条才能只把边界内的层级画成可点。
@@ -77,14 +80,17 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         liveInstanceCountLock.withLock { $0 }
     }
 
-    init() {
-        Self.liveInstanceCountLock.withLock { $0 += 1 }
-    }
-
     deinit {
         Self.liveInstanceCountLock.withLock { $0 -= 1 }
     }
     #endif
+
+    init(startsInBrowser: Bool = false) {
+        self.startsInBrowser = startsInBrowser
+        #if DEBUG
+        Self.liveInstanceCountLock.withLock { $0 += 1 }
+        #endif
+    }
 
     var trimmedPath: String {
         path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -156,7 +162,10 @@ final class OpenWorkspaceSheetModel: ObservableObject {
                 return
             }
             browsePath = WorkspacePathIdentity.hostDirectoryPath(response.path)
-            if target.isEmpty, browseRootPath == nil {
+            browseRoots = response.roots ?? []
+            if let root = PickerPath.root(for: response.path, in: browseRoots) {
+                browseRootPath = Self.pathBarBoundary(root)
+            } else if target.isEmpty || !browseRoots.isEmpty {
                 browseRootPath = Self.pathBarBoundary(response.path)
             }
             browseParentPath = response.parentPath.map(Self.pathBarBoundary)
@@ -170,6 +179,12 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             }
             isBrowsing = false
             guard !isCancellationError(error) else {
+                return
+            }
+            // 仅配置显式项目时，空路径按兼容约定返回 400。用已知项目进入，再由服务端给出可切换的根。
+            if target.isEmpty, case AgentAPIError.server(400, _) = error,
+               let project = sessionStore.projects.first(where: { !$0.path.isEmpty }) {
+                await browse(to: project.path)
                 return
             }
             browseFailure = (target, userFacingBrowseError(error))
@@ -201,6 +216,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     @discardableResult
     func open(
         path: String,
+        existingID: String? = nil,
         draftSessionID: SessionID? = nil,
         draftDefaults: UserDefaults = .standard
     ) async -> String? {
@@ -220,6 +236,13 @@ final class OpenWorkspaceSheetModel: ObservableObject {
                 openRequestID = nil
                 isOpening = false
             }
+        }
+        // 已打开的目录直接使用本机工作区身份。会话草稿仍须走原来的绑定和提交检查。
+        if let existingID, draftSessionID == nil,
+           let existing = sessionStore.sidebarProjects.first(where: { $0.id == existingID }) {
+            isOpenCommitted = true
+            await sessionStore.selectProject(existing)
+            return existing.id
         }
         switch await sessionStore.openWorkspaceOutcome(
             path: targetPath,
@@ -325,6 +348,8 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
     private struct OpenAction: Equatable {
         let id = UUID()
         let path: String
+        let projectID: String?
+        let existingID: String?
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -346,36 +371,29 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
         let pendingOpenAction = openAction
 
         NavigationStack {
-            directoryBrowser
-                .navigationTitle(L10n.text("ui.open_workspace"))
+            if model.startsInBrowser {
+                browserPage
+                    .toolbar { cancellationToolbarItem(tokens: tokens) }
+            } else {
+                WorkspaceSheetPicker(
+                    openingID: pendingOpenAction?.projectID, errorMessage: model.localError,
+                    onPick: { project, existing in
+                        requestOpen(WorkspacePathIdentity.hostDirectoryPath(project.path),
+                                    projectID: project.id, existingID: existing?.id)
+                    },
+                    onBrowse: {
+                        model.localError = nil
+                        model.showsBrowser = true
+                    }
+                )
+                .background(tokens.sidebarBackground)
+                .navigationTitle(L10n.text("ui.project_picker_title"))
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    if #available(iOS 26.0, *) {
-                        ToolbarItem(placement: .cancellationAction) {
-                            cancelButton(tokens: tokens)
-                        }
-                        // 取消是安静文本，不该再套一层系统共享玻璃底板：
-                        // 一屏只留「打开」一处实心控件，主次才立得住。
-                        .sharedBackgroundVisibility(.hidden)
-                    } else {
-                        ToolbarItem(placement: .cancellationAction) {
-                            cancelButton(tokens: tokens)
-                        }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        WorkspaceOpenCurrentDirectoryToolbarButton(
-                            isOpening: model.isOpening,
-                            isDisabled: model.browsePath == nil || model.isOpening || model.isBrowsing,
-                            action: {
-                                if let path = model.browsePath { requestOpen(path) }
-                            }
-                        )
-                    }
+                .toolbar { cancellationToolbarItem(tokens: tokens) }
+                .navigationDestination(isPresented: $model.showsBrowser) {
+                    browserPage
                 }
-                .task {
-                    await model.startInitialBrowseIfNeeded()
-                }
-                .quickLookPreview($model.previewURL)
+            }
         }
         // 提交动作触发重绘时先阻止系统下滑，再由视图任务提交解析。
         .task(id: pendingOpenAction) {
@@ -386,7 +404,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                     model.finishOpenPresentation()
                 }
             }
-            guard let workspaceID = await model.open(path: action.path, draftSessionID: draftSessionID),
+            guard let workspaceID = await model.open(path: action.path, existingID: action.existingID, draftSessionID: draftSessionID),
                   openAction == action, !Task.isCancelled else { return }
             isDismissing = true
             onOpened(workspaceID)
@@ -406,10 +424,49 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
         .accessibilityAction(.escape) { cancelAndDismiss() }
     }
 
-    private func requestOpen(_ path: String) {
+    private var browserPage: some View {
+        directoryBrowser
+            .navigationTitle(L10n.text("ui.open_workspace"))
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(model.isOpening)
+            .toolbar {
+                if model.isOpening && !model.startsInBrowser {
+                    cancellationToolbarItem(tokens: themeStore.tokens(for: colorScheme))
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    WorkspaceOpenCurrentDirectoryToolbarButton(
+                        isOpening: model.isOpening,
+                        isDisabled: model.browsePath == nil || model.isOpening || model.isBrowsing,
+                        action: {
+                            if let path = model.browsePath { requestOpen(path) }
+                        }
+                    )
+                }
+            }
+            .task { await model.startInitialBrowseIfNeeded() }
+            .quickLookPreview($model.previewURL)
+    }
+
+    @ToolbarContentBuilder
+    private func cancellationToolbarItem(tokens: ThemeTokens) -> some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            // 取消是安静文本，不该再套一层系统共享玻璃底板：
+            // 一屏只留「打开」一处实心控件，主次才立得住。
+            ToolbarItem(placement: .cancellationAction) {
+                cancelButton(tokens: tokens)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .cancellationAction) {
+                cancelButton(tokens: tokens)
+            }
+        }
+    }
+
+    private func requestOpen(_ path: String, projectID: String? = nil, existingID: String? = nil) {
         guard openAction == nil, !model.isOpening, !isDismissing,
               !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        openAction = OpenAction(path: path)
+        openAction = OpenAction(path: path, projectID: projectID, existingID: existingID)
     }
 
     private func cancelAndDismiss() {
@@ -469,16 +526,21 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
     private var pathBar: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        WorkspaceCurrentDirectoryCard(
-            path: model.browsePath ?? "",
-            rootPath: model.browseRootPath,
-            parentPath: model.browseParentPath,
-            isBrowsing: model.isBrowsing,
-            isOpening: model.isOpening,
-            onNavigate: { target in
-                Task { await model.browse(to: target) }
+        VStack(alignment: .leading, spacing: 0) {
+            if model.browseRoots.count > 1 {
+                WorkspaceBrowseRoots(model: model)
             }
-        )
+            WorkspaceCurrentDirectoryCard(
+                path: model.browsePath ?? "",
+                rootPath: model.browseRootPath,
+                parentPath: model.browseParentPath,
+                isBrowsing: model.isBrowsing,
+                isOpening: model.isOpening,
+                onNavigate: { target in
+                    Task { await model.browse(to: target) }
+                }
+            )
+        }
         .background {
             WorkspaceBrowsePathBarSurface(tokens: tokens)
                 .ignoresSafeArea(edges: .horizontal)
@@ -1067,14 +1129,7 @@ struct WorkspaceCurrentDirectoryCard: View {
     let isOpening: Bool
     let onNavigate: (String) -> Void
 
-    /// 每段的 id 用累积路径而非下标：路径前缀天然唯一，
-    /// 目录切换时 SwiftUI 能按层级而不是位置对齐 diff。
-    private struct PathCrumb: Identifiable {
-        let name: String
-        let path: String
-
-        var id: String { path }
-    }
+    private typealias PathCrumb = PickerPath.Crumb
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -1089,8 +1144,7 @@ struct WorkspaceCurrentDirectoryCard: View {
                         placeholderCrumb
                     } else {
                         if let prefix {
-                            // 授权边界之上的层级不可进入，但绝对路径仍是确认位置的依据，
-                            // 所以按原文保留成不可点的前缀，而不是压成一个省略号。
+                            // 授权边界之上保留静态路径。长前缀从中间截断，为当前目录留出空间。
                             // 分隔符照常延续：这仍是一条连续路径，可点与否交给字色区分。
                             // 文件系统根只是首段的那一道斜杠，紧贴下一段，不单独占一格。
                             elidedPrefixLabel(prefix)
@@ -1157,7 +1211,7 @@ struct WorkspaceCurrentDirectoryCard: View {
         } else {
             // 能画成按钮的层级都已被 visibleCrumbs 过滤为服务端确实允许进入的，
             // 所以这里不存在“点了才发现不能点”的控件。
-            let isParent = crumb.path == parentPath
+            let isParent = parentPath.map { PickerPath.key(crumb.path) == PickerPath.key($0) } ?? false
 
             Button {
                 onNavigate(crumb.path)
@@ -1210,6 +1264,8 @@ struct WorkspaceCurrentDirectoryCard: View {
             .font(themeStore.uiFont(size: 14))
             .foregroundStyle(tokens.tertiaryText)
             .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 168)
             .padding(.trailing, prefix == "/" ? 0 : 6)
             // 不可点，但作为静态文本保留给 VoiceOver，补充授权边界以上的路径信息。
     }
@@ -1218,8 +1274,7 @@ struct WorkspaceCurrentDirectoryCard: View {
     /// 文件系统根返回 "/"：路径条要始终读得出这是一条绝对路径。
     private func elidedPrefix(before crumb: PathCrumb) -> String? {
         guard crumb.path != "/" else { return nil }
-        let prefix = (crumb.path as NSString).deletingLastPathComponent
-        return prefix.isEmpty ? nil : prefix
+        return PickerPath.crumbs(crumb.path).dropLast().last?.path
     }
 
     /// 只保留授权边界之内的层级。
@@ -1228,28 +1283,14 @@ struct WorkspaceCurrentDirectoryCard: View {
     /// 前者由首次浏览学到，后者已由服务端确认可进入（可能略高于浏览根）。
     /// 两者都不在轨迹里时说明已到边界顶，只显示当前层级。
     private var visibleCrumbs: [PathCrumb] {
-        let crumbs = pathCrumbs
+        let crumbs = PickerPath.crumbs(path)
         guard !crumbs.isEmpty else { return [] }
 
-        let boundaries = Set([rootPath, parentPath].compactMap { $0 })
-        guard let floor = crumbs.first(where: { boundaries.contains($0.path) }) else {
+        let boundaries = Set([rootPath, parentPath].compactMap { $0 }.map(PickerPath.key))
+        guard let floor = crumbs.first(where: { boundaries.contains(PickerPath.key($0.path)) }) else {
             return [crumbs[crumbs.count - 1]]
         }
         return Array(crumbs.drop(while: { $0.path != floor.path }))
-    }
-
-    private var pathCrumbs: [PathCrumb] {
-        let components = path.split(separator: "/").map(String.init)
-        guard !components.isEmpty || path == "/" else { return [] }
-
-        // 先构造完整轨迹（含文件系统根），再由 visibleCrumbs 按授权边界裁掉上层。
-        var crumbs: [PathCrumb] = path.hasPrefix("/") ? [PathCrumb(name: "/", path: "/")] : []
-        var accumulated = ""
-        for component in components {
-            accumulated += "/" + component
-            crumbs.append(PathCrumb(name: component, path: accumulated))
-        }
-        return crumbs
     }
 }
 

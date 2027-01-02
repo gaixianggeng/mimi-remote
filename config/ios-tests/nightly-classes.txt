@@ -97,4 +97,5 @@ WorkspaceCrossRuntimeMembershipTests
 WorkspacePagerTransitionAndRefreshTests
 WorkspaceStripPresentationTests
 WorkspaceSuggestionPathTests
+WorkspaceProjectPickerTests
 WideIPadSidebarAndGlyphTests

@@ -223,7 +223,6 @@ struct SessionListView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .callout) private var emptyActionSize: CGFloat = 16
     /// 搜索框文字与图标先跟随系统字号，再交给 ThemeStore 叠应用内比例；
     /// 紧凑布局在辅助功能字号下也用这一枚自绘搜索框，不能写死字号。
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldTextSize: CGFloat = 15
@@ -257,7 +256,6 @@ struct SessionListView: View {
     @Binding var allSessionsRequestID: UUID?
     var onNewSession: ((NewSessionPresentationSource?) -> Void)?
     var onSelectSession: ((AgentSession) -> Void)?
-    var onOpenWorkspaces: (() -> Void)?
     var onConnectComputer: (() -> Void)?
     let isPhone: Bool
     var prefersTableDensity = false
@@ -272,7 +270,6 @@ struct SessionListView: View {
         allSessionsRequestID: Binding<UUID?> = .constant(nil),
         onNewSession: ((NewSessionPresentationSource?) -> Void)? = nil,
         onSelectSession: ((AgentSession) -> Void)? = nil,
-        onOpenWorkspaces: (() -> Void)? = nil,
         onConnectComputer: (() -> Void)? = nil,
         isPhone: Bool = false,
         prefersTableDensity: Bool = false,
@@ -285,7 +282,6 @@ struct SessionListView: View {
         _allSessionsRequestID = allSessionsRequestID
         self.onNewSession = onNewSession
         self.onSelectSession = onSelectSession
-        self.onOpenWorkspaces = onOpenWorkspaces
         self.onConnectComputer = onConnectComputer
         self.isPhone = isPhone
         self.prefersTableDensity = prefersTableDensity
@@ -311,7 +307,7 @@ struct SessionListView: View {
         )
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsReconnectBanner = shouldShowReconnectBanner(presentationState: presentationState)
-        let showsSessionChrome = presentationState != .noHostConfigured
+        let showsSessionChrome = presentationState != .noHostConfigured && presentationState != .needsWorkspace
         let usesWideUnifiedHeader = showsSessionChrome && !isCompactSingleCanvasEmbedded
             && !usesCompactNavigation && wideContext != nil && !dynamicTypeSize.isAccessibilitySize
         // 方案 B 紧凑单画布与 v4 宽屏统一顶栏均已将新建收归顶/底栏，不再渲染右下角遮挡列表的纯白 FAB。
@@ -431,7 +427,7 @@ struct SessionListView: View {
                     TapGesture().onEnded {
                         // 紧凑布局的顶部搜索条和宽屏顶栏搜索都位于 List 外；列表内任意点击
                         // 都可以安全结束第一响应者，同时不清空查询词或改变当前搜索结果。
-                        dismissSessionSearchKeyboard()
+                        if presentationState != .needsWorkspace { dismissSessionSearchKeyboard() }
                     }
                 )
                 .focusable(!externalRenderCovered)
@@ -1096,83 +1092,20 @@ struct SessionListView: View {
         case .content, .connecting, .loading, .searching:
             // 等待态由 `sessionListCenteredLoading` 铺在整页上表达。
             EmptyView()
-        case .needsWorkspace where !sessionStore.projects.isEmpty:
+        case .needsWorkspace:
             // 新配对必然一个工作区都没打开；电脑端已经给出候选项目时直接列出来，
             // 点一下就打开并加载它的会话，不再先跳去工作区页。
             WorkspaceSuggestionsView(
                 projects: sessionStore.projects,
                 onOpen: { project in
-                    await sessionStore.openWorkspaceOutcome(path: project.path)
+                    await sessionStore.openWorkspaceOutcome(path: WorkspacePathIdentity.hostDirectoryPath(project.path))
                 },
                 onBrowseOther: {
-                    openWorkspacePresenter.present()
+                    openWorkspacePresenter.present(model: OpenWorkspaceSheetModel(startsInBrowser: true))
                 }
             )
             .padding(.vertical, 16)
             .accessibilityIdentifier("sessions.empty.workspaceSuggestions")
-        case .needsWorkspace:
-            ContentUnavailableView {
-                Label(L10n.text("ui.no_workspace_has_been_opened_yet"), systemImage: "folder.badge.plus")
-                    .accessibilityIdentifier("sessions.empty.needsWorkspace")
-            } description: {
-                Text(L10n.text("ui.open_a_workspace_to_load_its_sessions"))
-                    .fixedSize(horizontal: false, vertical: true)
-            } actions: {
-                VStack(spacing: 12) {
-                    Button {
-                        openWorkspacePresenter.present()
-                    } label: {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder.badge.plus")
-                                    .accessibilityHidden(true)
-                                Text(L10n.text("ui.open_directory"))
-                                    .fixedSize(horizontal: true, vertical: true)
-                            }
-                            VStack(spacing: 4) {
-                                Image(systemName: "folder.badge.plus")
-                                    .accessibilityHidden(true)
-                                Text(L10n.text("ui.open_directory"))
-                                    .multilineTextAlignment(.center)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .font(themeStore.uiFont(size: emptyActionSize, weight: .semibold))
-                        .foregroundStyle(tokens.primaryActionForeground)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 11)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .background(
-                            tokens.primaryAction,
-                            in: RoundedRectangle(
-                                cornerRadius: dynamicTypeSize.isAccessibilitySize ? 12 : 22,
-                                style: .continuous
-                            )
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                    .accessibilityIdentifier("sessions.empty.openDirectory")
-
-                    if let onOpenWorkspaces {
-                        Button {
-                            onOpenWorkspaces()
-                        } label: {
-                            Text(L10n.text("ui.go_to_work_area"))
-                                .font(themeStore.uiFont(size: emptyActionSize, weight: .medium))
-                                .foregroundStyle(tokens.accentText)
-                                .multilineTextAlignment(.center)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("sessions.empty.openWorkspaces")
-                    }
-                }
-            }
         case .noSessions:
             ContentUnavailableView {
                 Label(L10n.text("ui.no_sessions_yet"), systemImage: "bubble.left.and.bubble.right")

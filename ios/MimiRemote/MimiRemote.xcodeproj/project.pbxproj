@@ -663,10 +663,12 @@
 		B7F45B51F9933CD5BED26A48 /* testComposerStatusTrayIPadMiniLandscapeDetailWidth.1.png in Resources */ = {isa = PBXBuildFile; fileRef = 495CF4F9BDB35ED685F879F7 /* testComposerStatusTrayIPadMiniLandscapeDetailWidth.1.png */; };
 		B7FA427B42C52F695B6DDD28 /* CodexAppServerEventProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0764989DE2B4FAEF1543FF5 /* CodexAppServerEventProjection.swift */; };
 		B8244BD75D6C5602A5D3A66F /* WorkspaceSuggestionsSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47C1F83F0169A3D865F8B7C1 /* WorkspaceSuggestionsSnapshotTests.swift */; };
+		37B10FF1F0AC436DBF1A1E2E /* WorkspaceProjectPickerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DCCB17E0FEE49ECB9B2CFD0 /* WorkspaceProjectPickerTests.swift */; };
 		B83A163183BC08BDDED8F4A8 /* testUserMessageFooterStatesStayUnifiedOnSingleLine.1.png in Resources */ = {isa = PBXBuildFile; fileRef = B4CD0E6890F3FB6C427CD3FA /* testUserMessageFooterStatesStayUnifiedOnSingleLine.1.png */; };
 		B884202DF82B376AA3413203 /* MimiNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E5867775C9AE061BBFE0AA64 /* MimiNotificationService.appex */; platformFilters = (ios, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B8F067FB65135DBAEE062F7F /* ComposerPromptSuggestion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64DC35FAFF3D8C5F20ACA3D8 /* ComposerPromptSuggestion.swift */; };
 		B9037DD7D2B64AD73E2CFF17 /* WorkspaceSuggestionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EAC4971B4FAD55C129A2A25 /* WorkspaceSuggestionsView.swift */; };
+		244A5D6E21514B32BFF2D4CF /* WorkspaceProjectPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EAB583020A44C1EB943C3DA /* WorkspaceProjectPicker.swift */; };
 		B93DBDDB6F2A513A0F9F59D9 /* SessionIndexCacheStatusBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1468F5E9058EA3685B32345 /* SessionIndexCacheStatusBanner.swift */; };
 		B94659A58D5F94B552D90D4F /* ComposerRequestCards.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41787BD804E7C9AD16448E38 /* ComposerRequestCards.swift */; };
 		B96C7DAC02007367ACC5DA9D /* HarnessMemberDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5AEE1F674A3497A23FC4B9E /* HarnessMemberDetails.swift */; };
@@ -1146,6 +1148,7 @@
 		2E4A0A29797384D5BD5002D1 /* testProjectSessionDashboard.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testProjectSessionDashboard.1.png; sourceTree = "<group>"; };
 		2E996FA32B5569185C7A0476 /* ConversationTimelineProviderPresentationSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTimelineProviderPresentationSnapshotTests.swift; sourceTree = "<group>"; };
 		2EAC4971B4FAD55C129A2A25 /* WorkspaceSuggestionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSuggestionsView.swift; sourceTree = "<group>"; };
+		5EAB583020A44C1EB943C3DA /* WorkspaceProjectPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProjectPicker.swift; sourceTree = "<group>"; };
 		2EBD11FEEFA3EA7C03993BE1 /* testCompletedGoalStatusTrayRemainsVisibleAfterTurnFinishes.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testCompletedGoalStatusTrayRemainsVisibleAfterTurnFinishes.1.png; sourceTree = "<group>"; };
 		3045D0EB3BA4153934CFC712 /* testSessionStateRingSemanticsAndAlignment.light.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testSessionStateRingSemanticsAndAlignment.light.png; sourceTree = "<group>"; };
 		30AE77ACB3451FADCA7D9C99 /* NotificationTitleCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationTitleCache.swift; sourceTree = "<group>"; };
@@ -1233,6 +1236,7 @@
 		476737709E01875A7992BABB /* SkillModelPickerSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillModelPickerSnapshotTests.swift; sourceTree = "<group>"; };
 		4793AD0AC92F21F62DFCB2D8 /* testExitPreviewAndRecoveryOnPhone.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testExitPreviewAndRecoveryOnPhone.1.png; sourceTree = "<group>"; };
 		47C1F83F0169A3D865F8B7C1 /* WorkspaceSuggestionsSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSuggestionsSnapshotTests.swift; sourceTree = "<group>"; };
+		6DCCB17E0FEE49ECB9B2CFD0 /* WorkspaceProjectPickerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProjectPickerTests.swift; sourceTree = "<group>"; };
 		47C248AF3269FCB2C74A1925 /* testAccessibilityWorkspaceRowsWrapTitleWithoutOrdinaryPreview.1.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testAccessibilityWorkspaceRowsWrapTitleWithoutOrdinaryPreview.1.png; sourceTree = "<group>"; };
 		485CC79160188BE6A5022A81 /* DiffPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiffPanelView.swift; sourceTree = "<group>"; };
 		48704E9BFF8355075A478E3B /* testSessionListNoHostEmptyStatePhoneCompactLightAndDark.sessions-390x844-compact-light.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "testSessionListNoHostEmptyStatePhoneCompactLightAndDark.sessions-390x844-compact-light.png"; sourceTree = "<group>"; };
@@ -1892,6 +1896,7 @@
 				BEFC45E69D906A49E9EB6310 /* WorkspaceSessionRuntimePicker.swift */,
 				E71EF316D7633A27E8BFED9C /* WorkspaceStripPresentation.swift */,
 				2EAC4971B4FAD55C129A2A25 /* WorkspaceSuggestionsView.swift */,
+				5EAB583020A44C1EB943C3DA /* WorkspaceProjectPicker.swift */,
 				CEB7A4F02C5EC7121D1BB6B9 /* WorktreeManagementViews.swift */,
 			);
 			path = Projects;
@@ -2306,6 +2311,7 @@
 				8B0A879A1BB7A665F293F710 /* WorkspaceSessionSingleFlightTests.swift */,
 				85AD9468FD3ECE07CA83B1A6 /* WorkspaceStripPresentationTests.swift */,
 				47C1F83F0169A3D865F8B7C1 /* WorkspaceSuggestionsSnapshotTests.swift */,
+				6DCCB17E0FEE49ECB9B2CFD0 /* WorkspaceProjectPickerTests.swift */,
 				2DE4069F09A73F4200EEF683 /* WorkspaceSwipePerfAttributionTests.swift */,
 				5A63EB93330AB39D3E05E521 /* WorkspaceSwipePerfDiagnosticsTests.swift */,
 				327AF69020E348B4AE9F7BBE /* WorkspaceVisualSnapshotTests.swift */,
@@ -3937,6 +3943,7 @@
 				C8F35D0EDB7A43E958773E56 /* WorkspaceSessionSingleFlightTests.swift in Sources */,
 				3605BFEBC88C96F4FEE5ABE7 /* WorkspaceStripPresentationTests.swift in Sources */,
 				B8244BD75D6C5602A5D3A66F /* WorkspaceSuggestionsSnapshotTests.swift in Sources */,
+				37B10FF1F0AC436DBF1A1E2E /* WorkspaceProjectPickerTests.swift in Sources */,
 				2E6AF7F738129485A9EC9A0C /* WorkspaceSwipePerfAttributionTests.swift in Sources */,
 				9B6AC9BEC95752D4CC8E7AB1 /* WorkspaceSwipePerfDiagnosticsTests.swift in Sources */,
 				626E053AFAE30F345EEFC01D /* WorkspaceVisualSnapshotTests.swift in Sources */,
@@ -4389,6 +4396,7 @@
 				D3F4D53A1BACAEA7FF62CA1F /* WorkspaceSessionRuntimePicker.swift in Sources */,
 				305ECB04E77553124786333E /* WorkspaceStripPresentation.swift in Sources */,
 				B9037DD7D2B64AD73E2CFF17 /* WorkspaceSuggestionsView.swift in Sources */,
+				244A5D6E21514B32BFF2D4CF /* WorkspaceProjectPicker.swift in Sources */,
 				53FF5CAA16A7CA2A9EA45330 /* WorkspaceSwipeSignpost.swift in Sources */,
 				0E20F441A1A1B56E39868A44 /* WorkspaceView.swift in Sources */,
 				A427DDF4E4F31E31EDFD1D17 /* WorkspaceWorkbenchRootView.swift in Sources */,

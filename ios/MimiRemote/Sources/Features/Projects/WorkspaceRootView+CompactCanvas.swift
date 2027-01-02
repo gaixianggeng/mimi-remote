@@ -95,7 +95,7 @@ extension WorkspaceRootView {
             tokens: tokens,
             onOpenSuggested: openSuggestedWorkspace,
             onReload: { Task { await refreshCatalog(force: true) } },
-            onOpenDirectory: presentOpenWorkspaceSheet
+            onOpenDirectory: presentDirectoryBrowser
         )
     }
 
