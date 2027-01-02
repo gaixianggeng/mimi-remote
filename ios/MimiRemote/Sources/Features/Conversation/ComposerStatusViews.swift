@@ -1577,31 +1577,49 @@ extension ComposerView {
         return max(ConversationMetrics.hitTarget, min(available * 0.42, available - controls - composerTextHeight - 48))
     }
 
-    @ViewBuilder
-    private var runningControlActions: some View {
-        HStack(spacing: 8) {
-            if foldsRunningFollowUpDeliveryIntoOptions {
-                Menu {
-                    followUpDeliveryMenuItems
-                } label: {
-                    Label(
-                        guidedFollowUpEnabled && canUseGuidedFollowUp
-                            ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send"),
-                        systemImage: "chevron.down"
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("composer.deliveryChoice")
-            }
-            Button { sessionStore.interruptSelectedTurn() } label: {
-                Label(L10n.text("ui.control_stop"), systemImage: "stop.fill")
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .disabled(!canInterruptSelectedSession)
-            .accessibilityIdentifier("composer.stopCurrentReply")
+    var runningControlStatus: (title: String, symbol: String) {
+        if sessionStore.isStoppingSelectedTurn {
+            return (L10n.text("ui.stopping_current_reply"), "hourglass")
         }
+        return canInterruptSelectedSession
+            ? (L10n.text("ui.control_here"), "checkmark.circle")
+            : (L10n.text("ui.connecting"), "ellipsis.circle")
+    }
+
+    @ViewBuilder
+    func runningControlButtons(compact: Bool) -> some View {
+        if foldsRunningFollowUpDeliveryIntoOptions {
+            Menu {
+                followUpDeliveryMenuItems
+            } label: {
+                let title = guidedFollowUpEnabled && canUseGuidedFollowUp
+                    ? L10n.text("ui.control_guide") : L10n.text("ui.desktop_queue_send")
+                if compact {
+                    PhoneRunningActionLabel(title: title, action: .delivery)
+                } else {
+                    Label(title, systemImage: "chevron.down")
+                        .frame(minHeight: ConversationMetrics.hitTarget)
+                        .contentShape(Rectangle())
+                }
+            }
+            .accessibilityIdentifier("composer.deliveryChoice")
+        }
+        Button { sessionStore.interruptSelectedTurn() } label: {
+            let title = L10n.text("ui.control_stop")
+            if compact {
+                PhoneRunningActionLabel(title: title, action: .stop)
+            } else {
+                Label(title, systemImage: "stop.fill")
+                    .frame(minHeight: ConversationMetrics.hitTarget)
+                    .contentShape(Rectangle())
+            }
+        }
+        .disabled(!canInterruptSelectedSession)
+        .accessibilityIdentifier("composer.stopCurrentReply")
+    }
+
+    private var runningControlActions: some View {
+        HStack(spacing: 8) { runningControlButtons(compact: false) }
     }
 
     var showsTurnStopButton: Bool {
@@ -1647,15 +1665,11 @@ extension ComposerView {
     @ViewBuilder
     var composerStatusTray: some View {
         if showsRunningControlRow {
-            let stopping = sessionStore.isStoppingSelectedTurn
-            let statusLabel = Label(
-                stopping ? L10n.text("ui.stopping_current_reply")
-                    : (canInterruptSelectedSession ? L10n.text("ui.control_here") : L10n.text("ui.connecting")),
-                systemImage: stopping ? "hourglass" : (canInterruptSelectedSession ? "checkmark.circle" : "ellipsis.circle")
-            )
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .accessibilityIdentifier("composer.controllable")
+            let status = runningControlStatus
+            let statusLabel = Label(status.title, systemImage: status.symbol)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .accessibilityIdentifier("composer.controllable")
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     statusLabel.fixedSize(horizontal: true, vertical: false)

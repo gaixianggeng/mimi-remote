@@ -1101,6 +1101,21 @@ struct AgentAPIClient {
 		)
 	}
 
+    func dotStatus() async throws -> DotAvailability {
+        try await request(path: "/api/dot/status", method: "GET", body: nil, timeout: 8, maxResponseBytes: 4096)
+    }
+
+    func dotSnapshot() async throws -> DotSnapshot {
+        try await request(path: "/api/dot", method: "GET", body: nil, timeout: 12, maxResponseBytes: 3 * 1024 * 1024)
+    }
+
+    func sendDotMessage(conversationID: String, clientID: String, text: String) async throws -> DotSnapshot {
+        let data = try JSONEncoder().encode(["conversationId": conversationID, "clientId": clientID, "text": text])
+        return try await request(
+            path: "/api/dot/messages", method: "POST", body: data, timeout: 12, maxResponseBytes: 3 * 1024 * 1024
+        )
+    }
+
     private func request<T: Decodable>(
         path: String,
         method: String,
@@ -1136,7 +1151,8 @@ struct AgentAPIClient {
         }
 
         if let onRequestStart { try await onRequestStart() }
-        let delegate: URLSessionTaskDelegate? = path.hasPrefix("/api/push/") ? PushRedirectPolicy.shared : nil
+        let forbidRedirect = path.hasPrefix("/api/push/") || path == "/api/dot" || path.hasPrefix("/api/dot/")
+        let delegate: URLSessionTaskDelegate? = forbidRedirect ? PushRedirectPolicy.shared : nil
         let data: Data
         let http: HTTPURLResponse
         if let maxResponseBytes {

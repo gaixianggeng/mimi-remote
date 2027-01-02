@@ -200,6 +200,47 @@ private struct PhoneGlassAnimation<Content: View>: View {
     }
 }
 
+private enum PhoneRunningStrip {
+    static let height = ComposerStatusTrayPlacement.embedded.visualHeight
+    static let actionHeight: CGFloat = 26
+    static let actionSpacing: CGFloat = 6
+    static let gap = (ConversationMetrics.hitTarget - height) / 2
+}
+
+struct PhoneRunningActionLabel: View {
+    enum Action { case delivery, stop }
+
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    let title: String
+    let action: Action
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let delivery = action == .delivery
+        let tint = delivery ? tokens.accentText : tokens.conversationPrimaryText
+        HStack(spacing: 4) {
+            if !delivery {
+                Image(systemName: "stop.fill").imageScale(.small).accessibilityHidden(true)
+            }
+            Text(title).fixedSize(horizontal: false, vertical: true)
+            if delivery {
+                Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
+            }
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .frame(minHeight: PhoneRunningStrip.actionHeight)
+        .background(tint.opacity(delivery ? 0.09 : 0.055), in: Capsule())
+        .opacity(isEnabled ? 1 : 0.5)
+        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+        .contentShape(Rectangle())
+    }
+}
+
 extension ComposerView {
     var usesPhoneGlassDock: Bool {
         usesIntegratedPhoneComposer && themeStore.interfaceStyle == .glass
@@ -278,19 +319,65 @@ extension ComposerView {
                 .frame(width: diameter, height: diameter)
         }
         .background { phoneDockBackground(tokens: tokens).allowsHitTesting(false) }
-        return AnyView(VStack(alignment: .leading, spacing: 6) {
-            if idle ? showsRunningControlRow && phoneTurnPresentation == .statusRow : showsPhoneStatusTray {
+        let running = showsRunningControlRow
+        let notices = hasPhoneStatusNotices
+        let showsTray = idle ? running && phoneTurnPresentation == .statusRow : running || notices
+        let controlsOnly = showsTray && !notices && primaryComposerAction != .stopCurrentReply
+        return AnyView(VStack(spacing: controlsOnly ? PhoneRunningStrip.gap : 6) {
+            if controlsOnly {
+                phoneRunningControlBox(tokens: tokens)
+            } else if showsTray {
                 phoneStatusBox(tokens: tokens)
             }
             row
         })
     }
 
-    private var showsPhoneStatusTray: Bool {
+    private var hasPhoneStatusNotices: Bool {
         phoneComposerNeedsAttention || sessionStore.selectedOwnershipNotice != nil
             || selectedVisibleThreadGoal != nil || selectedComposerUsageNotice != nil
-            || showsRunningControlRow
             || composerTurnSettingsPolicy == .unavailable || composerState.voiceDraftNeedsReview
+    }
+
+    @inline(never)
+    private func phoneRunningControlBox(tokens: ThemeTokens) -> AnyView {
+        let status = runningControlStatus
+        let label = HStack(spacing: 4) {
+            Image(systemName: status.symbol).accessibilityHidden(true)
+            Text(status.title).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(tokens.conversationSecondaryText)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("composer.controllable")
+        let actions = HStack(spacing: PhoneRunningStrip.actionSpacing) {
+            runningControlButtons(compact: true)
+        }
+        let strip = ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                label.padding(.leading, 8)
+                actions
+            }
+            .fixedSize()
+            // 只收紧玻璃表面，44pt 热区上下各借 4pt，止于下方输入栏的上沿。
+            .padding(.vertical, -PhoneRunningStrip.gap)
+            VStack(spacing: 4) {
+                label
+                ViewThatFits(in: .horizontal) {
+                    actions.fixedSize()
+                    VStack(spacing: 4) { runningControlButtons(compact: true) }
+                }
+            }
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+        .padding(.horizontal, 5)
+        .modifier(composerCardSurfaceModifier(
+            shape: RoundedRectangle(cornerRadius: PhoneRunningStrip.height / 2, style: .continuous),
+            tokens: tokens,
+            ignoresVoiceAccentBorder: true
+        ))
+        return AnyView(strip)
     }
 
     @inline(never)

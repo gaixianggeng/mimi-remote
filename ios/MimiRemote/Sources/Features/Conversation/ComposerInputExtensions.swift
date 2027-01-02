@@ -1355,11 +1355,11 @@ extension ComposerView {
     }
 
     var composerMinHeight: CGFloat {
-        let minimum = ComposerTextLayoutPolicy.minimumHeight(
+        if usesIntegratedPhoneComposer { return singleLinePhoneEditorHeight }
+        return ComposerTextLayoutPolicy.minimumHeight(
             isPhone: usesNarrowComposerLayout,
             fontLineHeight: composerUIFont.lineHeight
         )
-        return usesIntegratedPhoneComposer ? max(ConversationMetrics.hitTarget, minimum) : minimum
     }
 
     var composerMaxHeight: CGFloat {

@@ -6,6 +6,14 @@ struct TurnProgressCardIdentity: Hashable {
 }
 
 struct ConversationTurnProgressCard: View {
+    private enum TitleCenter: AlignmentID {
+        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat { dimensions[VerticalAlignment.center] }
+    }
+
+    @ScaledMetric(relativeTo: .callout) private var titleSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .caption) private var captionSize: CGFloat = 12
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.displayScale) private var displayScale
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.conversationTimelineIsScrolling) private var scrolling
@@ -28,6 +36,10 @@ struct ConversationTurnProgressCard: View {
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
     private var isExpanded: Bool { slot.disclosure.expansionOverride ?? presented.defaultExpanded }
     private var isMembersOnly: Bool { presented.plan == nil && presented.team == nil }
+    private var runningColor: Color {
+        SessionGeometricGlyphResolver.strokeColor(paletteIndex: 0, state: .running, colorScheme: colorScheme)
+    }
+    private var iconWidth: CGFloat { min(30, max(24, titleSize + 8)) }
 
     var body: some View {
         Group {
@@ -90,7 +102,8 @@ struct ConversationTurnProgressCard: View {
             ? Array(presented.members.filter(\.isActiveWork).prefix(2))
             : []
 
-        return VStack(alignment: .leading, spacing: 8) {
+        let shape = RoundedRectangle(cornerRadius: isMembersOnly ? 16 : 14, style: .continuous)
+        return VStack(alignment: .leading, spacing: isMembersOnly ? 1 : 8) {
             cardHeader(autoSurfacesActive: !autoActivePreview.isEmpty)
 
             if isExpanded, let plan = presented.plan {
@@ -109,17 +122,24 @@ struct ConversationTurnProgressCard: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(tokens.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.vertical, isMembersOnly ? 4 : 10)
+        .background(tokens.surface, in: shape)
         .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(tokens.groupRule, lineWidth: 1)
+            shape.strokeBorder(tokens.groupRule, lineWidth: isMembersOnly ? 1 / displayScale : 1)
+        }
+    }
+
+    @ViewBuilder
+    private var memberDivider: some View {
+        if isMembersOnly {
+            Rectangle().fill(tokens.border).frame(height: 1 / displayScale)
+        } else {
+            Divider()
         }
     }
 
     private func cardHeader(autoSurfacesActive: Bool) -> some View {
-        let icon = headerIcon
-        return Button {
+        Button {
             willChangeLayout()
             let nextExpanded = !isExpanded
             slot.disclosure.expansionOverride = nextExpanded
@@ -129,18 +149,12 @@ struct ConversationTurnProgressCard: View {
                 slot.disclosure.showsCompletedMembers = false
             }
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon.symbol)
-                    .font(themeStore.uiFont(icon.isSmallDot ? .caption2 : .callout, weight: .semibold))
-                    .frame(width: 18)
-                    .foregroundStyle(icon.color)
+            HStack(alignment: VerticalAlignment(TitleCenter.self), spacing: 9) {
+                headerIcon
+                    .frame(width: iconWidth)
                     .accessibilityHidden(true)
-
                 if isMembersOnly {
-                    Text(presented.summary)
-                        .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                        .foregroundStyle(tokens.primaryText)
-                        .fixedSize(horizontal: false, vertical: true)
+                    memberHeader
                 } else {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(L10n.text("ui.turn_progress_title"))
@@ -151,14 +165,16 @@ struct ConversationTurnProgressCard: View {
                             .foregroundStyle(tokens.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    Spacer(minLength: 0)
                 }
 
-                Spacer(minLength: 2)
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(themeStore.uiFont(.caption2, weight: .semibold))
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
                     .foregroundStyle(tokens.tertiaryText)
+                    .frame(width: 14)
                     .accessibilityHidden(true)
             }
+            .padding(.vertical, 3)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -167,25 +183,67 @@ struct ConversationTurnProgressCard: View {
         .accessibilityIdentifier("conversation.progress.toggle")
     }
 
-    private var headerIcon: (symbol: String, color: Color, isSmallDot: Bool) {
-        if presented.isAllCompleted {
-            return ("checkmark.circle.fill", tokens.success, false)
+    @ViewBuilder
+    private var headerIcon: some View {
+        let status = presented.headerStatus
+        if status == .running {
+            MemberActivityGlyph(color: tokens.tint(for: .active), size: iconWidth)
+        } else {
+            Image(systemName: status?.symbolName ?? "list.bullet.clipboard")
+                .font(themeStore.uiFont(.callout, weight: .semibold))
+                .foregroundStyle(status == .completed ? tokens.success : status?.color(tokens: tokens) ?? tokens.secondaryText)
         }
-        if (presented.counts[.awaitingApproval] ?? 0) > 0 || (presented.counts[.awaitingInput] ?? 0) > 0 {
-            return ("exclamationmark.shield.fill", tokens.tint(for: .warning), false)
+    }
+
+    private var memberHeader: some View {
+        let title = titleLabel(L10n.text("ui.turn_progress_members_title"), weight: .semibold)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                title.fixedSize()
+                Spacer(minLength: 0)
+                memberSummary.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                title
+                memberSummary
+            }
         }
-        if (presented.counts[.failed] ?? 0) > 0 || presented.failedSteps > 0 || presented.failedTeamSteps > 0 {
-            return ("exclamationmark.triangle.fill", .red, false)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var memberSummary: some View {
+        if presented.allMembersRunning {
+            HStack(spacing: 4) {
+                Circle().fill(runningColor).frame(width: 5.5, height: 5.5)
+                    .accessibilityHidden(true)
+                Text(L10n.plural("ui.turn_progress_members_running", count: presented.members.count))
+                    .font(themeStore.uiFont(size: captionSize, weight: .medium))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tokens.elevatedSurface.opacity(0.84), in: Capsule())
+            .overlay { Capsule().strokeBorder(tokens.border.opacity(0.6), lineWidth: 1 / displayScale) }
+        } else {
+            Text(presented.summary)
+                .font(themeStore.uiFont(size: captionSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        if (presented.counts[.running] ?? 0) > 0
-            || (presented.counts[.preparing] ?? 0) > 0
-            || (presented.counts[.dispatched] ?? 0) > 0 {
-            return ("circle.fill", tokens.tint(for: .active), true)
-        }
-        if (presented.counts[.awaitingSync] ?? 0) > 0 || presented.planNeedsSync {
-            return ("arrow.triangle.2.circlepath", tokens.secondaryText, false)
-        }
-        return ("list.bullet.clipboard", tokens.secondaryText, false)
+    }
+
+    private func titleLabel(_ title: String, weight: Font.Weight) -> some View {
+        Text(title)
+            .font(themeStore.uiFont(size: titleSize, weight: weight))
+            .foregroundStyle(tokens.primaryText)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .alignmentGuide(VerticalAlignment(TitleCenter.self)) { dimensions in
+                let span = dimensions[.lastTextBaseline] - dimensions[.firstTextBaseline]
+                return (dimensions.height - span) / 2
+            }
     }
 
     @ViewBuilder
@@ -196,7 +254,7 @@ struct ConversationTurnProgressCard: View {
             status: \.displayStatus
         )
         if !visible.isEmpty {
-            Divider()
+            memberDivider
             if !isMembersOnly {
                 heading("ui.turn_progress_subtasks")
             }
@@ -239,7 +297,7 @@ struct ConversationTurnProgressCard: View {
 
     @ViewBuilder
     private var collapsedAttentionSection: some View {
-        Divider()
+        memberDivider
         ForEach(presented.attention) { member in
             memberButton(member, showsDetailLines: 1)
         }
@@ -260,7 +318,7 @@ struct ConversationTurnProgressCard: View {
 
     @ViewBuilder
     private func collapsedActiveSection(active: [TurnProgressContent.Member]) -> some View {
-        Divider()
+        memberDivider
         ForEach(active) { member in
             memberButton(member, showsDetailLines: 1)
         }
@@ -283,10 +341,10 @@ struct ConversationTurnProgressCard: View {
             Divider()
                 .opacity(0.6)
             Button(action: action) {
-                HStack(spacing: 10) {
+                HStack(spacing: 9) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .frame(width: 18)
+                        .frame(width: iconWidth)
                         .foregroundStyle(tokens.success)
                         .accessibilityHidden(true)
                     Text(
@@ -298,11 +356,12 @@ struct ConversationTurnProgressCard: View {
                     .foregroundStyle(tokens.secondaryText)
                     Spacer(minLength: 4)
                     Image(systemName: isShowingCompleted ? "chevron.up" : "chevron.down")
-                        .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        .font(themeStore.uiFont(.caption, weight: .semibold))
+                        .frame(width: 14)
                         .foregroundStyle(tokens.tertiaryText)
                         .accessibilityHidden(true)
                 }
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -401,22 +460,34 @@ struct ConversationTurnProgressCard: View {
             selected.displayedTurn = turnID
             openMember(selected)
         } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: status.symbolName)
-                    .font(themeStore.uiFont(status == .running ? .caption2 : .callout))
-                    .frame(width: 18)
-                    .foregroundStyle(statusColor)
-                    .accessibilityHidden(true)
+            HStack(alignment: VerticalAlignment(TitleCenter.self), spacing: 9) {
+                Group {
+                    if status == .running {
+                        MemberActivityGlyph(memberID: member.id, color: runningColor, size: iconWidth - 2)
+                    } else {
+                        Image(systemName: status.symbolName)
+                            .font(themeStore.uiFont(.callout))
+                            .foregroundStyle(statusColor)
+                    }
+                }
+                .frame(width: iconWidth)
+                .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(name)
-                            .font(themeStore.uiFont(.callout, weight: .medium))
-                            .foregroundStyle(tokens.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        if member.needsStatusPill {
-                            statusPill(label: member.statusLabel, status: status)
+                    let title = titleLabel(name, weight: .medium)
+                    if presented.showsStatusPill(for: member) {
+                        let pill = statusPill(label: member.statusLabel, status: status)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                title.fixedSize()
+                                pill.fixedSize()
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                title
+                                pill
+                            }
                         }
+                    } else {
+                        title
                     }
                     if let detailText {
                         detail(detailText, lineLimit: showsDetailLines)
@@ -427,14 +498,16 @@ struct ConversationTurnProgressCard: View {
                             .foregroundStyle(tokens.tertiaryText)
                     }
                 }
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if canNavigate {
                     Image(systemName: "chevron.right")
-                        .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        .font(themeStore.uiFont(.caption, weight: .semibold))
                         .foregroundStyle(tokens.tertiaryText)
+                        .frame(width: 14)
                         .accessibilityHidden(true)
                 }
             }
+            .padding(.vertical, 4)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -448,17 +521,19 @@ struct ConversationTurnProgressCard: View {
     private func statusPill(label: String, status: SubagentProductStatus) -> some View {
         let style = statusPillStyle(for: status)
         return Text(label)
-            .font(themeStore.uiFont(.caption2, weight: .semibold))
+            .font(themeStore.uiFont(size: captionSize, weight: .medium))
             .foregroundStyle(style.foreground)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(style.background, in: Capsule())
-            .lineLimit(1)
+            .background(style.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func statusPillStyle(for status: SubagentProductStatus) -> (foreground: Color, background: Color) {
         switch status {
-        case .running, .preparing, .dispatched:
+        case .running:
+            return (tokens.conversationSecondaryText, tokens.elevatedSurface)
+        case .preparing, .dispatched:
             let tint = tokens.tint(for: .active)
             return (tint, tint.opacity(0.12))
         case .awaitingApproval, .awaitingInput:
@@ -473,14 +548,61 @@ struct ConversationTurnProgressCard: View {
 
     private func detail(_ text: String, lineLimit: Int) -> some View {
         Text(text)
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(tokens.secondaryText)
+            .font(themeStore.uiFont(size: captionSize))
+            .foregroundStyle(tokens.conversationSecondaryText)
             .lineLimit(lineLimit)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
 
+/// 汇总保持轨道球，行图标跟随成员身份。滚动复用时按绝对时间恢复，不累加动画。
+private struct MemberActivityGlyph: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.phoneConversationDetailIsActive) private var detailActive
+    @State private var visible = false
+
+    var memberID: SessionID?
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        let spec = memberID.map { SessionGeometricGlyphResolver.spec(for: $0) }
+            ?? SessionGeometricGlyphSpec(kind: .orbitalSphere, paletteIndex: 0, breathOffset: 0.5)
+        GeometricGlyphArtwork(
+            spec: spec, color: color,
+            animates: visible && detailActive && scenePhase == .active,
+            rotationPeriod: memberID == nil ? 28 : 14,
+            breathIntensity: memberID == nil ? 0.2 : 0.4
+        )
+        .frame(width: size, height: size)
+        .onAppear { visible = true }
+        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+        .onDisappear { visible = false }
+    }
+}
+
 extension TurnProgressContent {
+    var headerStatus: SubagentProductStatus? {
+        if isAllCompleted { return .completed }
+        if counts[.awaitingApproval] != nil || counts[.awaitingInput] != nil { return .awaitingApproval }
+        if counts[.failed] != nil || failedSteps > 0 || failedTeamSteps > 0 { return .failed }
+        if counts[.running] != nil { return .running }
+        if counts[.preparing] != nil { return .preparing }
+        if counts[.dispatched] != nil { return .dispatched }
+        if counts[.awaitingSync] != nil || planNeedsSync { return .awaitingSync }
+        return nil
+    }
+
+    var allMembersRunning: Bool {
+        counts.count == 1 && counts[.running] == members.count
+    }
+
+    func showsStatusPill(for member: Member) -> Bool {
+        // 只有纯成员卡的标题已完整表达所有成员的同一状态时才合并。
+        if plan == nil && team == nil && allMembersRunning && !hasExecutionFlags { return false }
+        return member.needsStatusPill
+    }
+
     static func lastUpdate(_ date: Date) -> String {
         L10n.format("ui.turn_progress_last_update", date.formatted(date: .abbreviated, time: .shortened))
     }
@@ -550,10 +672,7 @@ extension TurnProgressContent.Member {
     }
 
     var needsStatusPill: Bool {
-        displayStatus != .completed
-            || inputCount > 0
-            || relation.claude?.background == true
-            || relation.claude?.workerRestart == true
+        displayStatus != .completed || inputCount > 0 || hasExecutionFlags
     }
 
     func primaryDetail(skippingAssignment: Bool) -> String? {
