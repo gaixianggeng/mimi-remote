@@ -261,34 +261,55 @@ enum AntigravityDesktopLink {
         didInterrupt: Bool,
         contextFilePath: String?
     ) -> String {
-        var lines: [String] = [
-            "请接续以下原 Antigravity 会话的工作，在当前项目继续推进。先核对当前工作区状态和已有改动，再接着做下一步。",
-        ]
-        if !session.cwd.isEmpty {
-            lines.append("项目目录：\(session.cwd)")
+        let introLine = "请接续以下原 Antigravity 会话的工作，在当前项目继续推进。先核对当前工作区状态和已有改动，再接着做下一步。"
+        let cwdLine = session.cwd.isEmpty ? nil : "项目目录：\(session.cwd)"
+        let idLine = "原会话 ID：\(session.threadID)"
+        let interruptLine = didInterrupt
+            ? "交接状态：原会话正在运行的回合已先中断停稳，请先检查中途产物和 git 状态。"
+            : nil
+        let contextLine = contextFilePath.flatMap { path -> String? in
+            path.isEmpty ? nil : "原会话上下文记录：\(path)（按需读取）"
         }
+
+        // 先为固定元信息与完整上下文文件路径预留预算，避免尾部截断破坏可读路径。
+        let fixedLines = [introLine, cwdLine, idLine, interruptLine, contextLine].compactMap { $0 }
+        let fixedLength = fixedLines.reduce(0) { $0 + $1.count } + max(0, fixedLines.count - 1)
+        var remainingBudget = max(0, maxDeepLinkPromptLength - fixedLength)
+
+        // 预算不足时优先压缩或省略「最近一次要求」，再压缩「原会话标题」。
         let cleanTitle = sanitizeForDeepLink(session.title, maxLength: 100)
-        if !cleanTitle.isEmpty {
-            lines.append("原会话标题：\(cleanTitle)")
+        let titleLine = fitDeepLinkField(prefix: "原会话标题：", value: cleanTitle, budget: remainingBudget)
+        if let titleLine {
+            remainingBudget = max(0, remainingBudget - (1 + titleLine.count))
         }
-        lines.append("原会话 ID：\(session.threadID)")
-        if didInterrupt {
-            lines.append("交接状态：原会话正在运行的回合已先中断停稳，请先检查中途产物和 git 状态。")
+
+        let rawLatestUser = turns.reversed().compactMap { $0.userTexts.last }.first ?? ""
+        let cleanLatestUser = sanitizeForDeepLink(rawLatestUser, maxLength: 140)
+        let latestUserLine = fitDeepLinkField(prefix: "最近一次要求：", value: cleanLatestUser, budget: remainingBudget)
+
+        var lines: [String] = [introLine]
+        if let cwdLine {
+            lines.append(cwdLine)
         }
-        if let latestUser = turns.reversed().compactMap({ $0.userTexts.last }).first {
-            let summary = sanitizeForDeepLink(latestUser, maxLength: 140)
-            if !summary.isEmpty {
-                lines.append("最近一次要求：\(summary)")
-            }
+        if let titleLine {
+            lines.append(titleLine)
         }
-        if let contextFilePath, !contextFilePath.isEmpty {
-            lines.append("原会话上下文记录：\(contextFilePath)（按需读取）")
+        lines.append(idLine)
+        if let interruptLine {
+            lines.append(interruptLine)
         }
+        if let latestUserLine {
+            lines.append(latestUserLine)
+        }
+        if let contextLine {
+            lines.append(contextLine)
+        }
+
         let joined = lines.joined(separator: "\n")
-        if joined.count <= maxDeepLinkPromptLength {
+        if joined.count <= maxDeepLinkPromptLength || contextLine != nil {
             return joined
         }
-        return String(joined.prefix(maxDeepLinkPromptLength - 1)) + "…"
+        return truncate(joined, maxLength: maxDeepLinkPromptLength)
     }
 
     /// 组合项目匹配、交接上下文写入与深链生成。
@@ -412,6 +433,18 @@ enum AntigravityDesktopLink {
             result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: template)
         }
         return result
+    }
+
+    private static func fitDeepLinkField(prefix: String, value: String, budget: Int) -> String? {
+        guard !value.isEmpty else { return nil }
+        // 每条可选行拼入主文本时都需要额外占用 1 个换行符与字段前缀。
+        let contentBudget = budget - 1 - prefix.count
+        guard contentBudget > 0 else { return nil }
+        if value.count <= contentBudget {
+            return "\(prefix)\(value)"
+        }
+        guard contentBudget >= 2 else { return nil }
+        return "\(prefix)\(truncate(value, maxLength: contentBudget))"
     }
 
     private static func sanitizeForDeepLink(_ text: String, maxLength: Int) -> String {

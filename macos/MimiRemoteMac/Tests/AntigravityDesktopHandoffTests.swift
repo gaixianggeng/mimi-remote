@@ -505,4 +505,80 @@ final class AntigravityDesktopHandoffTests: XCTestCase {
         XCTAssertEqual(legacySnapshot.turns.map(\.id), ["legacy-1"])
         XCTAssertEqual(legacySnapshot.turns.first?.userTexts, ["旧版内联轮次"])
     }
+
+    func testBuildDeepLinkPromptPreservesCompleteContextPathUnderLengthBudget() {
+        let longTitle = String(repeating: "标", count: 120)
+        let longLatestUser = String(repeating: "需", count: 180)
+        let turns = [
+            DesktopSessionTurn(
+                id: "turn-budget-1",
+                status: "interrupted",
+                userTexts: [longLatestUser],
+                assistantTexts: ["已记录上下文"]
+            ),
+        ]
+        let contextPath = "/Demo/Library/Caches/com.gaixianggeng.mimi.mac/handoff/antigravity-sess-long-prompt-budget-test-001.md"
+        let expectedContextLine = "原会话上下文记录：\(contextPath)（按需读取）"
+
+        // 1) 常规长路径下：优先压缩「最近一次要求」，完整保留固定元信息、标题与上下文文件路径，且总长不超限。
+        let longCwd = "/Demo/" + String(repeating: "nested-project-dir/", count: 12) + "app"
+        let session = agySession(
+            id: "sess-long-prompt-budget-test-001",
+            title: longTitle,
+            cwd: longCwd
+        )
+        let prompt = AntigravityDesktopLink.buildDeepLinkPrompt(
+            session: session,
+            turns: turns,
+            didInterrupt: true,
+            contextFilePath: contextPath
+        )
+        XCTAssertLessThanOrEqual(prompt.count, AntigravityDesktopLink.maxDeepLinkPromptLength)
+        XCTAssertTrue(prompt.contains(expectedContextLine))
+        XCTAssertTrue(prompt.contains("项目目录：\(longCwd)"))
+        XCTAssertTrue(prompt.contains("原会话 ID：\(session.threadID)"))
+        XCTAssertTrue(prompt.contains("交接状态："))
+        XCTAssertTrue(prompt.contains("原会话标题：" + String(repeating: "标", count: 99) + "…"))
+        XCTAssertTrue(prompt.contains("最近一次要求："))
+        XCTAssertFalse(prompt.contains("最近一次要求：" + String(repeating: "需", count: 139) + "…"))
+
+        // 2) 预算进一步收紧：省略「最近一次要求」并压缩「原会话标题」，仍不超限且完整保留上下文文件路径。
+        let tighterCwd = "/Demo/" + String(repeating: "very-long-workspace-segment/", count: 15) + "repo"
+        let tighterSession = agySession(
+            id: "sess-tight-budget",
+            title: longTitle,
+            cwd: tighterCwd
+        )
+        let tighterPrompt = AntigravityDesktopLink.buildDeepLinkPrompt(
+            session: tighterSession,
+            turns: turns,
+            didInterrupt: true,
+            contextFilePath: contextPath
+        )
+        XCTAssertLessThanOrEqual(tighterPrompt.count, AntigravityDesktopLink.maxDeepLinkPromptLength)
+        XCTAssertTrue(tighterPrompt.contains(expectedContextLine))
+        XCTAssertTrue(tighterPrompt.contains("原会话标题："))
+        XCTAssertFalse(tighterPrompt.contains("最近一次要求："))
+
+        // 3) 极端场景：固定元信息 + 上下文文件路径本身已超上限，绝不尾部截断上下文文件路径。
+        let extremeCwd = "/Demo/" + String(repeating: "extreme-directory-segment/", count: 24) + "repo"
+        let extremeSession = agySession(
+            id: "sess-extreme-budget",
+            title: longTitle,
+            cwd: extremeCwd
+        )
+        let extremePrompt = AntigravityDesktopLink.buildDeepLinkPrompt(
+            session: extremeSession,
+            turns: turns,
+            didInterrupt: true,
+            contextFilePath: contextPath
+        )
+        XCTAssertTrue(extremePrompt.contains(expectedContextLine))
+        XCTAssertTrue(extremePrompt.hasSuffix(expectedContextLine))
+        XCTAssertTrue(extremePrompt.contains("项目目录：\(extremeCwd)"))
+        XCTAssertTrue(extremePrompt.contains("原会话 ID：\(extremeSession.threadID)"))
+        XCTAssertTrue(extremePrompt.contains("交接状态："))
+        XCTAssertFalse(extremePrompt.contains("原会话标题："))
+        XCTAssertFalse(extremePrompt.contains("最近一次要求："))
+    }
 }
