@@ -190,7 +190,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertEqual(store.connectionStatus, previousStatus)
         XCTAssertEqual(store.lastError, previousError)
         let closes = await cancelled.closeCallCount()
-        XCTAssertGreaterThanOrEqual(closes, 1)
+        XCTAssertEqual(closes, 1)
 
         let second = Task { await store.preflightConnection(force: true) }
         defer { second.cancel() }
@@ -199,10 +199,50 @@ final class ConnectionProfileRouteTests: XCTestCase {
         failed.failReceive(URLError(.networkConnectionLost))
         let secondResult = await second.value
         XCTAssertFalse(secondResult)
+        let failedCloses = await failed.closeCallCount()
+        XCTAssertEqual(failedCloses, 1)
         guard case .failed(let message) = store.connectionStatus else {
             return XCTFail("真实的握手故障仍应在设备页显示")
         }
         XCTAssertEqual(store.lastError, message)
+    }
+
+    func testReceiveFailureDuringInitializedClosesOnlyFailedConnection() async throws {
+        let transport = ReconnectingGatewayTransport()
+        let connection = CodexAppServerConnection(transport: transport, requestTimeout: 10)
+        let url = try XCTUnwrap(URL(string: "ws://localhost/"))
+        let first = Task { try await connection.connect(url: url, token: "fixture") }
+        defer { first.cancel() }
+        addTeardownBlock { await transport.finishFirstWrite() }
+        let request = try await waitForFakeAppServerRequest(transport.first, method: "initialize")
+        transportResponse(transport.first, id: request.id, result: "{}")
+        await fulfillment(of: [transport.writingInitialized], timeout: 2)
+        transport.first.failReceive(URLError(.networkConnectionLost))
+        await fulfillment(of: [transport.firstClosed], timeout: 2)
+
+        // 同一个 connection 和 transport 上先完成重连，再让第一代的 initialized 写入迟到失败。
+        try await connectFakeAppServer(connection, transport: transport.second)
+        await transport.finishFirstWrite()
+        do {
+            try await first.value
+            XCTFail("旧握手不应成功")
+        } catch CodexAppServerConnectionError.transport(let error) {
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        let firstCloses = await transport.first.closeCallCount()
+        let secondCloses = await transport.second.closeCallCount()
+        XCTAssertEqual(firstCloses, 1)
+        XCTAssertEqual(secondCloses, 0)
+        let list = Task { try await connection.send(.init(method: "thread/list"), timeout: 2) }
+        let retry = try await waitForFakeAppServerRequest(transport.second, method: "thread/list")
+        transportResponse(transport.second, id: retry.id, result: #"{"data":[]}"#)
+        let page = try await list.value
+        XCTAssertNotNil(page)
+        transport.second.failReceive()
+        await fulfillment(of: [transport.secondClosed], timeout: 2)
+        await connection.disconnect()
+        let finalCloses = await transport.second.closeCallCount()
+        XCTAssertEqual(finalCloses, 1)
     }
 
     func testGatewayProbeHonorsItsInitializeTimeoutAndClosesTransport() async throws {
@@ -886,6 +926,48 @@ private actor GatewayProbeURLRecorder {
 
     func record(_ url: URL) { urls.append(url) }
     func snapshot() -> [URL] { urls }
+}
+
+private actor ReconnectingGatewayTransport: CodexAppServerTransport {
+    nonisolated let first = FakeCodexAppServerTransport()
+    nonisolated let second = FakeCodexAppServerTransport()
+    nonisolated let writingInitialized = XCTestExpectation(description: "旧握手正在发送 initialized")
+    nonisolated let firstClosed = XCTestExpectation(description: "接收失败应立即关闭旧传输")
+    nonisolated let secondClosed = XCTestExpectation(description: "已就绪的连接接收失败也要关闭")
+    private var firstWrite: CheckedContinuation<Void, Never>?
+    private var current: FakeCodexAppServerTransport?
+
+    func connect(url: URL, token: String) async throws {
+        current = current == nil ? first : second
+    }
+
+    func send(_ text: String) async throws {
+        let socket = try XCTUnwrap(current)
+        try await socket.send(text)
+        if socket === first, (try? decodeAppServerNotification(text))?.method == "initialized" {
+            await withCheckedContinuation { continuation in
+                firstWrite = continuation
+                writingInitialized.fulfill()
+            }
+            throw URLError(.networkConnectionLost)
+        }
+    }
+
+    func finishFirstWrite() {
+        firstWrite?.resume()
+        firstWrite = nil
+    }
+
+    func receive() async throws -> String? {
+        try await current?.receive()
+    }
+
+    func close() async {
+        let socket = current
+        await socket?.close()
+        if socket === first { firstClosed.fulfill() }
+        if socket === second { secondClosed.fulfill() }
+    }
 }
 
 private final class AutoInitializingGatewayProbeTransport: CodexAppServerTransport {
