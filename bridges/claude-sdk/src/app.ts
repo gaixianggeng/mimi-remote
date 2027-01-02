@@ -14,6 +14,7 @@ import { ModelCatalog, sdkModelDiscovery, type DiscoverModels } from "./claude/m
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
 import { listSkills } from "./handlers/skills.ts";
+import { createHandoffHandlers } from "./handlers/handoff.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { isHolderWorking } from "./runtime/holders.ts";
@@ -156,7 +157,9 @@ export function createApp(options: AppOptions): App {
   const history: HistoryStore = new HistoryStore({ sessions, transcripts, overlay, progress: id => manager.get(id)?.progress });
   const holders = () => manager.holders();
   const activeTurnId = (threadId: string) => manager.get(threadId)?.activeTurnId;
+  const handoff = createHandoffHandlers(manager, catalog);
   const threads = createThreadHandlers(catalog, history, {
+    handoff,
     holders,
     activeTurnId,
     hasLiveProcess: (threadId) => manager.get(threadId)?.hasLiveProcess() ?? false,
@@ -192,6 +195,8 @@ export function createApp(options: AppOptions): App {
     ["initialize", initialize],
     ["thread/list", (params) => threads.list(params)],
     ["thread/read", (params) => threads.read(params)],
+    ["thread/handoff/prepare", handoff.prepare],
+    ["thread/handoff/finish", handoff.finish],
     ["thread/loaded/list", () => threads.loaded()],
     ["thread/turns/list", (params) => historyHandlers.turns(params)],
     ["thread/items/list", (params) => historyHandlers.items(params)],

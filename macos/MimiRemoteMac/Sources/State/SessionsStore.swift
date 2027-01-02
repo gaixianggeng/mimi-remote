@@ -71,6 +71,7 @@ final class SessionsStore {
     /// 正在交接的会话；同一时间只处理一条，避免连点开出多个窗口。
     private(set) var workingSessionID: String?
     var actionError: String?
+    var handoffStatus: String?
     private(set) var followsApp = true
     private(set) var warnings: [SessionRuntime: String] = [:]
     @ObservationIgnored private var lastLoaded: Date?
@@ -233,11 +234,13 @@ final class SessionsStore {
     private static let log = Logger(subsystem: "com.gaixianggeng.mimi.mac", category: "sessions")
 
     private let source: any DesktopSessionSource
+    private let claudeCoordinator: ClaudeHandoffCoordinator
     private var pageBudget = SessionsStore.initialPageBudget
     private var generation = 0
 
-    init(source: any DesktopSessionSource = LocalGatewayClient()) {
+    init(source: any DesktopSessionSource = LocalGatewayClient(), claudeCoordinator: ClaudeHandoffCoordinator? = nil) {
         self.source = source
+        self.claudeCoordinator = claudeCoordinator ?? ClaudeHandoffCoordinator()
 #if DEBUG
         isDemo = source is DemoSessionSource
 #else
@@ -290,6 +293,40 @@ final class SessionsStore {
         await loadForDisplay(host, recentOnly: false, force: true)
     }
 
+    func openClaude(
+        _ session: DesktopSession, target: SessionOpenTarget, endpoint: String?,
+        command: @Sendable (SessionRuntime, String, String) async throws -> TerminalHandoffCommand
+    ) async -> SessionOpenTarget? {
+        guard session.runtime == .claude, !isDemo, workingSessionID == nil else { return nil }
+        guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint),
+              lastEndpoint == endpoint, sessions.contains(where: { $0.id == session.id }) else {
+            actionError = "无法核实当前 Claude 会话，请刷新会话列表后重试。"
+            return nil
+        }
+        let requestGeneration = generation
+        func current() -> Bool {
+            !Task.isCancelled && requestGeneration == generation && endpoint == lastEndpoint
+                && sessions.contains(where: { $0.id == session.id })
+        }
+        workingSessionID = session.id
+        actionError = nil
+        handoffStatus = nil
+        defer {
+            workingSessionID = nil
+            if !current() { handoffStatus = nil }
+        }
+        do {
+            return try await claudeCoordinator.open(
+                session, target: target, port: port, command: command, isCurrent: current,
+                update: replaceCachedSession, status: { handoffStatus = $0 }
+            )
+        } catch {
+            handoffStatus = nil
+            if current() { actionError = ClaudeHandoffFailure.message(for: error) }
+            return nil
+        }
+    }
+
     /// 让 agentd 生成命令，再交给终端打开。返回是否实际完成启动，供界面决定是否记住用户偏好。
     /// Antigravity 交接前必须经当前网关重读最新会话状态，防止列表缓存过期时启动第二个客户端导致并发写入。
     @discardableResult
@@ -300,6 +337,10 @@ final class SessionsStore {
         launch: @MainActor (TerminalHandoffCommand) async throws -> Void
     ) async -> Bool {
         guard workingSessionID == nil else { return false }
+        guard session.runtime != .claude else {
+            actionError = "请从 Claude 会话的打开菜单发起安全交接。"
+            return false
+        }
         if let reason = DesktopSessionActions.terminalUnavailableReason(for: session) {
             actionError = reason
             return false
@@ -654,6 +695,7 @@ final class SessionsStore {
     ) async {
         generation += 1
         let current = generation
+        handoffStatus = nil
         let requestedRuntimes = Set(runtimes)
         needsAssistantCheck = false
         refreshNotice = nil

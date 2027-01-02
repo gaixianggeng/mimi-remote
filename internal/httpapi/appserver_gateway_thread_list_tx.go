@@ -1796,16 +1796,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	if binding.pendingThread.globalDiscovery {
 		safeItems := make([]map[string]any, 0, len(committed))
 		for _, row := range committed {
-			safeThread := copyGatewayRawFields(row.candidate.itemFields,
-				"id", "sessionId", "threadId", "parentThreadId", "cwd", "path",
-				"name", "preview", "status", "modelProvider", "source", "threadSource",
-				"agentNickname", "agentRole", "gitInfo", "createdAt", "updatedAt", "recencyAt",
-				"cliVersion",
-				"canAcceptDirectInput", "cwdMissing",
-				"claudeOwner",
-				"externalActivity", "transcriptRevision", "transcriptUpdatedAt",
-				"spawnedFromThreadId",
-			)
+			safeThread := globalThreadSummary(p.runtimeID, row.candidate.itemFields)
 			proj := row.liveProject
 			applyFinalThreadPermissions(safeThread, row.finalThread, &proj, true)
 			applyWriterHolderAnnotationToMap(safeThread, row.candidate.threadID, row.candidate.statusRaw, stageA.writerHolders)

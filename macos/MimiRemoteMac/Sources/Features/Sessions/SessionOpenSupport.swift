@@ -9,6 +9,7 @@ enum SessionOpenApps {
     static func installedBundleIDs() -> Set<String> {
         let all = [
             SessionOpenTarget.codexDesktopBundleID,
+            SessionOpenTarget.claudeDesktopBundleID,
             SessionOpenTarget.antigravityDesktopBundleID,
         ] + TerminalApp.allCases.map(\.bundleID)
         return Set(all.filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil })
@@ -54,24 +55,71 @@ enum CodexSharedHint {
     }
 }
 
-/// Mimi 托管的运行中 Antigravity 回合在切换桌面版前必须由用户明确确认中断（#1787）。
+/// 明确说明中断的目标与后果。回车默认取消，避免无意终止仍在运行的一轮。
 @MainActor
-enum AntigravityInterruptConfirmation {
-    static func confirm(for session: DesktopSession) -> Bool {
+enum SessionInterruptConfirmation {
+    static func confirm(for session: DesktopSession, target: SessionOpenTarget) -> Bool {
         let alert = NSAlert()
-        alert.messageText = "中断当前回合并在 Antigravity 中继续？"
+        alert.messageText = "中断当前回合并在 \(target.title) 中继续？"
         let stateDescription: String = switch session.activity {
         case .waitingForApproval: "正在等待审批"
         case .waitingForInput: "正在等待回复"
         case .running, .idle, .failed: "正在运行"
         }
-        alert.informativeText = """
-        「\(session.title)」当前\(stateDescription)。
-
-        将先中断这一轮并等待其停稳，随后打开 Antigravity 新会话并预填续接提示词（不会自动发送），避免两个会话同时修改同一个项目。
-        """
-        alert.addButton(withTitle: "中断并继续")
+        let explanation = target == .antigravityDesktop
+            ? "将先中断这一轮并等待其停稳，随后打开 Antigravity 新会话并预填续接提示词（不会自动发送）。"
+            : "Mimi 会中断这一轮，等后台任务结束并释放会话后再打开。未完成的工作可能需要重新执行。"
+        alert.informativeText = "「\(session.title)」当前\(stateDescription)。\n\n\(explanation)"
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        alert.addButton(withTitle: "中断并继续").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+}
+
+@MainActor
+enum ClaudeHandoffConfirmation {
+    enum LoginChoice: Equatable, Sendable {
+        case terminal, checkLogin, attemptImport, cancel
+    }
+
+    /// 桌面版没有公开的登录查询接口。仅本次尝试有效，不能从 CLI 的登录状态推断。
+    static func loginChoice(for session: DesktopSession) -> LoginChoice {
+        let alert = NSAlert()
+        alert.messageText = "请先确认 Claude 桌面版已登录"
+        let route = session.claudeProvider == .unknown ? "Mimi 无法确认当前模型服务。\n\n" : ""
+        alert.informativeText = """
+        \(route)请确认已在 Claude 桌面版登录并能使用 Code。桌面版可能使用不同的模型服务和计费方式。
+
+        导入会话可能让 Claude 信任以下目录，请核对后再继续。
+        \(session.cwd)
+        """
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "在终端继续")
+        alert.addButton(withTitle: "打开 Claude 检查登录")
+        alert.addButton(withTitle: "已确认，尝试导入")
+        return loginChoice(forResponse: alert.runModal())
+    }
+
+    static func loginChoice(forResponse answer: NSApplication.ModalResponse) -> LoginChoice {
+        switch answer {
+        case .alertSecondButtonReturn: return .terminal
+        case .alertThirdButtonReturn: return .checkLogin
+        case NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3):
+            return .attemptImport
+        default: return .cancel
+        }
+    }
+
+    static func confirmInterrupt(for session: DesktopSession, target: SessionOpenTarget) -> Bool {
+        SessionInterruptConfirmation.confirm(for: session, target: target)
+    }
+
+    static func confirmTerminalFallback(reason: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "无法在 Claude 桌面版导入原会话"
+        alert.informativeText = reason
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "在终端继续")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }

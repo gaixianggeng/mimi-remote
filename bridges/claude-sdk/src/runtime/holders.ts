@@ -120,6 +120,7 @@ function parseRecord(raw: string): HolderRecord | undefined {
   } catch {
     return undefined;
   }
+  if (!record || typeof record !== "object") return undefined;
   const pid = Number(record.pid);
   const sessionId = record.sessionId;
   if (!Number.isInteger(pid) || pid <= 0 || typeof sessionId !== "string" || !sessionId) return undefined;
@@ -186,4 +187,30 @@ export async function holdersOf(sessionId: string, own: OwnProcesses): Promise<S
   return (await readHolderRecords(own))
     .filter((record) => record.sessionId === sessionId)
     .map(({ sessionId: _, ...holder }) => holder);
+}
+
+/** 交接不能沿用列表的容错语义。它也不能把尚未确定身份的启动中进程过滤掉。 */
+export async function strictHolderState(threadId: string, ownPids: ReadonlySet<number>): Promise<"free" | "external" | "unknown"> {
+  try {
+    const dir = sessionsDir();
+    const entries = await readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".json")) continue;
+      if (!entry.isFile()) return "unknown";
+      let source: string;
+      try {
+        source = await readFile(path.join(dir, entry.name), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        return "unknown";
+      }
+      const record = parseRecord(source);
+      if (!record) return "unknown";
+      if (record.sessionId !== threadId || ownPids.has(record.pid)) continue;
+      if (pidAlive(record.pid)) return "external";
+    }
+    return "free";
+  } catch {
+    return "unknown";
+  }
 }

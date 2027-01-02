@@ -8,6 +8,7 @@ import { notificationFrame, type OutboundFrame } from "../rpc/frames.ts";
 import type { Session } from "../session/session.ts";
 import { errorText, logger } from "../util/logging.ts";
 import { externalActivityOf, holdersOf, liveThreadStatus, ownerSummary, readHolders, sessionsDir, type OwnProcesses, type SessionHolder } from "./holders.ts";
+import { HandoffManager } from "./handoff.ts";
 import { OwnershipWatcher } from "./ownership.ts";
 import { mergeObservedRateLimits } from "./rateLimits.ts";
 import type { RunSettings } from "./settings.ts";
@@ -93,6 +94,12 @@ const TITLE_CHECK_DELAYS_MS = [0, 2_000, 8_000, 30_000];
 const RECLAIM_DELAY_MS = 60_000;
 
 export class ThreadManager {
+  readonly handoffs = new HandoffManager(this);
+
+  hasPendingRequest(threadId: string): boolean {
+    return [...this.pending.values()].some((request) => request.threadId === threadId);
+  }
+
   private readonly runtimes = new Map<string, ThreadRuntime>();
   private readonly subscribers = new Map<string, Set<Session>>();
   private readonly subscriptions = new Map<Session, Set<string>>();
@@ -120,6 +127,7 @@ export class ThreadManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.host = {
+      assertWritable: (id) => this.handoffs.assertWritable(id),
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       claudeExecutable: options.claudeExecutable,
@@ -203,6 +211,7 @@ export class ThreadManager {
 
   /** 新会话：ID 由适配器生成，第一次 turn 时以同一 ID 创建 Claude 会话。 */
   create(cwd: string, settings: RunSettings, threadId: string = randomUUID()): ThreadRuntime {
+    this.handoffs.assertWritable(threadId);
     const runtime = new ThreadRuntime(threadId, cwd, this.host, settings, false);
     this.runtimes.set(runtime.threadId, runtime);
     this.titles.set(runtime.threadId, null);
@@ -220,6 +229,7 @@ export class ThreadManager {
     else if (title) this.titleChanged(threadId, title);
     const existing = this.runtimes.get(threadId);
     if (existing) return existing;
+    this.handoffs.assertWritable(threadId);
     const runtime = new ThreadRuntime(threadId, cwd, this.host, settings, true);
     this.runtimes.set(threadId, runtime);
     this.scheduleReclaim(threadId);
@@ -307,7 +317,7 @@ export class ThreadManager {
     this.subscribers.delete(threadId);
     const runtime = this.runtimes.get(threadId);
     if (runtime && !runtime.persisted) return;
-    const hasPending = [...this.pending.values()].some((request) => request.threadId === threadId);
+    const hasPending = this.hasPendingRequest(threadId) || this.handoffs.isHeld(threadId);
     if ((runtime && !runtime.isReclaimable()) || hasPending) {
       this.scheduleReclaim(threadId);
       return;

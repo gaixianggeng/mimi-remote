@@ -75,7 +75,8 @@ enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: .codexDesktop
         case .agy: .antigravityDesktop
-        case .claude, .deepseek: nil
+        case .claude: .claudeDesktop
+        case .deepseek: nil
         }
     }
 
@@ -122,6 +123,8 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
     let activity: Activity
     let holder: Holder?
     let source: Source
+    let claudeProvider: ClaudeProvider
+    let claudeDesktopHistoryVisible: Bool?
 
     init(
         threadID: String,
@@ -134,7 +137,9 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         updatedAt: Date?,
         activity: Activity,
         holder: Holder?,
-        source: Source = .unknown
+        source: Source = .unknown,
+        claudeProvider: ClaudeProvider = .unknown,
+        claudeDesktopHistoryVisible: Bool? = nil
     ) {
         self.threadID = threadID
         self.runtime = runtime
@@ -147,6 +152,8 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         self.activity = activity
         self.holder = holder
         self.source = source
+        self.claudeProvider = claudeProvider
+        self.claudeDesktopHistoryVisible = claudeDesktopHistoryVisible
     }
 
     /// 各个 runtime 的会话 ID 各自生成，合并列表时要带上 runtime 才唯一。
@@ -201,7 +208,7 @@ enum DesktopSessionParser {
     static func session(from thread: [String: Any], runtime: SessionRuntime) -> DesktopSession? {
         guard let id = nonEmpty(thread["id"] as? String), !isSubagent(thread) else { return nil }
         let annotation = thread["mimiRemote"] as? [String: Any]
-        let missingDirectory = runtime == .agy
+        let missingDirectory = (runtime == .agy || runtime == .claude)
             && (thread["cwdMissing"] as? Bool == true || annotation?["cwdMissing"] as? Bool == true)
         let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let projectName = nonEmpty(annotation?["projectName"] as? String)
@@ -213,12 +220,14 @@ enum DesktopSessionParser {
             projectName: projectName,
             cwd: cwd,
             cwdMissing: missingDirectory,
-            directInputDenied: runtime == .agy && (annotation?["readOnly"] as? Bool == true
+            directInputDenied: (runtime == .agy || runtime == .claude) && (annotation?["readOnly"] as? Bool == true
                 || thread["canAcceptDirectInput"] as? Bool == false),
             updatedAt: date(from: thread["updatedAt"]),
             activity: activity(from: thread["status"]),
             holder: holder(from: thread, runtime: runtime),
-            source: source(from: thread)
+            source: source(from: thread),
+            claudeProvider: ClaudeProvider(rawValue: thread["claudeProvider"] as? String ?? "") ?? .unknown,
+            claudeDesktopHistoryVisible: thread["claudeDesktopHistoryVisible"] as? Bool
         )
     }
 
@@ -404,14 +413,7 @@ enum DesktopSessionActions {
             // 终端接的是共用服务；锁在别的 Codex 进程手里时接不上。
             return session.holder == .otherCodexProcess ? "电脑上的 Codex 正在使用这条会话。" : nil
         case .claude:
-            switch session.holder {
-            case .claudeDesktop: return "Claude 桌面版正在使用这条会话。"
-            case .claudeTerminal: return "这条会话已经在终端里打开。"
-            case .otherClaudeProcess: return "电脑上另一个 Claude 正在使用这条会话。"
-            case .otherCodexProcess, .agyDesktop, nil: break
-            }
-            // Claude 没有多写入方保护：Mimi 发现终端接手会让出进程，正在跑的回合会被打断。
-            return session.activity == .idle || session.activity == .failed ? nil : "这一轮结束后才能在终端继续。"
+            return ClaudeHandoffEligibility.unavailableReason(for: session, target: .terminal(.terminal))
         case .agy:
             if session.holder == .agyDesktop {
                 return "Antigravity 桌面版正在使用这条会话。"

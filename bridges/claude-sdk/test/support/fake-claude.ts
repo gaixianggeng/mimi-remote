@@ -66,6 +66,7 @@ const queue: Json[] = [];
 let wake: (() => void) | undefined;
 let nowMessage: Json | undefined;
 let interrupted = false;
+let delayedExit = false;
 let busy = false;
 /** 当前这一轮回应的用户消息 uuid：真实 CLI 在每轮第一帧输出上标注，结果里列出全部被吸收的消息。 */
 let answering: string[] = [];
@@ -180,7 +181,11 @@ async function runTurn(message: Json) {
     await apiMessage([{ type: "thinking", thinking: "considering options" }, { type: "text", text: "thought it through" }]);
     return result("success", "thought");
   }
-  if (text === "SLOW") {
+  if (text === "SLOW_EXIT") {
+    delayedExit = true;
+    process.on("SIGTERM", () => {});
+  }
+  if (text === "SLOW" || delayedExit) {
     const completed = await apiMessage([{ type: "text", text: "tick ".repeat(40) }], 40);
     if (!completed && nowMessage) {
       // priority now 的人工输入：当前输出让位，同一轮继续回应新消息，一个结果收尾。
@@ -258,5 +263,13 @@ rl.on("line", (line) => {
     wake?.();
   }
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+  if (!delayedExit) process.exit(0);
+  // 模拟登记已撤、SDK 宽限期已过，CLI 仍在收尾写入。
+  rmSync(registry, { force: true });
+  setTimeout(() => {
+    writeFileSync(path.join(configDir, "tail-written"), "");
+    process.exit(0);
+  }, 2250);
+});
 void loop();

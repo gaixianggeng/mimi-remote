@@ -73,6 +73,12 @@ Claude 实验通道使用更小的独立 allowlist，当前要求 `alleycat-clau
 
 OAuth usage endpoint 不是稳定公开 API，可能被 Anthropic 调整。主动查询失败时 bridge 继续降级到官方 `rate_limit_event`：按 `rateLimitType` 合并缓存 5h/7d 窗口，把事件中的 0...1 `utilization` 映射为 `usedPercent`。未观测到 utilization 的窗口保留 `unavailableReason=usage_percentage_unavailable`，不会伪造为 `0%`；只有 `rejected` 会映射为额度耗尽，`allowed_warning` 不阻断发送。主动查询和事件缓存都不可用时返回 `rateLimits.availability=unavailable`、`unavailableReason=headless_statusline_unavailable`。
 
+Claude 的 Mac 原会话交接（#1788）使用独立扩展。仅当健康的 SDK 适配器同时声明 `thread/handoff/prepare` 和 `thread/handoff/finish` 时，网关才公布两个方法与 `capabilities.claude_handoff_v1`。旧服务应提示升级，不能降级到普通停止或抢占。其他通道的 allowlist 和 iOS `turn/interrupt` 保持原语义。
+
+- 同一连接先通过 `thread/list` 授权，再 `thread/read(includeTurns: false)`。列表和详情的 `claudeProvider` 仅含 `officialCandidate`、`unknown`、`customEndpoint` 或 `thirdPartyProvider`，`claudeDesktopHistoryVisible` 表示默认数据目录中能否定位原记录。两者都不能证明 Desktop 已登录。仅详情提供只读 `claudeHandoff`，含 `revision`、`interruptibleTurnId`、`reserved`、`queryState`、`pendingInput`、`continuing`、`backgroundTaskCount` 和 `writesLost`。
+- `prepare` 接受 `threadId`、`revision`、`target`（`terminal` 或 `desktop`）以及仅在确认中断时传入的 `turnId`。网关复核本连接的工作区与写权限并注入授权目录。适配器核实记录和占用，为避免 SDK 中断连带停止子代理，先等已知后台任务自然结束，再只中断与确认匹配且仍活动的托管回合，等待终态、排队输入清空、迟到的后台任务自然结束、无续写、query 与输出循环关闭、自有子进程退出，再复查外部占用。最多等待 8 秒。活动变化、排队输入、后台任务超时、外部占用和登记不可读均拒绝交接。不对外部进程执行接管。
+- `{released: true, handoffId, holdMs}` 仅表示写入已释放。此后为调用方保留 20 秒，阻止 Mimi 抢写。客户端重新核验后打开原会话，按原会话的 `claudeOwner` 区分已发送、已接手和未确认。原连接用 `threadId` 和 `handoffId` 调用 `finish` 释放保留，失联时自动过期。第三方提供商或自定义端点只提供终端续接。登录状态未知时由用户逐次确认，不自动创建新会话。
+
 Claude 专用的 `slashCommand/list`（#765）只在 SDK 适配器的能力声明里出现时才进入 channel methods，旧 Rust bridge 不声明。请求的 `cwd` 必须来自 projects allowlist 或 browse_roots；`sandboxPolicy` 只用来选出该执行边界下 Claude Code 认识的命令，Gateway 只转发规范化后的 `type`（`readOnly`、`workspaceWrite`、`dangerFullAccess`）与布尔 `forceReload`，其余字段丢弃。命令本身仍作为普通文本经 `turn/start` 发送，由 Claude Code 解析。
 
 Claude bridge 必须通过标准 `--version` 门禁才会被标记为可用；审批反向请求的响应和随后到达的 `serverRequest/resolved` notification 均透明透传。bridge 版本缺失、低于 `0.2.7` 或运行中退出时，Gateway 返回结构化错误并终止等待。正式 Mimi Remote Mac 已内置并签名兼容 bridge；Homebrew、Linux 和独立开发环境可执行 `cargo install --git https://github.com/gaixianggeng/mimi-remote.git --locked --force --bin alleycat-claude-bridge alleycat-claude-bridge` 安装外置版本。导入来源固定记录在 `bridges/claude/UPSTREAM.md`。

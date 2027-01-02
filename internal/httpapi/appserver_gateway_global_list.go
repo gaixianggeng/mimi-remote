@@ -363,3 +363,20 @@ func selectAuthorizedProjectForGitCommonDir(commonDir string, candidates []proje
 	}
 	return primary, true
 }
+
+func globalThreadSummary(runtimeID string, fields map[string]json.RawMessage) map[string]any {
+	safeThread := copyGatewayRawFields(fields,
+		"id", "sessionId", "threadId", "parentThreadId", "cwd", "path",
+		"name", "preview", "status", "modelProvider", "source", "threadSource",
+		"agentNickname", "agentRole", "gitInfo", "createdAt", "updatedAt", "recencyAt",
+		"cliVersion",
+		"canAcceptDirectInput", "cwdMissing",
+		"claudeOwner",
+		"externalActivity", "transcriptRevision", "transcriptUpdatedAt",
+		"spawnedFromThreadId",
+	)
+	if runtimeID == appServerRuntimeClaudeID {
+		copyClaudeHandoffSummary(safeThread, fields)
+	}
+	return safeThread
+}

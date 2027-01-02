@@ -26,15 +26,18 @@ enum TerminalApp: String, CaseIterable, Sendable {
 /// 会话行「打开」按钮可选的去处：对应桌面版，或电脑上装着的终端。
 enum SessionOpenTarget: Hashable, Sendable {
     case codexDesktop
+    case claudeDesktop
     case antigravityDesktop
     case terminal(TerminalApp)
 
+    static let claudeDesktopBundleID = "com.anthropic.claudefordesktop"
     static let codexDesktopBundleID = "com.openai.codex"
     static let antigravityDesktopBundleID = "com.google.antigravity"
 
     /// 写进偏好设置的值。
     var storageValue: String {
         switch self {
+        case .claudeDesktop: "desktop.claude"
         case .codexDesktop: "desktop.codex"
         case .antigravityDesktop: "desktop.antigravity"
         case .terminal(let app): "terminal." + app.rawValue
@@ -43,6 +46,7 @@ enum SessionOpenTarget: Hashable, Sendable {
 
     init?(storageValue: String) {
         switch storageValue {
+        case "desktop.claude": self = .claudeDesktop
         case "desktop.codex": self = .codexDesktop
         case "desktop.antigravity": self = .antigravityDesktop
         default:
@@ -55,6 +59,7 @@ enum SessionOpenTarget: Hashable, Sendable {
 
     var title: String {
         switch self {
+        case .claudeDesktop: "Claude 桌面版"
         case .codexDesktop: "Codex 桌面版"
         case .antigravityDesktop: "Antigravity"
         case .terminal(let app): app.title
@@ -63,6 +68,7 @@ enum SessionOpenTarget: Hashable, Sendable {
 
     var bundleID: String {
         switch self {
+        case .claudeDesktop: Self.claudeDesktopBundleID
         case .codexDesktop: Self.codexDesktopBundleID
         case .antigravityDesktop: Self.antigravityDesktopBundleID
         case .terminal(let app): app.bundleID
@@ -71,7 +77,7 @@ enum SessionOpenTarget: Hashable, Sendable {
 
     var isDesktopApp: Bool {
         switch self {
-        case .codexDesktop, .antigravityDesktop: true
+        case .codexDesktop, .claudeDesktop, .antigravityDesktop: true
         case .terminal: false
         }
     }
@@ -109,21 +115,34 @@ enum SessionOpenTarget: Hashable, Sendable {
             result.append(desktopTarget)
         }
         if supportsTerminal {
+            let desktopInstalled = desktopTarget.map { installedBundleIDs.contains($0.bundleID) } ?? false
             let terminals = TerminalApp.allCases
                 .filter { installedBundleIDs.contains($0.bundleID) }
                 .map(SessionOpenTarget.terminal)
             if !terminals.isEmpty {
                 result.append(contentsOf: terminals)
-            } else if desktopTarget == nil || !installedBundleIDs.contains(desktopTarget!.bundleID) {
-                // 没有检测到其他终端且桌面版未安装（或无桌面版）时，保留系统终端兜底。
+            } else if desktopTarget == .claudeDesktop || !desktopInstalled {
+                // Claude 即使安装了桌面版，也可能因登录或第三方网关而需要终端。
                 result.append(.terminal(.terminal))
             }
         }
         return result
     }
 
-    /// 「打开」左半边用的去处：上次选的还在就用它，否则用第一个装着的。
-    static func preferred(stored: String?, candidates: [SessionOpenTarget], installedBundleIDs: Set<String>) -> SessionOpenTarget? {
+    /// Claude 首选终端。只有保存过桌面版偏好且本次资格检查通过，才将其设为主按钮。
+    static func preferred(
+        stored: String?,
+        candidates: [SessionOpenTarget],
+        installedBundleIDs: Set<String>,
+        claudeDesktopAllowed: Bool = false
+    ) -> SessionOpenTarget? {
+        if candidates.contains(.claudeDesktop) {
+            if let stored, let target = Self(storageValue: stored), candidates.contains(target),
+               installedBundleIDs.contains(target.bundleID), target != .claudeDesktop || claudeDesktopAllowed {
+                return target
+            }
+            return candidates.first { !$0.isDesktopApp }
+        }
         if let stored, let target = SessionOpenTarget(storageValue: stored), candidates.contains(target) {
             return target
         }
@@ -131,8 +150,18 @@ enum SessionOpenTarget: Hashable, Sendable {
     }
 
     /// 现在不能用这个去处打开的原因；nil 表示可以。
-    func unavailableReason(for session: DesktopSession, installedBundleIDs: Set<String>) -> String? {
+    func unavailableReason(
+        for session: DesktopSession,
+        installedBundleIDs: Set<String>,
+        claudeDesktop: ClaudeDesktopAvailability = .notInstalled
+    ) -> String? {
         switch self {
+        case .claudeDesktop:
+            return ClaudeHandoffEligibility.unavailableReason(
+                for: session,
+                target: self,
+                desktop: installedBundleIDs.contains(bundleID) ? claudeDesktop : .notInstalled
+            )
         case .codexDesktop:
             guard session.runtime == .codex else { return "只有 Codex 会话能在 Codex 桌面版打开。" }
             return installedBundleIDs.contains(bundleID) ? nil : "没有找到 Codex 桌面版。"
@@ -144,6 +173,17 @@ enum SessionOpenTarget: Hashable, Sendable {
         case .terminal:
             return DesktopSessionActions.terminalUnavailableReason(for: session)
         }
+    }
+
+    func menuTitle(for session: DesktopSession, reason: String?) -> String {
+        if let reason {
+            return "\(title)（\(reason.trimmingCharacters(in: CharacterSet(charactersIn: "。")))）"
+        }
+        if self == .claudeDesktop { return "Claude 桌面版（需确认登录）…" }
+        if session.runtime == .claude, case .terminal(let app) = self {
+            return app == .terminal ? "在终端继续" : "在 \(app.title) 继续"
+        }
+        return title
     }
 
     func buttonTitle(for session: DesktopSession) -> String {

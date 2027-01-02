@@ -439,7 +439,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         throw LocalGatewayError.timedOut
     }
 
-    private static func authorizeThreadForLiveOperation(
+    static func authorizeThreadForLiveOperation(
         runtime: SessionRuntime,
         threadID: String,
         cwd: String,
@@ -589,7 +589,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         return false
     }
 
-    private static func callWithHistoryRetry(
+    static func callWithHistoryRetry(
         _ operation: () async throws -> [String: Any]
     ) async throws -> [String: Any] {
         do {
@@ -1293,7 +1293,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         try writeAllSocket(encodeMaskedClientFrame(opcode: 0x1, payload: Array(initializedData)), to: fd, deadline: deadline)
     }
 
-    private func connect(runtime: SessionRuntime, port: Int, token: String) async throws -> LocalJSONRPCChannel {
+    func connect(runtime: SessionRuntime, port: Int, token: String) async throws -> LocalJSONRPCChannel {
         guard let url = URL(string: "ws://127.0.0.1:\(port)/api/app-server/ws?runtime=\(runtime.rawValue)") else {
             throw LocalGatewayError.invalidResponse
         }
