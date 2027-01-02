@@ -15,6 +15,7 @@ import (
 
 	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
+	"github.com/gaixianggeng/mimi-remote/internal/claudebridge"
 	"github.com/gaixianggeng/mimi-remote/internal/claudeenv"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	agentsetup "github.com/gaixianggeng/mimi-remote/internal/setup"
@@ -84,6 +85,9 @@ func runHandoffCommandWithWriter(args []string, out io.Writer) error {
 	cwd := fs.String("cwd", "", "会话的工作目录（绝对路径）")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*runtimeID) == "claude" && !claudebridge.ValidHandoffUUID(*threadID) {
+		return errors.New("handoff-command --thread 必须是有效的 Claude 会话 UUID")
 	}
 	if !handoffThreadIDPattern.MatchString(*threadID) {
 		return errors.New("handoff-command --thread 不是有效的会话 ID")
@@ -160,7 +164,7 @@ func buildHandoffCommand(cfg config.Config, runtimeID, threadID, cwd string) (ha
 			Env:  handoffEnv("codex", cfg.Codex.Env),
 		}, nil
 	case "claude":
-		// Mimi 的适配器发现终端里的 claude 接手后会自动让出（#658）。
+		// 这里只生成命令；调用方应在交接确认释放后再启动终端。
 		cli, err := handoffResolveRuntime(context.Background(), agentsetup.ClaudeRuntime(cfg.Claude, "", claudeenv.Build(cfg.Claude.Env)))
 		if err != nil {
 			return handoffCommand{}, err

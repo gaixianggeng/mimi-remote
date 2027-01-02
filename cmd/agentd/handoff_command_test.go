@@ -336,3 +336,18 @@ func TestHandoffCommandAgyReportsMissingOrUnknownVersionCliAndExpandsHome(t *tes
 		t.Fatal("relative HOME would change when the terminal enters the project")
 	}
 }
+
+func TestHandoffCommandClaudeRequiresCanonicalUUID(t *testing.T) {
+	dir := t.TempDir()
+	stubHandoffResolvers(t, config.Config{})
+	for _, id := range []string{
+		"notification-identifier",
+		"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
+		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeeg",
+		"00000000-0000-0000-0000-000000000000",
+	} {
+		if _, err := runHandoffForTest(t, "--runtime", "claude", "--thread", id, "--cwd", dir); err == nil || !strings.Contains(err.Error(), "UUID") {
+			t.Fatal("Claude handoff must reject a non-canonical session ID")
+		}
+	}
+}

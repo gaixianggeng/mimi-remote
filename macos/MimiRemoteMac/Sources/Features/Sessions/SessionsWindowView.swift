@@ -6,6 +6,7 @@ struct SessionsWindowView: View {
     let host: HostStore
     @Bindable var store: SessionsStore
     @State private var installedApps: Set<String> = []
+    @State private var claudeDesktop: ClaudeDesktopAvailability = .notInstalled
     @State private var runtimeToEnable: SessionRuntime?
     @State private var copiedID: String?
     @FocusState private var listFocused: Bool
@@ -26,20 +27,43 @@ struct SessionsWindowView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            if geometry.size.width >= splitThreshold {
-                HSplitView {
-                    sessionBrowser
-                        .frame(minWidth: 346)
-                    if store.isShowingDetail, let session = store.selectedSession {
-                        sessionDetail(session, compact: false)
-                            .frame(minWidth: 276, idealWidth: 298, maxWidth: 360)
+        VStack(spacing: 0) {
+            if let status = store.handoffStatus {
+                HStack(spacing: 8) {
+                    if store.workingSessionID != nil {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "info.circle")
+                    }
+                    Text(status).frame(maxWidth: .infinity, alignment: .leading)
+                    if store.workingSessionID == nil {
+                        Button { store.handoffStatus = nil } label: {
+                            Label("关闭提示", systemImage: "xmark").labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.borderless)
                     }
                 }
-            } else if store.isShowingDetail, let session = store.selectedSession {
-                sessionDetail(session, compact: true)
-            } else {
-                sessionBrowser
+                .font(.callout)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(.bar)
+                .accessibilityIdentifier("sessions.claudeHandoffStatus")
+            }
+            GeometryReader { geometry in
+                if geometry.size.width >= splitThreshold {
+                    HSplitView {
+                        sessionBrowser
+                            .frame(minWidth: 346)
+                        if store.isShowingDetail, let session = store.selectedSession {
+                            sessionDetail(session, compact: false)
+                                .frame(minWidth: 276, idealWidth: 298, maxWidth: 360)
+                        }
+                    }
+                } else if store.isShowingDetail, let session = store.selectedSession {
+                    sessionDetail(session, compact: true)
+                } else {
+                    sessionBrowser
+                }
             }
         }
         .navigationTitle("会话")
@@ -82,6 +106,9 @@ struct SessionsWindowView: View {
             }
         }
         .task { refreshInstalledApps() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshInstalledApps()
+        }
         .onExitCommand {
             if store.isShowingDetail, !searchFocused, host.workspace.sheet == nil {
                 hideDetail()
@@ -390,7 +417,7 @@ struct SessionsWindowView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if store.filter.includes(.claude), store.sessions.contains(where: { $0.runtime == .claude }) {
-                    Label("Claude 桌面版与终端不会同步会话，切换前请先关闭原窗口。", systemImage: "info.circle")
+                    Label("切换 Claude 会话前，请先退出正在使用这条会话的外部终端或桌面窗口。", systemImage: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -489,7 +516,7 @@ struct SessionsWindowView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let target = preferredTarget(for: session) {
                 let targets = candidates(for: session)
-                let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
+                let reason = unavailableReason(for: session, target: target)
                 HStack(spacing: 6) {
                     Button { open(session, with: target, remember: true) } label: {
                         Label("使用 \(target.title) 打开", systemImage: target.systemImage)
@@ -513,6 +540,15 @@ struct SessionsWindowView: View {
                     ProgressView("正在打开…").controlSize(.small)
                 } else if let reason {
                     Text(reason)
+                } else if session.runtime == .claude, !store.isDemo {
+                    if let desktopReason = unavailableReason(for: session, target: .claudeDesktop) {
+                        Text("Claude 桌面版不可用。\(desktopReason)").foregroundStyle(.secondary)
+                    } else if target == .claudeDesktop {
+                        Text("打开前请确认已在 Claude 桌面版登录并能使用 Code。").foregroundStyle(.secondary)
+                    }
+                    if session.isActiveTurn {
+                        Text("继续前会请你确认是否中断当前回合。").foregroundStyle(.secondary)
+                    }
                 } else if target == .antigravityDesktop {
                     Text(session.isActiveTurn
                          ? "点击后会先请您确认中断当前回合，再在 Antigravity 新会话中预填续接提示词（不自动发送）。"
@@ -572,11 +608,16 @@ struct SessionsWindowView: View {
         }
     }
 
+    private func unavailableReason(for session: DesktopSession, target: SessionOpenTarget) -> String? {
+        target.unavailableReason(for: session, installedBundleIDs: installedApps, claudeDesktop: claudeDesktop)
+    }
+
     private func preferredTarget(for session: DesktopSession) -> SessionOpenTarget? {
         SessionOpenTarget.preferred(
             stored: storedOpenTarget(for: session.runtime),
             candidates: candidates(for: session),
-            installedBundleIDs: installedApps
+            installedBundleIDs: installedApps,
+            claudeDesktopAllowed: session.runtime == .claude && unavailableReason(for: session, target: .claudeDesktop) == nil
         )
     }
 
@@ -589,8 +630,8 @@ struct SessionsWindowView: View {
                 .frame(minWidth: 28)
         } else if let target = preferredTarget(for: session) {
             let targets = candidates(for: session)
-            let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
-            let allUnavailable = targets.allSatisfy { $0.unavailableReason(for: session, installedBundleIDs: installedApps) != nil }
+            let reason = unavailableReason(for: session, target: target)
+            let allUnavailable = targets.allSatisfy { unavailableReason(for: session, target: $0) != nil }
             Menu {
                 sessionMenu(for: session)
             } label: {
@@ -606,7 +647,7 @@ struct SessionsWindowView: View {
             .menuStyle(.button)
             .controlSize(.small)
             .fixedSize()
-            .disabled(store.isDemo || store.workingSessionID != nil || allUnavailable)
+            .disabled(store.isDemo || store.workingSessionID != nil || (allUnavailable && session.runtime != .claude))
             .help(reason ?? (target == .antigravityDesktop
                              ? "在 Antigravity 新会话中预填续接提示词。"
                              : "用 \(target.title) 打开这条会话。"))
@@ -616,11 +657,23 @@ struct SessionsWindowView: View {
 
     private func open(_ session: DesktopSession, with target: SessionOpenTarget, remember: Bool) {
         guard !store.isDemo, enabledRuntimes.contains(session.runtime) else { return }
-        if let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps) {
+        if let reason = unavailableReason(for: session, target: target) {
             store.actionError = reason
             return
         }
+        if session.runtime == .claude {
+            let endpoint = SessionsStore.endpoint(for: host)
+            let command = host.agent.terminalHandoffCommand
+            Task {
+                if let opened = await store.openClaude(session, target: target, endpoint: endpoint, command: command) {
+                    setStoredOpenTarget(opened.storageValue, for: session.runtime)
+                }
+                refreshInstalledApps()
+            }
+            return
+        }
         switch target {
+        case .claudeDesktop: return
         case .codexDesktop:
             Task {
                 if await openInCodexDesktop(session), remember {
@@ -635,7 +688,7 @@ struct SessionsWindowView: View {
                     session,
                     endpoint: endpoint,
                     installedBundleIDs: installed,
-                    confirmInterrupt: { AntigravityInterruptConfirmation.confirm(for: $0) }
+                    confirmInterrupt: { SessionInterruptConfirmation.confirm(for: $0, target: .antigravityDesktop) }
                 ) { activeSession, turns, didInterrupt in
                     guard let prepared = AntigravityDesktopLink.prepareHandoff(
                         session: activeSession,
@@ -694,12 +747,12 @@ struct SessionsWindowView: View {
     @ViewBuilder
     private func targetMenu(for session: DesktopSession) -> some View {
         ForEach(candidates(for: session), id: \.self) { target in
-            let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
+            let reason = unavailableReason(for: session, target: target)
             Button {
                 open(session, with: target, remember: true)
             } label: {
                 Label {
-                    Text(reason.map { "\(target.title)（\($0.trimmingCharacters(in: CharacterSet(charactersIn: "。")))）" } ?? target.title)
+                    Text(target.menuTitle(for: session, reason: reason))
                 } icon: {
                     if !store.isDemo, let icon = SessionOpenApps.icon(for: target) { Image(nsImage: icon) }
                 }
@@ -736,9 +789,11 @@ struct SessionsWindowView: View {
     }
 
     private func refreshInstalledApps() {
+        claudeDesktop = store.isDemo ? .available : ClaudeDesktopLink.availability()
         installedApps = store.isDemo
             ? [
                 SessionOpenTarget.codexDesktopBundleID,
+                SessionOpenTarget.claudeDesktopBundleID,
                 SessionOpenTarget.antigravityDesktopBundleID,
                 TerminalApp.terminal.bundleID,
             ]

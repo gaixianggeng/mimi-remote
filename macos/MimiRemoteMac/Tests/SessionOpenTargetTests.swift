@@ -12,22 +12,22 @@ final class SessionOpenTargetTests: XCTestCase {
 
     private func session(_ runtime: SessionRuntime, activity: DesktopSession.Activity = .idle,
                          holder: DesktopSession.Holder? = nil, cwd: String = "/repo") -> DesktopSession {
-        DesktopSession(threadID: "t1", runtime: runtime, title: "t", projectName: "p", cwd: cwd,
+        DesktopSession(threadID: UUID().uuidString, runtime: runtime, title: "t", projectName: "p", cwd: cwd,
                        updatedAt: nil, activity: activity, holder: holder)
     }
 
-    func testCandidatesListDesktopForCodexAndOnlyInstalledTerminalsForClaude() {
+    func testCandidatesListDesktopTargetsAndKeepTerminalFallbackForClaude() {
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: .codex, installedBundleIDs: allApps),
             [.codexDesktop, .terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
         )
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: .claude, installedBundleIDs: [TerminalApp.terminal.bundleID]),
-            [.terminal(.terminal)]
+            [.claudeDesktop, .terminal(.terminal)]
         )
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: .claude, installedBundleIDs: []),
-            [.terminal(.terminal)],
+            [.claudeDesktop, .terminal(.terminal)],
             "Claude 至少保底系统终端"
         )
     }
@@ -51,10 +51,9 @@ final class SessionOpenTargetTests: XCTestCase {
     }
 
     func testStorageValueRoundTrips() {
-        for target in [SessionOpenTarget.codexDesktop, .terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)] {
+        for target in [SessionOpenTarget.codexDesktop, .claudeDesktop, .terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)] {
             XCTAssertEqual(SessionOpenTarget(storageValue: target.storageValue), target)
         }
-        XCTAssertNil(SessionOpenTarget(storageValue: "desktop.claude"))
         XCTAssertNil(SessionOpenTarget(storageValue: "terminal.unknown"))
     }
 
@@ -63,8 +62,9 @@ final class SessionOpenTargetTests: XCTestCase {
                      "Codex 桌面版不看占用状态，直接打开")
         XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: session(.codex), installedBundleIDs: []))
         XCTAssertNil(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: session(.claude), installedBundleIDs: allApps))
-        XCTAssertEqual(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: session(.claude, activity: .running), installedBundleIDs: allApps),
-                       "这一轮结束后才能在终端继续。")
+        XCTAssertNil(SessionOpenTarget.terminal(.ghostty).unavailableReason(
+            for: session(.claude, activity: .running), installedBundleIDs: allApps
+        ), "托管回合的中断资格由交接时实时核验")
         XCTAssertEqual(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: session(.claude, holder: .claudeTerminal), installedBundleIDs: allApps),
                        "这条会话已经在终端里打开。")
         XCTAssertNotNil(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: session(.codex, cwd: ""), installedBundleIDs: allApps))

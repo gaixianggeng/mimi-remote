@@ -170,7 +170,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       if (!manager.get(threadId) && !(await catalog.get(threadId))) throw RpcError.invalidParams(`找不到 Claude 会话 ${threadId}`);
       let outcome;
       try {
-        outcome = await manager.takeover(threadId);
+        outcome = await manager.handoffs.write(threadId, () => manager.takeover(threadId));
       } catch (error) {
         if (!(error instanceof TakeoverError)) throw error;
         throw new RpcError(-32602, `takeover of thread \`${threadId}\` failed: ${error.message}`, {
@@ -195,37 +195,40 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       const params = asParams(raw);
       const threadId = requireString(params, "threadId", "turn/start");
       const input = inputOf(params, "turn/start");
-      // 版本探测可能要几秒：放在占用检查之前，检查之后到起进程之间不留长等待，
-      // 否则终端在这段时间接手会话，适配器仍会起第二个写入方。
-      await deps.claudeCode.ensure();
-      const holder = (await deps.holders()).get(threadId);
-      if (holder) {
-        throw new RpcError(-32602, `thread \`${threadId}\` is held by another local claude process`, {
-          accepted: false,
-          reason: "owned_elsewhere",
-          threadId,
-          claudeOwner: ownerSummary(holder),
-          retryable: true,
+      // 从探测开始登记写入意图，防止跨越一次完整交接后继续使用过时的占用结果。
+      return manager.handoffs.write(threadId, async () => {
+        // 版本探测可能要几秒：放在占用检查之前，检查之后到起进程之间不留长等待，
+        // 否则终端在这段时间接手会话，适配器仍会起第二个写入方。
+        await deps.claudeCode.ensure();
+        const holder = (await deps.holders()).get(threadId);
+        if (holder) {
+          throw new RpcError(-32602, `thread \`${threadId}\` is held by another local claude process`, {
+            accepted: false,
+            reason: "owned_elsewhere",
+            threadId,
+            claudeOwner: ownerSummary(holder),
+            retryable: true,
+          });
+        }
+        const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+        const runtime = manager.get(threadId) ?? (await openExisting(threadId, cwd, params)).runtime;
+        manager.subscribe(threadId, context.session);
+        const settings = runSettingsFor(params);
+        const turn = await runtime.startTurn({
+          input,
+          clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,
+          settings: {
+            ...(settings.model ? { model: settings.model } : {}),
+            ...(settings.effort ? { effort: settings.effort } : {}),
+            // turn 级权限只在客户端明确给出时覆盖（保留会话权限的请求不带这些字段）。
+            ...("approvalPolicy" in params || "sandboxPolicy" in params || "sandbox" in params || "collaborationMode" in params
+              ? { permissionMode: settings.permissionMode }
+              : {}),
+            ...("sandboxPolicy" in params || "sandbox" in params ? { executionPolicy: settings.executionPolicy } : {}),
+          },
         });
-      }
-      const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
-      const runtime = manager.get(threadId) ?? (await openExisting(threadId, cwd, params)).runtime;
-      manager.subscribe(threadId, context.session);
-      const settings = runSettingsFor(params);
-      const turn = await runtime.startTurn({
-        input,
-        clientUserMessageId: typeof params.clientUserMessageId === "string" ? params.clientUserMessageId : null,
-        settings: {
-          ...(settings.model ? { model: settings.model } : {}),
-          ...(settings.effort ? { effort: settings.effort } : {}),
-          // turn 级权限只在客户端明确给出时覆盖（保留会话权限的请求不带这些字段）。
-          ...("approvalPolicy" in params || "sandboxPolicy" in params || "sandbox" in params || "collaborationMode" in params
-            ? { permissionMode: settings.permissionMode }
-            : {}),
-          ...("sandboxPolicy" in params || "sandbox" in params ? { executionPolicy: settings.executionPolicy } : {}),
-        },
+        return { turn };
       });
-      return { turn };
     },
 
     /**
@@ -239,7 +242,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       if (!name) throw RpcError.invalidParams("thread/name/set.name 不能为空：Claude Code 不支持清除会话名称");
       const record = await catalog.get(threadId);
       if (!record) throw RpcError.invalidParams(`找不到 Claude 会话 ${threadId}`);
-      await deps.sessions.rename(threadId, name, record.cwd);
+      await manager.handoffs.write(threadId, () => deps.sessions.rename(threadId, name, record.cwd));
       manager.titleChanged(threadId, name);
       return {};
     },

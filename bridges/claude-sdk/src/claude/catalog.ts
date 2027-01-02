@@ -1,3 +1,4 @@
+import { nextFreshnessMark } from "../util/freshness.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { DesktopSpawnIndex } from "./desktopSpawns.ts";
 import type { ClaudeTaskProgress } from "./taskProgress.ts";
@@ -56,7 +57,8 @@ export class Catalog {
     return Promise.all([...unique.values()].map((info) => this.toRecord(info)));
   }
 
-  async get(sessionId: string): Promise<SessionRecord | undefined> {
+  async get(sessionId: string, fresh = false): Promise<SessionRecord | undefined> {
+    if (fresh) await this.deps.transcripts.refreshSince(nextFreshnessMark());
     await this.prepare();
     const info = await this.deps.sessions.info(sessionId);
     return info ? this.toRecord(info) : undefined;

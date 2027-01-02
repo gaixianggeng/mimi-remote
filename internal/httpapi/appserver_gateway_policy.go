@@ -53,6 +53,9 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{message: "app-server request 必须包含 id"}
 	}
 	if !p.methodAllowed(method) {
+		if isClaudeHandoff(method) && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID {
+			return nil, gatewayPolicyErrorFromAdmission(frame.ID, &claudeHandoffError{"handoff_unsupported", "当前 Claude 服务不支持安全交接，请更新 Mimi Remote 服务。"})
+		}
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server method 不允许：" + method}
 	}
 	if err := p.admitClientRequest(frame.ID); err != nil {
@@ -71,6 +74,9 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 	}
 	if method == "thread/start" && !p.allowsMimiTaskTools() {
 		delete(params, "dynamicTools")
+	}
+	if isClaudeHandoff(method) {
+		delete(params, "cwd") // 工作目录只从当前连接已授权的会话取得。
 	}
 	validated, err := p.router.validateGatewayPolicyParams(normalizeAppServerRuntimeID(p.runtimeID), method, params)
 	if err != nil {
@@ -120,6 +126,9 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 // 写回错误后关闭连接。
 func gatewayPolicyErrorFromAdmission(id *json.RawMessage, err error) *appServerGatewayPolicyError {
 	policyErr := &appServerGatewayPolicyError{id: id, message: err.Error()}
+	if rejection, ok := err.(*claudeHandoffError); ok {
+		policyErr.data = map[string]any{"reason": rejection.reason}
+	}
 	if errors.Is(err, errGatewayPendingTrackingExhausted) {
 		policyErr.resetConnection = true
 		policyErr.data = map[string]any{"reason": appServerGatewayTrackingExhaustedReason}
@@ -129,6 +138,10 @@ func gatewayPolicyErrorFromAdmission(id *json.RawMessage, err error) *appServerG
 
 func (p *appServerGatewayPolicy) methodAllowed(method string) bool {
 	_, ok := appServerAllowedMethodsForRuntime(p.runtimeID)[method]
+	if isClaudeHandoff(method) {
+		return ok && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID &&
+			p.router != nil && p.router.claudeBridgeProbe().supportsClaudeHandoff()
+	}
 	if ok && method == "skills/list" && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID {
 		return p.router != nil && p.router.claudeBridgeProbe().supportsClaudeSkillsList()
 	}
@@ -154,6 +167,8 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 		}
 	}
 	switch method {
+	case claudeHandoffPrepare, claudeHandoffFinish:
+		return p.validateClaudeHandoff(method, params)
 	case "thread/readState/update":
 		return p.validateReadStateEdit(params, clientSinkGen)
 	case "thread/list", "thread/start":
@@ -1000,6 +1015,10 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 			// Never forward client-supplied Codex configuration.
 			sanitized["config"] = map[string]any{"thread_unload_delay_secs": 0}
 		}
+	case claudeHandoffPrepare:
+		sanitized = copyGatewayParams(params, "threadId", "revision", "target", "turnId", "cwd")
+	case claudeHandoffFinish:
+		sanitized = copyGatewayParams(params, "threadId", "handoffId")
 	case "thread/takeover":
 		// 历史另走分页接口，接管响应只需要 thread 本体。
 		sanitized = copyGatewayParams(params, "threadId", "cwd")
@@ -1016,7 +1035,8 @@ func rewriteGatewaySafeDefaults(payload []byte, runtimeID string, method string,
 	// 无 cwd thread/list 的连接级 opaque cursor 会在 capability 校验时就地
 	// 还原；即使 sanitized 与已变更的 params 相等，也必须重建 frame，不能把
 	// 客户端 token 从原始 payload 直接透传给 upstream。
-	if reflect.DeepEqual(params, sanitized) && method != "thread/list" && !validated.rewroteLocalImagePath {
+	// Claude 交接的 cwd 也已就地替换或移除。
+	if reflect.DeepEqual(params, sanitized) && method != "thread/list" && !isClaudeHandoff(method) && !validated.rewroteLocalImagePath {
 		return payload, nil
 	}
 	var frame map[string]any

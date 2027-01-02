@@ -217,6 +217,8 @@ var appServerClaudeAllowedMethods = map[string]struct{}{
 	// Claude 专用：结束本机别处持有该会话的 claude 进程后同 id 续聊。线程授权同
 	// turn/start，但不套只读拒写——被别处持有的会话恰好就是 canAcceptDirectInput=false。
 	"thread/takeover":         {},
+	claudeHandoffPrepare:      {},
+	claudeHandoffFinish:       {},
 	"turn/start":              {},
 	"turn/steer":              {},
 	"turn/interrupt":          {},
@@ -283,6 +285,7 @@ type appServerBridgeMetadata struct {
 type appServerChannelCapability struct {
 	AppServerOnlyReads          bool `json:"app_server_only_reads_v1,omitempty"`
 	DesktopHandoff              bool `json:"desktop_handoff_v1,omitempty"`
+	ClaudeHandoff               bool `json:"claude_handoff_v1,omitempty"`
 	ReleaseWriterWhenIdle       bool `json:"release_writer_when_idle,omitempty"`
 	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
@@ -670,6 +673,10 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 		if !probe.supportsClaudeSkillsList() {
 			claudeMethods = removeAppServerMethod(claudeMethods, "skills/list")
 		}
+		if !probe.supportsClaudeHandoff() {
+			claudeMethods = removeAppServerMethod(claudeMethods, claudeHandoffPrepare)
+			claudeMethods = removeAppServerMethod(claudeMethods, claudeHandoffFinish)
+		}
 		claudeTakeoverAvailable := probe.supportsMethod("thread/takeover", claudebridge.SupportsThreadTakeover)
 		if !claudeTakeoverAvailable {
 			claudeMethods = removeAppServerMethod(claudeMethods, "thread/takeover")
@@ -679,6 +686,7 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 		claudeCapabilities.RateLimits = claudeRateLimitsAvailable
 		// 手动接管（#482）同样由 bridge 探测决定，登记表只给不依赖探测的基线。
 		claudeCapabilities.IdleTakeover = claudeTakeoverAvailable
+		claudeCapabilities.ClaudeHandoff = probe.supportsClaudeHandoff()
 		// 权限档位同样以登记表为基线，只在 bridge 支持完全访问时上调；显式复制切片，
 		// 避免 append 写回登记表的底层数组而影响后续请求。
 		claudePolicy := claudeSpec.Policy

@@ -2,7 +2,7 @@
 // 事件序列、审批、提问、中断、引导、重连补发审批、占用检测、运行中切换模型。
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { App } from "../src/app.ts";
@@ -413,6 +413,33 @@ describe("approvals", () => {
 });
 
 describe("interrupt and steer", () => {
+  test("handoff waits beyond SDK close and registry removal for actual exit, then bars new writes", async () => {
+    const client = new Client();
+    const threadId = await newThread(client);
+    const { turn } = await client.call("turn/start", { threadId, input: text("SLOW_EXIT") });
+    await client.waitFor((frame) => frame.method === "item/agentMessage/delta");
+    const { thread } = await client.call("thread/read", { threadId });
+    expect(thread.claudeDesktopHistoryVisible).toBe(false);
+    expect(thread.claudeHandoff.interruptibleTurnId).toBe(turn.id);
+    const params = { threadId, revision: thread.claudeHandoff.revision, cwd: project, turnId: turn.id };
+    await expect(client.call("thread/handoff/prepare", { ...params, target: "desktop" }))
+      .rejects.toMatchObject({ data: { reason: "transcript_unavailable" } });
+    const started = performance.now();
+    const result = await client.call("thread/handoff/prepare", { ...params, target: "terminal" });
+    expect((await client.turnCompleted(turn.id)).params.turn.status).toBe("interrupted");
+    expect(result.released).toBe(true);
+    expect(performance.now() - started).toBeGreaterThan(2100);
+    expect(existsSync(path.join(configDir, "tail-written"))).toBe(true);
+    const state = (await client.call("thread/read", { threadId })).thread.claudeHandoff;
+    expect(state).toMatchObject({ reserved: true, queryState: "closed", interruptibleTurnId: null });
+    await expect(client.call("turn/start", { threadId, input: text("racing") }))
+      .rejects.toMatchObject({ data: { reason: "handoff_in_progress" } });
+    const finish = { threadId, handoffId: result.handoffId };
+    await expect(new Client().call("thread/handoff/finish", finish)).rejects.toMatchObject({ data: { reason: "handoff_expired" } });
+    expect(await client.call("thread/handoff/finish", finish)).toEqual({ finished: true });
+    expect((await client.call("thread/read", { threadId })).thread.claudeHandoff.reserved).toBe(false);
+  });
+
   test("interrupt ends the turn as interrupted", async () => {
     const client = new Client();
     const threadId = await newThread(client);

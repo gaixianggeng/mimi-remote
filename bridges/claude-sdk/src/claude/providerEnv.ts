@@ -35,16 +35,21 @@ export function isAllowedProviderEnvKey(key: string): boolean {
 
 /** 仅读取用户级 `<configDir>/settings.json` 中白名单内的模型端点环境变量。 */
 export async function readUserProviderEnv(configDir: string): Promise<Record<string, string>> {
+  return await providerSettings(configDir) ?? {};
+}
+
+async function providerSettings(configDir: string): Promise<Record<string, string> | undefined> {
   const file = path.join(configDir, "settings.json");
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(file, "utf8"));
-  } catch {
-    return {};
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? {} : undefined;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   const env = (parsed as { env?: unknown }).env;
-  if (!env || typeof env !== "object" || Array.isArray(env)) return {};
+  if (env === undefined) return {};
+  if (!env || typeof env !== "object" || Array.isArray(env)) return undefined;
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
     if (!isAllowedProviderEnvKey(key)) continue;
@@ -66,4 +71,34 @@ export function mergeUserProviderEnv(
     }
   }
   return merged;
+}
+
+/** 只传配置类别，不传端点、认证材料或账户。firstParty 也可能经过自定义端点。 */
+export type ClaudeProvider = "officialCandidate" | "thirdPartyProvider" | "customEndpoint" | "unknown";
+
+export function classifyProvider(env: NodeJS.ProcessEnv): ClaudeProvider {
+  if (Object.entries(env).some(([key, value]) =>
+    /^CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY|ANTHROPIC_AWS|ANTHROPIC_GOOGLE_CLOUD|MANTLE|GATEWAY)$/.test(key)
+    && /^(1|true|yes|on)$/i.test(value?.trim() ?? ""))) return "thirdPartyProvider";
+  const base = env.ANTHROPIC_BASE_URL;
+  if (base) {
+    try {
+      const url = new URL(base);
+      if (url.href !== "https://api.anthropic.com/") return "customEndpoint";
+    } catch {
+      return "customEndpoint";
+    }
+  }
+  if (env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_CUSTOM_HEADERS) return "unknown";
+  return "officialCandidate";
+}
+
+export function blocksDesktop(provider: ClaudeProvider | undefined): boolean {
+  return provider === "customEndpoint" || provider === "thirdPartyProvider";
+}
+
+export async function configuredProvider(configDir: string, env: NodeJS.ProcessEnv = process.env): Promise<ClaudeProvider> {
+  const settings = await providerSettings(configDir);
+  const provider = classifyProvider(mergeUserProviderEnv(env, settings ?? {}));
+  return settings === undefined && !blocksDesktop(provider) ? "unknown" : provider;
 }

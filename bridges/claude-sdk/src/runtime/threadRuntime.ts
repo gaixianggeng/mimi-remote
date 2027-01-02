@@ -15,12 +15,14 @@ import type { Plan } from "../claude/checklist.ts";
 import { ClaudeTaskProgress } from "../claude/taskProgress.ts";
 import { notificationTurnId } from "../claude/itemIds.ts";
 import { isCatalogSkillSource, runsAsClaudeCommand } from "../claude/skillCommand.ts";
-import { mergeUserProviderEnv, readUserProviderEnv } from "../claude/providerEnv.ts";
+import { classifyProvider, mergeUserProviderEnv, readUserProviderEnv, type ClaudeProvider } from "../claude/providerEnv.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
 import type { SdkDeliveryOptions } from "../claude/claudeCode.ts";
 import { promptSuggestionsAllowed } from "../claude/promptSuggestions.ts";
 import { RpcError } from "../rpc/frames.ts";
 import { serverRequestFor } from "./approvals.ts";
+import { refused } from "./handoff.ts";
+import { QueryLifecycle } from "./queryLifecycle.ts";
 import { InputQueue } from "./inputQueue.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { rateLimitSnapshot } from "./rateLimits.ts";
@@ -36,6 +38,7 @@ import {
 } from "./turnHints.ts";
 
 export interface RuntimeHost {
+  assertWritable?(threadId: string): void;
   previousTasks?(threadId: string): Promise<Plan | undefined>;
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
@@ -77,7 +80,7 @@ function skillPluginOutdated() {
 type PromotedSkill = Parameters<SkillCheck>[0];
 
 /** 主动结束进程的原因：空闲回收、让出给别处持有方、执行边界变化重启、适配器退出。 */
-type StopReason = "idle" | "yield" | "restart" | "close";
+type StopReason = "handoff" | "idle" | "yield" | "restart" | "close";
 
 function usageOf(raw: unknown): TurnUsage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -124,7 +127,41 @@ export class ThreadRuntime {
   readonly progress = new ClaudeTaskProgress((sourceTurnId, progress) => {
     this.emit("thread/claudeProgress/updated", { threadId: this.threadId, sourceTurnId, progress });
   });
+  private readonly lifecycle = new QueryLifecycle();
   private query: Query | undefined;
+  handoffRevision = randomUUID();
+  lastResultTurnId: string | undefined;
+  provider: ClaudeProvider | undefined;
+
+  get interruptibleTurnId(): string | undefined {
+    if (!this.query || this.reserved || this.stopping) return undefined;
+    const turn = this.current ?? [...this.commands.values()].find((owner) => !owner.finished);
+    return turn && !turn.finished ? turn.id : undefined;
+  }
+
+  get handoffState() {
+    return {
+      queryState: this.stopping || (!this.query && this.lifecycle.draining) ? "closing" : this.query ? "running" : "closed",
+      backgroundTaskCount: this.backgroundTasks.size,
+      pendingInput: this.lifecycle.pendingInput || this.commands.size > 1,
+      continuing: Boolean(this.cliActive || this.notificationRunId || this.continuation),
+      writesLost: this.lifecycle.writesLost,
+    };
+  }
+
+  get releasedForHandoff(): boolean {
+    const state = this.handoffState;
+    return state.queryState === "closed" && !state.writesLost && !state.pendingInput &&
+      !state.continuing && !state.backgroundTaskCount && !this.isBusy();
+  }
+
+  async closeForHandoff() {
+    this.cancelIdleClose();
+    await this.stopQuery("handoff");
+    await this.pump;
+    await this.lifecycle.waitForExit();
+  }
+
   private input: InputQueue | undefined;
   private pump: Promise<void> | undefined;
   private stopping: { reason: StopReason; done: Promise<void> } | undefined;
@@ -205,7 +242,7 @@ export class ThreadRuntime {
 
   /** 没有进程、也没有进行中或预占的 turn：管理器可以移除它，之后 resume 会重建（#911）。 */
   isReclaimable(): boolean {
-    return this.query === undefined && !this.isBusy();
+    return this.query === undefined && !this.lifecycle.draining && !this.stopping && !this.isBusy();
   }
 
   /**
@@ -232,7 +269,7 @@ export class ThreadRuntime {
     logger.debug("claude.yield", { thread: this.threadId, pid: this.pid ?? null, openTurns: this.openTurns().length });
     this.cancelIdleClose();
     for (const turn of this.openTurns()) turn.markInterrupted();
-    if (this.pid !== undefined) {
+    if (this.pid !== undefined && this.lifecycle.owns(this.pid)) {
       try {
         process.kill(this.pid, "SIGTERM");
       } catch {
@@ -243,6 +280,7 @@ export class ThreadRuntime {
   }
 
   async startTurn(request: TurnRequest): Promise<Turn> {
+    this.host.assertWritable?.(this.threadId);
     // Claude 还在处理之前的消息（包括排队中的）时不接新 turn，客户端改用 turn/steer。
     const active = this.activeTurnId;
     if (active) {
@@ -303,6 +341,7 @@ export class ThreadRuntime {
    * 没有工具调用时会被推迟成下一轮，与"引导当前 turn"的语义不符。
    */
   steer(expectedTurnId: string, input: UserInput[], clientUserMessageId: string | null): { turnId: string } {
+    this.host.assertWritable?.(this.threadId);
     // 引导打断输出后，结果只吸收了首条消息、引导还没开始输出：current 暂时为空，turn 仍挂在
     // commands 名下，turn/start 也以它拒绝。这时的引导同样并入它（#798）。
     const turn = this.current ?? [...this.commands.values()].find((owner) => !owner.finished);
@@ -323,6 +362,7 @@ export class ThreadRuntime {
     this.suggestionTurnId = undefined;
     logger.debug("turn.steer", { thread: this.threadId, turn: turn.id, message: id });
     turn.userMessage(id, clientUserMessageId, input);
+    this.handoffRevision = randomUUID();
     this.commands.set(id, turn);
     this.input.push({
       type: "user",
@@ -368,6 +408,11 @@ export class ThreadRuntime {
     return qualifySkillCommand(content, names);
   }
 
+  async interruptForHandoff(turnId: string) {
+    if (this.interruptibleTurnId !== turnId) throw refused("handoff_changed");
+    await this.interrupt(turnId);
+  }
+
   async interrupt(turnId: string): Promise<void> {
     this.suggestionTurnId = undefined;
     // 结果已吸收首条消息、引导还没开始输出时 current 暂时为空，turn 仍挂在 commands 名下。
@@ -378,7 +423,8 @@ export class ThreadRuntime {
     turn.markInterrupted();
     // 中断产生的结果要落到这个 turn 上收尾。
     this.current ??= turn;
-    await this.query.interrupt();
+    const query = this.query;
+    await this.lifecycle.interrupt(() => query.interrupt());
   }
 
   async close(): Promise<void> {
@@ -409,6 +455,7 @@ export class ThreadRuntime {
     }
     const query = this.query;
     if (!query) {
+      if (this.lifecycle.draining) await this.lifecycle.waitForExit();
       await this.startQuery(wanted, refreshSkill);
       return;
     }
@@ -476,6 +523,7 @@ export class ThreadRuntime {
       // 不覆盖用户/组织的关闭配置，也不设置强制启用建议的环境变量。
       ...(promptSuggestions ? { promptSuggestions: true } : {}),
       pathToClaudeCodeExecutable: this.host.claudeExecutable(),
+      spawnClaudeCodeProcess: (spec) => this.lifecycle.spawn(spec, this.host.ownPids, options.stderr),
       // 与 CLI 相同的系统提示词；SDK 省略时发的是空的自定义提示词。
       systemPrompt: {
         type: "preset",
@@ -500,8 +548,10 @@ export class ThreadRuntime {
       permission: settings.permissionMode,
       effort: settings.effort ?? null,
     });
+    this.lifecycle.beginQuery();
     const query = (this.host.startQuery ?? sdkQuery)({ prompt: input, options });
     this.query = query;
+    this.provider = classifyProvider(options.env ?? {});
     this.promptSuggestionsEnabled = promptSuggestions === true;
     this.input = input;
     this.skillPlugin = skillPlugin;
@@ -516,6 +566,8 @@ export class ThreadRuntime {
       .initializationResult()
       .then((result) => {
         const pid = (result as { pid?: unknown }).pid;
+        const backend = result.account?.apiProvider;
+        if (this.query === query && backend && backend !== "firstParty") this.provider = "thirdPartyProvider";
         if (typeof pid === "number" && this.query === query) {
           this.pid = pid;
           this.host.ownPids.add(pid);
@@ -572,13 +624,14 @@ export class ThreadRuntime {
         this.promptSuggestionsEnabled = false;
         this.input = undefined;
         this.applied = undefined;
-        if (this.pid !== undefined) this.host.ownPids.delete(this.pid);
+        if (this.pid !== undefined && !this.lifecycle.owns(this.pid)) this.host.ownPids.delete(this.pid);
         this.pid = undefined;
         // 进程退出（意外或让出）：结束悬着的 turn，包括只挂着排队引导的 turn。下一次
         // turn/start 会以 resume 重新拉起。
         const turns = this.openTurns();
         this.current = undefined;
         this.commands.clear();
+        this.lifecycle.retireInputIfDrained();
         for (const turn of turns) {
           turn.finish({ subtype: "error_process_exited", errors: ["Claude 进程已退出"], usage: undefined, contextWindow: null }, this.totalUsage);
         }
@@ -611,8 +664,10 @@ export class ThreadRuntime {
     this.input = undefined;
     try {
       input?.close();
-      query.close();
+      // 交接需读完最后的 session_writes_lost 等退出帧。提前 close 会丢弃后续所有消息。
+      if (reason !== "handoff") query.close();
       await pump;
+      if (reason === "handoff") query.close();
       return pending.reason;
     } finally {
       this.stopping = undefined;
@@ -680,6 +735,7 @@ export class ThreadRuntime {
   }
 
   private makeLiveTurn(id: string): LiveTurn {
+    this.handoffRevision = randomUUID();
     const store = this.host.turnHints?.store;
     return new LiveTurn(
       id,
@@ -721,6 +777,7 @@ export class ThreadRuntime {
           : typeof record.user_message_uuid === "string"
             ? [record.user_message_uuid]
             : [];
+        this.lifecycle.result(consumed, record.queued_turn_count);
         for (const uuid of consumed) this.commands.delete(uuid);
         const origin = record.origin as { kind?: unknown; runId?: unknown } | undefined;
         const fromNotification = origin?.kind === "task-notification";
@@ -758,6 +815,7 @@ export class ThreadRuntime {
         // 旧版 CLI 不回报 uuid，或用户已中断：结束当前 turn 名下的全部消息。
         for (const [uuid, owner] of this.commands) if (owner === turn) this.commands.delete(uuid);
         const errors = Array.isArray(record.errors) ? record.errors.map(String) : [];
+        this.lastResultTurnId = turn.id;
         turn.finish({ subtype: String(record.subtype), errors, usage, contextWindow: contextWindowOf(record.modelUsage) }, this.totalUsage);
         if (record.subtype === "success" && record.is_error !== true && !turn.explicitlyInterrupted && !this.isBusy() && !errors.length) {
           this.suggestionTurnId = turn.id;
@@ -782,6 +840,12 @@ export class ThreadRuntime {
       case "system":
         if (!record.isReplay && (!record.session_id || record.session_id === this.threadId)) {
           this.progress.event(record, this.current?.id);
+        }
+        if (record.subtype === "session_writes_lost") {
+          const lost = record.lost;
+          const ids = record.transcript_session_ids;
+          if ((!Array.isArray(lost) || !lost.length || lost.includes("transcript")) &&
+              (!Array.isArray(ids) || !ids.length || ids.includes(this.threadId))) this.lifecycle.writesLost = true;
         }
         if (record.subtype === "compact_boundary") this.turnFor(record).onCompactBoundary(String(record.uuid));
         else if (record.subtype === "init") {
@@ -913,7 +977,7 @@ export class ThreadRuntime {
   private scheduleIdleClose(): void {
     this.cancelIdleClose();
     this.idleTimer = setTimeout(() => {
-      if (!this.isBusy() && !this.backgroundTasks.size && !this.cliActive) void this.stopQuery("idle");
+      if (!this.isBusy() && !this.backgroundTasks.size && !this.cliActive && !this.lifecycle.pendingInput) void this.stopQuery("idle");
     }, this.host.idleCloseMs);
     this.idleTimer.unref?.();
   }

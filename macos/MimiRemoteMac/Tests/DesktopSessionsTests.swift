@@ -392,7 +392,7 @@ final class SessionsStoreTests: XCTestCase {
             XCTFail("不该生成命令")
             return TerminalHandoffCommand(cwd: "", argv: [])
         }, launch: { _ in })
-        XCTAssertEqual(store.actionError, "这一轮结束后才能在终端继续。")
+        XCTAssertNotNil(store.actionError, "无效的 Claude 会话 ID 必须拒绝交接")
 
         let agyCLI = DesktopSession(
             threadID: "11111111-2222-4333-8444-555555555555", runtime: .agy, title: "agy", projectName: "p", cwd: "/repo",
@@ -870,7 +870,7 @@ final class DesktopSessionActionsTests: XCTestCase {
         cwdMissing: Bool = false,
         source: DesktopSession.Source = .unknown
     ) -> DesktopSession {
-        DesktopSession(threadID: "t", runtime: runtime, title: "t", projectName: "p", cwd: cwd,
+        DesktopSession(threadID: UUID().uuidString, runtime: runtime, title: "t", projectName: "p", cwd: cwd,
                        cwdMissing: cwdMissing, updatedAt: nil, activity: activity, holder: holder, source: source)
     }
 
@@ -893,7 +893,7 @@ final class DesktopSessionActionsTests: XCTestCase {
         XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex, activity: .running)), "Codex 终端与 Mimi 可同时使用")
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex, holder: .otherCodexProcess)))
         XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude)))
-        XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, activity: .running)))
+        XCTAssertNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, activity: .running)))
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, holder: .claudeDesktop)))
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.claude, holder: .claudeTerminal)))
         XCTAssertNotNil(DesktopSessionActions.terminalUnavailableReason(for: session(.codex, cwd: "")))

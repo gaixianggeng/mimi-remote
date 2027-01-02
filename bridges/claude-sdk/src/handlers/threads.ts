@@ -1,3 +1,4 @@
+import type { createHandoffHandlers } from "./handoff.ts";
 import type { Thread } from "@mimi/appserver-kit/protocol/codex/v2/Thread.ts";
 import type { ThreadListResponse } from "@mimi/appserver-kit/protocol/codex/v2/ThreadListResponse.ts";
 import type { ThreadLoadedListResponse } from "@mimi/appserver-kit/protocol/codex/v2/ThreadLoadedListResponse.ts";
@@ -126,6 +127,7 @@ export function findCursorStartIndex(
 
 /** 会话的实时状态来源：占用登记与本适配器的运行时。缺省（只读模式）一律不可直接发送。 */
 export interface LiveSource {
+  handoff?: ReturnType<typeof createHandoffHandlers>;
   holders(): Promise<Map<string, SessionHolder>>;
   activeTurnId(threadId: string): string | undefined;
   hasLiveProcess(threadId: string): boolean;
@@ -188,8 +190,9 @@ export function createThreadHandlers(catalog: Catalog, history: HistoryStore, li
       const first = page[0];
       const hasMore = start >= 0 && start + limit < records.length;
       const stateOf = await liveStates();
+      const summary = await liveSource?.handoff?.summary();
       return {
-        data: page.map((record) => toThread(record, [], stateOf(record.id))),
+        data: page.map((record) => ({ ...toThread(record, [], stateOf(record.id)), ...summary?.(record) })),
         nextCursor: hasMore && last ? encodeCursor({ v: key(last)[0], id: last.id }) : null,
         backwardsCursor: first ? encodeCursor({ v: key(first)[0], id: first.id, incl: true }) : null,
       };
@@ -208,7 +211,13 @@ export function createThreadHandlers(catalog: Catalog, history: HistoryStore, li
       const running = liveSource?.activeTurnId(threadId) !== undefined;
       const holderActive = !running && isHolderWorking(holder);
       const turns = params.includeTurns === true ? await history.turns(threadId, running, holderActive) : [];
-      return { thread: toThread(record, turns, liveStateOf(threadId, holder)) };
+      const summary = await liveSource?.handoff?.summary();
+      const thread = {
+        ...toThread(record, turns, liveStateOf(threadId, holder)),
+        ...summary?.(record),
+        claudeHandoff: liveSource?.handoff?.state(threadId),
+      };
+      return { thread };
     },
 
     loaded(): ThreadLoadedListResponse {
