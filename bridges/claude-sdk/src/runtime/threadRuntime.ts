@@ -548,6 +548,7 @@ export class ThreadRuntime {
       permission: settings.permissionMode,
       effort: settings.effort ?? null,
     });
+    this.lifecycle.beginQuery();
     const query = (this.host.startQuery ?? sdkQuery)({ prompt: input, options });
     this.query = query;
     this.provider = classifyProvider(options.env ?? {});
@@ -630,6 +631,7 @@ export class ThreadRuntime {
         const turns = this.openTurns();
         this.current = undefined;
         this.commands.clear();
+        this.lifecycle.retireInputIfDrained();
         for (const turn of turns) {
           turn.finish({ subtype: "error_process_exited", errors: ["Claude 进程已退出"], usage: undefined, contextWindow: null }, this.totalUsage);
         }

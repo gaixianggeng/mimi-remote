@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { Options, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { classifyProvider, configuredProvider } from "../src/claude/providerEnv.ts";
 import { Session } from "../src/session/session.ts";
 import { HandoffManager } from "../src/runtime/handoff.ts";
@@ -9,7 +10,7 @@ import { ThreadManager, type ManagerOptions } from "../src/runtime/manager.ts";
 import { runSettingsFor } from "../src/runtime/settings.ts";
 import { ScriptedQuery } from "./support/scripted-query.ts";
 
-async function fixture() {
+async function fixture({ withChild = false, idleCloseMs }: { withChild?: boolean; idleCloseMs?: number } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "mimi-release-"));
   const previous = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = root;
@@ -24,11 +25,28 @@ async function fixture() {
       })();
     }
   }
-  const script = new DrainingQuery();
+  let script: DrainingQuery;
+  let child: SpawnedProcess | undefined;
+  let exited: Promise<void> | undefined;
+  const exitChild = async () => {
+    if (child && child.exitCode === null) child.stdin.end();
+    await exited;
+  };
   const manager = new ThreadManager({
     claudeExecutable: () => "unused",
     log: () => {},
-    startQuery: (({ prompt }: { prompt: AsyncIterable<unknown> }) => {
+    idleCloseMs,
+    startQuery: (({ prompt, options }: { prompt: AsyncIterable<unknown>; options: Options }) => {
+      // 首代进程只等待 stdin EOF，让测试分别控制 pump 收尾和真实 exit。
+      if (withChild && !child) {
+        const processHandle = options.spawnClaudeCodeProcess!({
+          command: process.execPath, args: ["-e", "await Bun.stdin.text()"], cwd: root,
+          env: {}, signal: new AbortController().signal,
+        });
+        child = processHandle;
+        exited = new Promise<void>((resolve) => processHandle.once("exit", () => resolve()));
+      }
+      script = new DrainingQuery();
       script.attach(prompt);
       return script;
     }) as unknown as ManagerOptions["startQuery"],
@@ -54,8 +72,10 @@ async function fixture() {
   const holder = (content = JSON.stringify({ sessionId: threadId, pid: process.pid })) =>
     writeFile(path.join(root, "sessions", "test.json"), content);
   return {
-    runtime, handoffs, params, context, request, script, prepare, result, tasks, interrupted, holder,
+    runtime, handoffs, params, context, request, get script() { return script; },
+    prepare, result, tasks, interrupted, holder, exitChild,
     async [Symbol.asyncDispose]() {
+      await exitChild();
       await manager.closeAll();
       if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = previous;
@@ -110,6 +130,62 @@ test("still_queued blocks release even if the interrupted result follows", async
   } });
   await expect(f.prepare()).rejects.toMatchObject(reason("queued_input"));
   expect(f.runtime.hasLiveProcess()).toBe(true);
+});
+
+test("queued input blocks a drained pump until child exit, then a replacement query idles and hands off", async () => {
+  await using f = await fixture({ withChild: true, idleCloseMs: 20 });
+  Object.assign(f.script, { interrupt: async () => ({ still_queued: ["unconsumed"] }) });
+  await f.runtime.interrupt(f.params.turnId);
+  f.result();
+  await f.runtime.close();
+  expect(f.runtime.handoffState).toMatchObject({ queryState: "closing", pendingInput: true });
+  const prepareIdle = () => f.handoffs.prepare(
+    { ...f.params, revision: f.runtime.handoffRevision, turnId: undefined }, f.context, async () => {},
+  );
+  await expect(prepareIdle()).rejects.toMatchObject(reason("queued_input"));
+  await f.exitChild();
+  expect(f.runtime.handoffState).toMatchObject({ queryState: "closed", pendingInput: false });
+
+  const next = await f.runtime.startTurn(f.request);
+  f.script.emit({ type: "result", subtype: "success", user_message_uuids: [next.id], queued_turn_count: 0 });
+  for (let i = 0; i < 100 && f.runtime.handoffState.queryState !== "closed"; i++) await Bun.sleep(5);
+  expect(f.runtime.lastResultTurnId).toBe(next.id);
+  expect(f.runtime.handoffState).toMatchObject({ queryState: "closed", pendingInput: false });
+  expect((await prepareIdle()).released).toBe(true);
+});
+
+test("an interrupt receipt arriving after exit cannot resurrect input in the replacement query", async () => {
+  await using f = await fixture({ withChild: true });
+  const receipt = Promise.withResolvers<{ still_queued: string[] }>();
+  Object.assign(f.script, { interrupt: () => receipt.promise });
+  const stopped = f.runtime.interrupt(f.params.turnId);
+  expect(f.runtime.handoffState.pendingInput).toBe(true);
+  await f.exitChild();
+  expect(f.runtime.handoffState.pendingInput).toBe(false);
+  await f.runtime.close();
+  const next = await f.runtime.startTurn(f.request);
+  const currentReceipt = Promise.withResolvers<void>();
+  Object.assign(f.script, { interrupt: () => currentReceipt.promise });
+  const currentStop = f.runtime.interrupt(next.id);
+  receipt.resolve({ still_queued: ["late"] });
+  await stopped;
+  expect(f.runtime.handoffState.pendingInput).toBe(true);
+  currentReceipt.resolve();
+  await currentStop;
+  expect(f.runtime.handoffState.pendingInput).toBe(false);
+});
+
+test("pump exit without a spawned child retires queued turns and outstanding interrupt receipts", async () => {
+  await using f = await fixture();
+  const receipt = Promise.withResolvers<{ still_queued: string[] }>();
+  Object.assign(f.script, { interrupt: () => receipt.promise });
+  const stopped = f.runtime.interrupt(f.params.turnId);
+  f.script.emit({ type: "result", subtype: "success", queued_turn_count: 1, user_message_uuids: [f.params.turnId] });
+  await f.runtime.close();
+  expect(f.runtime.handoffState.pendingInput).toBe(false);
+  receipt.resolve({ still_queued: ["late"] });
+  await stopped;
+  expect(f.runtime.releasedForHandoff).toBe(true);
 });
 
 test("a task notification followed by continuation is never interrupted a second time", async () => {
