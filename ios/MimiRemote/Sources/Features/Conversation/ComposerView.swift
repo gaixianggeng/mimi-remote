@@ -1243,14 +1243,17 @@ struct ComposerView: View {
         let editorHeight = singleLine ? singleLinePhoneEditorHeight
             : min(composerTextHeight, max(composerMinHeight, padEditorLimit ?? .infinity))
         // 多行时仍用第一行的高度，避免文本随编辑器增高而下移。
+        let font = composerUIFont
         let firstLineHeight = usesIntegratedPhoneComposer ? singleLinePhoneEditorHeight : ConversationMetrics.hitTarget
         let topInset = usesNarrowComposerLayout && !usesIntegratedPhoneComposer
-            ? 8 : max(0, (firstLineHeight - composerUIFont.lineHeight) / 2)
+            ? 8 : max(0, (firstLineHeight - font.lineHeight) / 2)
+        // 手机的末行与首行共用胶囊内距。平板下方另有工具行，高键盘下要给正文留出两行。
+        let bottomInset = usesIntegratedPhoneComposer ? topInset : 0
         return ZStack(alignment: .topLeading) {
             ComposerTextView(
                 text: composerDraftBinding,
                 submitBridge: composerTextSubmitBridge,
-                font: composerUIFont,
+                font: font,
                 textColor: UIColor(tokens.conversationPrimaryText),
                 tintColor: UIColor(tokens.accent),
                 externalTextRevision: composerTextExternalRevision,
@@ -1258,7 +1261,7 @@ struct ComposerView: View {
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
                 maxHeight: composerMaxHeight,
-                textContainerInset: UIEdgeInsets(top: topInset, left: 0, bottom: 0, right: 0),
+                textContainerInset: UIEdgeInsets(top: topInset, left: 0, bottom: bottomInset, right: 0),
                 onSubmit: { submitDraft() },
                 onContentHeightChange: { height in
                     if abs(measuredComposerTextHeight - height) > 0.5 {

@@ -51,6 +51,51 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(input.text, "读取")
     }
 
+    func testPhoneEditorBalancesInsetsFromFirstLineThroughScrolling() throws {
+        let suite = "PhoneEditor.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        theme.interfaceStyle = .glass
+        let store = makeShortcutStore()
+        let hosted = makeHostedView(
+            ComposerView(availableWidth: 374)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.phoneConversationKeyboardVisible, true)
+                .environment(\.horizontalSizeClass, .compact)
+                .defaultAppStorage(defaults)
+                .frame(width: 374)
+                .transaction { $0.disablesAnimations = true }
+        )
+        defer { hosted.teardown() }
+        let input = try XCTUnwrap(editor(in: hosted.host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let line = try XCTUnwrap(input.font).lineHeight
+        let inset = input.textContainerInset
+        XCTAssertEqual(inset.top, inset.bottom, accuracy: 0.01)
+        XCTAssertEqual(inset.top + line + inset.bottom, 44, accuracy: 0.01)
+        XCTAssertEqual(input.bounds.height, 44, accuracy: 0.5)
+        for text in ["One", "\nTwo", "\nThree"] {
+            input.insertText(text)
+            hosted.pump()
+            hosted.pump()
+            let first = input.caretRect(for: input.beginningOfDocument)
+            let last = input.caretRect(for: input.endOfDocument)
+            XCTAssertEqual(first.minY - input.bounds.minY, input.bounds.maxY - last.maxY, accuracy: 1)
+            XCTAssertEqual(input.textContainerInset, inset)
+            XCTAssertEqual(input.bounds.height, 44 + last.minY - first.minY, accuracy: 1)
+        }
+        input.insertText(String(repeating: " long wrapped draft", count: 30))
+        hosted.pump()
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        repeat { hosted.pump() } while input.isScrollAnimating && ProcessInfo.processInfo.systemUptime < deadline
+        let limit = ComposerTextLayoutPolicy.maximumHeight(isPhone: true, usesCompactMetrics: true, fontLineHeight: line)
+        XCTAssertEqual(input.bounds.height, limit, accuracy: 0.5)
+        XCTAssertGreaterThan(input.contentOffset.y, 0)
+        XCTAssertGreaterThanOrEqual(input.bounds.maxY - input.caretRect(for: input.endOfDocument).maxY, inset.bottom - 1)
+    }
+
     func testComposerRecomputesHeightAtNewWidthWithoutTyping() throws {
         let draft = String(repeating: "0123456789", count: 62)
         let bridge = ComposerTextSubmitBridge()
