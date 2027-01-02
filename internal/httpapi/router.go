@@ -23,6 +23,7 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/diagnosticlog"
 	"github.com/gaixianggeng/mimi-remote/internal/doctor"
+	"github.com/gaixianggeng/mimi-remote/internal/dot"
 	"github.com/gaixianggeng/mimi-remote/internal/hostinfo"
 	"github.com/gaixianggeng/mimi-remote/internal/networkaccess"
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
@@ -226,6 +227,7 @@ type Router struct {
 // 空持久化路径保持纯内存行为，供普通测试和嵌入式调用使用；agentd 生产入口
 // 必须注入真实配置与私有状态路径。
 type RouterOptions struct {
+	Dot                    *dot.Store
 	BoundListeners         []net.Listener
 	ConfigPath             string
 	EnableHostMetadata     bool
@@ -374,6 +376,10 @@ func NewRouterWithInstallationIDAndOptions(
 		return r.auth.Middleware(protocolCompatibilityMiddleware(handler))
 	}
 	coreAuth := auth.NewWithOptions(cfg.Auth.Token, false, auth.Options{})
+	dotOwner := coreAuth.Middleware(protocolCompatibilityMiddleware(dot.OwnerHandler(options.Dot)))
+	for _, path := range []string{"/api/dot", "/api/dot/status", "/api/dot/messages"} {
+		mux.Handle(path, dotOwner)
+	}
 	mux.Handle("/api/local/pair/issue", coreAuth.Middleware(http.HandlerFunc(r.localPairIssue)))
 	mux.Handle(desktopHandoffPath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.controlDesktop))))
 	mux.Handle("/api/readyz", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readyz))))

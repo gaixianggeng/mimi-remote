@@ -77,6 +77,7 @@ echo "==> iOS conversation regressions"
 # - A2UISDKSmokeTests、A2UIFormValidatorTests、A2UIFormStateAndReviewTests、A2UIVisualTests、A2UIIntegrationTests：官方 Google A2UI Swift SDK 严格模式解析、
 #   P0.2 6 控件白名单校验、视觉扩展目录、多卡隔离、三路语义合并、冻结快照草稿追加与 P0.3 网关授权端到端集成。
 # - AgentAPIClientRequestTests：全部 REST 调用的路径、方法、鉴权、JSON 字段和超时契约。
+# - DotConversationTests：订阅状态、草稿保护、超时重试与延迟回复关联。
 # - CameraAttachmentTests：相机可用性、权限恢复和现有图片压缩上限。
 # - CodexAppServerProtocolTests：JSON-RPC payload、collaborationMode、目标/steer 协议。
 # - CodexAppServerBufferedReplayTests、CodexAppServerHistoryFeedbackTests：恢复窗口只落最终状态，
@@ -283,6 +284,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkspaceManualRefreshWaitsOutCooldownAndFetchesFreshPage \
   -only-testing:MimiRemoteTests/DesktopQueueStoreTests \
   -only-testing:MimiRemoteTests/DesktopHandoffRuntimeTests \
+  -only-testing:MimiRemoteTests/DotConversationTests \
   -only-testing:MimiRemoteTests/ForkOnWriterConflictProtocolTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSteerTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStartTurnSurvivesLastObserverLeavingWhileThreadResumeIsPending \
