@@ -488,30 +488,36 @@ struct SessionsWindowView: View {
     private func handoffActions(for session: DesktopSession) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if let target = preferredTarget(for: session) {
+                let targets = candidates(for: session)
                 let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
                 HStack(spacing: 6) {
                     Button { open(session, with: target, remember: true) } label: {
-                        Label("使用 \(target.title) 打开", systemImage: target == .codexDesktop ? "macwindow" : "terminal")
+                        Label("使用 \(target.title) 打开", systemImage: target.systemImage)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(reason != nil)
-                    if candidates(for: session).count > 1 {
+                    .disabled(store.isDemo || store.workingSessionID != nil || reason != nil)
+                    if targets.count > 1 {
                         Menu("其他打开方式", systemImage: "chevron.down") {
                             targetMenu(for: session)
                         }
                         .menuStyle(.button)
                         .menuIndicator(.hidden)
                         .labelStyle(.iconOnly)
+                        .disabled(store.isDemo || store.workingSessionID != nil)
                         .help("选择打开方式，并记住这次选择")
                     }
                 }
                 .controlSize(.large)
-                .disabled(store.isDemo || store.workingSessionID != nil || (session.runtime == .agy && reason != nil))
                 if store.workingSessionID == session.id {
                     ProgressView("正在打开…").controlSize(.small)
                 } else if let reason {
                     Text(reason)
+                } else if target == .antigravityDesktop {
+                    Text(session.isActiveTurn
+                         ? "点击后会先请您确认中断当前回合，再在 Antigravity 新会话中预填续接提示词（不自动发送）。"
+                         : "将在 Antigravity 新会话中预填续接提示词（不自动发送）。")
+                        .foregroundStyle(.secondary)
                 } else if store.isDemo {
                     Text("演示模式下不会打开本机应用。").foregroundStyle(.secondary)
                 }
@@ -582,7 +588,9 @@ struct SessionsWindowView: View {
                 .controlSize(.small)
                 .frame(minWidth: 28)
         } else if let target = preferredTarget(for: session) {
+            let targets = candidates(for: session)
             let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
+            let allUnavailable = targets.allSatisfy { $0.unavailableReason(for: session, installedBundleIDs: installedApps) != nil }
             Menu {
                 sessionMenu(for: session)
             } label: {
@@ -598,8 +606,10 @@ struct SessionsWindowView: View {
             .menuStyle(.button)
             .controlSize(.small)
             .fixedSize()
-            .disabled(store.isDemo || store.workingSessionID != nil || (session.runtime == .agy && reason != nil))
-            .help(reason ?? "用 \(target.title) 打开这条会话。")
+            .disabled(store.isDemo || store.workingSessionID != nil || allUnavailable)
+            .help(reason ?? (target == .antigravityDesktop
+                             ? "在 Antigravity 新会话中预填续接提示词。"
+                             : "用 \(target.title) 打开这条会话。"))
             .accessibilityIdentifier("sessions.open.\(session.id)")
         }
     }
@@ -610,38 +620,67 @@ struct SessionsWindowView: View {
             store.actionError = reason
             return
         }
-        if remember {
-            setStoredOpenTarget(target.storageValue, for: session.runtime)
-        }
         switch target {
         case .codexDesktop:
-            Task { await openInCodexDesktop(session) }
+            Task {
+                if await openInCodexDesktop(session), remember {
+                    setStoredOpenTarget(target.storageValue, for: session.runtime)
+                }
+            }
+        case .antigravityDesktop:
+            let endpoint = SessionsStore.endpoint(for: host)
+            let installed = installedApps
+            Task {
+                let opened = await store.openInAntigravityDesktop(
+                    session,
+                    endpoint: endpoint,
+                    installedBundleIDs: installed,
+                    confirmInterrupt: { AntigravityInterruptConfirmation.confirm(for: $0) }
+                ) { activeSession, turns, didInterrupt in
+                    guard let prepared = AntigravityDesktopLink.prepareHandoff(
+                        session: activeSession,
+                        turns: turns,
+                        didInterrupt: didInterrupt
+                    ) else {
+                        throw NSError(domain: "MimiRemoteMac.AntigravityDesktopLink", code: 1, userInfo: [
+                            NSLocalizedDescriptionKey: "无法生成 Antigravity 续接链接，请稍后重试。",
+                        ])
+                    }
+                    try await AntigravityDesktopLink.open(url: prepared.url)
+                }
+                if opened, remember {
+                    setStoredOpenTarget(target.storageValue, for: session.runtime)
+                }
+            }
         case .terminal(let app):
             let command = host.agent.terminalHandoffCommand
             let endpoint = SessionsStore.endpoint(for: host)
             Task {
-                await store.continueInTerminal(session, endpoint: endpoint, command: command) {
+                let launched = await store.continueInTerminal(session, endpoint: endpoint, command: command) {
                     try await TerminalLauncher.launch($0, in: app, title: session.title)
+                }
+                if launched, remember {
+                    setStoredOpenTarget(target.storageValue, for: session.runtime)
                 }
             }
         }
     }
 
     /// 桌面版没接本机 SSH 时先建议配置；用户选「仍然打开」就不管会话是否被占用，直接打开。
-    private func openInCodexDesktop(_ session: DesktopSession) async {
+    private func openInCodexDesktop(_ session: DesktopSession) async -> Bool {
         let connection = await CodexDesktopLink.connection()
         if connection != .notRunning { codexDesktopSharedSeen = connection == .shared }
         if !codexDesktopSharedSeen, !codexSharedHintMuted {
             switch CodexSharedHint.present() {
-            case .cancel: return
+            case .cancel: return false
             case .showGuide:
                 host.workspace.sheet = .codexSetup
-                return
+                return false
             case .openAnyway(let mute):
                 codexSharedHintMuted = mute
             }
         }
-        await store.openInCodexDesktop(session) { try await CodexDesktopLink.open(threadID: $0) }
+        return await store.openInCodexDesktop(session) { try await CodexDesktopLink.open(threadID: $0) }
     }
 
     private var loadMoreButton: some View {
@@ -698,7 +737,11 @@ struct SessionsWindowView: View {
 
     private func refreshInstalledApps() {
         installedApps = store.isDemo
-            ? [SessionOpenTarget.codexDesktopBundleID, TerminalApp.terminal.bundleID]
+            ? [
+                SessionOpenTarget.codexDesktopBundleID,
+                SessionOpenTarget.antigravityDesktopBundleID,
+                TerminalApp.terminal.bundleID,
+            ]
             : SessionOpenApps.installedBundleIDs()
     }
 

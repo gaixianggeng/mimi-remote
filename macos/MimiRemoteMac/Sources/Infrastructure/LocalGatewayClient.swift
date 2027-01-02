@@ -149,11 +149,34 @@ protocol DesktopSessionSource: Sendable {
     func prepareList(port: Int) async throws -> DesktopSessionReader
     /// 交接前经当前网关重新读取单条会话的最新状态（来源、目录、回合与占用状态）。
     func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession
+    /// 交接需要上下文摘要时，读取单条会话的最新状态与文本轮次。
+    func readSessionWithTurns(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        port: Int
+    ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn])
+    /// 中断 Mimi 托管的运行中回合，并等待回合进入终态（非运行中）后再返回最新会话状态。
+    func interruptSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession
 }
 
 extension DesktopSessionSource {
     func readSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
         throw LocalGatewayError.runtimeUnavailable("当前无法确认这条会话的最新状态，请刷新后重试。")
+    }
+
+    func readSessionWithTurns(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        port: Int
+    ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
+        let session = try await readSession(runtime: runtime, threadID: threadID, cwd: cwd, port: port)
+        return (session, [])
+    }
+
+    func interruptSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
+        throw LocalGatewayError.runtimeUnavailable("当前无法中断这条会话，请刷新后重试。")
     }
 }
 
@@ -272,6 +295,39 @@ struct LocalGatewayClient: DesktopSessionSource {
         }
     }
 
+    /// 交接时按需读取会话完整文本轮次，供 Antigravity 桌面版新会话生成精简交接摘要。
+    func readSessionWithTurns(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        port: Int
+    ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
+        let token = try await claimToken(port: port)
+        let channel = try await connect(runtime: runtime, port: port, token: token)
+        defer { channel.close() }
+        return try await withTaskCancellationHandler {
+            try await Self.readLiveSessionWithTurns(runtime: runtime, threadID: threadID, cwd: cwd) { method, params in
+                try await channel.call(method, params: params)
+            }
+        } onCancel: {
+            channel.close()
+        }
+    }
+
+    /// 中断 Mimi 托管的运行中回合，并在同一条已授权连接上轮询确认回合真正停稳。
+    func interruptSession(runtime: SessionRuntime, threadID: String, cwd: String, port: Int) async throws -> DesktopSession {
+        let token = try await claimToken(port: port)
+        let channel = try await connect(runtime: runtime, port: port, token: token)
+        defer { channel.close() }
+        return try await withTaskCancellationHandler {
+            try await Self.interruptLiveSession(runtime: runtime, threadID: threadID, cwd: cwd) { method, params in
+                try await channel.call(method, params: params)
+            }
+        } onCancel: {
+            channel.close()
+        }
+    }
+
     /// 网关要求 `thread/read` 只能访问当前连接已通过 `thread/list` 授权的 `threadId`：
     /// 先按目录（若非空）快速定位授权，未命中或目录策略拒绝时回退受控全局 `thread/list`，
     /// 授权后再调用 `thread/read(includeTurns: false)` 读取最新来源、目录、回合与外部占用状态。
@@ -283,6 +339,93 @@ struct LocalGatewayClient: DesktopSessionSource {
         globalPageBudget: Int = 20,
         call: (String, [String: Any]) async throws -> [String: Any]
     ) async throws -> DesktopSession {
+        try await authorizeThreadForLiveOperation(
+            runtime: runtime,
+            threadID: threadID,
+            cwd: cwd,
+            scopedPageBudget: scopedPageBudget,
+            globalPageBudget: globalPageBudget,
+            call: call
+        )
+        return try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+    }
+
+    static func readLiveSessionWithTurns(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        scopedPageBudget: Int = 10,
+        globalPageBudget: Int = 20,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
+        try await authorizeThreadForLiveOperation(
+            runtime: runtime,
+            threadID: threadID,
+            cwd: cwd,
+            scopedPageBudget: scopedPageBudget,
+            globalPageBudget: globalPageBudget,
+            call: call
+        )
+        return try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: true, call: call)
+    }
+
+    /// 先校验授权与最新状态，再对 Mimi 托管的运行中回合发 `turn/interrupt`，
+    /// 并轮询 `thread/read` 直到进入非运行终态；绝不靠固定 sleep 假定中断完成。
+    static func interruptLiveSession(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        scopedPageBudget: Int = 10,
+        globalPageBudget: Int = 20,
+        maxPollAttempts: Int = 35,
+        pollInterval: Duration = .milliseconds(350),
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> DesktopSession {
+        try await authorizeThreadForLiveOperation(
+            runtime: runtime,
+            threadID: threadID,
+            cwd: cwd,
+            scopedPageBudget: scopedPageBudget,
+            globalPageBudget: globalPageBudget,
+            call: call
+        )
+        let current = try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+        if current.holder != nil {
+            throw LocalGatewayError.requestRejected(code: nil, reason: "held_elsewhere", message: "其他进程正在使用这条会话。")
+        }
+        if !current.isActiveTurn {
+            return current
+        }
+        if current.directInputDenied {
+            throw LocalGatewayError.requestRejected(code: nil, reason: "read_only", message: "这条会话当前只允许查看，无法中断正在运行的回合。")
+        }
+        _ = try await call("turn/interrupt", ["threadId": threadID])
+        let attempts = max(1, maxPollAttempts)
+        for attempt in 0..<attempts {
+            try Task.checkCancellation()
+            let updated = try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+            if updated.holder != nil {
+                throw LocalGatewayError.requestRejected(code: nil, reason: "held_elsewhere", message: "其他进程正在使用这条会话。")
+            }
+            if !updated.isActiveTurn {
+                return updated
+            }
+            if attempt + 1 < attempts {
+                try await sleep(pollInterval)
+            }
+        }
+        throw LocalGatewayError.timedOut
+    }
+
+    private static func authorizeThreadForLiveOperation(
+        runtime: SessionRuntime,
+        threadID: String,
+        cwd: String,
+        scopedPageBudget: Int,
+        globalPageBudget: Int,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws {
         var authorized = false
         let trimmedCWD = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedCWD.isEmpty {
@@ -312,10 +455,18 @@ struct LocalGatewayClient: DesktopSessionSource {
         guard authorized else {
             throw LocalGatewayError.runtimeUnavailable("找不到这条会话的最新状态，请刷新会话列表后重试。")
         }
+    }
+
+    private static func readAuthorizedThread(
+        runtime: SessionRuntime,
+        threadID: String,
+        includeTurns: Bool,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
         let result = try await callWithHistoryRetry {
             try await call("thread/read", [
                 "threadId": threadID,
-                "includeTurns": false,
+                "includeTurns": includeTurns,
             ])
         }
         guard let thread = result["thread"] as? [String: Any],
@@ -324,7 +475,8 @@ struct LocalGatewayClient: DesktopSessionSource {
               session.threadID == threadID else {
             throw LocalGatewayError.invalidResponse
         }
-        return session
+        let turns = includeTurns ? DesktopSessionTurn.parseTurns(from: thread) : []
+        return (session, turns)
     }
 
     private static func authorizeThreadInList(

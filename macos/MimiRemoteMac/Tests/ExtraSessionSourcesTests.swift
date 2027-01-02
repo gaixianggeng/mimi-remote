@@ -213,18 +213,18 @@ final class ExtraSessionSourcesTests: XCTestCase {
         XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: deepSeek, installedBundleIDs: installed))
         XCTAssertNotNil(SessionOpenTarget.terminal(.terminal).unavailableReason(for: deepSeek, installedBundleIDs: installed))
 
-        // Antigravity 支持 CLI 来源会话的终端交接，并独立记录偏好键；桌面版（other）和未知来源不暴露终端入口。
+        // Antigravity 支持桌面版新会话续接（CLI 与 other 均支持），CLI 来源同时支持终端交接，并独立记录偏好键。
         XCTAssertTrue(SessionRuntime.agy.supportsTerminalHandoff)
-        XCTAssertNil(SessionRuntime.agy.desktopOpenTarget)
+        XCTAssertEqual(SessionRuntime.agy.desktopOpenTarget, .antigravityDesktop)
         XCTAssertEqual(SessionRuntime.agy.openTargetPreferenceKey, "sessions.openTarget.agy")
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: .agy, installedBundleIDs: installed),
-            [.terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
+            [.antigravityDesktop, .terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
         )
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: .agy, installedBundleIDs: []),
-            [.terminal(.terminal)],
-            "Antigravity CLI 会话至少保底系统终端"
+            [.antigravityDesktop, .terminal(.terminal)],
+            "Antigravity 未装桌面版且无其他终端时至少保底系统终端"
         )
 
         let agyCLI = DesktopSession(
@@ -244,10 +244,10 @@ final class ExtraSessionSourcesTests: XCTestCase {
         XCTAssertFalse(agyUnknown.supportsTerminalHandoff)
         XCTAssertEqual(
             SessionOpenTarget.candidates(for: agyCLI, installedBundleIDs: installed),
-            [.terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
+            [.antigravityDesktop, .terminal(.ghostty), .terminal(.herdr), .terminal(.terminal)]
         )
-        XCTAssertTrue(SessionOpenTarget.candidates(for: agyDesktop, installedBundleIDs: installed).isEmpty)
-        XCTAssertTrue(SessionOpenTarget.candidates(for: agyUnknown, installedBundleIDs: installed).isEmpty)
+        XCTAssertEqual(SessionOpenTarget.candidates(for: agyDesktop, installedBundleIDs: installed), [.antigravityDesktop])
+        XCTAssertEqual(SessionOpenTarget.candidates(for: agyUnknown, installedBundleIDs: installed), [.antigravityDesktop])
         XCTAssertNil(SessionOpenTarget.terminal(.ghostty).unavailableReason(for: agyCLI, installedBundleIDs: installed))
         XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: agyCLI, installedBundleIDs: installed))
         XCTAssertEqual(
@@ -257,6 +257,15 @@ final class ExtraSessionSourcesTests: XCTestCase {
         XCTAssertEqual(
             SessionOpenTarget.terminal(.ghostty).unavailableReason(for: agyUnknown, installedBundleIDs: installed),
             "无法确认这条 Antigravity 会话的来源，暂不支持在终端继续。"
+        )
+        XCTAssertEqual(
+            SessionOpenTarget.preferred(
+                stored: "",
+                candidates: SessionOpenTarget.candidates(for: agyCLI, installedBundleIDs: installed),
+                installedBundleIDs: installed
+            ),
+            .terminal(.ghostty),
+            "未安装 Antigravity 桌面版时默认选第一个已安装终端"
         )
         XCTAssertEqual(
             SessionOpenTarget.preferred(

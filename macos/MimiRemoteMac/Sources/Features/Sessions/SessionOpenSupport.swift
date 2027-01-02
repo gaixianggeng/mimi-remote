@@ -7,8 +7,10 @@ enum SessionOpenApps {
     private static var icons: [String: NSImage] = [:]
 
     static func installedBundleIDs() -> Set<String> {
-        let all = [SessionOpenTarget.codexDesktopBundleID]
-            + TerminalApp.allCases.map(\.bundleID)
+        let all = [
+            SessionOpenTarget.codexDesktopBundleID,
+            SessionOpenTarget.antigravityDesktopBundleID,
+        ] + TerminalApp.allCases.map(\.bundleID)
         return Set(all.filter { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil })
     }
 
@@ -49,5 +51,27 @@ enum CodexSharedHint {
         case .alertSecondButtonReturn: return .showGuide
         default: return .cancel
         }
+    }
+}
+
+/// Mimi 托管的运行中 Antigravity 回合在切换桌面版前必须由用户明确确认中断（#1787）。
+@MainActor
+enum AntigravityInterruptConfirmation {
+    static func confirm(for session: DesktopSession) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "中断当前回合并在 Antigravity 中继续？"
+        let stateDescription: String = switch session.activity {
+        case .waitingForApproval: "正在等待审批"
+        case .waitingForInput: "正在等待回复"
+        case .running, .idle, .failed: "正在运行"
+        }
+        alert.informativeText = """
+        「\(session.title)」当前\(stateDescription)。
+
+        将先中断这一轮并等待其停稳，随后打开 Antigravity 新会话并预填续接提示词（不会自动发送），避免两个会话同时修改同一个项目。
+        """
+        alert.addButton(withTitle: "中断并继续")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }
