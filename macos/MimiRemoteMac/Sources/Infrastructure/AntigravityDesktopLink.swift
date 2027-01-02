@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 
-/// 从 `thread/read(includeTurns: true)` 提取的精简对话轮次，仅保留用户与助手正文，
+/// 从 `thread/turns/list`（或兼容旧响应的 `thread/read`）提取的精简对话轮次，仅保留用户与助手正文，
 /// 明确排除工具调用输出、终端日志与思考过程，避免敏感输出外泄。
 struct DesktopSessionTurn: Equatable, Sendable {
     let id: String
@@ -16,7 +16,18 @@ struct DesktopSessionTurn: Equatable, Sendable {
 
     static func parseTurns(from thread: [String: Any]) -> [DesktopSessionTurn] {
         guard let rawTurns = thread["turns"] as? [[String: Any]] else { return [] }
-        return rawTurns.enumerated().compactMap { index, turn in
+        return parseTurns(fromArray: rawTurns)
+    }
+
+    static func parseTurns(fromPage result: [String: Any]) -> [DesktopSessionTurn] {
+        let rawTurns = (result["data"] as? [[String: Any]])
+            ?? (result["turns"] as? [[String: Any]])
+            ?? []
+        return parseTurns(fromArray: rawTurns)
+    }
+
+    static func parseTurns(fromArray rawTurns: [[String: Any]]) -> [DesktopSessionTurn] {
+        rawTurns.enumerated().compactMap { index, turn in
             let id = (turn["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let status = (turn["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let items = turn["items"] as? [[String: Any]] ?? []

@@ -347,15 +347,20 @@ struct LocalGatewayClient: DesktopSessionSource {
             globalPageBudget: globalPageBudget,
             call: call
         )
-        return try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+        return try await readAuthorizedThread(runtime: runtime, threadID: threadID, call: call).session
     }
 
+    /// 网关策略强制 `thread/read` 携带 `includeTurns: false`，因此用 `thread/read` 校验实时状态与占用，
+    /// 再优先通过 `thread/turns/list(itemsView: "summary")` 拉取最近轮次（长会话额外补取首轮目标），
+    /// 同时兼容旧后端直接返回 `thread["turns"]` 或响应使用 `turns` 键的情况。
     static func readLiveSessionWithTurns(
         runtime: SessionRuntime,
         threadID: String,
         cwd: String,
         scopedPageBudget: Int = 10,
         globalPageBudget: Int = 20,
+        recentTurnsLimit: Int = 20,
+        headTurnsLimit: Int = 3,
         call: (String, [String: Any]) async throws -> [String: Any]
     ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
         try await authorizeThreadForLiveOperation(
@@ -366,7 +371,23 @@ struct LocalGatewayClient: DesktopSessionSource {
             globalPageBudget: globalPageBudget,
             call: call
         )
-        return try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: true, call: call)
+        let snapshot = try await readAuthorizedThread(runtime: runtime, threadID: threadID, call: call)
+        do {
+            let listedTurns = try await fetchTurnsForHandoff(
+                threadID: threadID,
+                recentLimit: recentTurnsLimit,
+                headLimit: headTurnsLimit,
+                call: call
+            )
+            if !listedTurns.isEmpty {
+                return (snapshot.session, listedTurns)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // 历史分页拉取失败时不丢弃已核验的实时会话状态，回退旧内联轮次或空轮次。
+        }
+        return (snapshot.session, snapshot.turns)
     }
 
     /// 先校验授权与最新状态，再对 Mimi 托管的运行中回合发 `turn/interrupt`，
@@ -390,7 +411,7 @@ struct LocalGatewayClient: DesktopSessionSource {
             globalPageBudget: globalPageBudget,
             call: call
         )
-        let current = try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+        let current = try await readAuthorizedThread(runtime: runtime, threadID: threadID, call: call).session
         if current.holder != nil {
             throw LocalGatewayError.requestRejected(code: nil, reason: "held_elsewhere", message: "其他进程正在使用这条会话。")
         }
@@ -404,7 +425,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         let attempts = max(1, maxPollAttempts)
         for attempt in 0..<attempts {
             try Task.checkCancellation()
-            let updated = try await readAuthorizedThread(runtime: runtime, threadID: threadID, includeTurns: false, call: call).session
+            let updated = try await readAuthorizedThread(runtime: runtime, threadID: threadID, call: call).session
             if updated.holder != nil {
                 throw LocalGatewayError.requestRejected(code: nil, reason: "held_elsewhere", message: "其他进程正在使用这条会话。")
             }
@@ -460,13 +481,12 @@ struct LocalGatewayClient: DesktopSessionSource {
     private static func readAuthorizedThread(
         runtime: SessionRuntime,
         threadID: String,
-        includeTurns: Bool,
         call: (String, [String: Any]) async throws -> [String: Any]
     ) async throws -> (session: DesktopSession, turns: [DesktopSessionTurn]) {
         let result = try await callWithHistoryRetry {
             try await call("thread/read", [
                 "threadId": threadID,
-                "includeTurns": includeTurns,
+                "includeTurns": false,
             ])
         }
         guard let thread = result["thread"] as? [String: Any],
@@ -475,8 +495,57 @@ struct LocalGatewayClient: DesktopSessionSource {
               session.threadID == threadID else {
             throw LocalGatewayError.invalidResponse
         }
-        let turns = includeTurns ? DesktopSessionTurn.parseTurns(from: thread) : []
-        return (session, turns)
+        let inlineTurns = DesktopSessionTurn.parseTurns(from: thread)
+        return (session, inlineTurns)
+    }
+
+    private static func fetchTurnsForHandoff(
+        threadID: String,
+        recentLimit: Int,
+        headLimit: Int,
+        call: (String, [String: Any]) async throws -> [String: Any]
+    ) async throws -> [DesktopSessionTurn] {
+        let recentResult = try await callWithHistoryRetry {
+            try await call("thread/turns/list", [
+                "threadId": threadID,
+                "sortDirection": "desc",
+                "itemsView": "summary",
+                "limit": max(1, recentLimit),
+            ])
+        }
+        let rawRecent = (recentResult["data"] as? [[String: Any]])
+            ?? (recentResult["turns"] as? [[String: Any]])
+            ?? []
+        // desc 返回由新到旧，反转恢复时间顺序供交接上下文渲染与提取最近一次要求。
+        let recentTurns = DesktopSessionTurn.parseTurns(fromArray: Array(rawRecent.reversed()))
+
+        let nextCursor = (recentResult["nextCursor"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let nextCursor, !nextCursor.isEmpty else {
+            return recentTurns
+        }
+
+        // 超过单页上限的长会话仅补查首轮（最多 1 次 asc summary 请求），避免翻遍整段历史。
+        do {
+            let headResult = try await callWithHistoryRetry {
+                try await call("thread/turns/list", [
+                    "threadId": threadID,
+                    "sortDirection": "asc",
+                    "itemsView": "summary",
+                    "limit": max(1, headLimit),
+                ])
+            }
+            let headTurns = DesktopSessionTurn.parseTurns(fromPage: headResult)
+            if let firstTurn = headTurns.first,
+               !recentTurns.contains(where: { $0.id == firstTurn.id }) {
+                return [firstTurn] + recentTurns
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // 补查首轮失败不影响已拿到的最近轮次。
+        }
+        return recentTurns
     }
 
     private static func authorizeThreadInList(

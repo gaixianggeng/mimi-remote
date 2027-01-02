@@ -346,4 +346,163 @@ final class AntigravityDesktopHandoffTests: XCTestCase {
         XCTAssertEqual(capturedTurns, turns)
         XCTAssertNil(store.actionError)
     }
+
+    func testReadLiveSessionWithTurnsFetchesSummaryTurnsWhenThreadReadOmitsTurns() async throws {
+        var calls: [(method: String, params: [String: Any])] = []
+        let snapshot = try await LocalGatewayClient.readLiveSessionWithTurns(
+            runtime: .agy,
+            threadID: "t-paginated",
+            cwd: "/Demo/Atlas"
+        ) { method, params in
+            calls.append((method, params))
+            switch method {
+            case "thread/list":
+                return ["data": [[
+                    "id": "t-paginated",
+                    "name": "修复交接历史",
+                    "cwd": "/Demo/Atlas",
+                    "status": ["type": "idle"],
+                    "source": "cli",
+                ]]]
+            case "thread/read":
+                XCTAssertEqual(params["includeTurns"] as? Bool, false)
+                // 模拟真实 agentd 网关行为：强制返回 historyMode=paginated 与空 turns。
+                return ["thread": [
+                    "id": "t-paginated",
+                    "name": "修复交接历史",
+                    "cwd": "/Demo/Atlas",
+                    "status": ["type": "idle"],
+                    "source": "cli",
+                    "historyMode": "paginated",
+                    "turns": [],
+                ]]
+            case "thread/turns/list":
+                XCTAssertEqual(params["threadId"] as? String, "t-paginated")
+                XCTAssertEqual(params["sortDirection"] as? String, "desc")
+                XCTAssertEqual(params["itemsView"] as? String, "summary")
+                return [
+                    "data": [
+                        [
+                            "id": "t-paginated:turn:2",
+                            "status": "interrupted",
+                            "items": [
+                                ["type": "userMessage", "content": [["type": "text", "text": "继续检查 api_key=secret987654321 的脱敏"]]],
+                                ["type": "agentMessage", "text": "第二轮已定位到网关重写。"],
+                            ],
+                        ],
+                        [
+                            "id": "t-paginated:turn:1",
+                            "status": "completed",
+                            "items": [
+                                ["type": "userMessage", "content": [["type": "text", "text": "先梳理第一轮目标"]]],
+                                ["type": "agentMessage", "text": "第一轮完成。"],
+                            ],
+                        ],
+                    ],
+                    "nextCursor": NSNull(),
+                ]
+            default:
+                XCTFail("意外 RPC：\(method)")
+                return [:]
+            }
+        }
+
+        XCTAssertEqual(calls.map(\.method), ["thread/list", "thread/read", "thread/turns/list"])
+        XCTAssertEqual(snapshot.session.threadID, "t-paginated")
+        XCTAssertEqual(snapshot.turns.map(\.id), ["t-paginated:turn:1", "t-paginated:turn:2"])
+        XCTAssertEqual(snapshot.turns.last?.userTexts, ["继续检查 api_key=secret987654321 的脱敏"])
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("agy-live-turns-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let handoff = try XCTUnwrap(AntigravityDesktopLink.prepareHandoff(
+            session: snapshot.session,
+            turns: snapshot.turns,
+            didInterrupt: true,
+            projectsDirectory: tmp,
+            handoffDirectory: tmp
+        ))
+        let contextPath = try XCTUnwrap(handoff.contextFilePath)
+        let attrs = try FileManager.default.attributesOfItem(atPath: contextPath)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let content = try String(contentsOfFile: contextPath, encoding: .utf8)
+        XCTAssertTrue(content.contains("先梳理第一轮目标"))
+        XCTAssertTrue(content.contains("第二轮已定位到网关重写"))
+        XCTAssertFalse(content.contains("secret987654321"))
+        XCTAssertTrue(content.contains("[REDACTED]"))
+        XCTAssertTrue(handoff.prompt.contains("最近一次要求：继续检查 api_key=[REDACTED] 的脱敏"))
+        XCTAssertTrue(handoff.prompt.contains(contextPath))
+    }
+
+    func testReadLiveSessionWithTurnsPrependsFirstTurnWhenPaginatedAndSupportsLegacyFallbacks() async throws {
+        var turnListDirections: [String] = []
+        let longSnapshot = try await LocalGatewayClient.readLiveSessionWithTurns(
+            runtime: .agy,
+            threadID: "t-long",
+            cwd: "/Demo/Atlas",
+            recentTurnsLimit: 2,
+            headTurnsLimit: 2
+        ) { method, params in
+            switch method {
+            case "thread/list":
+                return ["data": [["id": "t-long", "cwd": "/Demo/Atlas", "status": ["type": "idle"], "source": ["custom": "other"]]]]
+            case "thread/read":
+                return ["thread": ["id": "t-long", "cwd": "/Demo/Atlas", "status": ["type": "idle"], "source": ["custom": "other"], "turns": []]]
+            case "thread/turns/list":
+                let direction = params["sortDirection"] as? String ?? ""
+                turnListDirections.append(direction)
+                if direction == "desc" {
+                    return [
+                        "data": [
+                            ["id": "turn-10", "status": "completed", "items": [["type": "userMessage", "content": "第 10 轮收尾"]]],
+                            ["id": "turn-9", "status": "completed", "items": [["type": "userMessage", "content": "第 9 轮验证"]]],
+                        ],
+                        "nextCursor": "cursor-older",
+                    ]
+                }
+                return [
+                    "turns": [
+                        ["id": "turn-0-empty", "status": "completed", "items": [["type": "commandExecution", "command": "ls"]]],
+                        ["id": "turn-1", "status": "completed", "items": [["type": "userMessage", "content": "第 1 轮原始目标"]]],
+                    ],
+                ]
+            default:
+                return [:]
+            }
+        }
+        XCTAssertEqual(turnListDirections, ["desc", "asc"])
+        XCTAssertEqual(longSnapshot.turns.map(\.id), ["turn-1", "turn-9", "turn-10"])
+        XCTAssertEqual(longSnapshot.turns.first?.userTexts, ["第 1 轮原始目标"])
+        XCTAssertEqual(longSnapshot.turns.last?.userTexts, ["第 10 轮收尾"])
+
+        // 旧后端不支持 thread/turns/list 时，兼容回退到 thread/read 内联 turns，同时保留已校验会话状态。
+        let legacySnapshot = try await LocalGatewayClient.readLiveSessionWithTurns(
+            runtime: .agy,
+            threadID: "t-legacy",
+            cwd: "/Demo/Atlas"
+        ) { method, _ in
+            switch method {
+            case "thread/list":
+                return ["data": [["id": "t-legacy", "cwd": "/Demo/Atlas", "status": ["type": "idle"], "source": "cli"]]]
+            case "thread/read":
+                return ["thread": [
+                    "id": "t-legacy",
+                    "cwd": "/Demo/Atlas",
+                    "status": ["type": "idle"],
+                    "source": "cli",
+                    "turns": [[
+                        "id": "legacy-1",
+                        "status": "completed",
+                        "items": [["type": "userMessage", "content": "旧版内联轮次"]],
+                    ]],
+                ]]
+            case "thread/turns/list":
+                throw LocalGatewayError.requestRejected(code: -32601, reason: nil, message: "Method not found")
+            default:
+                return [:]
+            }
+        }
+        XCTAssertEqual(legacySnapshot.session.threadID, "t-legacy")
+        XCTAssertEqual(legacySnapshot.turns.map(\.id), ["legacy-1"])
+        XCTAssertEqual(legacySnapshot.turns.first?.userTexts, ["旧版内联轮次"])
+    }
 }
