@@ -23,17 +23,20 @@ enum TerminalApp: String, CaseIterable, Sendable {
     }
 }
 
-/// 会话行「打开」按钮可选的去处：Codex 桌面版，或电脑上装着的终端。
+/// 会话行「打开」按钮可选的去处：对应桌面版，或电脑上装着的终端。
 enum SessionOpenTarget: Hashable, Sendable {
     case codexDesktop
+    case antigravityDesktop
     case terminal(TerminalApp)
 
     static let codexDesktopBundleID = "com.openai.codex"
+    static let antigravityDesktopBundleID = "com.google.antigravity"
 
     /// 写进偏好设置的值。
     var storageValue: String {
         switch self {
         case .codexDesktop: "desktop.codex"
+        case .antigravityDesktop: "desktop.antigravity"
         case .terminal(let app): "terminal." + app.rawValue
         }
     }
@@ -41,6 +44,7 @@ enum SessionOpenTarget: Hashable, Sendable {
     init?(storageValue: String) {
         switch storageValue {
         case "desktop.codex": self = .codexDesktop
+        case "desktop.antigravity": self = .antigravityDesktop
         default:
             guard storageValue.hasPrefix("terminal."),
                   let app = TerminalApp(rawValue: String(storageValue.dropFirst("terminal.".count)))
@@ -52,6 +56,7 @@ enum SessionOpenTarget: Hashable, Sendable {
     var title: String {
         switch self {
         case .codexDesktop: "Codex 桌面版"
+        case .antigravityDesktop: "Antigravity"
         case .terminal(let app): app.title
         }
     }
@@ -59,27 +64,62 @@ enum SessionOpenTarget: Hashable, Sendable {
     var bundleID: String {
         switch self {
         case .codexDesktop: Self.codexDesktopBundleID
+        case .antigravityDesktop: Self.antigravityDesktopBundleID
         case .terminal(let app): app.bundleID
         }
     }
 
-    /// 已支持的桌面版始终列出。只支持终端接手、且未检测到终端时，仍提供系统终端。
-    static func candidates(for runtime: SessionRuntime, installedBundleIDs: Set<String>) -> [SessionOpenTarget] {
-        guard runtime.supportsTerminalHandoff else { return [] }
-        let terminals = TerminalApp.allCases
-            .filter { installedBundleIDs.contains($0.bundleID) }
-            .map(SessionOpenTarget.terminal)
-        if let desktop = runtime.desktopOpenTarget {
-            return [desktop] + terminals
+    var isDesktopApp: Bool {
+        switch self {
+        case .codexDesktop, .antigravityDesktop: true
+        case .terminal: false
         }
-        return terminals.isEmpty ? [.terminal(.terminal)] : terminals
     }
 
-    /// 按具体会话判断是否提供打开目标：Antigravity 仅 CLI 来源会话支持终端续接，
-    /// 桌面版（other）或未知来源会话不暴露误导性的终端打开入口。
+    var systemImage: String {
+        isDesktopApp ? "macwindow" : "terminal"
+    }
+
+    /// 桌面打开与终端续接独立判定（#1787）：即使运行时不支持终端续接，也可以列出对应的桌面目标。
+    static func candidates(for runtime: SessionRuntime, installedBundleIDs: Set<String>) -> [SessionOpenTarget] {
+        buildCandidates(
+            desktopTarget: runtime.desktopOpenTarget,
+            supportsTerminal: runtime.supportsTerminalHandoff,
+            installedBundleIDs: installedBundleIDs
+        )
+    }
+
+    /// 按具体会话判断是否提供打开目标：桌面目标与终端目标分别判定，
+    /// Antigravity 桌面版（other）与未知来源会话仍提供 Antigravity 桌面续接，但不暴露误导性的终端入口。
     static func candidates(for session: DesktopSession, installedBundleIDs: Set<String>) -> [SessionOpenTarget] {
-        guard session.supportsTerminalHandoff || session.runtime.desktopOpenTarget != nil else { return [] }
-        return candidates(for: session.runtime, installedBundleIDs: installedBundleIDs)
+        buildCandidates(
+            desktopTarget: session.desktopOpenTarget,
+            supportsTerminal: session.supportsTerminalHandoff,
+            installedBundleIDs: installedBundleIDs
+        )
+    }
+
+    private static func buildCandidates(
+        desktopTarget: SessionOpenTarget?,
+        supportsTerminal: Bool,
+        installedBundleIDs: Set<String>
+    ) -> [SessionOpenTarget] {
+        var result: [SessionOpenTarget] = []
+        if let desktopTarget {
+            result.append(desktopTarget)
+        }
+        if supportsTerminal {
+            let terminals = TerminalApp.allCases
+                .filter { installedBundleIDs.contains($0.bundleID) }
+                .map(SessionOpenTarget.terminal)
+            if !terminals.isEmpty {
+                result.append(contentsOf: terminals)
+            } else if desktopTarget == nil || !installedBundleIDs.contains(desktopTarget!.bundleID) {
+                // 没有检测到其他终端且桌面版未安装（或无桌面版）时，保留系统终端兜底。
+                result.append(.terminal(.terminal))
+            }
+        }
+        return result
     }
 
     /// 「打开」左半边用的去处：上次选的还在就用它，否则用第一个装着的。
@@ -96,6 +136,11 @@ enum SessionOpenTarget: Hashable, Sendable {
         case .codexDesktop:
             guard session.runtime == .codex else { return "只有 Codex 会话能在 Codex 桌面版打开。" }
             return installedBundleIDs.contains(bundleID) ? nil : "没有找到 Codex 桌面版。"
+        case .antigravityDesktop:
+            return DesktopSessionActions.antigravityDesktopUnavailableReason(
+                for: session,
+                installedBundleIDs: installedBundleIDs
+            )
         case .terminal:
             return DesktopSessionActions.terminalUnavailableReason(for: session)
         }

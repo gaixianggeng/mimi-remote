@@ -72,7 +72,11 @@ enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
     }
 
     var desktopOpenTarget: SessionOpenTarget? {
-        self == .codex ? .codexDesktop : nil
+        switch self {
+        case .codex: .codexDesktop
+        case .agy: .antigravityDesktop
+        case .claude, .deepseek: nil
+        }
     }
 
     var openTargetPreferenceKey: String {
@@ -155,6 +159,19 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
             return source == .cli
         }
         return true
+    }
+
+    /// 这条会话对应的桌面版打开目标（独立于终端续接能力，避免纯桌面来源被终端能力门控）。
+    var desktopOpenTarget: SessionOpenTarget? {
+        runtime.desktopOpenTarget
+    }
+
+    /// 当前会话是否处于 Mimi 托管的运行中回合（需要用户确认先中断再续接）。
+    var isActiveTurn: Bool {
+        switch activity {
+        case .running, .waitingForApproval, .waitingForInput: true
+        case .idle, .failed: false
+        }
     }
 
     func matches(_ query: String) -> Bool {
@@ -406,6 +423,30 @@ enum DesktopSessionActions {
         case .deepseek:
             return "暂不支持在终端继续 \(session.runtime.title) 会话。"
         }
+    }
+
+    /// 不能在 Antigravity 桌面版新会话中续接的原因；nil 表示可以触发（运行中会在点击后弹确认先中断）。
+    static func antigravityDesktopUnavailableReason(
+        for session: DesktopSession,
+        installedBundleIDs: Set<String>
+    ) -> String? {
+        guard session.runtime == .agy else { return "只有 Antigravity 会话能在 Antigravity 桌面版打开。" }
+        guard installedBundleIDs.contains(SessionOpenTarget.antigravityDesktopBundleID) else {
+            return "没有找到 Antigravity 桌面版。"
+        }
+        if session.holder == .agyDesktop {
+            return "Antigravity 桌面版正在使用这条会话，请先在原窗口停止或等待结束后再试。"
+        }
+        if session.cwdMissing {
+            return "这条会话的工作目录不存在，无法在 Antigravity 中续接。"
+        }
+        guard !session.cwd.isEmpty else {
+            return "读不到这条会话的工作目录，无法在 Antigravity 中续接。"
+        }
+        if session.isActiveTurn, session.directInputDenied {
+            return "这条会话当前只允许查看，无法中断正在运行的回合。"
+        }
+        return nil
     }
 
     /// 详情页在会话不支持任何打开目标时展示的说明。

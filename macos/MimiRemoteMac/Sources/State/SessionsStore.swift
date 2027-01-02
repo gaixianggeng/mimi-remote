@@ -290,18 +290,19 @@ final class SessionsStore {
         await loadForDisplay(host, recentOnly: false, force: true)
     }
 
-    /// 让 agentd 生成命令，再交给终端打开。
+    /// 让 agentd 生成命令，再交给终端打开。返回是否实际完成启动，供界面决定是否记住用户偏好。
     /// Antigravity 交接前必须经当前网关重读最新会话状态，防止列表缓存过期时启动第二个客户端导致并发写入。
+    @discardableResult
     func continueInTerminal(
         _ session: DesktopSession,
         endpoint: String? = nil,
         command: @Sendable (SessionRuntime, String, String) async throws -> TerminalHandoffCommand,
         launch: @MainActor (TerminalHandoffCommand) async throws -> Void
-    ) async {
-        guard workingSessionID == nil else { return }
+    ) async -> Bool {
+        guard workingSessionID == nil else { return false }
         if let reason = DesktopSessionActions.terminalUnavailableReason(for: session) {
             actionError = reason
-            return
+            return false
         }
         workingSessionID = session.id
         defer { workingSessionID = nil }
@@ -317,7 +318,7 @@ final class SessionsStore {
             do {
                 guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint), stillCurrent() else {
                     actionError = "无法确认这条 Antigravity 会话的最新状态，请确认 Mimi 服务正在运行并刷新后再试。"
-                    return
+                    return false
                 }
                 activeSession = try await source.readSession(
                     runtime: session.runtime,
@@ -326,39 +327,197 @@ final class SessionsStore {
                     port: port
                 )
             } catch {
-                guard stillCurrent() else { return }
+                guard stillCurrent() else { return false }
                 actionError = Self.liveSessionCheckFailureMessage(for: error)
-                return
+                return false
             }
-            guard stillCurrent() else { return }
+            guard stillCurrent() else { return false }
             guard activeSession.runtime == session.runtime, activeSession.threadID == session.threadID else {
                 actionError = "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。"
-                return
+                return false
             }
             replaceCachedSession(activeSession)
             if let reason = DesktopSessionActions.terminalUnavailableReason(for: activeSession) {
                 actionError = reason
-                return
+                return false
             }
         }
         do {
             let handoff = try await command(activeSession.runtime, activeSession.threadID, activeSession.cwd)
-            guard stillCurrent() else { return }
+            guard stillCurrent() else { return false }
             try await launch(handoff)
+            return true
         } catch {
-            guard stillCurrent() else { return }
+            guard stillCurrent() else { return false }
             if case .invalidResponse = error as? AgentClientError {
                 // 用户需要知道应刷新哪一端，不能把 JSON 字段名放进错误弹窗。
                 actionError = "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。"
             } else {
                 actionError = error.localizedDescription
             }
+            return false
+        }
+    }
+
+    /// 在 Antigravity 桌面版新会话中继续（#1787）：
+    /// 1. 先实时核验最新状态与占用；外部占用直接拒绝。
+    /// 2. Mimi 托管运行中时必须经用户明确确认，再发送 `turn/interrupt` 并等待终态。
+    /// 3. 尽力读取文本轮次生成脱敏交接文件与精简 `antigravity://open` 提示词并拉起桌面版。
+    @discardableResult
+    func openInAntigravityDesktop(
+        _ session: DesktopSession,
+        endpoint: String?,
+        installedBundleIDs: Set<String>,
+        confirmInterrupt: @MainActor (DesktopSession) -> Bool,
+        open: @MainActor (DesktopSession, [DesktopSessionTurn], Bool) async throws -> Void
+    ) async -> Bool {
+        guard session.runtime == .agy, workingSessionID == nil else { return false }
+        if let reason = DesktopSessionActions.antigravityDesktopUnavailableReason(
+            for: session,
+            installedBundleIDs: installedBundleIDs
+        ) {
+            actionError = reason
+            return false
+        }
+        workingSessionID = session.id
+        defer { workingSessionID = nil }
+        let requestGeneration = generation
+        func stillCurrent() -> Bool {
+            guard !Task.isCancelled, generation == requestGeneration else { return false }
+            return endpoint == lastEndpoint && sessions.contains { $0.id == session.id }
+        }
+        guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint), stillCurrent() else {
+            actionError = "无法确认这条 Antigravity 会话的最新状态，请确认 Mimi 服务正在运行并刷新后再试。"
+            return false
+        }
+        var activeSession: DesktopSession
+        do {
+            activeSession = try await source.readSession(
+                runtime: .agy,
+                threadID: session.threadID,
+                cwd: session.cwd,
+                port: port
+            )
+        } catch {
+            guard stillCurrent() else { return false }
+            actionError = Self.liveSessionCheckFailureMessage(for: error)
+            return false
+        }
+        guard stillCurrent() else { return false }
+        guard activeSession.runtime == .agy, activeSession.threadID == session.threadID else {
+            actionError = "无法确认这条 Antigravity 会话的最新状态，已取消打开。请刷新后重试。"
+            return false
+        }
+        replaceCachedSession(activeSession)
+        if let reason = DesktopSessionActions.antigravityDesktopUnavailableReason(
+            for: activeSession,
+            installedBundleIDs: installedBundleIDs
+        ) {
+            actionError = reason
+            return false
+        }
+
+        var didInterrupt = false
+        if activeSession.isActiveTurn {
+            guard confirmInterrupt(activeSession) else { return false }
+            guard stillCurrent() else { return false }
+            do {
+                activeSession = try await source.interruptSession(
+                    runtime: .agy,
+                    threadID: activeSession.threadID,
+                    cwd: activeSession.cwd,
+                    port: port
+                )
+            } catch {
+                guard stillCurrent() else { return false }
+                actionError = Self.interruptFailureMessage(for: error)
+                return false
+            }
+            guard stillCurrent() else { return false }
+            guard activeSession.runtime == .agy, activeSession.threadID == session.threadID else {
+                actionError = "无法确认这条 Antigravity 会话的中断状态，已取消打开。请刷新后重试。"
+                return false
+            }
+            replaceCachedSession(activeSession)
+            if let reason = DesktopSessionActions.antigravityDesktopUnavailableReason(
+                for: activeSession,
+                installedBundleIDs: installedBundleIDs
+            ) {
+                actionError = reason
+                return false
+            }
+            guard !activeSession.isActiveTurn else {
+                actionError = "当前回合尚未停止，已取消打开 Antigravity。请稍后重试。"
+                return false
+            }
+            didInterrupt = true
+        }
+
+        // 历史轮次读取失败时不阻断已停稳会话的交接，降级为携带目录、标题与会话 ID 的精简提示词。
+        var turns: [DesktopSessionTurn] = []
+        if let snapshot = try? await source.readSessionWithTurns(
+            runtime: .agy,
+            threadID: activeSession.threadID,
+            cwd: activeSession.cwd,
+            port: port
+        ) {
+            guard stillCurrent() else { return false }
+            if snapshot.session.runtime == .agy, snapshot.session.threadID == activeSession.threadID {
+                replaceCachedSession(snapshot.session)
+                if let reason = DesktopSessionActions.antigravityDesktopUnavailableReason(
+                    for: snapshot.session,
+                    installedBundleIDs: installedBundleIDs
+                ) {
+                    actionError = reason
+                    return false
+                }
+                if snapshot.session.isActiveTurn {
+                    actionError = "这条会话刚刚开始了新回合，已取消打开 Antigravity。请重试。"
+                    return false
+                }
+                activeSession = snapshot.session
+                turns = snapshot.turns
+            }
+        }
+        guard stillCurrent() else { return false }
+        do {
+            try await open(activeSession, turns, didInterrupt)
+            return true
+        } catch {
+            guard stillCurrent() else { return false }
+            actionError = error.localizedDescription
+            return false
         }
     }
 
     private func replaceCachedSession(_ updated: DesktopSession) {
         guard let index = sessions.firstIndex(where: { $0.id == updated.id }) else { return }
         sessions[index] = updated
+    }
+
+    private static func interruptFailureMessage(for error: Error) -> String {
+        if let gatewayError = error as? LocalGatewayError {
+            switch gatewayError {
+            case .timedOut, .accessCheckTimedOut:
+                return "等待当前回合停止超时，已取消打开 Antigravity。请确认会话已停止后再试。"
+            case .requestRejected(let code, let reason, let message):
+                if reason == "held_elsewhere" {
+                    return "Antigravity 桌面版正在使用这条会话，请先在原窗口停止或等待结束后再试。"
+                }
+                if reason == "read_only" {
+                    return "这条会话当前只允许查看，无法中断正在运行的回合。"
+                }
+                if let detail = LocalGatewayError.friendlyMessage(code: code, reason: reason, message: message) {
+                    return "没能中断当前回合：\(detail)"
+                }
+                if !message.isEmpty {
+                    return "没能中断当前回合：\(message)"
+                }
+            default:
+                break
+            }
+        }
+        return "没能中断当前回合，已取消打开 Antigravity。请稍后重试。"
     }
 
     private static func liveSessionCheckFailureMessage(for error: Error) -> String {
@@ -381,14 +540,17 @@ final class SessionsStore {
     }
 
     /// 在 Codex 桌面版打开。桌面版没接本机 SSH 且会话被手机占着时，桌面版自己会报错并给「重试」。
-    func openInCodexDesktop(_ session: DesktopSession, open: @MainActor (String) async throws -> Void) async {
-        guard session.runtime == .codex, workingSessionID == nil else { return }
+    @discardableResult
+    func openInCodexDesktop(_ session: DesktopSession, open: @MainActor (String) async throws -> Void) async -> Bool {
+        guard session.runtime == .codex, workingSessionID == nil else { return false }
         workingSessionID = session.id
         defer { workingSessionID = nil }
         do {
             try await open(session.threadID)
+            return true
         } catch {
             actionError = error.localizedDescription
+            return false
         }
     }
 
