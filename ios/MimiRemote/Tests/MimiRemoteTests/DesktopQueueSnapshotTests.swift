@@ -368,6 +368,128 @@ final class DesktopQueueSnapshotTests: SimplifiedChineseSnapshotTestCase {
         assertSnapshot(of: image, as: .image(precision: 0.98))
     }
 
+    func testGlassRunningControlsKeepFullTargetsAndWrapAtLargeSizes() async throws {
+        let store = controlledPhoneStore()
+        store.appendComposerDraftText("继续", to: .session(try XCTUnwrap(store.selectedSessionID)))
+        for size in [DynamicTypeSize.large, .accessibility5] {
+            let image = try await render(
+                width: 320, scheme: .dark, padding: 8, style: .glass, remeasureAfterLayout: true,
+                inspect: { window in
+                    let controls = self.findAccessibilityElements(
+                        identifiers: ["composer.controllable", "composer.deliveryChoice", "composer.stopCurrentReply",
+                                      "composer.send"], in: window
+                    )
+                    func frame(_ id: String) throws -> CGRect {
+                        let element = try XCTUnwrap(controls["composer.\(id)"], id)
+                        return window.convert(element.accessibilityFrame, from: window.screen.coordinateSpace)
+                    }
+                    let status = try frame("controllable")
+                    let delivery = try frame("deliveryChoice")
+                    let stop = try frame("stopCurrentReply")
+                    let send = try frame("send")
+                    for button in [delivery, stop] {
+                        XCTAssertGreaterThanOrEqual(button.height, 44)
+                        XCTAssertGreaterThanOrEqual(button.width, 44)
+                        XCTAssertGreaterThanOrEqual(button.minX, 8)
+                        XCTAssertLessThanOrEqual(button.maxX, 312)
+                        XCTAssertLessThanOrEqual(button.maxY, send.minY + 0.5)
+                    }
+                    XCTAssertFalse(delivery.intersects(stop))
+                    if size.isAccessibilitySize {
+                        XCTAssertLessThanOrEqual(status.maxY, delivery.minY)
+                        XCTAssertLessThanOrEqual(delivery.maxY, stop.minY)
+                    } else {
+                        XCTAssertEqual(send.minY - 8, 36 + 4, accuracy: 0.5)
+                        XCTAssertEqual(status.midY, delivery.midY, accuracy: 0.5)
+                        XCTAssertEqual(status.midY, stop.midY, accuracy: 0.5)
+                        XCTAssertLessThan(status.maxX, delivery.minX)
+                        XCTAssertGreaterThanOrEqual(stop.minX - delivery.maxX, 5)
+                    }
+                }
+            ) {
+                ComposerView(availableWidth: 304)
+                    .environmentObject(store)
+                    .environment(\.accessibilityEnabled, true)
+                    .environment(\.phoneConversationKeyboardVisible, true)
+                    .environment(\.horizontalSizeClass, .compact)
+                    .dynamicTypeSize(size)
+                    .transaction { $0.disablesAnimations = true }
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "running-controls-\(size)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    func testGlassRunningControlsStayCompactAboveMultilineDraft() async throws {
+        let store = controlledPhoneStore()
+        let draft = "也检查一下深色模式，\n看看键盘展开时，\n最后一行是否清晰。"
+        store.appendComposerDraftText(draft, to: .session(try XCTUnwrap(store.selectedSessionID)))
+        let image = try await render(
+            width: 390, scheme: .light, style: .glass, remeasureAfterLayout: true,
+            inspect: { window in
+                let editor = try XCTUnwrap(self.findAccessibilityElement(in: window) {
+                    $0 is CommandSubmitTextView
+                } as? CommandSubmitTextView)
+                XCTAssertEqual(editor.text, draft)
+                let frame = editor.convert(editor.bounds, to: window)
+                XCTAssertEqual(frame.minY - 16 - PhoneComposerPresentation.verticalInset, 36 + 4, accuracy: 0.5)
+                let first = editor.caretRect(for: editor.beginningOfDocument)
+                let last = editor.caretRect(for: editor.endOfDocument)
+                let line = try XCTUnwrap(editor.font).lineHeight
+                XCTAssertEqual(last.minY - first.minY, 2 * line, accuracy: 1)
+                XCTAssertEqual(first.minY - editor.bounds.minY, editor.bounds.maxY - last.maxY, accuracy: 1)
+            }
+        ) {
+            ComposerView(availableWidth: 358)
+                .environmentObject(store)
+                .environment(\.phoneConversationKeyboardVisible, true)
+                .environment(\.horizontalSizeClass, .compact)
+                .transaction { $0.disablesAnimations = true }
+        }
+        let attachment = XCTAttachment(data: try XCTUnwrap(image.pngData()), uniformTypeIdentifier: "public.png")
+        attachment.name = "running-controls-multiline"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testGlassRunningControlsLeaveRoomForGoalAndVoiceReview() async throws {
+        let store = controlledPhoneStore()
+        let id = try XCTUnwrap(store.selectedSessionID)
+        store.saveComposerDraft(
+            ComposerDraftSnapshot(text: "核对语音草稿", attachments: [], voiceDraftNeedsReview: true),
+            for: .session(id)
+        )
+        var session = try XCTUnwrap(store.selectedSession)
+        session.goal = ThreadGoal(threadID: id, objective: "检查状态", status: .active)
+        store.sessions = [session]
+        _ = try await render(
+            width: 390, scheme: .light, style: .glass, remeasureAfterLayout: true,
+            inspect: { window in
+                let controls = self.findAccessibilityElements(
+                    identifiers: ["composer.stopCurrentReply", "composer.statusSummary", "composer.textInput"], in: window
+                )
+                let stop = try XCTUnwrap(controls["composer.stopCurrentReply"]).accessibilityFrame
+                let goal = try XCTUnwrap(controls["composer.statusSummary"]).accessibilityFrame
+                let voice = try XCTUnwrap(self.findAccessibilityElement(in: window) {
+                    $0.accessibilityLabel == L10n.text("ui.voice_draft_to_be_confirmed")
+                }).accessibilityFrame
+                let input = try XCTUnwrap(controls["composer.textInput"]).accessibilityFrame
+                XCTAssertLessThanOrEqual(stop.maxY, goal.minY)
+                XCTAssertLessThanOrEqual(goal.maxY, voice.minY)
+                XCTAssertLessThanOrEqual(voice.maxY, input.minY)
+            }
+        ) {
+            ComposerView(availableWidth: 358)
+                .environmentObject(store)
+                .environment(\.accessibilityEnabled, true)
+                .environment(\.phoneConversationKeyboardVisible, true)
+                .environment(\.horizontalSizeClass, .compact)
+                .transaction { $0.disablesAnimations = true }
+        }
+    }
+
     func testPhoneComposerActionPlacement() async throws {
         try await checkPhoneComposerActions(style: .classic)
     }
