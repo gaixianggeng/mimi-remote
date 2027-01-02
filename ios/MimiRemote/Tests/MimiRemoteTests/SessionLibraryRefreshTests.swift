@@ -225,6 +225,74 @@ extension ConversationDataFlowTests {
         XCTAssertNil(store.sessionLibraryIndexRefreshJob)
     }
 
+    func testLibraryPullRetryReplacesStalledDirectoryPollAndPreservesForegroundPage() async throws {
+        let target = AgentWorkspace(project: makeProject(id: "target"))
+        let other = AgentWorkspace(project: makeProject(id: "foreground"))
+        let live = makeSession(id: "live", projectID: target.id, title: "Live", status: "history", source: "codex")
+        let client = MockSessionStoreClient(projects: [target.project, other.project], sessions: [])
+        let stalled = InitialLibrarySleepGate()
+        let foreground = InitialLibrarySleepGate()
+        defer {
+            Task {
+                await stalled.release()
+                await foreground.release()
+            }
+        }
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == other.id {
+                await foreground.wait(0)
+                return SessionsPage(sessions: [])
+            }
+            // 轮询和升级后的首次下拉均不响应取消，只有重试能拿到新页。
+            if await stalled.delays.count < 2 {
+                await stalled.wait(0)
+                return SessionsPage(sessions: [])
+            }
+            return SessionsPage(sessions: [live])
+        }
+        let store = makeLibraryStore(client, workspaces: [target, other])
+        store.libraryUpgradeBudget = .milliseconds(30)
+        store.libraryPullBudget = .milliseconds(300)
+        let user = Task {
+            try await store.sessionListFirstPage(
+                workspace: other, limit: SessionStore.initialSessionPageLimit, reuseRecent: false,
+                consistency: .authoritative, source: .workspaceForeground, runtimeProvider: "codex"
+            )
+        }
+        try await foreground.requireLibraryRequest()
+        let (key, page) = try XCTUnwrap(store.sessionListFirstPageInFlightByKey.first)
+        XCTAssertNil(page.libraryOwner)
+
+        let poll = Task { await store.refreshSessionLibraryIndex() }
+        try await stalled.requireLibraryRequest()
+        let old = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+        await store.refreshVisibleSessionLibrary(workspaceID: target.id, runtime: "codex")
+        let pull = try XCTUnwrap(store.sessionLibraryIndexRefreshJob)
+        XCTAssertTrue(old.task.isCancelled)
+        XCTAssertTrue(pull.authoritative)
+        XCTAssertNotNil(store.currentLibraryPullTimeout)
+        XCTAssertEqual(client.requestedWorkspaceIDs.filter { $0 == target.id }.count, 2)
+        XCTAssertEqual(store.sessionListFirstPageInFlightByKey[key]?.id, page.id)
+
+        store.libraryPullBudget = .seconds(2)
+        await store.refreshVisibleSessionLibrary(workspaceID: target.id, runtime: "codex")
+        XCTAssertTrue(pull.task.isCancelled)
+        XCTAssertEqual(client.requestedWorkspaceIDs.filter { $0 == target.id }.count, 3)
+        XCTAssertEqual(store.sessionsByID[live.id]?.title, live.title)
+        XCTAssertNil(store.currentLibraryPullTimeout)
+        XCTAssertEqual(store.sessionListFirstPageInFlightByKey[key]?.id, page.id)
+        XCTAssertFalse(page.task.isCancelled)
+
+        await stalled.release()
+        await foreground.release()
+        _ = try await user.value
+        await poll.value
+        await old.task.value
+        await pull.task.value
+        await store.sessionLibraryIndexRefreshJob?.task.value
+        XCTAssertNotNil(store.sessionsByID[live.id])
+    }
+
     func testLibraryDeadlineReleasesUncooperativeRequestAndDoesNotRecordSuccess() async {
         let gate = InitialLibrarySleepGate()
         let client = MockSessionStoreClient(

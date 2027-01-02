@@ -70,8 +70,7 @@ extension SessionStore {
 
         // 超时前重复下拉仍共享遍历。明确重试时不能再等同一个卡住的首屏。
         if retry, let job = sessionLibraryIndexRefreshJob, job.pullTarget != nil, !job.firstPage.fired {
-            cancelSessionLibraryRefresh()
-            retireStalledLibraryPages(owner: job.id)
+            retireStalledLibraryRefresh(id: job.id)
         }
         await refreshSessionLibraryIndex(authoritative: true, pull: pull)
     }
@@ -120,7 +119,7 @@ extension SessionStore {
                     let deadline = ContinuousClock.now.advanced(by: libraryUpgradeBudget)
                     await existing.finished.wait(until: min(pull?.deadline ?? deadline, deadline))
                     guard !Task.isCancelled else { return }
-                    if sessionLibraryIndexRefreshJob?.id == existing.id { cancelSessionLibraryRefresh() }
+                    retireStalledLibraryRefresh(id: existing.id)
                 } else {
                     await existing.finished.wait(until: pull?.deadline)
                     if let pull, .now >= pull.deadline { return }
@@ -173,6 +172,13 @@ extension SessionStore {
         // 只有缓存条消费通道进度，常规轮询无需为每个响应发布整棵工作台。
         if !cachedPreviewSessionIDs.isEmpty { objectWillChange.send() }
         sessionLibraryPendingRuntimes.subtract(runtimes)
+    }
+
+    // 首屏请求独立于遍历任务。升级或重试时同步移除旧任务发起的请求，避免新遍历继续等它。
+    private func retireStalledLibraryRefresh(id: UUID) {
+        guard sessionLibraryIndexRefreshJob?.id == id else { return }
+        cancelSessionLibraryRefresh()
+        retireStalledLibraryPages(owner: id)
     }
 
     // watchdog 还需清理之前轮次遗留的索引请求。前台页面发起的共享请求不在清理范围。
