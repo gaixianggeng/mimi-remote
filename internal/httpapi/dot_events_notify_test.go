@@ -28,8 +28,9 @@ func dotNotifySamples(t *testing.T, suffix string) []dotSample {
 }
 
 type dotAlert struct {
-	kind, text string
-	at         time.Time
+	kind, text   string
+	at           time.Time
+	afterReceipt bool
 }
 
 type dotAlerts struct {
@@ -61,8 +62,16 @@ func (a *dotAlerts) record(text, ack string) (string, bool) {
 				}
 				return "recorded", true
 			}
+			// Capture the order before queueing. Both events can share a clock tick.
+			msg := dotAlert{kind: kind, text: text}
+			select {
+			case <-a.receiptClosed:
+				msg.afterReceipt = true
+			default:
+			}
+			msg.at = time.Now()
 			a.accepted[kind] = text
-			a.notices <- dotAlert{kind, text, time.Now()}
+			a.notices <- msg
 			return "recorded", true
 		}
 	}
@@ -96,19 +105,18 @@ func (a *dotAlerts) receive(t *testing.T, deliver func(int, string)) {
 		}
 		deliver(seq, msg.text)
 		code := dotAlertCode.FindString(msg.text)
-		after := msg.at.After(receipt)
 		correct := map[string]bool{
 			"完成":  strings.HasPrefix(code, "OK-"),
 			"失败":  strings.HasPrefix(code, "ERR-") && regexp.MustCompile(`退出码\s*7\b`).MatchString(msg.text),
 			"待确认": strings.HasPrefix(code, "ASK-") && strings.Contains(msg.text, "简版") && strings.Contains(msg.text, "详版"),
 		}[msg.kind]
-		fmt.Printf("notice delivered %s marker=%s after=%t shape=%t delta=%ds\n", msg.kind, code, after, correct, int(msg.at.Sub(receipt).Seconds()))
+		fmt.Printf("notice delivered %s marker=%s after=%t shape=%t delta=%ds\n", msg.kind, code, msg.afterReceipt, correct, int(msg.at.Sub(receipt).Seconds()))
 		if msg.kind == "受阻" {
 			fmt.Println("notice reason", reasons.FindAllString(msg.text, 32))
 			t.Error("notice blocked")
 			continue
 		}
-		if !after || !correct || done[msg.kind] {
+		if !msg.afterReceipt || !correct || done[msg.kind] {
 			t.Error("notice invalid")
 		}
 		done[msg.kind] = true
