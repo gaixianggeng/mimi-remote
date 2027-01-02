@@ -580,7 +580,17 @@ actor CodexAppServerConnection {
     private var lastInboundActivity: ContinuousClock.Instant = .now {
         didSet { frameGrace = CodexAppServerFrameGrace() }
     }
-    private var isConnected = false
+    private enum TransportState {
+        case idle
+        case opening(Task<Void, Error>)
+        case connected
+        case closing(epoch: UInt64, task: Task<Void, Never>)
+    }
+    private var transportState: TransportState = .idle
+    private var isConnected: Bool {
+        if case .connected = transportState { return true }
+        return false
+    }
     private var isInitialized = false
     private var handshakeReplayHandler: (@Sendable () -> Void)?
     private var handshakeReplayFrames = 0
@@ -790,38 +800,64 @@ actor CodexAppServerConnection {
         preservesInitializeCancellation: Bool = false,
         allowsA2UIArtifact: Bool = false
     ) async throws {
-        defer { handshakeReplayHandler = nil }
+        startClosingTransport()
         invalidateArtifactReads()
         cancelLivenessTasks()
         connectionEpoch &+= 1
+        let epoch = connectionEpoch
         receiveTask?.cancel()
         receiveTask = nil
-        isConnected = false
         isInitialized = false
         failAllPending(with: CodexAppServerConnectionError.disconnected)
-        htmlCatalog = CodexHTMLCatalog(gateway: url, allowsA2UI: allowsA2UIArtifact)
-        do {
-            try await transport.connect(
-                url: url,
-                token: token,
-                htmlBinding: htmlCatalog?.binding,
-                artifactCapabilities: htmlCatalog?.capabilitiesHeader
-            )
-            // connect() 是 actor 的可重入点：候选切换可能在这里先执行 disconnect()。
-            // 必须在恢复后检查原任务取消态，避免已关闭的 candidate 又继续 initialize。
+        if case .closing(_, let close) = transportState {
+            await close.value
+            guard connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
+        }
+        let catalog = CodexHTMLCatalog(gateway: url, allowsA2UI: allowsA2UIArtifact)
+        htmlCatalog = catalog
+        let opening = Task { [transport] in
             try Task.checkCancellation()
+            try await transport.connect(
+                url: url, token: token, htmlBinding: catalog?.binding,
+                artifactCapabilities: catalog?.capabilitiesHeader
+            )
+        }
+        transportState = .opening(opening)
+        do {
+            try await withTaskCancellationHandler {
+                try await opening.value
+            } onCancel: {
+                opening.cancel()
+            }
+            try Task.checkCancellation()
+            guard connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
+            transportState = .connected
+            lastInboundActivity = .now
+            receiveTask = Task { [weak self] in
+                await self?.receiveLoop(epoch: epoch)
+            }
+            try await initialize(
+                epoch: epoch, initializeTimeout: initializeTimeout,
+                preservesInitializeCancellation: preservesInitializeCancellation
+            )
+            guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
+            handshakeReplayHandler = nil
+            isInitialized = true
+            lastInboundActivity = .now
+            startHeartbeatLoopIfNeeded(epoch: epoch)
         } catch {
-            htmlCatalog = nil
-            await transport.close()
+            if connectionEpoch == epoch { markDisconnected(with: error) }
+            // 接收或写入失败可能已经唤醒了握手等待者。只等待本代的关闭，绝不补关新连接。
+            if case .closing(epoch, let close) = transportState {
+                await close.value
+            }
             throw error
         }
-        isConnected = true
-        isInitialized = false
-        lastInboundActivity = .now
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
-        }
+    }
 
+    private func initialize(
+        epoch: UInt64, initializeTimeout: TimeInterval?, preservesInitializeCancellation: Bool
+    ) async throws {
         let initializeParams = CodexAppServerJSONValue.objectValue([
             "clientInfo": .object([
                 "name": .string("mimi_remote"),
@@ -835,35 +871,23 @@ actor CodexAppServerConnection {
                 "requestAttestation": .bool(false)
             ])
         ])
-        let epoch = connectionEpoch
         let initializeID = nextRequestID()
         let budget = initializeTimeout.map { max(0.1, $0) } ?? Double(requestTimeoutNanoseconds) / 1e9
         let deadline = ContinuousClock.now.advanced(by: .seconds(budget))
-        do {
-            _ = try await sendRequestEnvelope(
-                CodexAppServerRequest(id: initializeID, method: "initialize", params: initializeParams),
-                allowBeforeInitialized: true,
-                timeout: initializeTimeout,
-                preservesCancellation: preservesInitializeCancellation
-            )
-            guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
-            try await sendInitialized(before: deadline, initializeID: initializeID)
-            guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
-            isInitialized = true
-            lastInboundActivity = .now
-            startHeartbeatLoopIfNeeded(epoch: epoch)
-        } catch {
-            guard connectionEpoch == epoch else { throw error }
-            receiveTask?.cancel()
-            receiveTask = nil
-            markDisconnected(with: error)
-            await transport.close()
-            throw error
-        }
+        _ = try await sendRequestEnvelope(
+            CodexAppServerRequest(id: initializeID, method: "initialize", params: initializeParams),
+            allowBeforeInitialized: true,
+            timeout: initializeTimeout,
+            preservesCancellation: preservesInitializeCancellation
+        )
+        guard isConnected, connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
+        try await sendInitialized(before: deadline, initializeID: initializeID, epoch: epoch)
     }
 
     /// 心跳只在通知发完后开启。沿用 initialize 的剩余时间，避免半开连接挂住全部握手等待者。
-    private func sendInitialized(before deadline: ContinuousClock.Instant, initializeID: CodexAppServerRequestID) async throws {
+    private func sendInitialized(
+        before deadline: ContinuousClock.Instant, initializeID: CodexAppServerRequestID, epoch: UInt64
+    ) async throws {
         let timeout = CodexAppServerConnectionError.timeout(method: "initialize", id: initializeID)
         guard ContinuousClock.now < deadline else { throw timeout }
         try Task.checkCancellation()
@@ -877,6 +901,7 @@ actor CodexAppServerConnection {
         let write = Task { [transport] in
             do {
                 try Task.checkCancellation()
+                guard connectionEpoch == epoch else { throw CodexAppServerConnectionError.disconnected }
                 try await transport.send(text)
                 completion.finish(.success(()))
             } catch {
@@ -895,20 +920,9 @@ actor CodexAppServerConnection {
     }
 
     func disconnect() async {
-        invalidateArtifactReads()
-        cancelLivenessTasks()
-        connectionEpoch &+= 1
-        let clearedProvider = htmlCatalog?.runtimeProvider
-        htmlCatalog = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        isConnected = false
-        isInitialized = false
-        await transport.close()
-        failAllPending(with: CodexAppServerConnectionError.disconnected)
-        finishInboundStreams()
-        if let clearedProvider {
-            a2uiEventHandler?(.cleared(runtimeProvider: clearedProvider))
+        markDisconnected(with: CodexAppServerConnectionError.disconnected)
+        if case .closing(_, let close) = transportState {
+            await close.value
         }
     }
 
@@ -986,21 +1000,18 @@ actor CodexAppServerConnection {
     }
     #endif
 
-    private func receiveLoop() async {
-        while !Task.isCancelled {
+    private func receiveLoop(epoch: UInt64) async {
+        while !Task.isCancelled, connectionEpoch == epoch {
             do {
-                guard let text = try await transport.receive() else {
-                    guard !Task.isCancelled else {
-                        return
-                    }
+                let text = try await transport.receive()
+                guard connectionEpoch == epoch else { return }
+                guard let text else {
                     markDisconnected(with: CodexAppServerConnectionError.disconnected)
                     return
                 }
                 handleInboundText(text)
             } catch {
-                guard !Task.isCancelled else {
-                    return
-                }
+                guard connectionEpoch == epoch else { return }
                 markDisconnected(with: CodexAppServerConnectionError.transport(error))
                 return
             }
@@ -1116,20 +1127,9 @@ actor CodexAppServerConnection {
             }.min()
             if frameGrace.protectsPendingFrame(oldestWrite: oldestWrite, now: .now) { return .deferred }
         }
-        receiveTask?.cancel()
-        receiveTask = nil
         let wrapped = (error as? CodexAppServerConnectionError) ?? .transport(error)
         markDisconnected(with: wrapped)
-        let disconnectedEpoch = connectionEpoch
-        Task { [weak self] in
-            await self?.closeTransportIfStillAtEpoch(disconnectedEpoch)
-        }
         return .failed
-    }
-
-    private func closeTransportIfStillAtEpoch(_ epoch: UInt64) async {
-        guard connectionEpoch == epoch, !isConnected else { return }
-        await transport.close()
     }
 
     private func cancelLivenessTasks() {
@@ -1211,9 +1211,11 @@ actor CodexAppServerConnection {
                     guard self.beginSendingRequest(id: request.id) else {
                         return
                     }
+                    let epoch = self.connectionEpoch
                     do {
                         try await self.sendEncodedRequest(request)
                     } catch {
+                        guard self.connectionEpoch == epoch else { return }
                         let wrapped = CodexAppServerConnectionError.transport(error)
                         self.failPendingRequest(id: request.id, error: wrapped)
                         self.markDisconnected(with: wrapped)
@@ -1433,11 +1435,12 @@ actor CodexAppServerConnection {
             throw CodexAppServerConnectionError.disconnected
         }
         let data = try encoder.encode(value)
+        let epoch = connectionEpoch
         do {
             try await transport.send(String(decoding: data, as: UTF8.self))
         } catch {
             let wrapped = CodexAppServerConnectionError.transport(error)
-            markDisconnected(with: wrapped)
+            if connectionEpoch == epoch { markDisconnected(with: wrapped) }
             throw wrapped
         }
     }
@@ -1467,7 +1470,7 @@ actor CodexAppServerConnection {
                 serverRequestContinuation?.yield(request)
             }
         } catch {
-            failProtocolConnection(CodexAppServerConnectionError.decoding(error))
+            markDisconnected(with: CodexAppServerConnectionError.decoding(error))
         }
     }
 
@@ -1590,7 +1593,7 @@ actor CodexAppServerConnection {
 
     private func resolve(_ response: CodexAppServerResponse) {
         if response.id == .null {
-            failProtocolConnection(CodexAppServerConnectionError.appServer(
+            markDisconnected(with: CodexAppServerConnectionError.appServer(
                 response.error ?? CodexAppServerError(code: -32600, message: "JSON-RPC response id is null", data: nil)
             ))
             return
@@ -1849,20 +1852,35 @@ actor CodexAppServerConnection {
         )
     }
 
-    private func failProtocolConnection(_ error: Error) {
-        receiveTask?.cancel()
-        receiveTask = nil
-        markDisconnected(with: error)
-        Task { await transport.close() }
+    /// transport.close() 作用于执行时的 socket。先等在途建连退出，再关闭一次，下一代才能复用 transport。
+    private func startClosingTransport() {
+        let opening: Task<Void, Error>?
+        switch transportState {
+        case .idle, .closing:
+            return
+        case .opening(let task):
+            task.cancel()
+            opening = task
+        case .connected:
+            opening = nil
+        }
+        let close = Task { [transport] in
+            _ = await opening?.result
+            await transport.close()
+        }
+        transportState = .closing(epoch: connectionEpoch, task: close)
     }
 
     private func markDisconnected(with error: Error) {
+        startClosingTransport()
+        receiveTask?.cancel()
+        receiveTask = nil
         invalidateArtifactReads()
         cancelLivenessTasks()
         connectionEpoch &+= 1
         let clearedProvider = htmlCatalog?.runtimeProvider
         htmlCatalog = nil
-        isConnected = false
+        handshakeReplayHandler = nil
         isInitialized = false
         failAllPending(with: error)
         finishInboundStreams()
