@@ -1235,12 +1235,17 @@ struct SessionListView: View {
         }
 
         if presentationState == .content {
-            if !sessionStore.cachedPreviewSessionIDs.isEmpty,
-               projection.visibleSessions.contains(where: { sessionStore.isCachedPreviewSession($0.id) }) {
-                SessionIndexCacheStatusBannerRow(
-                    tokens: tokens,
-                    isEmbeddedCompactScroll: isEmbeddedCompactScroll
-                )
+            if !sessionStore.cachedPreviewSessionIDs.isEmpty {
+                let previews = projection.visibleSessions.filter { sessionStore.isCachedPreviewSession($0.id) }
+                if !previews.isEmpty {
+                    SessionIndexCacheStatusBannerRow(
+                        tokens: tokens,
+                        isEmbeddedCompactScroll: isEmbeddedCompactScroll,
+                        visiblePreviews: previews,
+                        allowsRetry: !showsReconnectBanner && wideDirectoryKey == nil,
+                        onRetry: triggerLibraryRefresh
+                    )
+                }
             }
             let familyPartition = projection.familyPartition
             let hasAttention = !familyPartition.attention.isEmpty
@@ -1607,10 +1612,16 @@ struct SessionListView: View {
             await workspacePages.reload(directoryKey, in: sessionStore)
             return
         }
-        // 先刷新用户当前上下文，让可见运行态尽快收敛；跨工作区全局发现随后继续。
-        // 后者可能包含多 Runtime / 多页扫描，不应成为“点刷新后看见变化”的首个门槛。
-        await sessionStore.refreshSelectedProjectSessions(showLoading: false)
-        await sessionStore.refreshSessionLibraryIndex(authoritative: true)
+        let workspaceID = effectiveSelectedWorkspaceID == "all" ? nil : effectiveSelectedWorkspaceID
+        let runtime = effectiveRuntimeFilter.singleRuntimeChoice?.runtimeProvider
+        let scope = appStore.activeHostScope
+        let generation = sessionStore.sessionListGeneration
+        // 列表重绘可能取消 SwiftUI 的 refreshable 任务。独立等待首屏或超时，仍由 Store 校验主机与代次。
+        await Task { @MainActor [sessionStore] in
+            guard sessionStore.appStore.activeHostScope == scope,
+                  sessionStore.isCurrentSessionListRequest(generation) else { return }
+            await sessionStore.refreshVisibleSessionLibrary(workspaceID: workspaceID, runtime: runtime)
+        }.value
     }
 
     private func activeFilterChip(tokens: ThemeTokens) -> some View {

@@ -257,7 +257,7 @@ extension SessionStore {
         restartFromFirst: Bool = false,
         client: (any SessionStoreAPIClient)? = nil,
         hostScope: HostScope? = nil,
-        onHandshakeFailure: () -> Void = {}
+        onFailure: (Error) -> Void = { _ in }
     ) async -> (
         workspace: AgentWorkspace,
         page: SessionsPage?,
@@ -332,9 +332,7 @@ extension SessionStore {
                 }
             }
             // 初始化失败影响整个通道。单个目录的拒绝、列表限流及取消都不能影响下一目录。
-            if Self.isAgyListConnectionFailure(error) {
-                onHandshakeFailure()
-            }
+            onFailure(error)
             // 某个最近工作区失效不能阻断整个会话库；该项目仍可在工作区页单独重试。
             return (workspace, nil, nil, nil)
         }
@@ -1259,7 +1257,8 @@ extension SessionStore {
             task: task,
             traversalControl: traversalControl,
             requestLineage: requestLineage,
-            fillsPresentationWindow: effectiveFillsPresentationWindow
+            fillsPresentationWindow: effectiveFillsPresentationWindow,
+            libraryOwner: source == .libraryIndex ? sessionLibraryIndexRefreshJob?.id : nil
         )
         do {
             let page = try consume(await task.result)
@@ -1918,8 +1917,15 @@ extension SessionStore {
     }
 
     func refreshSessionLibraryIndexIfStale() async {
+        let now = sessionListNow()
         if let lastSessionLibraryIndexRefreshAt,
-           sessionListNow().timeIntervalSince(lastSessionLibraryIndexRefreshAt) < sessionLibraryIndexPollingInterval {
+           now.timeIntervalSince(lastSessionLibraryIndexRefreshAt) < sessionLibraryIndexPollingInterval {
+            // 其它通道已刷新时，只在下一次轮询补齐失败的通道，优先最久未成功的一个。
+            guard sessionLibraryIndexRefreshJob == nil,
+                  let retry = sessionLibraryRetryAt.filter({ $0.value <= now }).keys.min(by: {
+                      (sessionLibrarySuccessAt[$0] ?? .distantPast) < (sessionLibrarySuccessAt[$1] ?? .distantPast)
+                  }) else { return }
+            await refreshSessionLibraryIndex(onlyRuntime: retry)
             return
         }
         await refreshSessionLibraryIndex()
